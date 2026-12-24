@@ -1,0 +1,110 @@
+namespace graphed
+
+priv layer LibraryAccess(first: i64): graft.Access, SqlAccess {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool {
+        field != "id" && field != "boss"
+    }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+    fn rows(model: str) -> RowScope {
+        if model == "Post" { return .Where { predicate: sql"t.author_id > $first" } }
+        if model == "Author" || model == "WriterRow" {
+            return .Where { predicate: sql"t.id >= $first" }
+        }
+        .Deny
+    }
+}
+
+test "SQL scope filters before pagination and applies to child batches" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, LibraryAccess(2) } {
+        seed()?
+        provide { sql.QueryBudget(2) } {
+            assert (execute("{ authors { name } other:authors { posts { key:id } } }") catch {
+                graft.QueryError.Forbidden => "blocked", _ => ?,
+            }) == "blocked"
+            assert sql.QueryBudgetCtrl.used() == 0
+            assert execute("{ authors(limit:1) { name posts { title } } }")? == r#"{"data":{"authors":[{"name":"Lin","posts":[]}]}}"#
+            assert sql.QueryBudgetCtrl.used() == 2
+        }
+    }
+}
+
+test "generated postgres connection uses identical bound scope for count and page" {
+    let r = DemoGraph.pg_schema()?
+    provide { LibraryAccess(2), sql.Recorder(.Postgres), DemoGraph.Routes, PgResolver } {
+        assert (r.execute("{ writers { items { boss { reports { id } } } } }", "{}") catch {
+            graft.QueryError.Forbidden => "blocked", _ => ?,
+        }) == "blocked"
+        assert sql.RecorderCtrl.call_count() == 0
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id", "bossId"], items: [] })
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["count"], items: [sql.Record { vals: [.Int(2)] }] })
+        assert r.execute("{ writers(offset:10 filter:{active:true}) { totalCount } }", "{}")? == r#"{"data":{"writers":{"totalCount":2}}}"#
+        let reads: u64 = 0
+        for call in sql.RecorderCtrl.calls() {
+            if call is .Query { sql, params } {
+                assert sql.contains("AND (t.id >=")
+                assert params[0] == .Bool(true)
+                assert params[1] == .Int(2)
+                reads += 1
+            }
+        }
+        assert reads == 2
+    }
+}
+
+test "scope cannot be widened by an OR filter or empty policy" {
+    let q = scoped_where(sql"a OR b", .Where { predicate: sql"c OR d" })?
+    let (statement, _) = q.build(.Postgres)?
+    assert statement == "WHERE (a OR b) AND (c OR d)"
+    assert (try scoped_where(sql"TRUE", .Where { predicate: sql.frag("") })).is_err()
+}
+
+test "child scopes reserve parameter space across bind batches" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, LibraryAccess(2) } {
+        seed()?
+        for id in 4i64..1001i64 {
+            assert sql"INSERT INTO authors VALUES ($id,'Other','hidden')".exec()? == 1
+        }
+        sql.exec_script("INSERT INTO posts VALUES(4,1000,'Last')")?
+        provide { sql.QueryBudget(3) } {
+            assert execute("{ authors(offset:998) { posts { title } } }")? == r#"{"data":{"authors":[{"posts":[{"title":"Last"}]}]}}"#
+            assert sql.QueryBudgetCtrl.used() == 2
+        }
+        provide { sql.QueryBudget(3) } {
+            assert execute("{authors{posts{title}}}")?.contains("Last")
+            assert sql.QueryBudgetCtrl.used() == 3
+        }
+    }
+}
+
+priv layer ProjectionAccess(deny_title: bool): graft.Access, SqlAccess {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool {
+        if owner == "Author" { assert (try parent.get("name")).is_ok() }
+        if owner == "Post" { assert (try parent.get("author_id")).is_err() }
+        !deny_title || field != "title"
+    }
+    fn visible(model: str, row: std.json.Value) -> bool {
+        if model == "Author" {
+            assert (try row.get("children")).is_err()
+            assert (try row.get("internal_note")).is_err()
+            assert (try row.get("id")).is_ok()
+        }
+        true
+    }
+    fn rows(model: str) -> RowScope { .All }
+}
+
+test "shared root batches preserve public policy rows and enforce child field denial" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        seed()?
+        let q = "{a:authors(limit:1){name} b:authors(limit:1){posts{t:title}}}"
+        provide { ProjectionAccess(false), sql.QueryBudget(2) } {
+            assert execute(q)? == r#"{"data":{"a":[{"name":"Ada"}],"b":[{"posts":[{"t":"First"}]}]}}"#
+            assert sql.QueryBudgetCtrl.used() == 2
+        }
+        provide { ProjectionAccess(true) } {
+            assert (execute(q) catch { graft.QueryError.Forbidden => "blocked", _ => ? }) == "blocked"
+        }
+    }
+}

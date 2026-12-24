@@ -1,0 +1,66 @@
+namespace graphed
+
+/// Install once per request, outside the application's SQL-backed service.
+/// The layer owns the transaction boundary. Resolvers use ordinary SQL helpers.
+pub layer SqlTransaction: graft.Transaction, sql.Db needs { sql.Db } {
+    let handle: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let failed: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let active: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+
+    fn start() -> bool {
+        if active.load(.Acquire) || failed.load(.Acquire) { return false }
+        let .Ok(id) = try sql.Db.begin(.Deferred) else { return false }
+        handle.store(id, .Relaxed)
+        active.store(true, .Release)
+        true
+    }
+    fn finish() -> bool {
+        if !active.load(.Acquire) { return false }
+        if failed.load(.Acquire) { return false }
+        if (try sql.Db.commit(handle.load(.Relaxed))).is_err() { return false }
+        active.store(false, .Release)
+        true
+    }
+    fn cancel() -> bool {
+        if !active.load(.Acquire) { return false }
+        let result = try sql.Db.rollback(handle.load(.Relaxed))
+        active.store(false, .Release)
+        failed.store(result.is_err(), .Release)
+        result.is_ok()
+    }
+
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(scope: sql.TxScope, kind: sql.BatchKind, statement: str, params: [sql.Val], stmt: u64) -> sql.BatchOut fails { sql.Error } {
+        if scope != .Auto { fail .Usage }
+        if failed.load(.Acquire) { fail .Transaction }
+        if !active.load(.Acquire) {
+            provide { sql.ReadOnly } { return sql.Db.run(.Auto, kind, statement, params, stmt)? }
+        }
+        match try sql.Db.run(.In(handle.load(.Relaxed)), kind, statement, params, stmt) {
+            .Ok(value) => value,
+            .Err(error) => {
+                failed.store(true, .Release)
+                fail error
+            },
+        }
+    }
+    fn run_batch(scope: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        if scope != .Auto { fail .Usage }
+        if failed.load(.Acquire) { fail .Transaction }
+        if !active.load(.Acquire) {
+            provide { sql.ReadOnly } { return sql.Db.run_batch(.Auto, ops)? }
+        }
+        match try sql.Db.run_batch(.In(handle.load(.Relaxed)), ops) {
+            .Ok(value) => value,
+            .Err(error) => {
+                failed.store(true, .Release)
+                fail error
+            },
+        }
+    }
+    fn exec_script(statement: str) fails { sql.Error } { fail .Usage }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { fail .Usage }
+    fn commit(id: u64) fails { sql.Error } { fail .Usage }
+    fn rollback(id: u64) fails { sql.Error } { fail .Usage }
+    fn run_savepoint(id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } { fail .Usage }
+}

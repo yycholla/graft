@@ -1,0 +1,44 @@
+namespace graft
+
+@derive(Copy, Enum, std.Json)
+pub enum Season { SPRING, SUMMER }
+
+test "derived enum and string codec" {
+    assert Season.enum_type().values == ["SPRING", "SUMMER"]
+    assert std.json.encode(Season.SPRING) == r#""SPRING""#
+    let codec = ScalarCodec.string("Day")
+    assert run_codec(codec, .Str { value: "x" }, true) == .Some(.Str { value: "x" })
+}
+
+@derive(Copy, Object, InputType)
+priv struct Forecast {
+    @Object(expose: true) @InputType(expose: true) pub season: Option<Season>,
+    @Object(scalar: "Celsius") pub temperature: i32,
+}
+
+test "derived fields use enum names and custom numeric mappings" {
+    let f = Forecast { season: .Some(.SUMMER), temperature: 12 }
+    assert Forecast.description().fields[0].ty.sdl() == "Season"
+    assert Forecast.input_type().fields[0].ty.sdl() == "Season"
+    assert Forecast.description().fields[1].ty.sdl() == "Celsius!"
+    assert Forecast.scalar_json(f) == [r#""SUMMER""#, "12"]
+}
+
+test "invalid enum definitions and leaf type collisions fail registration" {
+    let types: Vec<ObjectType> = [ObjectType { name: "Query", fields: [describe_field("ok", "Boolean", true)] }]
+    for token in ["true", "false", "null", "__bad", "1bad"] {
+        assert (try Registry.with_leaves("Query", types, [], [EnumType { name: "Bad", values: [token.clone()] }], [])) is .Err(.InvalidName { .. })
+    }
+    assert (try Registry.with_leaves("Query", types, [], [EnumType { name: "Empty", values: [] }], [])) is .Err(.EmptyEnum { .. })
+    assert (try Registry.with_leaves("Query", types, [], [EnumType { name: "Bad", values: ["A","A"] }], [])) is .Err(.DuplicateEnumValue { .. })
+    assert (try Registry.with_leaves("Query", types, [ScalarCodec.string("Season")], [Season.enum_type()], [])) is .Err(.DuplicateType { .. })
+    assert (try Registry.with_leaves("Query", types, [ScalarCodec.string("String")], [], [])) is .Err(.DuplicateType { .. })
+}
+
+test "derived input and output enums register once and reject conflicting definitions" {
+    let q = ObjectType { name: "Query", fields: [Forecast.description().fields[0].clone()] }
+    let r = Registry.with_leaves("Query", [q.clone()], [], [], [InputObject { name: "Weather", fields: Forecast.input_type().fields }])?
+    assert r.sdl().contains("enum Season {\n  SPRING\n  SUMMER\n}")
+    let mismatch = describe_enum("Season", ["WINTER"])
+    assert (try Registry.with_leaves("Query", [q], [], [mismatch], [])) is .Err(.DuplicateType { .. })
+}

@@ -1,0 +1,141 @@
+gdev.ratchet rejects replacements even with an unchanged count
+graft.abstract fields check concrete policies and compact mixed list error paths
+graft.access policy can reject schema discovery through aliases and fragments
+graft.coercion rejects malformed and incompatible inputs
+graft.derive typed fields
+graft.derived enum and string codec
+graft.derived fields use enum names and custom numeric mappings
+graft.derived input and output enums register once and reject conflicting definitions
+graft.derived input objects and field arguments agree on nested list wrappers
+graft.derived projection preserves nullable fields and string IDs
+graft.derived query batches typed object fields and preserves error paths
+graft.derived query custom root and renamed list
+graft.derived query routes
+graft.field errors include alias and list path and preserve siblings
+graft.field policy partitions batches and compacts list paths per request
+graft.fragment work is bounded across distinct response parents
+graft.generated registration rejects unknown owners and projected field collisions
+graft.generated resolver respects field authorization and directive exclusion
+graft.generated schemas accept explicit custom codecs and refuse missing ones
+graft.input object defaults and required cycles
+graft.invalid enum definitions and leaf type collisions fail registration
+graft.invalid schema inputs fail at registration
+graft.multi root batching aliases context and argument isolation
+graft.mutation aliases execute serially and merged keys write once
+graft.mutation introspection operation selection and query isolation
+graft.mutation root cannot be returned by a query or used as both roots
+graft.non-null violation bubbles to the operation root
+graft.omission and explicit null have different semantics
+graft.parse input values
+graft.prepare variables
+graft.prepared execution isolates loader edits and rechecks the active policy
+graft.query output wrappers preserve enum names and independent nullability
+graft.recursive object fields and nested list wrappers
+graft.reject invalid schemas before queries
+graft.request scoped resolver
+graft.serial mutation continues after nullable errors and stops on root null
+graft.spec 2.1 ignored tokens include BOM between tokens
+graft.spec 2.1 names are case sensitive and may contain digits after the first character
+graft.spec 2.10 numeric tokens reject malformed numbers and allow adjacent negative values
+graft.spec 2.9 named fragments merge across definitions and distinct parents
+graft.spec 3.10 required singular input cycles versus list recursion
+graft.spec 3.11 list coercion wraps each singleton at the required depth
+graft.spec 3.5 Int input boundaries and ID coercion
+graft.spec 3.5 custom scalar input and result coercion are distinct
+graft.spec 3.7 interface contracts require invariant arguments and covariant results
+graft.spec 3.8 unions require distinct concrete object members
+graft.spec 3.9 and 6.4 invalid resolver values cause located errors without exposing values
+graft.spec 3.9 enum literals and JSON variables have distinct syntax
+graft.spec 4.1 typename uses the concrete owner and honors aliases
+graft.spec 4.2 abstract types expose interfaces and concrete possible types
+graft.spec 4.2 enum metadata scalar URLs and typed defaults agree with SDL
+graft.spec 4.2 fields exclude implicit meta-fields and introspection describes itself
+graft.spec 4.2 schema and type lookup require no application resolver
+graft.spec 4.2 schema discovery with reusable field input and type reference fragments
+graft.spec 4.2.2 input defaults and type wrappers preserve each nullability level
+graft.spec 5.2 operation names are unique and anonymous operations stand alone
+graft.spec 5.3 and 5.5 abstract selections validate against static types and possible overlaps
+graft.spec 5.3 field selection requires appropriate subselections
+graft.spec 5.3.2 and 5.7 skipped selections still participate in validation
+graft.spec 5.3.2 conflicts include nested aliases and distinct variables with equal values
+graft.spec 5.3.2 equivalent arguments merge regardless of object or argument order
+graft.spec 5.4 arguments must be known unique and supplied when required
+graft.spec 5.5 and 5.8 fragment usage spans operations but variable scope does not
+graft.spec 5.5 unknown unused duplicate and impossible fragments
+graft.spec 5.6 input object fields reject duplicates unknowns and missing required values
+graft.spec 5.7 directives are known non-repeatable and require a Boolean condition
+graft.spec 5.8 variable definitions and usages
+graft.spec 5.8 variables in nested fragments belong to the operation
+graft.spec 6.1 and 7.1.3 request errors prevent execution of even valid siblings
+graft.spec 6.1 operation selection requires an exact name only for multiple queries
+graft.spec 6.1 validation covers unselected queries before any execution
+graft.spec 6.1 variable default precedes input field default and explicit null overrides both
+graft.spec 6.1.2 only selected operation coerces request variables and evaluates directives
+graft.spec 6.2.2 query only schema rejects mutation operations
+graft.spec 6.3 and 6.4 mixed union results batch by concrete owner and retain response order
+graft.spec 6.3 and 7.2 merged selections preserve first occurrence order and serialize ID as string
+graft.spec 6.3 field collection uses both directives and first included occurrence
+graft.spec 6.3 skipped spread does not suppress later inclusion or leak merged fields
+graft.spec 6.3.4 serial mutation completes children before the next root field
+graft.spec 6.4 invalid and missing runtime types yield located errors with null propagation
+graft.spec 6.4.1 concrete defaults agree across fragments and access checks
+graft.spec 6.4.1 explicit null at a defaulted required argument preserves siblings
+graft.spec 6.4.3 runtime resolver can map a provider discriminator to an object
+graft.spec 6.4.4 and 7.1.4 nullable elements preserve siblings and original aliased error path
+graft.spec 6.4.4 non-null element failure nulls the list once
+graft.spec 7.1 execution error at non-null root returns null data and one located error
+graft.transaction failures never return successful mutation data
+graft.transaction starts only after operation selection validation and authorization
+graft.typed arguments bind IDs and optional fields without struct JSON
+graft.typed arguments preserve list and element nullability
+graft.typed field schemas register enums and bind coerced defaults and variables
+graft.typed projections of object lists omit unmarked fields
+graft.typed relationships compact parent keys and preserve per-row errors
+graft.typed resolver helpers round trip coerced arguments and results
+graft.validate against an independent schema with multiple root fields
+graft.variable types preserve nullability at each list level
+graphed.SQL scope filters before pagination and applies to child batches
+graphed.aliases and merged selections share reads and escape text
+graphed.atomic generated mutations share SQL state and roll back nullable errors
+graphed.atomic generated writes roll back after a missing row
+graphed.authors and posts in two queries
+graphed.child scopes reserve parameter space across bind batches
+graphed.connection aliases share child reads while completing distinct windows
+graphed.connection uses derived names and renamed foreign key
+graphed.create binds one payload and omits defaulted columns
+graphed.delete honors the soft-delete column
+graphed.derived postgres projection
+graphed.derived schema and values exclude storage fields
+graphed.empty postgres relation and negative pagination never query
+graphed.generated graph binds enum and scalar serializers without SQL format expressions
+graphed.generated graph rejects unregistered numeric custom scalars before SQL
+graphed.generated layer batches both directions and preserves nulls
+graphed.generated postgres connection uses identical bound scope for count and page
+graphed.generated routes expose the configured query root and hide storage columns
+graphed.generated writes publish only allowlisted inputs
+graphed.graph registration
+graphed.graph rejects invalid wiring before database access
+graphed.hidden fields fail before SQL and scalar queries skip posts
+graphed.introspection alone reads no SQL and mixed roots retain order and concrete types
+graphed.link
+graphed.loaded SQL rows use Graft leaf completion and aliased error paths
+graphed.merge selections and reject invalid documents
+graphed.nested payload completion reads pending SQL and can abort the operation
+graphed.no parent rows skip the child lookup
+graphed.operation selection precedes SQL and isolates relationship reads
+graphed.page aliases authorize only selected parents and skip empty relationship reads
+graphed.pagination variables and aliases share one SQL read
+graphed.postgres resolver keeps driver failures private
+graphed.scope cannot be widened by an OR filter or empty policy
+graphed.service batches SQL and never emits hidden join keys
+graphed.shared root batches preserve public policy rows and enforce child field denial
+graphed.single object requires exactly one row
+graphed.skipped root and relationship fragments avoid database work
+graphed.unlisted write inputs fail before SQL
+graphed.update and delete stay inside the read scope
+graphed.update keeps omitted columns and rejects null for required ones
+graphed.write policy denies before SQL and scopes both row versions
+graphed.write registration requires keys, allowlists and a separate root
+viewer.standalone viewer
+viewer.typed ID binding rejects opaque keys on numeric resolvers with an alias path
+viewer.typed viewer derives field arguments and resolves exposed properties

@@ -1,0 +1,356 @@
+namespace graft
+
+/// The provider owns request context. Return one result per parent, in order.
+/// Error strings are public messages included in the GraphQL response.
+pub service Resolver {
+    /// Called only for interface and union results. The engine checks membership.
+    fn resolve_type(abstract_name: str, row: std.json.Value) -> Option<str> from {} {
+        if (try row.get("__typename")) is .Ok(.Str { value }) { return .Some(value.clone()) }
+        .None
+    }
+
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> from {}
+}
+
+/// Explicit fallback for ordinary JSON-backed fields on trusted records.
+pub fn properties(field: str, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+    let out: Vec<Result<std.json.Value, str>> = []
+    for row in parents {
+        if (try row.get(field)) is .Ok(value) {
+            out.push(.Ok(value))
+        } else {
+            out.push(.Err("Missing field"))
+        }
+    }
+    out
+}
+
+priv struct Batch {
+    priv name: str,
+    priv args: std.json.Value,
+    priv results: Vec<Result<std.json.Value, str>>,
+}
+
+priv struct Column {
+    priv key: str,
+    priv required: bool,
+    priv cells: Vec<str>,
+}
+
+priv struct Work {
+    priv atomic: bool = false,
+    priv strict_access: bool = false,
+    priv errors: Vec<str> = [],
+    priv remaining: u64 = 100000,
+}
+
+priv fn charge(mut work: Work, count: u64) fails { QueryError } {
+    if count > work.remaining { fail .Limit }
+    work.remaining -= count
+}
+
+// Paths hold comma-separated, JSON-encoded response keys and array indices.
+priv fn report(mut work: Work, path: str, message: str) {
+    work.errors.push("{\"message\":${std.json.encode(message)},\"path\":[$path]}")
+}
+
+priv fn fetch_batch(r: Registry, mut cache: Vec<Batch>, owner: str, name: str, args: std.json.Value, parents: Vec<std.json.Value>, strict_access: bool) -> u64 needs { Resolver, Access } fails { QueryError } {
+    for i in 0..cache.len() {
+        if cache[i].name == name && cache[i].args == args { return i }
+    }
+    // Exclude denied parents from the backend call, then restore original positions.
+    let allowed: Vec<std.json.Value> = []
+    let positions: Vec<Option<u64>> = []
+    for parent in parents {
+        if args != .Null && Access.read_field(owner, name, parent) {
+            positions.push(.Some(allowed.len()))
+            allowed.push(parent.clone())
+        } else {
+            if strict_access && args != .Null { fail .Forbidden }
+            positions.push(.None)
+        }
+    }
+    let batch: Vec<Result<std.json.Value, str>> = []
+    if owner.starts_with("__") || name.starts_with("__") {
+        for parent in allowed { batch.push(.Ok(meta_value(r, owner, name, args, parent))) }
+    } else if !allowed.is_empty() {
+        batch = Resolver.batch(owner, name, args, allowed)
+    }
+    let results: Vec<Result<std.json.Value, str>> = []
+    for pos in positions {
+        if pos is .Some(i) {
+            if batch.len() == allowed.len() {
+                results.push(batch[i].clone())
+            } else {
+                results.push(.Err("Resolver returned the wrong batch size"))
+            }
+        } else {
+            results.push(.Err(if args == .Null { "Invalid field arguments" } else { "Forbidden" }))
+        }
+    }
+    cache.push(Batch { name: name.clone(), args: args.clone(), results })
+    cache.len() - 1
+}
+
+priv fn concrete_type(r: Registry, name: str, row: std.json.Value) -> str needs { Resolver } {
+    let .Some(types) = r.possible_types.get_view(name) else { return name.clone() }
+    if Resolver.resolve_type(name, row) is .Some(actual) && types.contains(actual) { return actual.clone() }
+    ""
+}
+
+priv fn visible_row(declared: str, actual: str, row: std.json.Value) -> bool needs { Access } {
+    Access.visible(declared, row) && (declared == actual || Access.visible(actual, row))
+}
+
+// Scatter batched concrete results back to the original response positions.
+priv fn resolve_mixed(r: Registry, fields: Vec<Selection>, indices: Vec<u64>, names: Vec<str>, rows: Vec<std.json.Value>, paths: Vec<str>, mut work: Work) -> Vec<str> needs { Resolver, Access } fails { QueryError } {
+    let groups: Map<str, Vec<u64>> = Map.new()
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        groups.push_entry(names[i].clone(), i)
+        out.push("null")
+    }
+    for owner in groups.keys_view() {
+        let .Some(positions) = groups.get_view(owner) else { fail .InvalidSchema }
+        let batch: Vec<std.json.Value> = []
+        let locations: Vec<str> = []
+        for pos in positions.view_of() {
+            batch.push(rows[pos].clone())
+            locations.push(paths[pos].clone())
+        }
+        let completed = resolve_objects(r, fields, indices, owner, batch, locations, mut work)?
+        for i in 0..positions.len() { out[positions[i]] = completed[i].clone() }
+    }
+    out
+}
+
+/// Flatten each list dimension across all parent rows before resolving descendants.
+/// The lengths preserve list boundaries when scattering the completed cells back.
+priv fn complete_values(r: Registry, fields: Vec<Selection>, indices: Vec<u64>, ty: TypeRef, resolved: Vec<str>, values: Vec<std.json.Value>, paths: Vec<str>, mut work: Work) -> Vec<str> needs { Resolver, Access } fails { QueryError } {
+    let cells: Vec<str> = []
+    if values.is_empty() { return cells }
+    let flat: Vec<std.json.Value> = []
+    let flat_paths: Vec<str> = []
+    let names: Vec<str> = []
+    let lengths: Vec<Option<u64>> = []
+    let list = !ty.lists.is_empty()
+    let object = r.objects.contains(ty.name)
+    for i in 0..values.len() {
+        let v = values[i]
+        if v is .Null {
+            if ty.non_null() { report(mut work, paths[i], "Required field returned null") }
+            lengths.push(.None)
+            cells.push("null")
+            continue
+        }
+        if list {
+            if v is .List { items } {
+                charge(mut work, items.len())?
+                let kept: u64 = 0
+                for j in 0..items.len() {
+                    let item = items.get(j)
+                    if object && ty.lists.len() == 1 {
+                        let actual = if item is .Object { .. } { concrete_type(r, ty.name, item) } else { "" }
+                        if actual != "" && !visible_row(ty.name, actual, item) { continue }
+                        names.push(actual.clone())
+                    }
+                    flat.push(item.clone())
+                    flat_paths.push("${paths[i]},$kept")
+                    kept += 1
+                }
+                lengths.push(.Some(kept))
+                continue
+            }
+        } else if object {
+            if v is .Object { .. } {
+                let actual = if resolved.is_empty() { concrete_type(r, ty.name, v) } else { resolved[i].clone() }
+                if actual == "" {
+                    report(mut work, paths[i], "Invalid runtime type for ${ty.name}")
+                    lengths.push(.None)
+                    continue
+                }
+                if resolved.is_empty() && !visible_row(ty.name, actual, v) {
+                    if ty.non_null() { report(mut work, paths[i], "Required field returned null") }
+                    lengths.push(.None)
+                    continue
+                }
+                names.push(actual.clone())
+                lengths.push(.Some(1))
+                flat.push(v.clone())
+                flat_paths.push(paths[i].clone())
+                continue
+            }
+        } else if (try leaf_value(r, ty.name, v, .Result)) is .Ok(scalar) {
+            cells.push(std.json.encode(scalar))
+            continue
+        }
+        report(mut work, paths[i], "Invalid result for ${ty.sdl()}")
+        lengths.push(.None)
+        cells.push("null")
+    }
+    if !list && !object { return cells }
+    cells.clear()
+    let inner = ty.clone()
+    let nested: Vec<str> = []
+    if list {
+        let _ = inner.lists.pop() ?? false
+        nested = complete_values(r, fields, indices, inner, names, flat, flat_paths, mut work)?
+    } else if !flat.is_empty() {
+        if r.possible_types.contains(ty.name) {
+            nested = resolve_mixed(r, fields, indices, names, flat, flat_paths, mut work)?
+        } else {
+            nested = resolve_objects(r, fields, indices, ty.name, flat, flat_paths, mut work)?
+        }
+    }
+    let cursor: u64 = 0
+    for length in lengths {
+        let .Some(n) = length else {
+            cells.push("null")
+            continue
+        }
+        if list {
+            let parts = nested.slice(cursor, cursor + n)
+            if inner.non_null() && parts.contains("null") {
+                cells.push("null")
+            } else {
+                cells.push("[${std.text.join(parts, ",")}]")
+            }
+        } else {
+            cells.push(nested[cursor].clone())
+        }
+        cursor += n
+    }
+    cells
+}
+
+priv fn resolve_columns(r: Registry, fields: Vec<Selection>, indices: Vec<u64>, owner: str, parents: Vec<std.json.Value>, paths: Vec<str>, meta_only: bool, mut work: Work) -> Vec<Column> needs { Resolver, Access } fails { QueryError } {
+    let cache: Vec<Batch> = []
+    let columns: Vec<Column> = []
+    let seen: Set<str> = Set.new()
+    for i in 1..fields.len() {
+        let f = fields[i]
+        if !indices.contains(f.parent) || !f.on_types.contains(owner) || (meta_only && !f.name.starts_with("__")) { continue }
+        if !seen.insert(f.key.clone()) { continue }
+        let children: Vec<u64> = [i]
+        if f.nested && !r.possible_types.is_empty() {
+            for k in i + 1..fields.len() {
+                let other = fields[k]
+                if other.key == f.key && indices.contains(other.parent) && other.on_types.contains(owner) { children.push(k) }
+            }
+        }
+        charge(mut work, parents.len())?
+        let .Some(ty) = r.field(owner, f.name) else { fail .InvalidSchema }
+        // Complete each mutation response key before starting the next.
+        // Different aliases are independent writes even with identical inputs.
+        let serial = f.parent == 0 && owner != r.query_root
+        if serial { cache.clear() }
+        let idx = fetch_batch(r, mut cache, owner, f.name, f.arguments_for(owner), parents, work.strict_access)?
+        let results = cache[idx].results
+        let values: Vec<std.json.Value> = []
+        let child_paths: Vec<str> = []
+        let positions: Vec<Option<u64>> = []
+        for j in 0..parents.len() {
+            let path = if f.parent == 0 { std.json.encode(f.key) } else { "${paths[j]},${std.json.encode(f.key)}" }
+            match results[j] {
+                .Ok(value) => {
+                    positions.push(.Some(values.len()))
+                    values.push(value.clone())
+                    child_paths.push(path.clone())
+                },
+                .Err(message) => {
+                    report(mut work, path, message)
+                    positions.push(.None)
+                },
+            }
+        }
+        let completed = complete_values(r, fields, children, ty, [], values, child_paths, mut work)?
+        let cells: Vec<str> = []
+        for pos in positions {
+            if pos is .Some(j) { cells.push(completed[j].clone()) } else { cells.push("null") }
+        }
+        let abort = serial && ((ty.non_null() && cells.contains("null")) || (work.atomic && !work.errors.is_empty()))
+        columns.push(Column { key: f.key.clone(), required: ty.non_null(), cells })
+        if abort { break }
+    }
+    columns
+}
+
+priv fn resolve_objects(r: Registry, fields: Vec<Selection>, indices: Vec<u64>, owner: str, parents: Vec<std.json.Value>, paths: Vec<str>, mut work: Work) -> Vec<str> needs { Resolver, Access } fails { QueryError } {
+    let columns = resolve_columns(r, fields, indices, owner, parents, paths, false, mut work)?
+    let rows: Vec<str> = []
+    for j in 0..parents.len() {
+        let parts: Vec<str> = []
+        let invalid = false
+        for col in columns {
+            if col.required && col.cells[j] == "null" { invalid = true }
+            parts.push(member(col.key, col.cells[j]))
+        }
+        if invalid { rows.push("null") } else { rows.push("{${std.text.join(parts, ",")}}") }
+    }
+    rows
+}
+
+pub fn Registry.execute(r: Registry, source: str, variables_json: str) -> str needs { Resolver, Access } fails { QueryError } {
+    r.execute_operation(source, .None, variables_json)?
+}
+
+pub fn Registry.execute_operation(r: Registry, source: str, operation_name: Option<str>, variables_json: str) -> str needs { Resolver, Access } fails { QueryError } {
+    let fields = resolve_fields(r, source, operation_name, variables_json, true)?
+    execute_fields(r, fields, false)?
+}
+
+/// A request-local plan bound to its schema. Loaders inspect a copy so they
+/// cannot substitute unchecked selections or change the plan after validation.
+pub struct Execution {
+    priv registry: Registry,
+    priv fields: Vec<Selection>,
+}
+
+pub fn prepare_execution(move registry: Registry, source: str, operation_name: Option<str>, json: str) -> Execution needs { Access } fails { QueryError } {
+    let fields = resolve_fields(registry, source, operation_name, json, true)?
+    authorize(fields)?
+    Execution { registry, fields }
+}
+
+pub fn Execution.selections(e: Execution) -> Vec<Selection> {
+    e.fields.clone()
+}
+
+/// Use normal GraphQL partial responses for denied field reads.
+pub fn Execution.execute(e: Execution) -> str needs { Resolver, Access } fails { QueryError } {
+    execute_fields(e.registry, e.fields, false)?
+}
+
+/// Keep typed access failures for adapters that require all-or-nothing reads.
+/// Reauthorize under the active layer even if the caller changed providers.
+pub fn Execution.execute_strict(e: Execution) -> str needs { Resolver, Access } fails { QueryError } {
+    execute_fields(e.registry, e.fields, true)?
+}
+
+priv fn execute_fields(r: Registry, fields: Vec<Selection>, strict_access: bool) -> str needs { Resolver, Access } fails { QueryError } {
+    authorize(fields)?
+    let work = Work { strict_access }
+    complete_operation(r, fields, mut work)?
+}
+
+priv fn complete_operation(r: Registry, fields: Vec<Selection>, mut work: Work) -> str needs { Resolver, Access } fails { QueryError } {
+    let rows = resolve_objects(r, fields, [0], fields[0].owner, [std.json.object().finish()], [""], mut work)?
+    if work.errors.is_empty() { return "{\"data\":${rows[0]}}" }
+    let data = if work.atomic { "null" } else { rows[0].clone() }
+    "{\"data\":$data,\"errors\":[${std.text.join(work.errors, ",")}]}"
+}
+
+priv fn member(key: str, value: str) -> str {
+    "${std.json.encode(key)}:$value"
+}
+
+/// Decode a coerced argument object into a resolver-specific Blood type.
+pub fn decode_args<T: std.Json>(args: std.json.Value) -> T fails { std.json.Bad } {
+    std.json.decode<T>(std.json.encode(args))?
+}
+
+/// Convert a typed result to the resolver boundary without exposing decode errors.
+pub fn resolved<T: std.Json>(value: T) -> Result<std.json.Value, str> {
+    let .Ok(data) = try std.json.decode<std.json.Value>(std.json.encode(value)) else { return .Err("Invalid resolver result") }
+    .Ok(data)
+}

@@ -1,0 +1,225 @@
+namespace graft
+
+pub struct ObjectAttrs {
+    pub id: bool = false,
+    pub expose: bool = false,
+    pub scalar: str = "",
+}
+
+@deriver(graft.derive_object, attrs: graft.ObjectAttrs, outputs: ["default", "impl graft.QueryOutput for {T}"], uses: [
+    graft.describe_field, graft.describe_object, graft.encode_output,
+    graft.encode_id, graft.encode_optional_id, graft.derived_field,
+    graft.Property, graft.projected, graft.string_value, graft.bool_value,
+    graft.id_value, graft.int_value, graft.optional_value, graft.json_value,
+    graft.QueryOutput, graft.model_output, graft.project_output,
+])
+pub trait Object {
+    fn description() -> ObjectType
+    fn scalar_json(row: Self) -> Vec<str>
+    fn project(row: Self) -> std.json.Value
+}
+
+pub fn describe_field(name: str, scalar: str, required: bool) -> Field {
+    Field { name: name.clone(), ty: TypeRef { name: scalar.clone(), required } }
+}
+
+pub fn derived_field(move field: Field, move variants: Vec<str>, string_backed: bool) -> Field {
+    field.variants = move variants
+    field.string_backed = string_backed
+    field
+}
+
+pub fn derived_input(name: str, scalar: str, required: bool, move variants: Vec<str>) -> Input {
+    let field = describe_input_field(name, scalar, required)
+    field.variants = move variants
+    field
+}
+
+pub fn describe_object(name: str, move fields: Vec<Field>) -> ObjectType {
+    ObjectType { name: name.clone(), fields }
+}
+
+pub fn encode_output<T: std.Json>(value: T) -> str {
+    std.json.encode(value)
+}
+
+pub fn encode_id(value: i64) -> str {
+    std.json.encode("$value")
+}
+
+pub fn encode_optional_id(value: Option<i64>) -> str {
+    if value is .Some(id) { return encode_id(id) }
+    "null"
+}
+
+/// Input fields have their own opt-in annotations. Output exposure is independent.
+@deriver(graft.derive_input, attrs: graft.ObjectAttrs, uses: [
+    graft.derived_input, graft.list_argument, graft.describe_input,
+])
+pub trait InputType {
+    fn input_type() -> InputObject
+}
+
+pub fn describe_input_field(name: str, scalar: str, required: bool) -> Input {
+    Input { name: name.clone(), ty: TypeRef { name: scalar.clone(), required } }
+}
+
+pub fn describe_input(name: str, move fields: Vec<Input>) -> InputObject {
+    InputObject { name: name.clone(), fields }
+}
+
+pub fn derive_input(s: std.meta.Schema) -> std.meta.DerivePlan {
+    derive_shape(s, .Input)
+}
+
+pub fn derive_object(s: std.meta.Schema) -> std.meta.DerivePlan {
+    derive_shape(s, .Object)
+}
+
+@derive(Copy)
+priv enum Shape { Object, Input, Arguments }
+
+priv fn wrapped(s: std.meta.Schema, ty: std.meta.Ty, path: str) -> Option<std.meta.Ty> {
+    let .Named { def, args } = s.types[ty.id] else { return .None }
+    let named = std.meta.def_info(s, def)
+    if named.generic_path != path && named.path != path { return .None }
+    if args.len() == 1 { return .Some(args[0]) }
+    if named.type_args.len() == 1 { return .Some(named.type_args[0]) }
+    .None
+}
+
+priv fn derive_shape(s: std.meta.Schema, shape: Shape) -> std.meta.DerivePlan {
+    let input = !(shape is .Object)
+    let bindings: Vec<std.meta.FieldInit> = []
+    let info = std.meta.def_info(s, s.target)
+    let fields = match info.shape {
+        .Struct { linear: false, fields } => fields,
+        _ => return .Refuse { field: "", reason: "expected a non-linear struct" },
+    }
+    let b = std.meta.builder(s)
+    let specs: Vec<std.meta.Expr> = []
+    let values: Vec<std.meta.Expr> = []
+    let properties: Vec<std.meta.Expr> = []
+    let row = std.meta.param(mut b, 0)
+    for f in fields {
+        let expose = shape is .Arguments
+        let id = false
+        let custom = ""
+        for a in f.attrs {
+            if a.value is .Bool { value: true } {
+                if a.key == "expose" { expose = true }
+                if a.key == "id" { id = true }
+            }
+            if a.key == "scalar" && a.value is .Str { value } { custom = value.clone() }
+        }
+        if !expose && !id && custom == "" { continue }
+        if f.name.starts_with("__") || (custom != "" && (id || builtin(custom))) {
+            return .Refuse { field: f.name.clone(), reason: "reserved field or conflicting scalar mapping" }
+        }
+        let ty = f.ty
+        let wrappers: Vec<bool> = []
+        let required = true
+        loop {
+            required = true
+            if wrapped(s, ty, "std.Option") is .Some(inner) {
+                required = false
+                ty = inner
+            }
+            if !input { break }
+            let .Some(item) = wrapped(s, ty, "std.Vec") else { break }
+            wrappers.push(required)
+            ty = item
+        }
+        let names: Vec<std.meta.Expr> = []
+        let string_backed = s.types[ty.id] is .Str
+        let scalar = match s.types[ty.id] {
+            .Str if !id => if custom == "" { "String" } else { custom.clone() },
+            .Scalar { kind: .I64 } if id => "ID",
+            .Str if id && shape is .Arguments => "ID",
+            .Named { def, .. } if !id && custom == "" => {
+                let named = std.meta.def_info(s, def)
+                let .Enum { linear: false, variants } = named.shape else {
+                    return .Refuse { field: f.name.clone(), reason: "expected a unit enum" }
+                }
+                for v in variants {
+                    names.push(std.meta.str_lit(mut b, v.name))
+                    if v.private || !v.fields.is_empty() {
+                        return .Refuse { field: f.name.clone(), reason: "expected public unit variants" }
+                    }
+                }
+                named.name.clone()
+            },
+            .Bool if !id => if custom == "" { "Boolean" } else { custom.clone() },
+            .Scalar { .. } if custom != "" => custom.clone(),
+            .Scalar { kind: .I32 } if !id && custom == "" => "Int",
+            .Scalar { kind: .F64 } if !id && custom == "" => "Float",
+            _ => return .Refuse { field: f.name.clone(), reason: "expected str, bool, i32, f64, explicit i64 ID, unit enum, custom scalar or Option of one" },
+        }
+        let name = f.name.clone()
+        if input {
+            if shape is .Arguments {
+                let direct = names.is_empty() && (custom == "" || string_backed || s.types[ty.id] is .Bool)
+                let reader = if direct { s.uses[2] } else { s.uses[3] }
+                let value: std.meta.Expr = quote { $reader::<$(f.ty)>($row, $name)? }
+                bindings.push(std.meta.FieldInit { name: name.clone(), value })
+            }
+            let spec: std.meta.Expr = quote { $(s.uses[0])($name, $scalar, $required, [..$names]) }
+            while !wrappers.is_empty() {
+                let outer = wrappers.pop() ?? false
+                spec = quote { $(s.uses[1])($spec, $outer) }
+            }
+            specs.push(spec)
+            continue
+        }
+        specs.push(quote { $(s.uses[5])($(s.uses[0])($name, $scalar, $required), [..$names], $string_backed) })
+        let direct = match s.types[ty.id] {
+            .Str => 8u64,
+            .Bool => 9u64,
+            .Scalar { kind: .I64 } if id => 10u64,
+            .Scalar { kind: .I32 } => 11u64,
+            _ => 13u64,
+        }
+        let convert = s.uses[direct]
+        let value: std.meta.Expr = if required || direct == 13 {
+            quote { $convert($row.$(f.name)) }
+        } else {
+            let pointer = std.meta.push_expr(mut b, .Def { target: convert })
+            quote { $(s.uses[12])($row.$(f.name), $pointer) }
+        }
+        properties.push(quote { $(s.uses[6]) { name: $name, value: $value } })
+        let converter = if !id { s.uses[2] } else if required { s.uses[3] } else { s.uses[4] }
+        values.push(quote { $converter($row.$(f.name)) })
+    }
+    if shape is .Arguments {
+        let args: std.meta.Expr = quote { [..$specs] }
+        let bind = std.meta.push_expr(mut b, .StructInit { ty: s.target, type_args: [], fields: bindings })
+        return std.meta.emit(b, [
+            std.meta.ImplFn { name: "arguments", overflow: .Default, body: args },
+            std.meta.ImplFn { name: "bind", overflow: .Default, body: bind },
+        ])
+    }
+    let describe = if input { s.uses[2] } else { s.uses[1] }
+    let description: std.meta.Expr = quote { $describe($(info.name), [..$specs]) }
+    if input {
+        if specs.is_empty() { return .Refuse { field: "", reason: "mark at least one input field" } }
+        return std.meta.emit(b, [
+            std.meta.ImplFn { name: "input_type", overflow: .Default, body: description },
+        ])
+    }
+    let projection: std.meta.Expr = quote { $(s.uses[7])([..$properties]) }
+    let values_body: std.meta.Expr = quote { [..$values] }
+    let model = std.meta.named_ty(mut b, s.target)
+    let output_type: std.meta.Expr = quote { $(s.uses[15])::<$model>($(info.path)) }
+    let output: std.meta.Expr = quote { $(s.uses[16])::<$model>($row) }
+    std.meta.items(b, [
+        .Impl { trait_def: s.trait_def, self_type: model, fns: [
+            std.meta.ImplFn { name: "description", overflow: .Default, body: description },
+            std.meta.ImplFn { name: "project", overflow: .Default, body: projection },
+            std.meta.ImplFn { name: "scalar_json", overflow: .Default, body: values_body },
+        ] },
+        .Impl { trait_def: s.uses[14], self_type: model, fns: [
+            std.meta.ImplFn { name: "output_type", overflow: .Default, body: output_type },
+            std.meta.ImplFn { name: "output", overflow: .Default, body: output },
+        ] },
+    ])
+}

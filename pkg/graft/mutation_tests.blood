@@ -1,0 +1,119 @@
+namespace graft
+
+@derive(Query)
+@Query(mutation_root: "Write")
+priv service Counter {
+    fn current() -> str
+    @mutation(name: "add")
+    fn increment() -> str
+    @mutation
+    fn reject() -> Result<Option<str>, str>
+    @mutation
+    fn stop() -> Result<str, str>
+}
+
+priv layer Counter.Memory: Counter {
+    let n: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn current() -> str { "${n.load(.Relaxed)}" }
+    fn increment() -> str { "${n.fetch_add(1, .Relaxed)}" }
+    fn reject() -> Result<Option<str>, str> { .Err("Rejected") }
+    fn stop() -> Result<str, str> { .Err("Stopped") }
+}
+
+test "mutation aliases execute serially and merged keys write once" {
+    let r = Counter.schema()?
+    provide { Unrestricted, Counter.Memory, Counter.Routes } {
+        let q = "mutation {a:add ...More a:add c:add} fragment More on Write {b:add}"
+        assert r.execute(q, "{}")? == r#"{"data":{"a":"0","b":"1","c":"2"}}"#
+        assert Counter.current() == "3"
+    }
+}
+
+test "mutation introspection operation selection and query isolation" {
+    let r = Counter.schema()?
+    assert r.sdl().contains("schema { query: Query mutation: Write }")
+    provide { Unrestricted, Counter.Memory, Counter.Routes } {
+        assert r.execute("{__schema{mutationType{name}}}", "{}")? == r#"{"data":{"__schema":{"mutationType":{"name":"Write"}}}}"#
+        assert (try r.execute("{add}", "{}")).is_err()
+        assert (try r.execute("mutation {current}", "{}")).is_err()
+        assert (try r.execute("mutation {add __schema{queryType{name}}}", "{}")).is_err()
+        let doc = "query Read {current} mutation Update {__typename add}"
+        assert r.execute_operation(doc, .Some("Read"), "{}")? == r#"{"data":{"current":"0"}}"#
+        assert r.execute_operation(doc, .Some("Update"), "{}")? == r#"{"data":{"__typename":"Write","add":"0"}}"#
+    }
+}
+
+test "serial mutation continues after nullable errors and stops on root null" {
+    let r = Counter.schema()?
+    provide { Unrestricted, Counter.Memory, Counter.Routes } {
+        assert r.execute("mutation {reject add}", "{}")? == r#"{"data":{"reject":null,"add":"0"},"errors":[{"message":"Rejected","path":["reject"]}]}"#
+        assert r.execute("mutation {stop add}", "{}")? == r#"{"data":null,"errors":[{"message":"Stopped","path":["stop"]}]}"#
+        assert Counter.current() == "1"
+    }
+}
+
+priv service TxEvents {
+    fn events() -> u64
+}
+
+priv layer RecordingTx(failure: str): Transaction, TxEvents {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn events() -> u64 { calls.load(.Relaxed) }
+    fn start() -> bool {
+        let _ = calls.fetch_add(1, .Relaxed)
+        failure != "start"
+    }
+    fn finish() -> bool {
+        let _ = calls.fetch_add(10, .Relaxed)
+        failure != "finish"
+    }
+    fn cancel() -> bool {
+        let _ = calls.fetch_add(100, .Relaxed)
+        failure != "cancel"
+    }
+}
+
+test "transaction starts only after operation selection validation and authorization" {
+    let r = Counter.schema()?
+    provide { Unrestricted, Counter.Memory, Counter.Routes, RecordingTx("") } {
+        assert (try r.execute_atomic("mutation {add unknown}", .None, "{}")).is_err()
+        assert r.execute_atomic("mutation {add @skip(if:true)}", .None, "{}")? == r#"{"data":{}}"#
+        let doc = "query Read {current} mutation Write {add}"
+        assert r.execute_atomic(doc, .Some("Read"), "{}")? == r#"{"data":{"current":"0"}}"#
+        provide { DirectoryAccess("Ada") } {
+            assert (try r.execute_atomic(doc, .Some("Write"), "{}")) is .Err(.Forbidden)
+        }
+        assert TxEvents.events() == 0
+        assert Counter.current() == "0"
+        let plan = prepare_execution(move r, doc, .Some("Write"), "{}")?
+        assert plan.execute_atomic()? == r#"{"data":{"add":"0"}}"#
+        assert TxEvents.events() == 11
+    }
+}
+
+test "transaction failures never return successful mutation data" {
+    let r = Counter.schema()?
+    provide { Unrestricted, Counter.Memory, Counter.Routes } {
+        provide { RecordingTx("start") } {
+            assert (try r.execute_atomic("mutation {add}", .None, "{}")) is .Err(.TransactionFailed)
+            assert TxEvents.events() == 1 && Counter.current() == "0"
+        }
+        provide { RecordingTx("finish") } {
+            assert (try r.execute_atomic("mutation {add}", .None, "{}")) is .Err(.TransactionFailed)
+            assert TxEvents.events() == 111
+        }
+        provide { RecordingTx("cancel") } {
+            assert (try r.execute_atomic("mutation {reject add}", .None, "{}")) is .Err(.TransactionFailed)
+            assert TxEvents.events() == 101 && Counter.current() == "1"
+        }
+    }
+}
+
+test "mutation root cannot be returned by a query or used as both roots" {
+    let types: Vec<ObjectType> = [
+        ObjectType { name: "Read", fields: [describe_field("leak", "Write", true)] },
+        ObjectType { name: "Write", fields: [describe_field("save", "String", true)] },
+    ]
+    assert (try Registry.with_roots("Read", .Some("Write"), types, [], [], [], [], [])) is .Err(.InvalidMutationRoot)
+    assert (try Registry.with_roots("Read", .Some("Read"), types, [], [], [], [], [])) is .Err(.InvalidMutationRoot)
+}

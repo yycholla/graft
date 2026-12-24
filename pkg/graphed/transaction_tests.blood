@@ -1,0 +1,89 @@
+namespace graphed
+
+@derive(graft.Arguments)
+priv struct NewName { pub name: str }
+
+@derive(graft.Query)
+priv service Names {
+    fn size() -> i32
+    @graft.mutation
+    fn ignoredFailure() -> bool
+    @graft.mutation
+    fn append(input: NewName) -> Result<Option<str>, str>
+}
+
+priv layer Names.Database: Names needs { sql.Db } {
+    fn ignoredFailure() -> bool {
+        let _ = sql"INSERT INTO names VALUES ('Ada')".exec() ?? 0
+        true
+    }
+    fn size() -> i32 {
+        let count = sql"SELECT COUNT(*) FROM names".scalar<i64>() ?? -1
+        count.to_i32()
+    }
+    fn append(input: NewName) -> Result<Option<str>, str> {
+        let name = input.name
+        if (try sql"INSERT INTO names VALUES ($name)".exec()).is_err() { return .Err("Duplicate") }
+        .Ok(.Some(name.clone()))
+    }
+}
+
+test "atomic generated mutations share SQL state and roll back nullable errors" {
+    let r = Names.schema()?
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, graft.Unrestricted } {
+        sql.exec_script("CREATE TABLE names(name TEXT UNIQUE)")?
+        provide { SqlTransaction, Names.Database, Names.Routes } {
+            let create = r#"mutation Add($v:String!){a:append(name:$v) b:append(name:"Lin")}"#
+            assert r.execute_atomic(create, .Some("Add"), r#"{"v":"Ada"}"#)? == r#"{"data":{"a":"Ada","b":"Lin"}}"#
+            assert Names.size() == 2
+            let swallowed = r#"mutation {append(name:"Bob") ignoredFailure}"#
+            assert (try r.execute_atomic(swallowed, .None, "{}")) is .Err(.TransactionFailed)
+            assert Names.size() == 2
+            let bad = r#"mutation {a:append(name:"Eve") b:append(name:"Eve")}"#
+            assert r.execute_atomic(bad, .None, "{}")? == r#"{"data":null,"errors":[{"message":"Duplicate","path":["b"]}]}"#
+            assert r.execute_atomic("{size}", .None, "{}")? == r#"{"data":{"size":2}}"#
+        }
+        assert sql"SELECT COUNT(*) FROM names".scalar<i64>()? == 2
+    }
+}
+
+@derive(graft.Object)
+priv struct Receipt {
+    @graft.Object(expose: true) pub name: str,
+}
+
+@derive(graft.Query)
+priv service Receipts {
+    fn status() -> bool
+    @graft.mutation
+    fn save(input: NewName) -> Result<Receipt, str>
+    @graft.field(owner: "Receipt")
+    fn count(keys: Vec<NewName>) -> Vec<Result<Option<i32>, str>>
+}
+
+priv layer Receipts.Database: Receipts needs { sql.Db } {
+    fn status() -> bool { true }
+    fn save(input: NewName) -> Result<Receipt, str> {
+        let name = input.name
+        if (try sql"INSERT INTO names VALUES ($name)".exec()).is_err() { return .Err("Insert failed") }
+        .Ok(Receipt { name: name.clone() })
+    }
+    fn count(keys: Vec<NewName>) -> Vec<Result<Option<i32>, str>> {
+        assert keys.len() == 1
+        let n = sql"SELECT COUNT(*) FROM names".scalar<i64>() ?? -1
+        if n == 2 { return [.Err("Second receipt rejected")] }
+        [.Ok(.Some(n.to_i32()))]
+    }
+}
+
+test "nested payload completion reads pending SQL and can abort the operation" {
+    let r = Receipts.schema()?
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, graft.Unrestricted } {
+        sql.exec_script("CREATE TABLE names(name TEXT UNIQUE)")?
+        provide { SqlTransaction, Receipts.Database, Receipts.Routes } {
+            let q = r#"mutation {a:save(name:"A"){count} b:save(name:"B"){nested:count}}"#
+            assert r.execute_atomic(q, .None, "{}")? == r#"{"data":null,"errors":[{"message":"Second receipt rejected","path":["b","nested"]}]}"#
+        }
+        assert sql"SELECT COUNT(*) FROM names".scalar<i64>()? == 0
+    }
+}

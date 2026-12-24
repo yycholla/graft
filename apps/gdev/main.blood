@@ -1,0 +1,56 @@
+namespace gdev
+
+priv fn run(cwd: str, args: Vec<str>) -> bool needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command("blood")
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    std.sys.Stdio.write_out("blood ${std.text.join(args, " ")}\n")?
+    std.sys.Process.run_status(cmd)?.status == .Code { code: 0 }
+}
+
+priv fn suite(cwd: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if cwd == "." {
+        if !ratchet(false)? { return false }
+    } else if !run(cwd, ["test", "--engine", "native"])? { return false }
+    if !run(cwd, ["check"])? { return false }
+    if cwd == "." { return run(cwd, ["lint", "pkg/", "apps/", "examples/"])? }
+    run(cwd, ["lint"])?
+}
+
+/// A fresh store and only the core sources. No workspace grants, lock or adapters.
+priv fn isolated(spec_only: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let tmp = std.test.TempDir.with_prefix("graft")?
+    defer std.test.TempDir.close_quiet(move tmp)
+    for entry in std.sys.Fs.list("pkg/graft")? {
+        if entry.name.ends_with(".blood") {
+            let _ = std.sys.Fs.copy_file("pkg/graft/${entry.name}", tmp.join(entry.name)?)?
+        }
+    }
+    if spec_only { return run(tmp.path(), ["test", "conformance_tests.blood", "--engine", "native"])? }
+    suite(tmp.path())?
+}
+
+priv fn verify() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let mode = std.sys.Env.arg(0) ?? "verify"
+    if mode == "ratchet" && std.sys.Env.arg(1).is_none() { return if ratchet(true)? { 0 } else { 1 } }
+    if (mode != "verify" && mode != "core" && mode != "spec") || std.sys.Env.arg(1).is_some() {
+        std.sys.Stdio.eprintln("usage: gdev [verify|core|spec|ratchet]")
+        return 2
+    }
+    std.sys.Stdio.write_out("Checking isolated graft\n")?
+    if !isolated(mode == "spec")? { return 1 }
+    if mode != "verify" { return 0 }
+    if !run(".", ["pkg", "fetch", "--offline"])? { return 1 }
+    if !suite(".")? { return 1 }
+    if !run(".", ["run", "viewer.main"])? { return 1 }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    verify() catch { _ => {
+        std.sys.Stdio.eprintln("gdev I/O failure. Run from the workspace root with blood on PATH.")
+        return 1
+    } }
+}

@@ -1,0 +1,105 @@
+namespace graft
+
+/// Pure named functions convert non-null JSON primitives in opposite directions.
+/// Return None for invalid values. The engine handles omission, null and lists.
+pub struct ScalarCodec {
+    pub name: str,
+    pub parse: fn(std.json.Value) -> Option<std.json.Value>,
+    pub serialize: fn(std.json.Value) -> Option<std.json.Value>,
+    pub specified_by_url: Option<str> = .None,
+}
+
+priv fn codec_string(v: std.json.Value) -> Option<std.json.Value> from {} {
+    if v is .Str { .. } { return .Some(v.clone()) }
+    .None
+}
+
+pub fn ScalarCodec.string(name: str) -> ScalarCodec {
+    ScalarCodec { name: name.clone(), parse: codec_string, serialize: codec_string }
+}
+
+priv fn run_codec(c: ScalarCodec, v: std.json.Value, output: bool) -> Option<std.json.Value> {
+    let convert = if output { c.serialize } else { c.parse }
+    convert(v).clone()
+}
+
+/// Case-sensitive external names in declaration order.
+pub struct EnumType {
+    pub name: str,
+    pub values: Vec<str>,
+}
+
+@deriver(graft.derive_enum, outputs: ["default", "impl graft.QueryOutput for {T}"], uses: [
+    graft.describe_enum, graft.QueryOutput, graft.enum_output, graft.enum_result,
+])
+pub trait Enum {
+    fn enum_type() -> EnumType
+}
+
+pub fn describe_enum(name: str, move values: Vec<str>) -> EnumType {
+    EnumType { name: name.clone(), values }
+}
+
+pub fn derive_enum(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let info = std.meta.def_info(s, s.target)
+    let .Enum { linear: false, variants } = info.shape else {
+        return .Refuse { field: "", reason: "expected a non-linear enum" }
+    }
+    let b = std.meta.builder(s)
+    let names: Vec<std.meta.Expr> = []
+    let arms: Vec<std.meta.MatchArm> = []
+    for v in variants {
+        if v.private || !v.fields.is_empty() {
+            return .Refuse { field: v.name.clone(), reason: "expected public unit variants" }
+        }
+        names.push(std.meta.str_lit(mut b, v.name))
+        let pat = std.meta.push_pat(mut b, .Variant { ty: s.target, variant: v.name.clone(), fields: [] })
+        let result: std.meta.Expr = quote { $(s.uses[3])($(v.name)) }
+        arms.push(std.meta.arm(mut b, pat, result))
+    }
+    let body: std.meta.Expr = quote { $(s.uses[0])($(info.name), [..$names]) }
+    let model = std.meta.named_ty(mut b, s.target)
+    let output_type: std.meta.Expr = quote { $(s.uses[2])($body) }
+    let value = std.meta.param(mut b, 0)
+    let output = std.meta.push_expr(mut b, .Match { scrutinee: value, arms })
+    std.meta.items(b, [
+        .Impl { trait_def: s.trait_def, self_type: model, fns: [
+            std.meta.ImplFn { name: "enum_type", overflow: .Default, body },
+        ] },
+        .Impl { trait_def: s.uses[1], self_type: model, fns: [
+            std.meta.ImplFn { name: "output_type", overflow: .Default, body: output_type },
+            std.meta.ImplFn { name: "output", overflow: .Default, body: output },
+        ] },
+    ])
+}
+
+priv fn check_enum(def: EnumType) fails { SchemaError } {
+    if def.values.is_empty() { fail .EmptyEnum { name: def.name.clone() } }
+    let seen: Set<str> = Set.new()
+    for name in def.values {
+        check_name(name)?
+        if name == "true" || name == "false" || name == "null" { fail .InvalidName { name: name.clone() } }
+        if !seen.insert(name.clone()) { fail .DuplicateEnumValue { owner: def.name.clone(), name: name.clone() } }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum LeafSource { Literal, Json, Result }
+
+// Document enum tokens use an impossible GraphQL field name. External JSON
+// never enters this branch, even if a client sends a lookalike object.
+priv fn leaf_value(r: Registry, name: str, v: std.json.Value, source: LeafSource) -> std.json.Value fails { QueryError } {
+    if r.enums.get_view(name) is .Some(def) {
+        let token = if source == .Literal { v.get(r#"$enum"#) ?? .Null } else { v.clone() }
+        if token is .Str { value } && def.values.contains(value) { return token }
+        fail .InvalidInput { name: name.clone() }
+    }
+    if r.codecs.get_view(name) is .Some(codec) {
+        if v is .List { .. } || v is .Object { .. } { fail .InvalidInput { name: name.clone() } }
+        if run_codec(codec, v, source == .Result) is .Some(result) {
+            if result is .Str { .. } || result is .Bool { .. } || result is .Number { .. } { return result }
+        }
+        fail .InvalidInput { name: name.clone() }
+    }
+    scalar_input(name, v)?
+}

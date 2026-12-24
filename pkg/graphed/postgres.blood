@@ -1,0 +1,321 @@
+namespace graphed
+
+/// These attributes describe database projections, independently of @graft.Object.
+pub struct PgAttrs {
+    pub schema: str = "public",
+    pub table: str = "",
+    pub deleted: str = "",
+    pub column: str = "",
+    pub format: str = "",
+    pub joined: bool = false,
+    pub key: bool = false,
+    pub create: bool = false,
+    pub update: bool = false,
+    pub optional: bool = false,
+}
+
+@deriver(graphed.derive_pg, attrs: graphed.PgAttrs, uses: [graphed.PgColumn])
+pub trait PgModel {
+    fn pg_relation() -> str
+    fn pg_columns() -> Vec<PgColumn>
+    fn pg_table() -> str
+    fn pg_model_path() -> str
+    fn pg_key_types() -> Vec<str>
+    fn pg_deleted() -> str
+    fn pg_joined() -> bool
+    fn pg_column(key: str) -> str
+    fn pg_projection() -> str
+}
+
+priv fn pg_ident(name: str) -> bool {
+    if name.is_empty() || name.len() > 63 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c != '_' && !std.text.is_ascii_alpha(c) && !(i > 0 && std.text.is_ascii_digit(c)) { return false }
+    }
+    true
+}
+
+// The value type of a field and whether it can hold null.
+priv fn pg_value_type(s: std.meta.Schema, field: std.meta.Field) -> (std.meta.Ty, bool) {
+    let ty = field.ty
+    if s.types[ty.id] is .Named { def, args } {
+        let info = std.meta.def_info(s, def)
+        if info.generic_path == "std.Option" || info.path == "std.Option" {
+            return (if args.len() == 1 { args[0] } else { info.type_args[0] }, true)
+        }
+    }
+    (ty, false)
+}
+
+// A key type describes the JSON value used for grouping. A string may
+// represent either a UUID or text in the database.
+priv fn pg_key_type(s: std.meta.Schema, ty: std.meta.Ty) -> str {
+    match s.types[ty.id] {
+        .Str => "string",
+        .Scalar { kind: .I64 } | .Scalar { kind: .I32 } => "integer",
+        _ => "",
+    }
+}
+
+// Input type for an allowlisted column that GraphQL output does not expose.
+priv fn pg_input_scalar(s: std.meta.Schema, ty: std.meta.Ty) -> str {
+    match s.types[ty.id] {
+        .Str => "String",
+        .Bool => "Boolean",
+        .Scalar { kind: .I32 } => "Int",
+        .Scalar { kind: .I64 } => "ID",
+        .Scalar { kind: .F64 } => "Float",
+        _ => "",
+    }
+}
+
+// Only fixed SQL templates and validated identifiers enter generated fragments.
+pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let info = std.meta.def_info(s, s.target)
+    let .Struct { linear: false, fields } = info.shape else {
+        return .Refuse { field: "", reason: "PgModel requires a struct" }
+    }
+    let schema = "public"
+    let table = ""
+    let deleted = ""
+    for a in std.meta.def_attrs(s, s.target) {
+        if a.value is .Str { value } {
+            if a.key == "schema" {
+                schema = value.clone()
+                continue
+            }
+            if a.key == "deleted" && pg_ident(value) {
+                deleted = value.clone()
+                continue
+            }
+            if a.key == "table" {
+                table = value.clone()
+                continue
+            }
+        }
+        return .Refuse { field: "", reason: "expected schema, table or deleted on PgModel" }
+    }
+    if !pg_ident(schema) || !pg_ident(table) || fields.is_empty() {
+        return .Refuse { field: "", reason: "expected table and nonempty projection with SQL identifiers" }
+    }
+    let b = std.meta.builder(s)
+    let key = std.meta.param(mut b, 0)
+    let lookup = std.meta.str_lit(mut b, "")
+    let joined = false
+    let columns: Vec<str> = []
+    let keys: Vec<std.meta.Expr> = []
+    let writes: Vec<std.meta.Expr> = []
+    let targets: Set<str> = Set.new()
+    let writable = false
+    for f in fields {
+        let (ty, nullable) = pg_value_type(s, f)
+        let is_key = false
+        let create = false
+        let update = false
+        let optional = false
+        keys.push(std.meta.str_lit(mut b, pg_key_type(s, ty)))
+        let column = f.name.clone()
+        let format = ""
+        let alias = "t"
+        for a in f.attrs {
+            if a.key == "column" && a.value is .Str { value } {
+                column = value.clone()
+            } else if a.key == "format" && a.value is .Str { value } {
+                format = value.clone()
+            } else if a.key == "joined" && a.value is .Bool { value } {
+                if value { alias = "j" }
+            } else if a.key == "key" && a.value is .Bool { value } {
+                is_key = value
+            } else if a.key == "create" && a.value is .Bool { value } {
+                create = value
+            } else if a.key == "update" && a.value is .Bool { value } {
+                update = value
+            } else if a.key == "optional" && a.value is .Bool { value } {
+                optional = value
+            } else {
+                return .Refuse { field: f.name.clone(), reason: "expected column, joined, format, key, create, update or optional" }
+            }
+        }
+        if !pg_ident(column) || !pg_ident(f.name) {
+            return .Refuse { field: f.name.clone(), reason: "invalid PostgreSQL identifier" }
+        }
+        let col = "$alias.\"$column\""
+        if alias == "j" { joined = true }
+        if optional && !create {
+            return .Refuse { field: f.name.clone(), reason: "optional applies to create columns" }
+        }
+        if is_key || create || update {
+            writable = true
+            if is_key && (nullable || update || f.name == "input") {
+                return .Refuse { field: f.name.clone(), reason: "a row key is non-null, never updated and not named input" }
+            }
+            if format == "upper" {
+                return .Refuse { field: f.name.clone(), reason: "the upper format cannot be written back" }
+            }
+            if column == deleted {
+                return .Refuse { field: f.name.clone(), reason: "only a delete writes the soft-delete column" }
+            }
+            if !targets.insert(column.clone()) {
+                return .Refuse { field: f.name.clone(), reason: "another field already writes this column" }
+            }
+        }
+        let scalar = pg_input_scalar(s, ty)
+        let required = !nullable
+        writes.push(quote { $(s.uses[0]) {
+            name: $(f.name), column: $column, scalar: $scalar, required: $required,
+            key: $is_key, create: $create, update: $update, optional: $optional,
+        } })
+        lookup = quote { if $key == $(f.name) { $col } else { $lookup } }
+        let expr = match format {
+            "" => col.clone(),
+            "text" => "$col::text",
+            "upper" => "upper($col::text)",
+            "utc" => "to_char($col AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US') || '+00:00'",
+            _ => return .Refuse { field: f.name.clone(), reason: "unsupported PostgreSQL format" },
+        }
+        columns.push("$expr AS \"${f.name}\"")
+    }
+    if joined && writable {
+        return .Refuse { field: "", reason: "a joined projection is read-only" }
+    }
+    let path = std.meta.str_lit(mut b, info.path)
+    let relation = std.meta.str_lit(mut b, "\"$schema\".\"$table\"")
+    let write_columns: std.meta.Expr = quote { [..$writes] }
+    let key_types: std.meta.Expr = quote { [..$keys] }
+    let deleted_col = std.meta.str_lit(mut b, deleted)
+    let uses_join: std.meta.Expr = quote { $joined }
+    let source = std.meta.str_lit(mut b, "\"$schema\".\"$table\" AS t")
+    let projection = std.meta.str_lit(mut b, std.text.join(columns, ", "))
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "pg_relation", overflow: .Default, body: relation },
+        std.meta.ImplFn { name: "pg_columns", overflow: .Default, body: write_columns },
+        std.meta.ImplFn { name: "pg_table", overflow: .Default, body: source },
+        std.meta.ImplFn { name: "pg_model_path", overflow: .Default, body: path },
+        std.meta.ImplFn { name: "pg_key_types", overflow: .Default, body: key_types },
+        std.meta.ImplFn { name: "pg_deleted", overflow: .Default, body: deleted_col },
+        std.meta.ImplFn { name: "pg_joined", overflow: .Default, body: uses_join },
+        std.meta.ImplFn { name: "pg_column", overflow: .Default, body: lookup },
+        std.meta.ImplFn { name: "pg_projection", overflow: .Default, body: projection },
+    ])
+}
+
+/// Pass trusted SQL query fragments, binding all request values with sql interpolation.
+pub fn pg_select<T: PgModel>(suffix: sql.Query) -> sql.Query {
+    sql"SELECT ${sql.frag(T.pg_projection())} FROM ${sql.frag(T.pg_table())} $suffix"
+}
+
+priv fn pg_json<T: std.Json>(row: T) -> std.json.Value fails { sql.Error } {
+    let .Ok(value) = try std.json.decode<std.json.Value>(std.json.encode(row)) else { fail .Decode }
+    value
+}
+
+/// Root list or connection. A separate count also works for offsets beyond the last row.
+pub fn pg_page<T: PgModel + sql.Row + std.Json + graft.Object>(args: std.json.Value, predicate: sql.Query, ordering: sql.Query, connection: bool) -> std.json.Value needs { sql.Db, SqlAccess } fails { sql.Error } {
+    let .Ok(requested) = try page_number(args, "limit", 100) else { fail .Usage }
+    let .Ok(offset) = try page_number(args, "offset", 0) else { fail .Usage }
+    let limit = std.num.min(requested, 1000)
+    let scoped = scoped_where(predicate, SqlAccess.rows(graft.Object.description<T>().name))?
+    let rows = pg_select<T>(sql"$scoped $ordering LIMIT $limit OFFSET $offset").query_as<T>()?
+    let items = pg_json(rows)?
+    if !connection { return items }
+    let table = sql.frag(PgModel.pg_table<T>())
+    let count = sql"SELECT count(*) FROM $table $scoped".scalar<i64>()?
+    let result = std.json.object()
+    result.push("items", items)
+    result.push("totalCount", pg_json(count)?)
+    result.finish()
+}
+
+@derive(Copy)
+pub enum PgKey {
+    Uuid,
+    Text,
+    Integer,
+}
+
+/// Match the parent's JSON key to a projected result key. The join, predicate
+/// and ordering are application-authored SQL. The join alias is j.
+pub struct PgRelation {
+    pub parent: str,
+    pub result: str,
+    pub kind: PgKey = .Uuid,
+    pub many: bool = false,
+    pub column: sql.Query,
+    pub join: sql.Query,
+    pub predicate: sql.Query,
+    pub ordering: sql.Query,
+}
+
+priv fn pg_key(row: std.json.Value, name: str) -> Option<str> fails { sql.Error } {
+    let .Ok(value) = try row.get(name) else { fail .Decode }
+    match value {
+        .Null => .None,
+        .Str { value: text } => .Some(text.clone()),
+        .Number { value: n } => .Some(n.text.clone()),
+        _ => fail .Decode,
+    }
+}
+
+/// A single bound JSON array avoids a separate parameter per parent.
+/// Casting on the parameter side preserves the database column's index type.
+pub fn pg_related<T: PgModel + sql.Row + std.Json + graft.Object>(parents: Vec<std.json.Value>, edge: PgRelation) -> Vec<Result<std.json.Value, str>> needs { sql.Db, SqlAccess } fails { sql.Error } {
+    let keys: Set<str> = Set.new()
+    let ids: Vec<Option<str>> = []
+    for parent in parents {
+        let id = pg_key(parent, edge.parent)?
+        if id is .Some(key) { let _ = keys.insert(key.clone()) }
+        ids.push(move id)
+    }
+    let groups: Map<str, Vec<std.json.Value>> = Map.new()
+    if keys.len() > 0 {
+        let unique: Vec<str> = []
+        for key in keys.items_view() { unique.push(key.clone()) }
+        let json = std.json.encode(unique)
+        let cast = match edge.kind {
+            .Uuid => sql"v::uuid",
+            .Integer => sql"v::bigint",
+            .Text => sql"v",
+        }
+        let scoped = scoped_where(edge.predicate, SqlAccess.rows(graft.Object.description<T>().name))?
+        let clause = sql"${edge.join} $scoped AND ${edge.column} IN (SELECT $cast FROM jsonb_array_elements_text($json::jsonb) AS k(v)) ${edge.ordering}"
+        let rows = pg_select<T>(clause).query_as<T>()?
+        for row in rows {
+            let value = pg_json(row)?
+            let .Some(key) = pg_key(value, edge.result)? else { fail .Decode }
+            let group: Vec<std.json.Value> = groups.remove(key) ?? []
+            group.push(move value)
+            groups.insert(key.clone(), move group)
+        }
+    }
+    let results: Vec<Result<std.json.Value, str>> = []
+    for id in ids {
+        let rows: Vec<std.json.Value> = []
+        if id is .Some(key) { rows = groups.lookup(key) ?? [] }
+        if edge.many {
+            let items = std.buf.new<std.json.Value>()
+            for row in rows { items.push(row.clone()) }
+            results.push(.Ok(.List { items }))
+        } else if rows.len() > 1 {
+            results.push(.Err("Expected at most one related row"))
+        } else {
+            results.push(.Ok(rows.get_cloned(0) ?? .Null))
+        }
+    }
+    results
+}
+
+/// Supply routes in an application layer that holds the request's authorization
+/// context and needs sql.Db. Database failures stay out of the public response.
+pub service PgRoutes {
+    fn load(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> from {} fails { sql.Error }
+}
+
+pub layer PgResolver: graft.Resolver needs { PgRoutes } {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+        let .Ok(rows) = try PgRoutes.load(owner, field, args, parents) else {
+            return Vec.filled<Result<std.json.Value, str>>(parents.len(), .Err("Database read failed"))
+        }
+        rows
+    }
+}

@@ -1,0 +1,38 @@
+namespace graphed
+
+test "pagination variables and aliases share one SQL read" {
+    provide { Unrestricted, std.sys.Clock.Live, sql.sqlite.Memory } {
+        seed()?
+        provide { sql.QueryBudget(1) } {
+            let query = r#"query Page($limit: Int! = 1, $offset: Int!) { first:authors(limit:$limit){name} next:authors(limit:$limit offset:$offset){name} }"#
+            assert (execute_with(query, r#"{"offset":-1}"#) catch {
+                graft.QueryError.InvalidInput { name } => name,
+                _ => ?,
+            }) == "offset"
+            assert sql.QueryBudgetCtrl.used() == 0
+            let result = execute_with(query, r#"{"offset":1}"#)?
+            assert result == r#"{"data":{"first":[{"name":"Ada"}],"next":[{"name":"Lin"}]}}"#
+            assert sql.QueryBudgetCtrl.used() == 1
+        }
+    }
+}
+
+test "operation selection precedes SQL and isolates relationship reads" {
+    let doc = r#"query Names($n:Int!){authors(limit:$n){name}} query Articles {authors {posts {title}}}"#
+    provide { Unrestricted, std.sys.Clock.Live, sql.sqlite.Memory } {
+        seed()?
+        provide { sql.QueryBudget(1) } {
+            assert (execute(doc) catch {
+                graft.QueryError.OperationNameRequired => "missing",
+                _ => ?,
+            }) == "missing"
+            assert (execute_operation(doc, .Some("Wrong"), "{}") catch {
+                graft.QueryError.UnknownOperation { name } => name,
+                _ => ?,
+            }) == "Wrong"
+            assert sql.QueryBudgetCtrl.used() == 0
+            assert execute_operation(doc, .Some("Names"), r#"{"n":1}"#)? == r#"{"data":{"authors":[{"name":"Ada"}]}}"#
+            assert sql.QueryBudgetCtrl.used() == 1
+        }
+    }
+}

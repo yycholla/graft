@@ -1,0 +1,56 @@
+namespace graphed
+
+// Runs against the scratch database created by tools/check-writes.sh.
+priv fn note_id(title: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id::text FROM notes WHERE title = $title".scalar<str>()?
+}
+
+test "live generated writes" {
+    provide { std.sys.Host } {
+        let r = note_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), Unrestricted } {
+            provide { UnrestrictedWrites, NoteGraph.Routes, PgResolver } {
+                // Typed columns, database defaults and quoting.
+                let add = r#"mutation Add($t:String!){createNote(input:{title:$t,tenantId:1}){title level body locked}}"#
+                assert r.execute(add, r#"{"t":"O'Brien\"; --"}"#)? == r#"{"data":{"createNote":{"title":"O'Brien\"; --","level":"LOW","body":null,"locked":false}}}"#
+                assert r.execute(add, r#"{"t":"O'Brien\"; --"}"#)?.contains("Constraint violation")
+                assert r.execute(r#"mutation {createNote(input:{title:"Two",tenantId:2,level:HIGH,body:"x"}){level body}}"#, "{}")? == r#"{"data":{"createNote":{"level":"HIGH","body":"x"}}}"#
+                let two = note_id("Two")?
+                // Omitted columns survive. Explicit null clears.
+                let edit = r#"mutation Edit($id:UUID!,$in:NoteRowUpdateInput!){updateNote(id:$id,input:$in){title level body}}"#
+                assert r.execute(edit, "{\"id\":\"$two\",\"in\":{\"level\":\"LOW\"}}")? == r#"{"data":{"updateNote":{"title":"Two","level":"LOW","body":"x"}}}"#
+                assert r.execute(edit, "{\"id\":\"$two\",\"in\":{\"body\":null}}")?.contains(r#""body":null"#)
+                assert r.execute(edit, r#"{"id":"not-a-uuid","in":{"body":null}}"#)?.contains("Database write failed")
+            }
+            let two = note_id("Two")?
+            provide { TenantWrites, NoteGraph.Routes, PgResolver } {
+                // Another tenant's row looks missing, and a row cannot change tenant.
+                let edit = r#"mutation Edit($id:UUID!,$in:NoteRowUpdateInput!){updateNote(id:$id,input:$in){title}}"#
+                assert r.execute(edit, "{\"id\":\"$two\",\"in\":{\"title\":\"Stolen\"}}")?.contains("Not found")
+                assert r.execute(r#"mutation {createNote(input:{title:"Mine",tenantId:1}){title}}"#, "{}")? == r#"{"data":{"createNote":{"title":"Mine"}}}"#
+                assert r.execute(r#"mutation {createNote(input:{title:"Theirs",tenantId:2}){title}}"#, "{}")?.contains("Forbidden")
+                let mine = note_id("Mine")?
+                assert r.execute(edit, "{\"id\":\"$mine\",\"in\":{\"tenantId\":2}}")?.contains("Not found")
+                assert r.execute(edit, "{\"id\":\"$mine\",\"in\":{\"title\":\"Renamed\"}}")? == r#"{"data":{"updateNote":{"title":"Renamed"}}}"#
+            }
+            provide { UnrestrictedWrites, SqlTransaction, NoteGraph.Routes, PgResolver } {
+                // A late failure rolls back the first write.
+                let bad = r#"mutation {a:createNote(input:{title:"Temp",tenantId:1}){id} b:createNote(input:{title:"Temp",tenantId:1}){id}}"#
+                assert r.execute_atomic(bad, .None, "{}")? == r#"{"data":null,"errors":[{"message":"Constraint violation","path":["b"]}]}"#
+                let good = r#"mutation {a:createNote(input:{title:"Kept",tenantId:1}){title}}"#
+                assert r.execute_atomic(good, .None, "{}")? == r#"{"data":{"a":{"title":"Kept"}}}"#
+            }
+            assert sql"SELECT count(*) FROM notes WHERE title = 'Temp'".scalar<i64>()? == 0
+            assert sql"SELECT count(*) FROM notes WHERE title = 'Kept'".scalar<i64>()? == 1
+            provide { UnrestrictedWrites, NoteGraph.Routes, PgResolver } {
+                // Soft delete hides the row and a second delete finds nothing.
+                let drop = "mutation {removeNote(id:\"$two\"){title}}"
+                assert r.execute(drop, "{}")? == r#"{"data":{"removeNote":{"title":"Two"}}}"#
+                assert r.execute(drop, "{}")?.contains("Not found")
+            }
+            assert sql"SELECT count(*) FROM notes WHERE deleted_at IS NOT NULL".scalar<i64>()? == 1
+        }
+    }
+}

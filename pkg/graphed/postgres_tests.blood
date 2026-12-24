@@ -1,0 +1,46 @@
+namespace graphed
+
+@derive(PgModel, sql.Row, std.Json, graft.Object)
+@PgModel(schema: "hr_public", table: "departments")
+priv struct PgDemo {
+    @PgModel(format: "text") pub id: str,
+    @PgModel(column: "parent_department_id", format: "text") pub parentId: Option<str>,
+}
+
+test "derived postgres projection" {
+    assert PgDemo.pg_table() == r#""hr_public"."departments" AS t"#
+    assert PgDemo.pg_projection() == r#"t."id"::text AS "id", t."parent_department_id"::text AS "parentId""#
+    let name = "O'Brien"
+    let q = pg_select<PgDemo>(sql"WHERE t.name = $name")
+    assert q.param_count() == 1
+}
+
+priv layer PgFailure: PgRoutes {
+    fn load(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> fails { sql.Error } {
+        fail .Connection
+    }
+}
+
+test "postgres resolver keeps driver failures private" {
+    let r = graft.Registry.new([graft.ObjectType { name: "Query", fields: [graft.describe_field("viewer", "String", false)] }], [])?
+    provide { Unrestricted, PgFailure, PgResolver } {
+        assert r.execute("{ me:viewer }", "{}")? == r#"{"data":{"me":null},"errors":[{"message":"Database read failed","path":["me"]}]}"#
+    }
+}
+
+test "empty postgres relation and negative pagination never query" {
+    provide { Unrestricted, sql.Recorder(.Postgres) } {
+        provide { sql.QueryBudget(0) } {
+            let edge = PgRelation {
+                parent: "parentId", result: "id", column: sql"t.id",
+                join: sql.frag(""), predicate: sql"TRUE", ordering: sql"ORDER BY t.id",
+            }
+            let row = std.json.decode<std.json.Value>(r#"{"parentId":null}"#)?
+            let values = pg_related<PgDemo>([row], edge)?
+            assert values[0] == .Ok(.Null)
+            let args = std.json.decode<std.json.Value>(r#"{"limit":-1}"#)?
+            assert (try pg_page<PgDemo>(args, sql"TRUE", sql"ORDER BY t.id", true)).is_err()
+            assert sql.QueryBudgetCtrl.used() == 0
+        }
+    }
+}

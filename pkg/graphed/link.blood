@@ -1,0 +1,64 @@
+namespace graphed
+
+pub struct LinkAttrs {
+    pub list: str = "",
+    pub connection: str = "",
+    pub one: str = "",
+}
+
+/// One collection edge. The parent marks its identity and the child its
+/// foreign key. The binding is independent of scalar exposure.
+@deriver(graphed.derive_link, attrs: graphed.LinkAttrs)
+pub trait Link {
+    fn edge_name() -> str
+    fn connection() -> bool
+    fn single() -> bool
+    fn key_index() -> u64
+    fn key(row: Self) -> i64
+}
+
+pub fn derive_link(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let info = std.meta.def_info(s, s.target)
+    let fields = match info.shape {
+        .Struct { linear: false, fields } => fields,
+        _ => return .Refuse { field: "", reason: "Link requires a struct" },
+    }
+    let b = std.meta.builder(s)
+    let row = std.meta.param(mut b, 0)
+    let list = ""
+    let connection = false
+    let single = false
+    let index: u64 = 0
+    for i in 0..fields.len() {
+        for a in fields[i].attrs {
+            if (a.key == "list" || a.key == "one" || a.key == "connection") && a.value is .Str { value } {
+                if list != "" || value == "" || value.starts_with("__") {
+                    return .Refuse { field: fields[i].name.clone(), reason: "expected one non-reserved edge name" }
+                }
+                for j in 0..value.len() {
+                    let c = value.byte(j)
+                    if c != '_' && !std.text.is_ascii_alpha(c) && !(j > 0 && std.text.is_ascii_digit(c)) {
+                        return .Refuse { field: fields[i].name.clone(), reason: "invalid GraphQL name" }
+                    }
+                }
+                list = value.clone()
+                connection = a.key == "connection"
+                single = a.key != "list"
+                index = i
+            }
+        }
+    }
+    if list == "" { return .Refuse { field: "", reason: "mark one key with @Link(list: ...)" } }
+    let name = std.meta.str_lit(mut b, list)
+    let ty: std.meta.Expr = quote { $single }
+    let page: std.meta.Expr = quote { $connection }
+    let slot: std.meta.Expr = quote { $index }
+    let key: std.meta.Expr = quote { $row.$(fields[index].name) }
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "edge_name", overflow: .Default, body: name },
+        std.meta.ImplFn { name: "connection", overflow: .Default, body: page },
+        std.meta.ImplFn { name: "single", overflow: .Default, body: ty },
+        std.meta.ImplFn { name: "key_index", overflow: .Default, body: slot },
+        std.meta.ImplFn { name: "key", overflow: .Default, body: key },
+    ])
+}

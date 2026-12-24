@@ -1,0 +1,44 @@
+namespace graft
+
+/// Request-scoped resource shared with the resolver implementation. A failed
+/// start owns no transaction. A failed finish must allow a cleanup attempt.
+pub service Transaction {
+    fn start() -> bool
+    fn finish() -> bool
+    fn cancel() -> bool
+}
+
+/// Queries use ordinary execution. Only an authorized, selected mutation with
+/// application fields enters the transaction.
+pub fn Registry.execute_atomic(r: Registry, source: str, operation_name: Option<str>, json: str) -> str needs { Access, Resolver, Transaction } fails { QueryError } {
+    let fields = resolve_fields(r, source, operation_name, json, true)?
+    atomic_fields(r, fields)?
+}
+
+pub fn Execution.execute_atomic(e: Execution) -> str needs { Access, Resolver, Transaction } fails { QueryError } {
+    atomic_fields(e.registry, e.fields)?
+}
+
+priv fn atomic_fields(r: Registry, fields: Vec<Selection>) -> str needs { Access, Resolver, Transaction } fails { QueryError } {
+    authorize(fields)?
+    let writes = false
+    if fields[0].owner != r.query_root {
+        for f in fields {
+            if f.parent == 0 && f.name != "" && !f.name.starts_with("__") { writes = true }
+        }
+    }
+    let work = Work { atomic: writes }
+    if !writes { return complete_operation(r, fields, mut work)? }
+    if !Transaction.start() { fail .TransactionFailed }
+    let result = try complete_operation(r, fields, mut work)
+    if result.is_err() || !work.errors.is_empty() {
+        if !Transaction.cancel() { fail .TransactionFailed }
+    } else if !Transaction.finish() {
+        let _ = Transaction.cancel()
+        fail .TransactionFailed
+    }
+    match result {
+        .Ok(response) => response.clone(),
+        .Err(error) => fail error.clone(),
+    }
+}

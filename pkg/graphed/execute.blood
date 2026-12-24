@@ -1,0 +1,215 @@
+namespace graphed
+
+@derive(Copy)
+priv struct Window {
+    priv offset: u64 = 0,
+    priv limit: u64 = std.u64.MAX,
+}
+
+priv fn page_number(args: std.json.Value, name: str, fallback: u64) -> u64 fails { graft.QueryError } {
+    let .Ok(.Number { value }) = try args.get(name) else { return fallback }
+    let n: Option<u64> = try std.num.parse_u64(value.text)
+    let .Some(number) = n else { fail .InvalidInput { name: name.clone() } }
+    number
+}
+
+priv fn Window.includes(w: Window, index: u64) -> bool {
+    index >= w.offset && index - w.offset < w.limit
+}
+
+priv struct RootRequest {
+    priv args: std.json.Value,
+    priv parents: Window,
+    priv children: Window,
+    priv fields: Vec<str> = [],
+    priv nested: bool = false,
+}
+
+// Match Graft's batch key. Aliases with equal arguments may select different
+// fields, so collect their union before deciding which relationships to load.
+priv fn root_requests(fields: Vec<graft.Selection>, name: str) -> Vec<RootRequest> needs { graft.Access } fails { graft.QueryError } {
+    let requests: Vec<RootRequest> = []
+    for i in 1..fields.len() {
+        let root = fields[i]
+        if root.parent != 0 || root.name != name || root.args == .Null { continue }
+        let index = requests.len()
+        for j in 0..requests.len() {
+            if requests[j].args == root.args {
+                index = j
+                break
+            }
+        }
+        if index == requests.len() {
+            if !graft.Access.read_field("Query", name, std.json.object().finish()) { fail .Forbidden }
+            let page = Window {
+                limit: page_number(root.args, "limit", std.u64.MAX)?,
+                offset: page_number(root.args, "offset", 0)?,
+            }
+            requests.push(RootRequest {
+                args: root.args.clone(),
+                parents: if root.single { Window {} } else { page },
+                children: if root.single { page } else { Window {} },
+            })
+        }
+        for f in fields {
+            if f.parent != i { continue }
+            if !requests[index].fields.contains(f.name) { requests[index].fields.push(f.name.clone()) }
+            if f.nested { requests[index].nested = true }
+        }
+    }
+    requests
+}
+
+priv struct SelectedParent {
+    priv position: u64,
+    priv key: i64,
+    priv data: std.json.Value,
+}
+
+priv struct RootValue {
+    priv args: std.json.Value,
+    priv value: std.json.Value,
+}
+
+// Keep relationships separate from the public projection passed to policies.
+priv layer LoadedRows(roots: Vec<RootValue>, model: str, edge: str): graft.Resolver {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+        if owner == "Query" {
+            for root in roots {
+                if root.args == args { return [.Ok(root.value.clone())] }
+            }
+            return [.Err("Missing root batch")]
+        }
+        if owner != model { return graft.properties(field, parents) }
+        if field == edge { return graft.properties("children", parents) }
+        let rows: Vec<std.json.Value> = []
+        for parent in parents { rows.push(parent.get("row") ?? .Null) }
+        graft.properties(field, rows)
+    }
+}
+
+priv layer LoadedAccess(model: str): graft.Access needs { graft.Access } {
+    fn visible(owner: str, row: std.json.Value) -> bool {
+        if owner == model { return graft.Access.visible(owner, row.get("row") ?? .Null) }
+        graft.Access.visible(owner, row)
+    }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool {
+        if owner == model { return graft.Access.read_field(owner, field, parent.get("row") ?? .Null) }
+        graft.Access.read_field(owner, field, parent)
+    }
+    ..
+}
+
+priv fn window_value(name: str, single: bool, rows: Vec<std.json.Value>, page: Window) -> std.json.Value fails { graft.QueryError } {
+    if single {
+        if rows.len() != 1 { fail .Cardinality { field: name.clone() } }
+        return rows[0].clone()
+    }
+    let items = std.buf.new<std.json.Value>()
+    for i in 0..rows.len() {
+        if i < page.offset { continue }
+        if i - page.offset >= page.limit { break }
+        items.push(rows[i].clone())
+    }
+    .List { items }
+}
+
+/// Validate the entire document before performing either database read.
+pub fn execute_for<P: graft.Object + Link + sql.Table + sql.Row, C: graft.Object + Link + sql.Table + sql.Row>(source: str) -> str needs { sql.Db, graft.Access, SqlAccess } fails { graft.QueryError, sql.Error } {
+    execute_for_with<P, C>(source, "{}")?
+}
+
+pub fn execute_for_with<P: graft.Object + Link + sql.Table + sql.Row, C: graft.Object + Link + sql.Table + sql.Row>(source: str, json: str) -> str needs { sql.Db, graft.Access, SqlAccess } fails { graft.QueryError, sql.Error } {
+    execute_for_operation<P, C>(source, .None, json)?
+}
+
+pub fn execute_for_operation<P: graft.Object + Link + sql.Table + sql.Row, C: graft.Object + Link + sql.Table + sql.Row>(source: str, operation_name: Option<str>, json: str) -> str needs { sql.Db, graft.Access, SqlAccess } fails { graft.QueryError, sql.Error } {
+    let .Ok(r) = try registry_for<P, C>() else { fail .InvalidSchema }
+    let plan = graft.prepare_execution(move r, source, operation_name, json)?
+    let fields = plan.selections()
+    let model = graft.Object.description<P>().name
+    let roots = load_roots<P, C>(fields, model)?
+    provide { LoadedRows(roots, model, Link.edge_name<C>()), LoadedAccess(model) } {
+        plan.execute_strict()?
+    }
+}
+
+priv fn load_roots<P: graft.Object + Link + sql.Table + sql.Row, C: graft.Object + Link + sql.Table + sql.Row>(fields: Vec<graft.Selection>, model: str) -> Vec<RootValue> needs { sql.Db, graft.Access, SqlAccess } fails { graft.QueryError, sql.Error } {
+    let requests = root_requests(fields, Link.edge_name<P>())?
+    if requests.is_empty() { return [] }
+    if sql.Row.columns<P>()[Link.key_index<P>()] != sql.Table.pk_column<P>() { fail .InvalidSchema }
+    let scope = scoped_where(sql"TRUE", SqlAccess.rows(model))?
+    let records = sql"SELECT ${sql.Table.cols<P>()} FROM ${sql.Table.table<P>()} AS t $scope ORDER BY ${sql.ident(sql.Table.pk_column<P>())}".query_as<P>()?
+    let parents: Vec<SelectedParent> = []
+    let visible: u64 = 0
+    let ids: Vec<i64> = []
+    for row in records {
+        let data = graft.Object.project<P>(row)
+        if !graft.Access.visible(model, data) { continue }
+        let j = visible
+        visible += 1
+        let selected = false
+        let load_children = false
+        for request in requests {
+            if !request.parents.includes(j) { continue }
+            selected = true
+            for field in request.fields {
+                if !graft.Access.read_field(model, field, data) { fail .Forbidden }
+            }
+            if request.nested && request.children.limit > 0 { load_children = true }
+        }
+        if !selected { continue }
+        let key = Link.key<P>(row)
+        if load_children { ids.push(key) }
+        parents.push(SelectedParent { position: j, key, data })
+    }
+    if Link.single<P>() && visible != 1 { fail .Cardinality { field: Link.edge_name<P>() } }
+    let groups = load_children_for<C>(ids)?
+    let roots: Vec<RootValue> = []
+    for request in requests {
+        let rows: Vec<std.json.Value> = []
+        for parent in parents {
+            if !request.parents.includes(parent.position) { continue }
+            let row = std.json.object()
+            row.push("row", parent.data)
+            if request.nested {
+                let children = if groups.get_view(parent.key) is .Some(group) {
+                    window_value(Link.edge_name<C>(), Link.single<C>(), group, request.children)?
+                } else {
+                    window_value(Link.edge_name<C>(), Link.single<C>(), [], request.children)?
+                }
+                row.push("children", children)
+            }
+            rows.push(row.finish())
+        }
+        let value = window_value(Link.edge_name<P>(), Link.single<P>(), rows, Window {})?
+        roots.push(RootValue { args: request.args.clone(), value })
+    }
+    roots
+}
+
+priv fn load_children_for<C: graft.Object + Link + sql.Table + sql.Row>(ids: Vec<i64>) -> Map<i64, Vec<std.json.Value>> needs { sql.Db, graft.Access, SqlAccess } fails { sql.Error } {
+    let groups: Map<i64, Vec<std.json.Value>> = Map.new()
+    if !ids.is_empty() {
+        let child = graft.Object.description<C>().name
+        let child_scope = scoped_where(sql"TRUE", SqlAccess.rows(child))?
+        let fk = sql.ident(sql.Row.columns<C>()[Link.key_index<C>()])
+        // Reserve binds for the policy on every SQLite-compatible batch.
+        if child_scope.param_count() >= 999 { fail sql.Error.Usage }
+        let capacity = 999u64 - child_scope.param_count()
+        let start: u64 = 0
+        while start < ids.len() {
+            let end = if ids.len() - start > capacity { start + capacity } else { ids.len() }
+            let chunk = ids.slice(start, end)
+            let children = sql"SELECT ${sql.Table.cols<C>()} FROM ${sql.Table.table<C>()} AS t $child_scope AND $fk IN ${sql.list(chunk)}".query_as<C>()?
+            for row in children {
+                let data = graft.Object.project<C>(row)
+                if !graft.Access.visible(child, data) { continue }
+                let id = Link.key<C>(row)
+                groups.push_entry(id, move data)
+            }
+            start = end
+        }
+    }
+    groups
+}

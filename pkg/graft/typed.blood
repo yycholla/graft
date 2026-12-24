@@ -1,0 +1,171 @@
+namespace graft
+
+pub struct ArgumentAttrs {
+    pub id: bool = false,
+    pub scalar: str = "",
+}
+
+/// Every field of a dedicated argument record belongs to the GraphQL field.
+/// Use InputType for separately registered input objects with opt-in exposure.
+@deriver(graft.derive_arguments, attrs: graft.ArgumentAttrs, uses: [
+    graft.derived_input, graft.list_argument, graft.read_argument, graft.read_json_argument,
+])
+pub trait Arguments {
+    fn arguments() -> Vec<Input>
+    fn bind(args: std.json.Value) -> Self fails { QueryError }
+}
+
+pub fn derive_arguments(s: std.meta.Schema) -> std.meta.DerivePlan {
+    derive_shape(s, .Arguments)
+}
+
+pub trait ArgumentValue {
+    fn read(value: std.json.Value) -> Option<Self>
+}
+
+impl ArgumentValue for str {
+    fn read(value: std.json.Value) -> Option<str> {
+        if value is .Str { value: text } { return .Some(text.clone()) }
+        .None
+    }
+}
+
+impl ArgumentValue for bool {
+    fn read(value: std.json.Value) -> Option<bool> {
+        if value is .Bool { value: flag } { return .Some(flag) }
+        .None
+    }
+}
+
+impl ArgumentValue for i32 {
+    fn read(value: std.json.Value) -> Option<i32> {
+        let .Number { value: n } = value else { return .None }
+        let result: Option<i32> = try std.num.parse_i32(n.text)
+        result
+    }
+}
+
+impl ArgumentValue for i64 {
+    fn read(value: std.json.Value) -> Option<i64> {
+        let text = match value {
+            .Str { value: id } => id.clone(),
+            .Number { value: n } => n.text.clone(),
+            _ => return .None,
+        }
+        let result: Option<i64> = try std.num.parse_i64(text)
+        result
+    }
+}
+
+impl ArgumentValue for f64 {
+    fn read(value: std.json.Value) -> Option<f64> {
+        let .Number { value: n } = value else { return .None }
+        let result: Option<f64> = try std.num.parse_f64(n.text)
+        result
+    }
+}
+
+impl<T: ArgumentValue> ArgumentValue for Option<T> {
+    fn read(value: std.json.Value) -> Option<Option<T>> {
+        if value == .Null { return .Some(.None) }
+        let .Some(item) = T.read(value) else { return .None }
+        .Some(.Some(item))
+    }
+}
+
+pub fn read_argument<T: ArgumentValue>(args: std.json.Value, name: str) -> T fails { QueryError } {
+    let .Some(item) = T.read(args.get(name) ?? .Null) else { fail .InvalidInput { name: name.clone() } }
+    item
+}
+
+pub fn read_json_argument<T: std.Json>(args: std.json.Value, name: str) -> T fails { QueryError } {
+    let .Ok(item) = try decode_args<T>(args.get(name) ?? .Null) else { fail .InvalidInput { name: name.clone() } }
+    item
+}
+
+pub fn Field.with_args<A: Arguments>(field: Field) -> Field {
+    let result = field.clone()
+    for arg in A.arguments() { result.args.push(arg.clone()) }
+    result
+}
+
+pub fn object_field<T: Object>(name: str, required: bool) -> Field {
+    describe_field(name, T.description().name, required)
+}
+
+impl<T: ArgumentValue> ArgumentValue for Vec<T> {
+    fn read(value: std.json.Value) -> Option<Vec<T>> {
+        let .List { items } = value else { return .None }
+        let out: Vec<T> = []
+        for i in 0..items.len() {
+            let .Some(item) = T.read(items.get(i)) else { return .None }
+            out.push(move item)
+        }
+        .Some(move out)
+    }
+}
+
+pub fn list_argument(move item: Input, required: bool) -> Input {
+    item.ty = item.ty.list(required)
+    item
+}
+
+/// A derived projection carries only exposed fields and preserves nulls.
+pub struct Property {
+    pub name: str,
+    pub value: std.json.Value,
+}
+
+pub fn projected(fields: Vec<Property>) -> std.json.Value {
+    let row = std.json.object()
+    for field in fields { row.push(field.name, field.value) }
+    row.finish()
+}
+
+pub fn string_value(text: str) -> std.json.Value { .Str { value: text.clone() } }
+pub fn bool_value(flag: bool) -> std.json.Value { .Bool { value: flag } }
+pub fn id_value(id: i64) -> std.json.Value { .Str { value: "$id" } }
+pub fn int_value(n: i32) -> std.json.Value { .Number { value: std.json.Number { text: "$n" } } }
+
+pub fn optional_value<T>(value: Option<T>, convert: fn(T) -> std.json.Value) -> std.json.Value {
+    if value is .Some(item) { return convert(item) }
+    .Null
+}
+
+pub fn json_value<T: std.Json>(value: T) -> std.json.Value {
+    std.json.decode<std.json.Value>(std.json.encode(value)) ?? .Null
+}
+
+/// Bind once per authorized batch. Preserve per-parent errors and let the
+/// engine validate cardinality, serialize leaves and attach response paths.
+pub fn object_batch<A: Arguments, T: Object>(args: std.json.Value, parents: Vec<std.json.Value>, load: (A, Vec<std.json.Value>) -> Vec<Result<T, str>>) -> Vec<Result<std.json.Value, str>> {
+    let out: Vec<Result<std.json.Value, str>> = []
+    let .Some(input) = query_bind<A>(args) else { return batch_error(parents, "Invalid resolver arguments") }
+    let results = load(input, parents)
+    for result in results {
+        out.push(project_result(result))
+    }
+    out
+}
+
+pub fn project_list<T: Object>(rows: Vec<T>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for row in rows { items.push(T.project(row)) }
+    .List { items }
+}
+
+/// Read just the requested parent keys. Invalid parents never reach the
+/// callback and keep their own error positions in the response.
+pub fn related_batch<A: Arguments, P: Arguments, T: Object>(args: std.json.Value, parents: Vec<std.json.Value>, load: (A, Vec<P>) -> Vec<Result<T, str>>) -> Vec<Result<std.json.Value, str>> {
+    let .Some(input) = query_bind<A>(args) else { return batch_error(parents, "Invalid resolver arguments") }
+    let .Some(keys) = query_parents<P>(parents) else { return batch_error(parents, "Invalid resolver parent") }
+    let results = load(input, keys.values)
+    scatter_results(keys, results) { result => project_result(result) }
+}
+
+priv fn project_result<T: Object>(result: Result<T, str>) -> Result<std.json.Value, str> {
+    match result {
+        .Ok(row) => .Ok(T.project(row)),
+        .Err(message) => .Err(message.clone()),
+    }
+}

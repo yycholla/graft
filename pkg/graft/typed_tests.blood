@@ -1,0 +1,92 @@
+namespace graft
+
+@derive(Copy, Arguments)
+priv struct FindArgs {
+    @Arguments(id: true) pub key: i64,
+    pub count: Option<i32>,
+    pub active: bool,
+}
+
+test "typed arguments bind IDs and optional fields without struct JSON" {
+    let data = std.json.decode<std.json.Value>(r#"{"key":"42","active":true}"#)?
+    let args = FindArgs.bind(data)?
+    assert args.key == 42 && args.count.is_none() && args.active
+    assert FindArgs.arguments()[0].ty.sdl() == "ID!"
+}
+
+@derive(Arguments)
+priv struct ListArgs {
+    pub items: Option<Vec<Option<i32>>>,
+}
+
+test "typed arguments preserve list and element nullability" {
+    assert ListArgs.arguments()[0].ty.sdl() == "[Int]"
+    let args = ListArgs.bind(std.json.decode<std.json.Value>(r#"{"items":[3,null]}"#)?)?
+    assert args.items == .Some([.Some(3), .None])
+}
+
+test "derived projection preserves nullable fields and string IDs" {
+    let row = Profile { uuid: "abc", active: true, score: 3, ratio: 0.5, nickname: .None, manager: .Some(4) }
+    assert std.json.encode(Profile.project(row)) == r#"{"uuid":"abc","active":true,"score":3,"ratio":0.5,"nickname":null,"manager":"4"}"#
+}
+
+@derive(Copy, Arguments)
+priv struct BySeason {
+    pub season: Season,
+    pub limit: Option<i32>,
+}
+
+@derive(Copy, Arguments)
+priv struct ParentKey {
+    @Arguments(id: true) pub id: i64,
+}
+
+@derive(Object)
+priv struct Label {
+    @Object(expose: true) pub name: str,
+    pub secret: str,
+}
+
+test "typed relationships compact parent keys and preserve per-row errors" {
+    let args = std.json.decode<std.json.Value>(r#"{"season":"SUMMER"}"#)?
+    let parents = std.json.decode<Vec<std.json.Value>>(r#"[{"id":"4"},{},{"id":"7"}]"#)?
+    let results = related_batch<BySeason, ParentKey, Label>(args, parents) { filter, keys =>
+        assert filter.season is .SUMMER && filter.limit.is_none()
+        assert keys.len() == 2 && keys[0].id == 4 && keys[1].id == 7
+        [.Ok(Label { name: "ok", secret: "hidden" }), .Err("Unavailable")]
+    }
+    assert results[0] == .Ok(std.json.decode<std.json.Value>(r#"{"name":"ok"}"#)?)
+    assert results[1] == .Err("Invalid resolver parent")
+    assert results[2] == .Err("Unavailable")
+    let short = related_batch<BySeason, ParentKey, Label>(args, parents) { _filter, _keys => [] }
+    assert short[2] == .Err("Resolver returned the wrong batch size")
+}
+
+test "typed projections of object lists omit unmarked fields" {
+    let rows: Vec<Label> = [Label { name: "A", secret: "private" }]
+    assert std.json.encode(project_list(rows)) == r#"[{"name":"A"}]"#
+}
+
+@derive(Arguments, InputType)
+priv struct Matrix {
+    @InputType(expose: true) pub grid: Vec<Option<Vec<i32>>>,
+}
+
+test "derived input objects and field arguments agree on nested list wrappers" {
+    assert Matrix.arguments()[0].ty.sdl() == "[[Int!]]!"
+    assert Matrix.input_type().fields[0].ty == Matrix.arguments()[0].ty
+    let parsed = Matrix.bind(std.json.decode<std.json.Value>(r#"{"grid":[null,[1,2]]}"#)?)?
+    assert parsed.grid.len() == 2 && parsed.grid[0].is_none()
+}
+
+test "typed field schemas register enums and bind coerced defaults and variables" {
+    let field = object_field<Label>("forecast", false).with_args<BySeason>()
+    field.args[1].fallback = .Some(int_value(2))
+    let root = ObjectType { name: "Query", fields: [field] }
+    let r = Registry.new([root, Label.description()], [])?
+    assert r.sdl().contains("forecast(season: Season!, limit: Int = 2): Label")
+    let plan = r.prepare(r#"query($s:Season!){forecast(season:$s){name}}"#, r#"{"s":"SPRING"}"#)?
+    let filter = BySeason.bind(plan[0].arguments)?
+    assert filter.season is .SPRING && filter.limit == .Some(2)
+    assert (try r.prepare("{forecast(season:WINTER){name}}", "{}")).is_err()
+}

@@ -1,0 +1,286 @@
+namespace graft
+
+/// List wrappers run from the named type outwards. Each layer owns its nullability.
+@derive(Eq)
+pub struct TypeRef {
+    pub name: str,
+    pub required: bool = false,
+    pub lists: Vec<bool> = [],
+}
+
+pub fn TypeRef.list(t: TypeRef, required: bool) -> TypeRef {
+    let result = t.clone()
+    result.lists.push(required)
+    result
+}
+
+pub fn TypeRef.sdl(t: TypeRef) -> str {
+    let out = t.name.clone()
+    if t.required { out.push("!") }
+    for required in t.lists {
+        out = "[$out]"
+        if required { out.push("!") }
+    }
+    out
+}
+
+pub struct Field {
+    pub variants: Vec<str> = [],
+    pub string_backed: bool = false,
+    pub args: Vec<Input> = [],
+    pub name: str,
+    pub ty: TypeRef,
+}
+
+pub struct ObjectType {
+    pub interfaces: Vec<str> = [],
+    pub name: str,
+    pub fields: Vec<Field>,
+}
+
+pub enum SchemaError {
+    InvalidUnion { name: str },
+    InvalidInterface { owner: str, name: str },
+    InvalidName { name: str },
+    DuplicateType { name: str },
+    DuplicateField { owner: str, name: str },
+    EmptyEnum { name: str },
+    DuplicateEnumValue { owner: str, name: str },
+    EmptyObject { name: str },
+    UnknownType { name: str },
+    MissingQuery,
+    InvalidMutationRoot,
+    InvalidConnection,
+    InvalidRoute { owner: str, field: str },
+    InvalidDefault { name: str },
+    InputCycle { name: str },
+}
+
+/// Immutable after construction. Resolve references only after indexing all names.
+pub struct Registry {
+    priv possible_types: Map<str, Vec<str>> = Map.new(),
+    priv unions: Set<str>,
+    priv objects: Map<str, ObjectType>,
+    priv inputs: Map<str, InputObject>,
+    priv custom: Vec<str>,
+    priv codecs: Map<str, ScalarCodec>,
+    priv enums: Map<str, EnumType>,
+    priv query_root: str,
+    priv mutation_root: Option<str>,
+    priv type_names: Vec<str> = [],
+}
+
+pub fn builtin(name: str) -> bool {
+    name == "String" || name == "Int" || name == "Float" || name == "Boolean" || name == "ID"
+}
+
+priv fn check_name(name: str) fails { SchemaError } {
+    if name.is_empty() || name.starts_with("__") { fail .InvalidName { name: name.clone() } }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c != '_' && !std.text.is_ascii_alpha(c) && !(i > 0 && std.text.is_ascii_digit(c)) {
+            fail .InvalidName { name: name.clone() }
+        }
+    }
+}
+
+pub fn Registry.new(types: Vec<ObjectType>, scalars: Vec<str>) -> Registry fails { SchemaError } {
+    Registry.with_inputs(types, scalars, [])?
+}
+
+pub fn Registry.with_inputs(types: Vec<ObjectType>, scalars: Vec<str>, definitions: Vec<InputObject>) -> Registry fails { SchemaError } {
+    Registry.with_query_root("Query", types, scalars, definitions)?
+}
+
+pub fn Registry.with_query_root(query_root: str, types: Vec<ObjectType>, scalars: Vec<str>, definitions: Vec<InputObject>) -> Registry fails { SchemaError } {
+    let codecs: Vec<ScalarCodec> = []
+    for name in scalars { codecs.push(ScalarCodec.string(name)) }
+    Registry.with_leaves(query_root, types, move codecs, [], definitions)?
+}
+
+/// Register scalar codecs and GraphQL enums in the same namespace as objects.
+pub fn Registry.with_leaves(query_root: str, types: Vec<ObjectType>, move scalars: Vec<ScalarCodec>, enum_types: Vec<EnumType>, definitions: Vec<InputObject>) -> Registry fails { SchemaError } {
+    Registry.with_types(query_root, types, move scalars, enum_types, definitions, [], [])?
+}
+
+priv fn infer_enum(mut defs: Vec<EnumType>, name: str, values: Vec<str>) fails { SchemaError } {
+    if values.is_empty() { return }
+    for def in defs {
+        if def.name != name { continue }
+        if def.values != values { fail .DuplicateType { name: name.clone() } }
+        return
+    }
+    defs.push(describe_enum(name, values.clone()))
+}
+
+pub fn Registry.with_types(query_root: str, concrete: Vec<ObjectType>, move scalars: Vec<ScalarCodec>, enum_types: Vec<EnumType>, definitions: Vec<InputObject>, interfaces: Vec<ObjectType>, unions: Vec<UnionType>) -> Registry fails { SchemaError } {
+    Registry.with_roots(query_root, .None, concrete, move scalars, enum_types, definitions, interfaces, unions)?
+}
+
+pub fn Registry.with_roots(query_root: str, mutation_root: Option<str>, concrete: Vec<ObjectType>, move scalars: Vec<ScalarCodec>, enum_types: Vec<EnumType>, definitions: Vec<InputObject>, interfaces: Vec<ObjectType>, unions: Vec<UnionType>) -> Registry fails { SchemaError } {
+    // A write root must never be reachable through an ordinary result.
+    if mutation_root is .Some(name) {
+        if name == query_root { fail .InvalidMutationRoot }
+        let found = false
+        for obj in concrete {
+            if obj.name == name {
+                if !obj.interfaces.is_empty() { fail .InvalidMutationRoot }
+                found = true
+            }
+            for field in obj.fields {
+                if field.ty.name == name { fail .InvalidMutationRoot }
+            }
+        }
+        if !found { fail .InvalidMutationRoot }
+        for union in unions {
+            if union.members.contains(name) { fail .InvalidMutationRoot }
+        }
+    }
+    let types = concrete.clone()
+    let union_names: Set<str> = Set.new()
+    for item in interfaces { types.push(item.clone()) }
+    for item in unions {
+        let _ = union_names.insert(item.name.clone())
+        types.push(ObjectType { name: item.name.clone(), fields: [] })
+    }
+    let objects: Map<str, ObjectType> = Map.new()
+    let custom: Vec<str> = []
+    let codecs: Map<str, ScalarCodec> = Map.new()
+    let enums: Map<str, EnumType> = Map.new()
+    for codec in move scalars {
+        let name = codec.name
+        check_name(name)?
+        if builtin(name) || custom.contains(name) { fail .DuplicateType { name: name.clone() } }
+        custom.push(name.clone())
+        codecs.insert(name.clone(), move codec)
+    }
+    let leaves = enum_types.clone()
+    for obj in types {
+        for field in obj.fields {
+            infer_enum(mut leaves, field.ty.name, field.variants)?
+            for arg in field.args { infer_enum(mut leaves, arg.ty.name, arg.variants)? }
+        }
+    }
+    for obj in definitions {
+        for field in obj.fields { infer_enum(mut leaves, field.ty.name, field.variants)? }
+    }
+    for def in leaves {
+        check_name(def.name)?
+        if builtin(def.name) || custom.contains(def.name) { fail .DuplicateType { name: def.name.clone() } }
+        check_enum(def)?
+        custom.push(def.name.clone())
+        enums.insert(def.name.clone(), def.clone())
+    }
+    for t in types {
+        check_name(t.name)?
+        if builtin(t.name) || custom.contains(t.name) || objects.contains(t.name) {
+            fail .DuplicateType { name: t.name.clone() }
+        }
+        objects.insert(t.name.clone(), t.clone())
+    }
+    let root_found = false
+    for obj in concrete {
+        if obj.name == query_root { root_found = true }
+    }
+    if !root_found { fail .MissingQuery }
+    for t in types {
+        if t.fields.is_empty() && !union_names.contains(t.name) { fail .EmptyObject { name: t.name.clone() } }
+        let seen: Set<str> = Set.new()
+        for f in t.fields {
+            check_name(f.name)?
+            if !seen.insert(f.name.clone()) {
+                fail .DuplicateField { owner: t.name.clone(), name: f.name.clone() }
+            }
+            if !builtin(f.ty.name) && !custom.contains(f.ty.name) && !objects.contains(f.ty.name) {
+                fail .UnknownType { name: f.ty.name.clone() }
+            }
+        }
+    }
+    let inputs: Map<str, InputObject> = Map.new()
+    for obj in definitions {
+        check_name(obj.name)?
+        if builtin(obj.name) || custom.contains(obj.name) || objects.contains(obj.name) || inputs.contains(obj.name) {
+            fail .DuplicateType { name: obj.name.clone() }
+        }
+        if obj.fields.is_empty() { fail .EmptyObject { name: obj.name.clone() } }
+        inputs.insert(obj.name.clone(), obj.clone())
+    }
+    let r = Registry { unions: union_names, objects, custom, inputs, codecs, enums, query_root: query_root.clone(), mutation_root: mutation_root.clone() }
+    for obj in definitions { check_inputs(r, obj.name, obj.fields)? }
+    for obj in types {
+        for field in obj.fields { check_inputs(r, field.name, field.args)? }
+    }
+    // Required singular edges must terminate. Nullable edges and lists can stop.
+    let done: Set<str> = Set.new()
+    for _ in 0..definitions.len() {
+        for obj in definitions {
+            let ready = true
+            for d in obj.fields {
+                if d.ty.required && d.ty.lists.is_empty() && r.inputs.contains(d.ty.name) && !done.contains(d.ty.name) { ready = false }
+            }
+            if ready { let _ = done.insert(obj.name.clone()) }
+        }
+    }
+    for obj in definitions {
+        if !done.contains(obj.name) { fail .InputCycle { name: obj.name.clone() } }
+    }
+    register_abstract(mut r, types, interfaces, unions)?
+    register_meta(mut r, types, definitions)
+    r
+}
+
+pub fn Registry.field(r: Registry, owner: str, name: str) -> Option<TypeRef> {
+    let .Some(t) = r.objects.get_view(owner) else { return .None }
+    for f in t.fields {
+        if f.name == name { return .Some(f.ty.clone()) }
+    }
+    .None
+}
+
+pub fn Registry.sdl(r: Registry) -> str {
+    let out = ""
+    if r.mutation_root is .Some(name) {
+        out.push("schema { query: ${r.query_root} mutation: $name }\n")
+    } else if r.query_root != "Query" { out.push("schema { query: ${r.query_root} }\n") }
+    for name in r.custom {
+        if r.enums.get_view(name) is .Some(def) {
+            out.push("enum $name {\n")
+            for token in def.values { out.push("  $token\n") }
+            out.push("}\n")
+        } else if r.codecs.get_view(name) is .Some(codec) {
+            out.push("scalar $name")
+            if codec.specified_by_url is .Some(url) { out.push(" @specifiedBy(url: ${std.json.encode(url)})") }
+            out.push("\n")
+        }
+    }
+    for name in r.inputs.keys_view() {
+        let .Some(obj) = r.inputs.get_view(name) else { continue }
+        out.push("input $name {\n")
+        for d in obj.fields { out.push("  ${input_sdl(r, d)}\n") }
+        out.push("}\n")
+    }
+    for name in r.objects.keys_view() {
+        if name.starts_with("__") { continue }
+        let .Some(t) = r.objects.get_view(name) else { continue }
+        if r.unions.contains(name) {
+            out.push("union $name = ${std.text.join(possible(r, name), " | ")}\n")
+            continue
+        }
+        let kind = if r.possible_types.contains(name) { "interface" } else { "type" }
+        out.push("$kind $name")
+        if !t.interfaces.is_empty() { out.push(" implements ${std.text.join(t.interfaces, " & ")}") }
+        out.push(" {\n")
+        for f in t.fields {
+            if f.name.starts_with("__") { continue }
+            out.push("  ${f.name}")
+            if !f.args.is_empty() {
+                let args: Vec<str> = []
+                for d in f.args { args.push(input_sdl(r, d)) }
+                out.push("(${std.text.join(args, ", ")})")
+            }
+            out.push(": ${f.ty.sdl()}\n")
+        }
+        out.push("}\n")
+    }
+    out
+}

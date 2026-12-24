@@ -1,0 +1,67 @@
+namespace graphed
+
+@derive(sql.Table, graft.Object, Link)
+@sql.Table(name: "authors")
+pub struct Author {
+    @Link(list: "authors") @graft.Object(id: true) pub id: i64,
+    @graft.Object(expose: true) pub name: str,
+    pub internal_note: str,
+}
+
+@derive(sql.Table, graft.Object, Link)
+@sql.Table(name: "posts")
+pub struct Post {
+    @graft.Object(id: true) pub id: i64,
+    @Link(list: "posts") pub author_id: i64,
+    @graft.Object(expose: true) pub title: str,
+}
+
+priv fn edge<T: Link>(name: str) -> graft.Field {
+    let ty = graft.TypeRef { name: name.clone(), required: true }
+    if !T.single() { ty = ty.list(true) }
+    graft.Field { name: T.edge_name(), ty }
+}
+
+pub fn registry_for<P: graft.Object + Link, C: graft.Object + Link>() -> graft.Registry fails { graft.SchemaError } {
+    let parent = graft.Object.description<P>()
+    let child = graft.Object.description<C>()
+    if Link.connection<C>() || (Link.connection<P>() && Link.single<C>()) { fail .InvalidConnection }
+    let root_field = edge<P>(parent.name)
+    if !Link.single<P>() || Link.connection<P>() {
+        root_field.args = [
+            graft.Input { name: "limit", ty: graft.TypeRef { name: "Int" } },
+            graft.Input { name: "offset", ty: graft.TypeRef { name: "Int" } },
+        ]
+    }
+    let root = graft.ObjectType { name: "Query", fields: [root_field] }
+    let scalars: Vec<str> = []
+    for obj in [parent.clone(), child.clone()] {
+        for f in obj.fields {
+            if graft.builtin(f.ty.name) || !f.variants.is_empty() { continue }
+            if !f.string_backed { fail .UnknownType { name: f.ty.name.clone() } }
+            if !scalars.contains(f.ty.name) { scalars.push(f.ty.name.clone()) }
+        }
+    }
+    parent.fields.push(edge<C>(child.name))
+    graft.Registry.new([root, parent, child], scalars)?
+}
+
+pub fn schema_for<P: graft.Object + Link, C: graft.Object + Link>() -> str fails { graft.SchemaError } {
+    registry_for<P, C>()?.sdl()
+}
+
+pub fn schema() -> str fails { graft.SchemaError } {
+    schema_for<Author, Post>()?
+}
+
+pub fn execute(source: str) -> str needs { sql.Db, graft.Access, SqlAccess } fails { graft.QueryError, sql.Error } {
+    execute_for<Author, Post>(source)?
+}
+
+pub fn execute_with(source: str, json: str) -> str needs { sql.Db, graft.Access, SqlAccess } fails { graft.QueryError, sql.Error } {
+    execute_for_with<Author, Post>(source, json)?
+}
+
+pub fn execute_operation(source: str, operation_name: Option<str>, json: str) -> str needs { sql.Db, graft.Access, SqlAccess } fails { graft.QueryError, sql.Error } {
+    execute_for_operation<Author, Post>(source, operation_name, json)?
+}

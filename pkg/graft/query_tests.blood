@@ -1,0 +1,138 @@
+namespace graft
+
+@derive(Query)
+pub service Greeting {
+    fn hello() -> str
+}
+
+priv layer Greetings: Greeting {
+    fn hello() -> str { "Hi" }
+}
+
+test "derived query routes" {
+    let r = Greeting.schema()?
+    provide { Unrestricted, Greetings, Greeting.Routes } {
+        assert r.execute("{hello}", "{}")? == r#"{"data":{"hello":"Hi"}}"#
+    }
+}
+
+@derive(Query)
+@Query(root: "Catalog")
+priv service Books {
+    @field(name: "titles")
+    fn books() -> Vec<Label>
+}
+
+priv layer Books.Memory: Books {
+    fn books() -> Vec<Label> { [Label { name: "A", secret: "private" }] }
+}
+
+test "derived query custom root and renamed list" {
+    let r = Books.schema()?
+    assert r.sdl().contains("titles: [Label!]!")
+    provide { Unrestricted, Books.Memory, Books.Routes } {
+        assert r.execute("{__typename titles{name}}", "{}")? == r#"{"data":{"__typename":"Catalog","titles":[{"name":"A"}]}}"#
+    }
+}
+
+@derive(Arguments)
+priv struct LabelKey { pub name: str }
+
+@derive(Query)
+priv service Store {
+    @field(owner: "Label", name: "display")
+    fn display_names(keys: Vec<LabelKey>, args: BySeason) -> Vec<Result<Option<str>, str>>
+    fn labels() -> Vec<Label>
+}
+
+priv layer Store.Memory: Store {
+    fn labels() -> Vec<Label> { [Label { name: "A", secret: "x" }, Label { name: "B", secret: "y" }] }
+    fn display_names(keys: Vec<LabelKey>, args: BySeason) -> Vec<Result<Option<str>, str>> {
+        assert keys.len() == 2 && args.season is .SUMMER
+        [.Ok(.Some(keys[0].name.clone())), .Err("Unavailable")]
+    }
+}
+
+test "derived query batches typed object fields and preserves error paths" {
+    let r = Store.schema()?
+    provide { Unrestricted, Store.Memory, Store.Routes } {
+        let result = r.execute("{labels{d:display(season:SUMMER)}}", "{}")?
+        assert result == r#"{"data":{"labels":[{"d":"A"},{"d":null}]},"errors":[{"message":"Unavailable","path":["labels",1,"d"]}]}"#
+    }
+}
+
+@derive(Query)
+priv service Seasons {
+    fn current() -> Season
+    fn past() -> Option<Vec<Option<Season>>>
+}
+
+priv layer Seasons.Memory: Seasons {
+    fn current() -> Season { .SPRING }
+    fn past() -> Option<Vec<Option<Season>>> { .Some([.Some(.SUMMER), .None]) }
+}
+
+test "query output wrappers preserve enum names and independent nullability" {
+    let r = Seasons.schema()?
+    assert r.sdl().contains("past: [Season]")
+    provide { Unrestricted, Seasons.Memory, Seasons.Routes } {
+        assert r.execute("{current past}", "{}")? == r#"{"data":{"current":"SPRING","past":["SUMMER",null]}}"#
+    }
+}
+
+@derive(Query)
+priv service Weather {
+    fn forecast() -> Forecast
+}
+
+priv layer Weather.Memory: Weather {
+    fn forecast() -> Forecast { Forecast { season: .Some(.SPRING), temperature: 7 } }
+}
+
+priv fn celsius(v: std.json.Value) -> Option<std.json.Value> from {} {
+    if v is .Number { value } { return .Some(string_value("${value.text} C")) }
+    .None
+}
+
+test "generated schemas accept explicit custom codecs and refuse missing ones" {
+    assert (try Weather.schema()) is .Err(.UnknownType { name: "Celsius" })
+    let code = ScalarCodec { name: "Celsius", parse: celsius, serialize: celsius }
+    let r = Weather.schema_with(QueryOptions { codecs: [code] })?
+    provide { Unrestricted, Weather.Memory, Weather.Routes } {
+        assert r.execute("{forecast{temperature}}", "{}")? == r#"{"data":{"forecast":{"temperature":"7 C"}}}"#
+    }
+}
+
+@derive(Query)
+priv service BrokenOwner {
+    fn labels() -> Vec<Label>
+    @field(owner: "Missing")
+    fn details(keys: Vec<LabelKey>) -> Vec<str>
+}
+
+@derive(Query)
+priv service DuplicateLabel {
+    fn labels() -> Vec<Label>
+    @field(owner: "Label", name: "name")
+    fn rename(keys: Vec<LabelKey>) -> Vec<str>
+}
+
+test "generated registration rejects unknown owners and projected field collisions" {
+    assert (try BrokenOwner.schema()) is .Err(.InvalidRoute { .. })
+    assert (try DuplicateLabel.schema()) is .Err(.DuplicateField { .. })
+}
+
+priv layer NeverGreeting: Greeting {
+    fn hello() -> str {
+        assert false
+        ""
+    }
+}
+
+test "generated resolver respects field authorization and directive exclusion" {
+    let r = Greeting.schema()?
+    provide { DirectoryAccess("Ada"), NeverGreeting, Greeting.Routes } {
+        assert (try r.execute("{alias:hello}", "{}")) is .Err(.Forbidden)
+        assert r.execute("{hello @skip(if:true)}", "{}")? == r#"{"data":{}}"#
+    }
+}

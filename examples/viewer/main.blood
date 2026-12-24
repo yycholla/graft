@@ -1,0 +1,59 @@
+namespace viewer
+
+@derive(Copy, graft.Arguments)
+priv struct Lookup {
+    @graft.Arguments(id: true) pub id: i64,
+}
+
+@derive(graft.Object)
+priv struct Viewer {
+    @graft.Object(id: true) pub id: i64,
+    @graft.Object(expose: true) pub name: str,
+    pub internal_note: str,
+}
+
+@derive(graft.Query)
+priv service Directory {
+    fn viewer() -> str
+    fn person(input: Lookup) -> Option<Viewer>
+}
+
+priv layer Directory.Session(name: str): Directory {
+    fn viewer() -> str { name.clone() }
+    fn person(input: Lookup) -> Option<Viewer> {
+        .Some(Viewer { id: input.id, name: name.clone(), internal_note: "private" })
+    }
+}
+
+priv fn response(query: str) -> str fails { graft.SchemaError, graft.QueryError } {
+    let r = Directory.schema()?
+    provide { graft.Unrestricted, Directory.Session("Ada"), Directory.Routes } {
+        r.execute(query, "{}")?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let json = response("{ viewer }") catch { _ => {
+        std.sys.Stdio.eprintln("Viewer query failed")
+        return 1
+    } }
+    std.sys.Stdio.write_out("$json\n") catch { _ => {
+        std.sys.Stdio.eprintln("Could not write response")
+        return 1
+    } }
+    0
+}
+
+test "standalone viewer" {
+    assert response("{ viewer }")? == r#"{"data":{"viewer":"Ada"}}"#
+}
+
+test "typed viewer derives field arguments and resolves exposed properties" {
+    assert response("{person(id:7){id name}}")? == r#"{"data":{"person":{"id":"7","name":"Ada"}}}"#
+    assert (response("{person(id:7){internal_note}}") catch { graft.QueryError.UnknownField { name } => name, _ => ? }) == "internal_note"
+}
+
+test "typed ID binding rejects opaque keys on numeric resolvers with an alias path" {
+    let result = response(r#"{viewer p:person(id:"opaque"){name}}"#)?
+    assert result == r#"{"data":{"viewer":"Ada","p":null},"errors":[{"message":"Invalid resolver arguments","path":["p"]}]}"#
+}

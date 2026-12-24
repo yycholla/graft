@@ -1,0 +1,133 @@
+namespace graft
+
+pub struct UnionType {
+    pub name: str,
+    pub members: Vec<str>,
+}
+
+/// The same field and argument descriptors define interfaces and objects.
+pub fn Registry.with_abstract(types: Vec<ObjectType>, interfaces: Vec<ObjectType>, unions: Vec<UnionType>) -> Registry fails { SchemaError } {
+    Registry.with_types("Query", types, [], [], [], interfaces, unions)?
+}
+
+priv fn possible(r: Registry, name: str) -> Vec<str> {
+    if r.possible_types.get_cloned(name) is .Some(names) { return names }
+    [name.clone()]
+}
+
+priv fn subtype(r: Registry, actual: TypeRef, expected: TypeRef) -> bool {
+    if actual.lists.len() != expected.lists.len() || (expected.required && !actual.required) { return false }
+    for i in 0..actual.lists.len() {
+        if expected.lists[i] && !actual.lists[i] { return false }
+    }
+    if actual.name == expected.name { return true }
+    let .Some(obj) = r.objects.get_view(actual.name) else { return false }
+    obj.interfaces.contains(expected.name) || (r.unions.contains(expected.name) && possible(r, expected.name).contains(actual.name))
+}
+
+priv fn implements_field(r: Registry, actual: Field, expected: Field) -> bool {
+    if !subtype(r, actual.ty, expected.ty) { return false }
+    for arg in expected.args {
+        let found = false
+        for a in actual.args {
+            if a.name == arg.name && a.ty == arg.ty { found = true }
+        }
+        if !found { return false }
+    }
+    for a in actual.args {
+        if !a.ty.non_null() || a.fallback.is_some() { continue }
+        let found = false
+        for arg in expected.args {
+            if arg.name == a.name { found = true }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn register_abstract(mut r: Registry, types: Vec<ObjectType>, interfaces: Vec<ObjectType>, unions: Vec<UnionType>) fails { SchemaError } {
+    for item in interfaces {
+        r.possible_types.insert(item.name.clone(), [])
+    }
+    for union in unions {
+        let seen: Set<str> = Set.new()
+        if union.members.is_empty() { fail .InvalidUnion { name: union.name.clone() } }
+        for member in union.members {
+            if !r.objects.contains(member) || r.possible_types.contains(member) || r.unions.contains(member) || !seen.insert(member.clone()) {
+                fail .InvalidUnion { name: union.name.clone() }
+            }
+        }
+        r.possible_types.insert(union.name.clone(), union.members.clone())
+    }
+    for obj in types {
+        let seen: Set<str> = Set.new()
+        for name in obj.interfaces {
+            if !r.possible_types.contains(name) || r.unions.contains(name) || name == obj.name || !seen.insert(name.clone()) {
+                fail .InvalidInterface { owner: obj.name.clone(), name: name.clone() }
+            }
+            let .Some(contract) = r.objects.get_view(name) else { fail .UnknownType { name: name.clone() } }
+            // Every inherited interface must also be declared explicitly.
+            for ancestor in contract.interfaces {
+                if !obj.interfaces.contains(ancestor) { fail .InvalidInterface { owner: obj.name.clone(), name: name.clone() } }
+            }
+            for f in contract.fields {
+                let found = false
+                for actual in obj.fields {
+                    if actual.name == f.name && implements_field(r, actual, f) { found = true }
+                }
+                if !found { fail .InvalidInterface { owner: obj.name.clone(), name: name.clone() } }
+            }
+            if !r.possible_types.contains(obj.name) {
+                let members = r.possible_types.remove(name) ?? []
+                members.push(obj.name.clone())
+                r.possible_types.insert(name.clone(), move members)
+            }
+        }
+    }
+}
+
+priv fn narrow(r: Registry, owner: str, target: str, scope: Vec<str>) -> Vec<str> fails { QueryError } {
+    if target == owner { return scope.clone() }
+    if !r.objects.contains(target) { fail .Fragment { name: target.clone() } }
+    let choices = possible(r, target)
+    let overlap = false
+    for name in possible(r, owner) {
+        if choices.contains(name) { overlap = true }
+    }
+    if !overlap { fail .Fragment { name: target.clone() } }
+    let result: Vec<str> = []
+    for name in scope {
+        if choices.contains(name) { result.push(name.clone()) }
+    }
+    result
+}
+
+// Different object branches may use the same alias for different fields.
+// The response shape, including list and non-null wrappers, must still match.
+priv fn check_shapes(r: Registry, fields: Vec<Selection>) fails { QueryError } {
+    for i in 1..fields.len() {
+        let a = fields[i]
+        for j in 1..i {
+            let b = fields[j]
+            if a.key != b.key { continue }
+            let left = i
+            let right = j
+            let exclusive = false
+            while left != right && left != 0 && right != 0 {
+                let x = fields[left]
+                let y = fields[right]
+                if x.key != y.key { break }
+                if x.owner != y.owner && !r.possible_types.contains(x.owner) && !r.possible_types.contains(y.owner) { exclusive = true }
+                left = x.parent
+                right = y.parent
+            }
+            if left != right { continue }
+            if !exclusive && (a.name != b.name || a.args != b.args) { fail .Conflict { key: a.key.clone() } }
+            let .Some(x) = r.field(a.owner, a.name) else { continue }
+            let .Some(y) = r.field(b.owner, b.name) else { continue }
+            if x.required != y.required || x.lists != y.lists || (x.name != y.name && (!r.objects.contains(x.name) || !r.objects.contains(y.name))) {
+                fail .Conflict { key: a.key.clone() }
+            }
+        }
+    }
+}

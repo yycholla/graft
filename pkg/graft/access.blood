@@ -1,0 +1,40 @@
+namespace graft
+
+/// Implement with authenticated request state captured by a layer. Names are
+/// schema names, never aliases. No implicit provider grants access.
+pub service Access {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool
+    fn visible(model: str, row: std.json.Value) -> bool
+}
+
+/// Explicit opt-in for public datasets and trusted test fixtures.
+pub layer Unrestricted: Access {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+}
+
+priv fn authorize(fields: Vec<Selection>) needs { Access } fails { QueryError } {
+    for i in 1..fields.len() {
+        let f = fields[i]
+        if f.args != .Null && !Access.select_field(f.owner, f.name, f.args) { fail .Forbidden }
+        for concrete in f.on_types {
+            if concrete == f.owner { continue }
+            let args = f.arguments_for(concrete)
+            if args != .Null && !Access.select_field(concrete, f.name, args) { fail .Forbidden }
+        }
+    }
+}
+
+/// Validate, coerce and authorize selections for a custom executor.
+/// Index zero represents the operation. Parents precede their children.
+pub fn Registry.plan(r: Registry, source: str, json: str) -> Vec<Selection> needs { Access } fails { QueryError } {
+    r.plan_operation(source, .None, json)?
+}
+
+pub fn Registry.plan_operation(r: Registry, source: str, operation_name: Option<str>, json: str) -> Vec<Selection> needs { Access } fails { QueryError } {
+    let fields = resolve_fields(r, source, operation_name, json, false)?
+    authorize(fields)?
+    fields
+}

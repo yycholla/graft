@@ -1,0 +1,135 @@
+namespace graft
+
+priv layer FixtureResolver(viewer: str): Resolver {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+        if owner == "Query" {
+            return [.Ok(.Str { value: viewer.clone() })]
+        }
+        properties(field, parents)
+    }
+}
+
+test "request scoped resolver" {
+    let r = Registry.new([ObjectType { name: "Query", fields: [describe_field("viewer", "String", true)] }], [])?
+    provide { Unrestricted, FixtureResolver("Ada") } {
+        assert r.execute("{ viewer }", "{}")? == r#"{"data":{"viewer":"Ada"}}"#
+    }
+}
+
+priv fn object_list(name: str, target: str) -> Field {
+    Field { name: name.clone(), ty: TypeRef { name: target.clone(), required: true }.list(true) }
+}
+
+priv fn demo_registry() -> Registry fails { SchemaError } {
+    let users = object_list("users", "Person")
+    users.args = [Input { name: "limit", ty: TypeRef { name: "Int" } }]
+    Registry.new([
+        ObjectType { name: "Query", fields: [
+            users, describe_field("viewer", "String", true),
+            Field { name: "grid", ty: TypeRef { name: "Person" }.list(true).list(false) },
+            describe_field("bad", "Int", false),
+            describe_field("broken", "String", false),
+        ] },
+        ObjectType { name: "Person", fields: [
+            describe_field("name", "String", true),
+            describe_field("private", "String", false),
+            object_list("reports", "Person"),
+        ] },
+    ], [])?
+}
+
+priv service Counts {
+    fn calls() -> u64
+}
+
+priv layer Directory(viewer: str): Resolver, Counts {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn calls() -> u64 { count.load(.Relaxed) }
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+        let _ = count.fetch_add(1, .Relaxed)
+        if owner == "Query" {
+            if field == "viewer" { return [.Ok(.Str { value: viewer.clone() })] }
+            if field == "bad" { return [.Ok(.Bool { value: true })] }
+            if field == "broken" { return [] }
+            if field == "grid" {
+                return [.Ok(std.json.decode<std.json.Value>(r#"[[{"name":"A"},null],[{"name":null}],[]]"#) ?? .Null)]
+            }
+            if (try args.get("limit")).is_ok() {
+                return [.Ok(std.json.decode<std.json.Value>("[]") ?? .Null)]
+            }
+            return [.Ok(std.json.decode<std.json.Value>(r#"[{"name":"A","reports":[{"name":"C"}]},{"name":"B","reports":[{"name":"D"},{"name":"E"}]}]"#) ?? .Null)]
+        }
+        if field == "private" {
+            let denied: Vec<Result<std.json.Value, str>> = []
+            for _ in parents { denied.push(.Err("Denied")) }
+            return denied
+        }
+        properties(field, parents)
+    }
+}
+
+test "multi root batching aliases context and argument isolation" {
+    let r = demo_registry()?
+    provide { Unrestricted, Directory("Ada") } {
+        assert (try r.execute("{ viewer users { x } }", "{}")).is_err()
+        assert Counts.calls() == 0
+        let result = r.execute(r#"query($n:Int!){ viewer users { reports { name alias:name } } empty:users(limit:$n){name} }"#, r#"{"n":0}"#)?
+        assert result == r#"{"data":{"viewer":"Ada","users":[{"reports":[{"name":"C","alias":"C"}]},{"reports":[{"name":"D","alias":"D"},{"name":"E","alias":"E"}]}],"empty":[]}}"#
+        assert Counts.calls() == 5
+    }
+    provide { Unrestricted, Directory("Lin") } {
+        assert r.execute("{ viewer }", "{}")? == r#"{"data":{"viewer":"Lin"}}"#
+    }
+}
+
+test "field errors include alias and list path and preserve siblings" {
+    let r = demo_registry()?
+    provide { Unrestricted, Directory("Ada") } {
+        let result = r.execute("{ people:users { name secret:private } }", "{}")?
+        assert result == r#"{"data":{"people":[{"name":"A","secret":null},{"name":"B","secret":null}]},"errors":[{"message":"Denied","path":["people",0,"secret"]},{"message":"Denied","path":["people",1,"secret"]}]}"#
+        let grid = r.execute("{ grid { name } }", "{}")?
+        assert grid == r#"{"data":{"grid":[[{"name":"A"},null],[null],[]]},"errors":[{"message":"Required field returned null","path":["grid",1,0,"name"]}]}"#
+        let bad = r.execute("{ bad broken viewer }", "{}")?
+        assert bad.contains(r#""data":{"bad":null,"broken":null,"viewer":"Ada"}"#)
+        assert bad.contains("wrong batch size")
+        assert bad.contains("Invalid result")
+    }
+}
+
+test "non-null violation bubbles to the operation root" {
+    let r = Registry.new([ObjectType { name: "Query", fields: [
+        describe_field("bad", "Int", true), describe_field("viewer", "String", true),
+    ] }], [])?
+    provide { Unrestricted, Directory("Ada") } {
+        assert r.execute("{ bad viewer }", "{}")? == r#"{"data":null,"errors":[{"message":"Invalid result for Int!","path":["bad"]}]}"#
+    }
+}
+
+@derive(Copy, std.Json)
+priv struct PageArgs {
+    pub limit: i32,
+}
+
+test "typed resolver helpers round trip coerced arguments and results" {
+    let .Ok(value) = resolved(PageArgs { limit: 7 }) else {
+        assert false
+        return
+    }
+    assert decode_args<PageArgs>(value)?.limit == 7
+    assert (try decode_args<PageArgs>(.Null)).is_err()
+}
+
+test "prepared execution isolates loader edits and rechecks the active policy" {
+    let r = demo_registry()?
+    provide { Unrestricted, FixtureResolver("Ada") } {
+        let plan = prepare_execution(move r, "{v:viewer}", .None, "{}")?
+        let copy = plan.selections()
+        copy[1].name = "bad"
+        assert copy[1].name != plan.selections()[1].name
+        assert plan.execute()? == plan.execute_strict()?
+        assert plan.execute_strict()? == r#"{"data":{"v":"Ada"}}"#
+        provide { DirectoryAccess("Ada") } {
+            assert (try plan.execute_strict()) is .Err(.Forbidden)
+        }
+    }
+}

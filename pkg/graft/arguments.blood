@@ -1,0 +1,202 @@
+namespace graft
+
+pub struct Input {
+    pub variants: Vec<str> = [],
+    pub name: str,
+    pub ty: TypeRef,
+    pub fallback: Option<std.json.Value> = .None,
+}
+
+pub struct InputObject {
+    pub name: str,
+    pub fields: Vec<Input>,
+}
+
+pub fn TypeRef.non_null(t: TypeRef) -> bool {
+    if t.lists.is_empty() { t.required } else { t.lists[t.lists.len() - 1] }
+}
+
+priv struct Variables {
+    priv defs: Vec<Input> = [],
+    priv values: Map<str, std.json.Value> = Map.new(),
+    priv used: Set<str> = Set.new(),
+    priv validate_only: bool = false,
+}
+
+priv fn input_type(r: Registry, name: str) -> bool {
+    builtin(name) || r.custom.contains(name) || r.inputs.contains(name)
+}
+
+priv fn compatible(d: Input, target: TypeRef, fallback: bool) -> bool {
+    let t = d.ty
+    if t.name != target.name || t.lists.len() != target.lists.len() { return false }
+    let relax = fallback || (d.fallback.is_some() && d.fallback != .Some(.Null))
+    if target.required && !t.required && !(relax && t.lists.is_empty()) { return false }
+    for i in 0..t.lists.len() {
+        if target.lists[i] && !t.lists[i] && !(relax && i + 1 == t.lists.len()) { return false }
+    }
+    true
+}
+
+priv fn scalar_input(name: str, v: std.json.Value) -> std.json.Value fails { QueryError } {
+    match v {
+        .Bool { .. } if name == "Boolean" => return v.clone(),
+        .Str { .. } if name == "ID" || name == "String" => return v.clone(),
+        .Number { value } => {
+            let text = value.text
+            if name == "Float" {
+                let .Ok(n) = try std.num.parse_f64(text) else { fail .InvalidInput { name: name.clone() } }
+                if std.f64.is_finite(n) { return v.clone() }
+            }
+            if !text.contains(".") && !text.contains("e") && !text.contains("E") {
+                if name == "ID" { return .Str { value: text.clone() } }
+                let n: Option<i64> = try std.num.parse_i64(text)
+                if n is .Some(i) {
+                    if name == "Int" && i >= -2147483648 && i <= 2147483647 { return v.clone() }
+                }
+            }
+        },
+        _ => (),
+    }
+    fail .InvalidInput { name: name.clone() }
+}
+
+priv fn coerce(r: Registry, mut vars: Variables, t: TypeRef, v: std.json.Value, literal: bool, fallback: bool, depth: u64) -> Option<std.json.Value> fails { QueryError } {
+    if depth > 32 { fail .Limit }
+    if literal {
+        if (try v.get("$")) is .Ok(.Str { value }) {
+            for d in vars.defs {
+                if d.name != value { continue }
+                if !compatible(d, t, fallback) { fail .Variable { name: value.clone() } }
+                let _ = vars.used.insert(value.clone())
+                let result = vars.values.lookup(value)
+                if !vars.validate_only && t.non_null() && result == .Some(.Null) { fail .Variable { name: value.clone() } }
+                return result
+            }
+            fail .Variable { name: value.clone() }
+        }
+    }
+    if v is .Null {
+        if t.non_null() { fail .InvalidInput { name: t.name.clone() } }
+        return .Some(.Null)
+    }
+    if !t.lists.is_empty() {
+        let inner = t.clone()
+        let _ = inner.lists.pop() ?? false
+        let out = std.buf.new<std.json.Value>()
+        if v is .List { items } {
+            for i in 0..items.len() {
+                let item = coerce(r, mut vars, inner, items.get(i), literal, false, depth + 1)?
+                out.push(item ?? .Null)
+            }
+        } else {
+            let item = coerce(r, mut vars, inner, v, literal, false, depth + 1)?
+            out.push(item ?? .Null)
+        }
+        return .Some(.List { items: out })
+    }
+    if r.inputs.get_view(t.name) is .Some(obj) {
+        return .Some(coerce_members(r, mut vars, obj.fields, v, literal, depth + 1)?)
+    }
+    .Some(leaf_value(r, t.name, v, if literal { .Literal } else { .Json })?)
+}
+
+priv fn coerce_members(r: Registry, mut vars: Variables, defs: Vec<Input>, v: std.json.Value, literal: bool, depth: u64) -> std.json.Value fails { QueryError } {
+    if depth > 32 { fail .Limit }
+    let .Object { keys, .. } = v else { fail .InvalidInput { name: "object" } }
+    let seen: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if !seen.insert(key.clone()) { fail .Duplicate { name: key.clone() } }
+        let known = false
+        for d in defs {
+            if d.name == key { known = true }
+        }
+        if !known { fail .InvalidInput { name: key.clone() } }
+    }
+    let out = std.json.object()
+    for d in defs {
+        let result: Option<std.json.Value> = .None
+        if (try v.get(d.name)) is .Ok(raw) {
+            result = coerce(r, mut vars, d.ty, raw, literal, d.fallback.is_some(), depth)?
+            if vars.validate_only && result.is_none() { continue }
+        }
+        if result.is_none() && d.fallback is .Some(value) {
+            result = coerce(r, mut vars, d.ty, value, false, false, depth)?
+        }
+        if result is .Some(value) {
+            out.push(d.name, value)
+        } else if d.ty.non_null() { fail .InvalidInput { name: d.name.clone() } }
+    }
+    out.finish()
+}
+
+priv fn variables(r: Registry, defs: Vec<Input>, json: str, validate_only: bool) -> Variables fails { QueryError } {
+    if json.len() > 65536 { fail .Limit }
+    let .Ok(data) = try std.json.decode_value_bytes(json, 32) else { fail .Syntax }
+    let .Object { keys, .. } = data else { fail .Syntax }
+    let seen: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        if !seen.insert(keys.get(i).clone()) { fail .Duplicate { name: keys.get(i).clone() } }
+    }
+    let vars = Variables { defs: defs.clone(), validate_only }
+    for d in defs {
+        if !input_type(r, d.ty.name) { fail .Variable { name: d.name.clone() } }
+        let result: Option<std.json.Value> = .None
+        if d.fallback is .Some(value) {
+            result = coerce(r, mut vars, d.ty, value, true, false, 0)?
+        }
+        if (try data.get(d.name)) is .Ok(raw) {
+            result = coerce(r, mut vars, d.ty, raw, false, false, 0)?
+        }
+        if result is .Some(value) {
+            vars.values.insert(d.name.clone(), value.clone())
+        } else if !validate_only && d.ty.non_null() { fail .Variable { name: d.name.clone() } }
+    }
+    vars
+}
+
+priv fn check_inputs(r: Registry, owner: str, fields: Vec<Input>) fails { SchemaError } {
+    let names: Set<str> = Set.new()
+    for d in fields {
+        check_name(d.name)?
+        if !names.insert(d.name.clone()) { fail .DuplicateField { owner: owner.clone(), name: d.name.clone() } }
+        if !input_type(r, d.ty.name) { fail .UnknownType { name: d.ty.name.clone() } }
+        if d.fallback is .Some(value) {
+            let vars = Variables {}
+            if (try coerce(r, mut vars, d.ty, value, false, false, 0)).is_err() {
+                fail .InvalidDefault { name: d.name.clone() }
+            }
+        }
+    }
+}
+
+// Schema defaults are external JSON. Enum values in SDL are unquoted,
+// including inside list and input-object defaults.
+priv fn constant_sdl(r: Registry, ty: TypeRef, v: std.json.Value) -> str {
+    if !ty.lists.is_empty() {
+        let inner = ty.clone()
+        let _ = inner.lists.pop() ?? false
+        if v is .List { items } {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { parts.push(constant_sdl(r, inner, items.get(i))) }
+            return "[${std.text.join(parts, ", ")}]"
+        }
+        return constant_sdl(r, inner, v)
+    }
+    if r.enums.contains(ty.name) && v is .Str { value } { return value.clone() }
+    if r.inputs.get_view(ty.name) is .Some(obj) && v is .Object { .. } {
+        let parts: Vec<str> = []
+        for d in obj.fields {
+            if (try v.get(d.name)) is .Ok(item) { parts.push("${d.name}: ${constant_sdl(r, d.ty, item)}") }
+        }
+        return "{${std.text.join(parts, ", ")}}"
+    }
+    std.json.encode(v)
+}
+
+priv fn input_sdl(r: Registry, d: Input) -> str {
+    let out = "${d.name}: ${d.ty.sdl()}"
+    if d.fallback is .Some(v) { out.push(" = ${constant_sdl(r, d.ty, v)}") }
+    out
+}

@@ -1,0 +1,537 @@
+namespace graft
+
+pub enum QueryError {
+    Forbidden,
+    MutationUnavailable,
+    TransactionFailed,
+    OperationNameRequired,
+    UnknownOperation { name: str },
+    LoneAnonymousOperation,
+    Fragment { name: str },
+    Directive { name: str },
+    Syntax,
+    Duplicate { name: str },
+    InvalidInput { name: str },
+    Variable { name: str },
+    InvalidSchema,
+    Cardinality { field: str },
+    UnknownField { name: str },
+    Conflict { key: str },
+    Limit,
+}
+
+priv struct Parser {
+    priv source: str,
+    priv pos: u64 = 0,
+    priv count: u64 = 0,
+}
+
+priv fn Parser.peek(p: Parser) -> u8 {
+    if p.pos == p.source.len() { 0 } else { p.source.byte(p.pos) }
+}
+
+priv fn Parser.skip(mut p: Parser) {
+    while p.pos < p.source.len() {
+        let c = p.peek()
+        // UnicodeBOM is ignored wherever a token may start.
+        if c == 0xef && p.pos + 2 < p.source.len() && p.source.byte(p.pos + 1) == 0xbb && p.source.byte(p.pos + 2) == 0xbf {
+            p.pos += 3
+        } else if c == '#' {
+            while p.pos < p.source.len() && p.peek() != '\n' && p.peek() != '\r' {
+                p.pos += 1
+            }
+        } else if c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == ',' {
+            p.pos += 1
+        } else { break }
+    }
+}
+
+priv fn Parser.take(mut p: Parser, token: u8) -> bool {
+    p.skip()
+    if p.peek() != token { return false }
+    p.pos += 1
+    true
+}
+
+priv fn Parser.name(mut p: Parser) -> str from {} fails { QueryError } {
+    p.skip()
+    let start = p.pos
+    if !std.text.is_ascii_alpha(p.peek()) && p.peek() != '_' { fail .Syntax }
+    while std.text.is_ascii_alpha(p.peek()) || std.text.is_ascii_digit(p.peek()) || p.peek() == '_' {
+        p.pos += 1
+    }
+    p.source[start..p.pos].clone()
+}
+
+// Index zero is the operation. Repeated response keys share a subtree.
+pub struct Selection {
+    // Valid argument sets are always objects. Null marks a field execution error.
+    priv concrete_args: Map<str, std.json.Value> = Map.new(),
+    pub owner: str = "",
+    pub on_types: Vec<str> = [],
+    pub args: std.json.Value = .Null,
+    pub parent: u64,
+    pub key: str,
+    pub name: str,
+    pub nested: bool,
+    pub single: bool = false,
+    pub slot: Option<u64> = .None,
+}
+
+pub fn Selection.arguments_for(f: Selection, owner: str) -> std.json.Value {
+    f.concrete_args.get_cloned(owner) ?? f.args.clone()
+}
+
+priv fn collect(mut fields: Vec<Selection>, parent: u64, owner: str, scope: Vec<str>, key: str, name: str, nested: bool, args: std.json.Value) -> u64 fails { QueryError } {
+    for i in 1..fields.len() {
+        if fields[i].parent == parent && fields[i].key == key && fields[i].owner == owner && fields[i].on_types == scope {
+            if fields[i].name != name || fields[i].nested != nested || fields[i].args != args { fail .Conflict { key: key.clone() } }
+            return i
+        }
+    }
+    fields.push(Selection { owner: owner.clone(), on_types: scope.clone(), args: args.clone(), parent, key: key.clone(), name: name.clone(), nested })
+    fields.len() - 1
+}
+
+// Variables and field merging are operation-local. Fragment usage and the
+// expansion budget cover the entire document, including unselected queries.
+priv fn operation_root(r: Registry, op: Operation) -> str fails { QueryError } {
+    if !op.mutation { return r.query_root.clone() }
+    let .Some(name) = r.mutation_root else { fail .MutationUnavailable }
+    name.clone()
+}
+
+priv fn validate_document(r: Registry, doc: Document) fails { QueryError } {
+    let used: Set<str> = Set.new()
+    let visits: u64 = 0
+    let metadata: u64 = 0
+    for op in doc.operations {
+        let vars = variables(r, op.defs, "{}", true)?
+        let work = Expansion { visits, metadata }
+        let root = operation_root(r, op)?
+        expand(r, doc, op.body, 0, root, [root.clone()], 0, mut vars, mut work)?
+        visits = work.visits
+        metadata = work.metadata
+        for f in doc.fragments {
+            if work.used.contains(f.name) { let _ = used.insert(f.name.clone()) }
+        }
+        if !r.possible_types.is_empty() { check_shapes(r, work.fields)? }
+        bind_fields(r, mut work.fields, mut vars, false)?
+        for d in op.defs {
+            if !vars.used.contains(d.name) { fail .Variable { name: d.name.clone() } }
+        }
+    }
+    for f in doc.fragments {
+        if !used.contains(f.name) { fail .Fragment { name: f.name.clone() } }
+    }
+}
+
+priv fn select_operation(doc: Document, operation_name: Option<str>) -> u64 fails { QueryError } {
+    if operation_name is .Some(name) {
+        for i in 0..doc.operations.len() {
+            if name != "" && doc.operations[i].name == name { return i }
+        }
+        fail .UnknownOperation { name: name.clone() }
+    }
+    if doc.operations.len() != 1 { fail .OperationNameRequired }
+    0
+}
+
+priv fn resolve_fields(r: Registry, source: str, operation_name: Option<str>, json: str, executing: bool) -> Vec<Selection> fails { QueryError } {
+    let doc = document(source)?
+    validate_document(r, doc)?
+    let index = select_operation(doc, operation_name)?
+    let op = doc.operations[index]
+    let vars = variables(r, op.defs, json, false)?
+    let work = Expansion {}
+    let root = operation_root(r, op)?
+    work.fields[0].owner = root.clone()
+    expand(r, doc, op.body, 0, root, [root.clone()], 0, mut vars, mut work)?
+    bind_fields(r, mut work.fields, mut vars, executing)?
+    move work.fields
+}
+
+priv fn bind_arguments(r: Registry, mut vars: Variables, defs: Vec<Input>, raw: std.json.Value, executing: bool) -> std.json.Value fails { QueryError } {
+    if !executing { return coerce_members(r, mut vars, defs, raw, true, 0)? }
+    // The document and variable definitions already passed request validation.
+    coerce_members(r, mut vars, defs, raw, true, 0) catch {
+        QueryError.Variable { .. } => .Null,
+        QueryError.InvalidInput { .. } => .Null,
+        _ => ?,
+    }
+}
+
+priv fn bind_fields(r: Registry, mut fields: Vec<Selection>, mut vars: Variables, executing: bool) fails { QueryError } {
+    for i in 1..fields.len() {
+        let f = fields[i].clone()
+        let .Some(owner) = r.objects.get_view(f.owner) else { fail .InvalidSchema }
+        let slot: Option<u64> = .None
+        for j in 0..owner.fields.len() {
+            if owner.fields[j].name == f.name { slot = .Some(j)
+                break
+            }
+        }
+        let .Some(index) = slot else { fail .UnknownField { name: f.name.clone() } }
+        fields[i].args = bind_arguments(r, mut vars, owner.fields[index].args, f.args, executing)?
+        if !vars.validate_only && !f.name.starts_with("__") {
+            for concrete in f.on_types {
+                if concrete == f.owner { continue }
+                let .Some(obj) = r.objects.get_view(concrete) else { fail .InvalidSchema }
+                for field in obj.fields {
+                    if field.name != f.name { continue }
+                    let args = bind_arguments(r, mut vars, field.args, f.args, executing)?
+                    fields[i].concrete_args.insert(concrete.clone(), move args)
+                    break
+                }
+            }
+        }
+        let ty = owner.fields[index].ty.clone()
+        if f.nested != r.objects.contains(ty.name) { fail .Syntax }
+        if !f.nested && !f.name.starts_with("__") { fields[i].slot = slot }
+        fields[i].single = ty.lists.is_empty()
+    }
+}
+
+pub struct BoundField {
+    pub owner: str,
+    pub on_types: Vec<str>,
+    pub parent: u64,
+    pub key: str,
+    pub name: str,
+    pub arguments: std.json.Value,
+}
+
+/// One-based field numbers, with zero reserved for the operation.
+pub fn Registry.prepare(r: Registry, source: str, json: str) -> Vec<BoundField> fails { QueryError } {
+    r.prepare_operation(source, .None, json)?
+}
+
+pub fn Registry.prepare_operation(r: Registry, source: str, operation_name: Option<str>, json: str) -> Vec<BoundField> fails { QueryError } {
+    let fields = resolve_fields(r, source, operation_name, json, false)?
+    let out: Vec<BoundField> = []
+    for i in 1..fields.len() {
+        let f = fields[i]
+        out.push(BoundField { owner: f.owner.clone(), on_types: f.on_types.clone(), parent: f.parent, key: f.key.clone(), name: f.name.clone(), arguments: f.args.clone() })
+    }
+    out
+}
+
+pub fn Registry.validate(r: Registry, source: str) fails { QueryError } {
+    validate_document(r, document(source)?)?
+}
+
+priv fn parse_type_ref(mut p: Parser, depth: u64) -> TypeRef fails { QueryError } {
+    if depth > 16 { fail .Limit }
+    if p.take('[') {
+        let inner = parse_type_ref(mut p, depth + 1)?
+        if !p.take(']') { fail .Syntax }
+        return inner.list(p.take('!'))
+    }
+    let name = p.name()?
+    TypeRef { name, required: p.take('!') }
+}
+
+// Sort object members so argument merging ignores their source order.
+priv fn parse_members(mut p: Parser, end: u8, depth: u64, constant: bool) -> std.json.Value fails { QueryError } {
+    let keys: Vec<str> = []
+    let values: Map<str, std.json.Value> = Map.new()
+    while !p.take(end) {
+        let key = p.name()?
+        if values.contains(key) { fail .Duplicate { name: key.clone() } }
+        if !p.take(':') { fail .Syntax }
+        keys.push(key.clone())
+        values.insert(key.clone(), parse_literal(mut p, depth + 1, constant)?)
+    }
+    if end == ')' && keys.is_empty() { fail .Syntax }
+    keys.sort()
+    let out = std.json.object()
+    for key in keys {
+        let .Some(value) = values.get_view(key) else { fail .Syntax }
+        out.push(key, value)
+    }
+    out.finish()
+}
+
+priv fn Parser.digits(mut p: Parser) fails { QueryError } {
+    if !std.text.is_ascii_digit(p.peek()) { fail .Syntax }
+    while std.text.is_ascii_digit(p.peek()) { p.pos += 1 }
+}
+
+priv fn parse_literal(mut p: Parser, depth: u64, constant: bool) -> std.json.Value fails { QueryError } {
+    if depth > 16 { fail .Limit }
+    // '$' is never a legal GraphQL input field. Only document literals use this marker.
+    if !constant && p.take('$') {
+        let out = std.json.object()
+        out.push("$", .Str { value: p.name()? })
+        return out.finish()
+    }
+    if p.take('{') { return parse_members(mut p, '}', depth, constant)? }
+    if p.take('[') {
+        let items = std.buf.new<std.json.Value>()
+        while !p.take(']') { items.push(parse_literal(mut p, depth + 1, constant)?) }
+        return .List { items }
+    }
+    let start = p.pos
+    if p.peek() == '"' {
+        p.pos += 1
+        while p.peek() != '"' {
+            if p.peek() == '\\' { p.pos += 1 }
+            if p.pos >= p.source.len() { fail .Syntax }
+            p.pos += 1
+        }
+        p.pos += 1
+    } else if p.peek() == '-' || std.text.is_ascii_digit(p.peek()) {
+        if p.peek() == '-' { p.pos += 1 }
+        if p.peek() == '0' {
+            p.pos += 1
+            if std.text.is_ascii_digit(p.peek()) { fail .Syntax }
+        } else { p.digits()? }
+        if p.peek() == '.' {
+            p.pos += 1
+            p.digits()?
+        }
+        if p.peek() == 'e' || p.peek() == 'E' {
+            p.pos += 1
+            if p.peek() == '-' || p.peek() == '+' { p.pos += 1 }
+            p.digits()?
+        }
+        if std.text.is_ascii_alpha(p.peek()) || p.peek() == '_' || p.peek() == '.' { fail .Syntax }
+    } else {
+        let token = p.name()?
+        if token != "true" && token != "false" && token != "null" {
+            let out = std.json.object()
+            out.push(r#"$enum"#, .Str { value: token })
+            return out.finish()
+        }
+    }
+    let .Ok(value) = try std.json.decode<std.json.Value>(p.source[start..p.pos]) else { fail .Syntax }
+    value
+}
+
+priv fn parse_defs(mut p: Parser) -> Vec<Input> fails { QueryError } {
+    let defs: Vec<Input> = []
+    if !p.take('(') { return defs }
+    while !p.take(')') {
+        if !p.take('$') { fail .Syntax }
+        let name = p.name()?
+        for d in defs {
+            if d.name == name { fail .Duplicate { name: name.clone() } }
+        }
+        if !p.take(':') { fail .Syntax }
+        let ty = parse_type_ref(mut p, 0)?
+        let d = Input { name, ty }
+        if p.take('=') { d.fallback = .Some(parse_literal(mut p, 0, true)?) }
+        defs.push(move d)
+    }
+    if defs.is_empty() { fail .Syntax }
+    defs
+}
+
+// Node IDs start at one. Operation and fragment bodies have
+// disjoint IDs above the maximum node count, allowing forward references.
+priv const MAX_SELECTIONS: u64 = 128
+
+priv struct Condition {
+    priv name: str,
+    priv args: std.json.Value,
+}
+
+priv enum NodeKind {
+    Field { key: str, name: str, args: std.json.Value, nested: bool },
+    Inline { target: str },
+    Spread { name: str },
+}
+
+priv struct Node {
+    priv parent: u64,
+    priv kind: NodeKind,
+    priv conditions: Vec<Condition>,
+}
+
+priv struct Fragment {
+    priv name: str,
+    priv target: str,
+    priv body: u64,
+}
+
+priv struct Operation {
+    priv mutation: bool,
+    priv name: str,
+    priv body: u64,
+    priv defs: Vec<Input>,
+}
+
+priv struct Document {
+    priv operations: Vec<Operation> = [],
+    priv nodes: Vec<Node> = [],
+    priv fragments: Vec<Fragment> = [],
+}
+
+priv fn directives(mut p: Parser) -> Vec<Condition> fails { QueryError } {
+    let out: Vec<Condition> = []
+    while p.take('@') {
+        let name = p.name()?
+        if name != "skip" && name != "include" { fail .Directive { name } }
+        for d in out {
+            if d.name == name { fail .Duplicate { name } }
+        }
+        if !p.take('(') { fail .Directive { name } }
+        out.push(Condition { name, args: parse_members(mut p, ')', 0, false)? })
+    }
+    out
+}
+
+priv fn selection_set(mut p: Parser, mut doc: Document, parent: u64, depth: u64) fails { QueryError } {
+    if depth >= 16 { fail .Limit }
+    if !p.take('{') || p.take('}') { fail .Syntax }
+    loop {
+        p.count += 1
+        if p.count > MAX_SELECTIONS { fail .Limit }
+        p.skip()
+        let nested = false
+        let conditions: Vec<Condition> = []
+        let kind = if p.peek() == '.' {
+            if p.pos + 3 > p.source.len() || p.source.byte(p.pos + 1) != '.' || p.source.byte(p.pos + 2) != '.' { fail .Syntax }
+            p.pos += 3
+            p.skip()
+            let name = if p.peek() == '@' || p.peek() == '{' { "" } else { p.name()? }
+            let target = if name == "on" { p.name()? } else { "" }
+            conditions = directives(mut p)?
+            nested = name == "on" || name == ""
+            if nested { NodeKind.Inline { target } } else { NodeKind.Spread { name } }
+        } else {
+            let key = p.name()?
+            let name = if p.take(':') { p.name()? } else { key.clone() }
+            let args = if p.take('(') { parse_members(mut p, ')', 0, false)? } else { std.json.object().finish() }
+            conditions = directives(mut p)?
+            p.skip()
+            nested = p.peek() == '{'
+            NodeKind.Field { key, name, args, nested }
+        }
+        doc.nodes.push(Node { parent, kind, conditions })
+        if nested {
+            let id = doc.nodes.len()
+            selection_set(mut p, mut doc, id, depth + 1)?
+        }
+        if p.take('}') { break }
+    }
+}
+
+priv fn document(source: str) -> Document fails { QueryError } {
+    if source.len() > 16384 { fail .Limit }
+    let p = Parser { source: source.clone() }
+    let doc = Document {}
+    p.skip()
+    while p.pos < source.len() {
+        let keyword = if p.peek() == '{' { "" } else { p.name()? }
+        let body = MAX_SELECTIONS + 1 + doc.fragments.len() + doc.operations.len()
+        if keyword == "fragment" {
+            let name = p.name()?
+            if name == "on" || p.name()? != "on" { fail .Syntax }
+            for f in doc.fragments {
+                if f.name == name { fail .Duplicate { name } }
+            }
+            let target = p.name()?
+            doc.fragments.push(Fragment { name, target, body })
+        } else {
+            if keyword != "" && keyword != "query" && keyword != "mutation" { fail .Syntax }
+            let name = ""
+            let defs: Vec<Input> = []
+            if keyword != "" {
+                p.skip()
+                if p.peek() != '{' && p.peek() != '(' { name = p.name()? }
+                defs = parse_defs(mut p)?
+            }
+            for op in doc.operations {
+                if name == "" || op.name == "" { fail .LoneAnonymousOperation }
+                if op.name == name { fail .Duplicate { name } }
+            }
+            doc.operations.push(Operation { name, body, defs, mutation: keyword == "mutation" })
+        }
+        selection_set(mut p, mut doc, body, 0)?
+        p.skip()
+    }
+    if doc.operations.is_empty() { fail .Syntax }
+    doc
+}
+
+priv struct Expansion {
+    priv fields: Vec<Selection> = [Selection { parent: 0, key: "", name: "", nested: true }],
+    priv used: Set<str> = Set.new(),
+    priv stack: Vec<str> = [],
+    priv visited: Set<str> = Set.new(),
+    priv visits: u64 = 0,
+    priv metadata: u64 = 0,
+}
+
+priv fn condition_argument() -> Input {
+    Input { name: "if", ty: TypeRef { name: "Boolean", required: true } }
+}
+
+priv fn included(r: Registry, conditions: Vec<Condition>, mut vars: Variables) -> bool fails { QueryError } {
+    let keep = true
+    for d in conditions {
+        let arg = condition_argument()
+        let args = coerce_members(r, mut vars, [arg], d.args, true, 0)?
+        if vars.validate_only { continue }
+        let .Ok(.Bool { value }) = try args.get("if") else { fail .Directive { name: d.name.clone() } }
+        if value == (d.name == "skip") { keep = false }
+    }
+    keep
+}
+
+priv fn expand(r: Registry, doc: Document, body: u64, parent: u64, owner: str, scope: Vec<str>, depth: u64, mut vars: Variables, mut work: Expansion) fails { QueryError } {
+    // Tooling reuses long ofType fragments in several metadata positions.
+    // Keep application expansion limits independent of introspection.
+    let metadata = owner.starts_with("__")
+    if depth >= 24 || (!metadata && depth >= 16) { fail .Limit }
+    for i in 0..doc.nodes.len() {
+        let node = doc.nodes[i]
+        if node.parent != body { continue }
+        if metadata {
+            work.metadata += 1
+            if work.metadata > 512 { fail .Limit }
+        } else {
+            work.visits += 1
+            if work.visits > MAX_SELECTIONS { fail .Limit }
+        }
+        if !included(r, node.conditions, mut vars)? { continue }
+        match node.kind {
+            .Field { key, name, args, nested } => {
+                let index = collect(mut work.fields, parent, owner, scope, key, name, nested, args)?
+                if nested {
+                    let .Some(ty) = r.field(owner, name) else { fail .UnknownField { name: name.clone() } }
+                    if !r.objects.contains(ty.name) { fail .Syntax }
+                    expand(r, doc, i + 1, index, ty.name, possible(r, ty.name), depth + 1, mut vars, mut work)?
+                }
+            },
+            .Inline { target } => {
+                if target == "" || target == owner {
+                    expand(r, doc, i + 1, parent, owner, scope, depth + 1, mut vars, mut work)?
+                } else {
+                    let narrowed = narrow(r, owner, target, scope)?
+                    expand(r, doc, i + 1, parent, target, narrowed, depth + 1, mut vars, mut work)?
+                }
+            },
+            .Spread { name } => {
+                if work.stack.contains(name) { fail .Fragment { name: name.clone() } }
+                // Deduplicate only after evaluating this spread's conditions.
+                // Separate aliases have separate response parents.
+                let found = false
+                for f in doc.fragments {
+                    if f.name != name { continue }
+                    let narrowed = narrow(r, owner, f.target, scope)?
+                    found = true
+                    let key = "$parent:$name:${std.text.join(narrowed, ",")}"
+                    if !work.visited.insert(key) { break }
+                    let _ = work.used.insert(name.clone())
+                    work.stack.push(name.clone())
+                    expand(r, doc, f.body, parent, f.target, narrowed, depth + 1, mut vars, mut work)?
+                    let _ = work.stack.pop() ?? ""
+                    break
+                }
+                if !found { fail .Fragment { name: name.clone() } }
+            },
+        }
+    }
+}

@@ -1,0 +1,252 @@
+namespace graft
+
+pub struct QueryAttrs {
+    pub root: str = "Query",
+    pub mutation_root: str = "Mutation",
+}
+
+/// Mark a renamed root or a batch field on an object returned by the service.
+pub trait field {}
+
+/// Explicitly expose an operation only on the mutation root.
+pub trait mutation {}
+
+@deriver(graft.derive_query, attrs: graft.QueryAttrs, outputs: ["fn {T}.schema", "fn {T}.schema_with", "layer {T}.Routes"], uses: [
+    graft.Registry, graft.Resolver, graft.properties, graft.build_query, graft.query_route,
+    graft.query_result, graft.query_args, graft.query_bind, graft.batch_error, graft.field, std.Option,
+    graft.query_parents, graft.query_results, graft.QueryOptions, graft.build_query_with, graft.mutation, graft.mutation_route,
+])
+pub trait Query {}
+
+pub struct QueryRoute {
+    pub write: bool = false,
+    pub owner: str,
+    pub field: Field,
+    pub output: OutputType,
+}
+
+pub fn query_route<T: QueryOutput>(owner: str, name: str, move args: Vec<Input>) -> QueryRoute {
+    let output = T.output_type()
+    QueryRoute { owner: owner.clone(), field: Field { name: name.clone(), ty: output.ty.clone(), variants: output.variants.clone(), args }, output }
+}
+
+pub fn mutation_route<T: QueryOutput>(owner: str, name: str, move args: Vec<Input>) -> QueryRoute {
+    let route = query_route<T>(owner, name, move args)
+    route.write = true
+    route
+}
+
+pub fn query_args<A: Arguments>() -> Vec<Input> { A.arguments() }
+
+pub fn query_bind<A: Arguments>(args: std.json.Value) -> Option<A> {
+    try A.bind(args)
+}
+
+pub fn query_result<T: QueryOutput>(value: T) -> Vec<Result<std.json.Value, str>> {
+    [T.output(value)]
+}
+
+pub fn batch_error(parents: Vec<std.json.Value>, message: str) -> Vec<Result<std.json.Value, str>> {
+    let out: Vec<Result<std.json.Value, str>> = []
+    for _parent in parents { out.push(.Err(message.clone())) }
+    out
+}
+
+pub struct QueryOptions {
+    pub codecs: Vec<ScalarCodec> = [],
+    pub enums: Vec<EnumType> = [],
+    pub inputs: Vec<InputObject> = [],
+}
+
+pub fn build_query(root: str, routes: Vec<QueryRoute>) -> Registry fails { SchemaError } {
+    build_query_with(root, routes, QueryOptions {})?
+}
+
+/// Index all object results first so declaration order and cycles are harmless.
+pub fn build_query_with(root: str, routes: Vec<QueryRoute>, move options: QueryOptions) -> Registry fails { SchemaError } {
+    let types: Vec<ObjectType> = [ObjectType { name: root.clone(), fields: [] }]
+    let index: Map<str, u64> = Map.new()
+    let origins: Map<str, str> = Map.new()
+    index.insert(root.clone(), 0)
+    let mutation_root: Option<str> = .None
+    for route in routes {
+        if !route.write { continue }
+        if route.owner == root { fail .InvalidMutationRoot }
+        if mutation_root is .Some(name) {
+            if name != route.owner { fail .InvalidMutationRoot }
+        } else {
+            mutation_root = .Some(route.owner.clone())
+            index.insert(route.owner.clone(), types.len())
+            types.push(ObjectType { name: route.owner.clone(), fields: [] })
+        }
+    }
+    for route in routes {
+        let .Some(model) = route.output.model else { continue }
+        if index.contains(model.name) {
+            if origins.lookup(model.name) != .Some(route.output.origin.clone()) {
+                fail .DuplicateType { name: model.name.clone() }
+            }
+            continue
+        }
+        index.insert(model.name.clone(), types.len())
+        origins.insert(model.name.clone(), route.output.origin.clone())
+        types.push(model.clone())
+    }
+    for route in routes {
+        if !route.write && mutation_root == .Some(route.owner.clone()) { fail .InvalidMutationRoot }
+        let .Some(i) = index.lookup(route.owner) else {
+            fail .InvalidRoute { owner: route.owner.clone(), field: route.field.name.clone() }
+        }
+        types[i].fields.push(route.field.clone())
+    }
+    let QueryOptions { codecs, enums, inputs } = move options
+    Registry.with_roots(root, mutation_root, types, move codecs, enums, inputs, [], [])?
+}
+
+@budget(max_steps: 1000000)
+pub fn derive_query(s: std.meta.Schema) -> std.meta.DerivePlan {
+    query_plan(s) catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn bind_match(mut b: std.meta.Builder, option: std.meta.Def, bound: std.meta.Expr, local: str, success: std.meta.Expr, error: std.meta.Expr) -> std.meta.Expr {
+    let pat = std.meta.bind_pat(mut b, local)
+    let some = std.meta.push_pat(mut b, .Variant { ty: option, variant: "Some", fields: [std.meta.PatField { name: "0", pat }] })
+    let other = std.meta.wild_pat(mut b)
+    let ok = std.meta.arm(mut b, some, success)
+    let bad = std.meta.arm(mut b, other, error)
+    std.meta.push_expr(mut b, .Match { scrutinee: bound, arms: [ok, bad] })
+}
+
+priv fn query_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let .Service { ops, mounts, attrs, .. } = info.shape else { return .Refuse { field: "", reason: "expected service" } }
+    if !mounts.is_empty() { return .Refuse { field: "", reason: "query services cannot mount other services" } }
+    let root = "Query"
+    let writes = "Mutation"
+    for attr in attrs {
+        if attr.by.id == s.trait_def.id {
+            root = std.meta.attr_str(attr.args, "root", root)?
+            writes = std.meta.attr_str(attr.args, "mutation_root", writes)?
+        }
+    }
+    let b = std.meta.builder(s)
+    let owner = std.meta.param(mut b, 0)
+    let field = std.meta.param(mut b, 1)
+    let args = std.meta.param(mut b, 2)
+    let parents = std.meta.param(mut b, 3)
+    let routes: Vec<std.meta.Expr> = []
+    let body: std.meta.Expr = quote { $(s.uses[2])($field, $parents) }
+    for op in ops {
+        let sig = op.sig
+        let name = sig.name.clone()
+        let source = root.clone()
+        let marked = false
+        let write = false
+        for attr in op.attrs {
+            if attr.by.id != s.uses[9].id && attr.by.id != s.uses[15].id { continue }
+            write = attr.by.id == s.uses[15].id
+            if marked { return .Refuse { field: sig.name.clone(), reason: "duplicate field annotation" } }
+            marked = true
+            for arg in attr.args {
+                if (write || arg.key != "owner") && arg.key != "name" {
+                    return .Refuse { field: sig.name.clone(), reason: "expected owner or name on field" }
+                }
+            }
+            name = std.meta.attr_str(attr.args, "name", name)?
+            source = if write { writes.clone() } else { std.meta.attr_str(attr.args, "owner", root)? }
+        }
+        let nested = !write && source != root
+        let first = if nested { 1u64 } else { 0u64 }
+        if !sig.fails.is_empty() || sig.params.len() < first || sig.params.len() > first + 1 {
+            return .Refuse { field: sig.name.clone(), reason: "use optional Arguments after any parent batch and return Result<T, str> for public errors" }
+        }
+        for param in sig.params {
+            if !(param.convention is .Read) { return .Refuse { field: sig.name.clone(), reason: "resolver parameters must be read-only" } }
+        }
+        let params: Vec<std.meta.CallArg> = []
+        let output = sig.return_type
+        let keys = std.meta.local(mut b, "keys")
+        if nested {
+            let .Some(item) = std.meta.instance_item(s, output, "std.Vec") else {
+                return .Refuse { field: sig.name.clone(), reason: "object fields return a Vec with one result per parent" }
+            }
+            output = item
+            params.push(std.meta.CallArg { convention: .Read, value: quote { $keys.values } })
+        }
+        let specs: std.meta.Expr = quote { [] }
+        if sig.params.len() > first {
+            let ty = sig.params[first].ty
+            specs = quote { $(s.uses[6])::<$ty>() }
+            params.push(std.meta.CallArg { convention: .Read, value: std.meta.local(mut b, "input") })
+        }
+        let route = if write { s.uses[16] } else { s.uses[4] }
+        routes.push(quote { $route::<$output>($source, $name, $specs) })
+        let call = std.meta.trait_call_typed(mut b, s.target, sig.name, [], params)
+        let result: std.meta.Expr = quote { $(s.uses[5])($call) }
+        if nested {
+            let .Some(key) = std.meta.instance_item(s, sig.params[0].ty, "std.Vec") else {
+                return .Refuse { field: sig.name.clone(), reason: "object fields take Vec<ParentKey> first" }
+            }
+            let bound: std.meta.Expr = quote { $(s.uses[11])::<$key>($parents) }
+            let bad: std.meta.Expr = quote { $(s.uses[8])($parents, "Invalid resolver parent") }
+            let batch: std.meta.Expr = quote { $(s.uses[12])($keys, $call) }
+            result = bind_match(mut b, s.uses[10], bound, "keys", batch, bad)
+        }
+        if sig.params.len() > first {
+            let ty = sig.params[first].ty
+            let bound: std.meta.Expr = quote { $(s.uses[7])::<$ty>($args) }
+            let bad: std.meta.Expr = quote { $(s.uses[8])($parents, "Invalid resolver arguments") }
+            result = bind_match(mut b, s.uses[10], bound, "input", result, bad)
+        }
+        body = quote { if $owner == $source && $field == $name { $result } else { $body } }
+    }
+    let schema: std.meta.Expr = quote { $(s.uses[3])($root, [..$routes])? }
+    let options = std.meta.param(mut b, 0)
+    let configured: std.meta.Expr = quote { $(s.uses[14])($root, [..$routes], move $options)? }
+    let option_param = std.meta.ParamSig {
+        name: "options", ty: std.meta.named_ty(mut b, s.uses[13]), convention: .Move, attrs: [], refined: .None,
+    }
+    let reg = std.meta.named_ty(mut b, s.uses[0])
+    let api = std.meta.named_ty(mut b, s.target)
+    std.meta.items(b, [
+        .Fn { name: "${info.name}.schema", params: [], return_type: reg, needs: [], overflow: .Default, body: schema },
+        .Fn { name: "${info.name}.schema_with", params: [option_param], return_type: reg, needs: [], overflow: .Default, body: configured },
+        .Layer { name: "${info.name}.Routes", params: [], needs: [api], target: .Some(s.uses[1]), ops: [
+            std.meta.ImplFn { name: "batch", overflow: .Default, body },
+        ] },
+    ])
+}
+
+pub struct QueryParents<P> {
+    pub values: Vec<P>,
+    priv positions: Vec<u64>,
+    priv count: u64,
+}
+
+pub fn query_parents<P: Arguments>(parents: Vec<std.json.Value>) -> Option<QueryParents<P>> {
+    let values: Vec<P> = []
+    let positions: Vec<u64> = []
+    for i in 0..parents.len() {
+        if (try P.bind(parents[i])) is .Ok(key) {
+            positions.push(i)
+            values.push(move key)
+        }
+    }
+    if values.is_empty() { return .None }
+    .Some(QueryParents { values, positions, count: parents.len() })
+}
+
+pub fn query_results<P, T: QueryOutput>(keys: QueryParents<P>, values: Vec<T>) -> Vec<Result<std.json.Value, str>> {
+    scatter_results(keys, values) { value => T.output(value) }
+}
+
+priv fn scatter_results<P, T>(keys: QueryParents<P>, values: Vec<T>, encode: T -> Result<std.json.Value, str>) -> Vec<Result<std.json.Value, str>> {
+    let out: Vec<Result<std.json.Value, str>> = []
+    for _i in 0..keys.count { out.push(.Err("Invalid resolver parent")) }
+    for i in 0..keys.positions.len() {
+        out[keys.positions[i]] = if values.len() == keys.positions.len() { encode(values[i]) } else {
+            .Err("Resolver returned the wrong batch size")
+        }
+    }
+    out
+}

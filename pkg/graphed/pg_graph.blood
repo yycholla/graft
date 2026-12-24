@@ -1,0 +1,359 @@
+namespace graphed
+
+pub struct PgGraphAttrs {
+    pub query: str = "Query",
+    pub mutation: str = "Mutation",
+    pub write: str = "",
+    pub owner: str = "Query",
+    pub name: str = "",
+    pub page: str = "",
+    pub parent: str = "",
+    pub result: str = "id",
+    pub many: bool = false,
+    pub required: bool = false,
+    pub kind: str = "uuid",
+    pub through: str = "",
+    pub via: str = "",
+    pub target: str = "id",
+    pub order: str = "id",
+    pub filter: str = "",
+    pub column: str = "",
+}
+
+@deriver(graphed.derive_graph, attrs: graphed.PgGraphAttrs, outputs: ["default", "layer {T}.Routes"], uses: [
+    graphed.pg_route, graphed.register_graph_with_root, graphed.load_route, graft.properties, graphed.PgRoutes, sql.Db, graphed.PgGraphAttrs, graphed.SqlAccess, graphed.register_graph_with_leaves,
+    graphed.write_route, graphed.SqlWrite,
+])
+pub trait PgGraph {
+    fn pg_schema() -> graft.Registry fails { graft.SchemaError }
+    fn pg_schema_with(move codecs: Vec<graft.ScalarCodec>, enums: Vec<graft.EnumType>) -> graft.Registry from { codecs } fails { graft.SchemaError }
+}
+
+@budget(max_steps: 1000000)
+pub fn derive_graph(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        graph_plan(s)?
+    } catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason },
+    }
+}
+
+priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let .Struct { linear: false, fields } = info.shape else {
+        return .Refuse { field: "", reason: "PgGraph requires a struct" }
+    }
+    let attrs = std.meta.def_attrs(s, s.target)
+    for attr in attrs {
+        if attr.key != "query" && attr.key != "mutation" {
+            return .Refuse { field: "", reason: "only query and mutation belong on the graph" }
+        }
+    }
+    let query = std.meta.attr_str(attrs, "query", "Query")?
+    let mutation = std.meta.attr_str(attrs, "mutation", "Mutation")?
+    let writes = false
+    let b = std.meta.builder(s)
+    let owner = std.meta.param(mut b, 0)
+    let field = std.meta.param(mut b, 1)
+    let args = std.meta.param(mut b, 2)
+    let parents = std.meta.param(mut b, 3)
+    let routes: Vec<std.meta.Expr> = []
+    let dispatch: std.meta.Expr = quote { $(s.uses[3])($field, $parents) }
+    for f in fields {
+        let a = f.attrs
+        for attr in a {
+            if attr.key == "query" || attr.key == "mutation" {
+                return .Refuse { field: f.name.clone(), reason: "query and mutation belong on the graph" }
+            }
+        }
+        let write = std.meta.attr_str(a, "write", "")?
+        if std.meta.has_attr(a, "write")? {
+            if write_action(write).is_none() {
+                return .Refuse { field: f.name.clone(), reason: "expected write: create, update or delete" }
+            }
+            for attr in a {
+                if attr.key != "write" && attr.key != "name" {
+                    return .Refuse { field: f.name.clone(), reason: "a write accepts only name" }
+                }
+            }
+            writes = true
+            let label = std.meta.attr_str(a, "name", f.name)?
+            let config: std.meta.Expr = quote { $(s.uses[6]) {
+                query: $query, mutation: $mutation, owner: $mutation, name: $label, write: $write,
+            } }
+            let route: std.meta.Expr = quote { $(s.uses[0])::<$(f.ty)>($config) }
+            routes.push(route)
+            let call: std.meta.Expr = quote { $(s.uses[9])::<$(f.ty)>($config, $args)? }
+            dispatch = quote { if $owner == $mutation && $field == $label { $call } else { $dispatch } }
+            continue
+        }
+        let source = std.meta.attr_str(a, "owner", query)?
+        let name = std.meta.attr_str(a, "name", f.name)?
+        let page = std.meta.attr_str(a, "page", "")?
+        let parent = std.meta.attr_str(a, "parent", "")?
+        let result = std.meta.attr_str(a, "result", "id")?
+        let many = std.meta.attr_bool(a, "many")?
+        let required = std.meta.attr_bool(a, "required")?
+        let kind = std.meta.attr_str(a, "kind", "uuid")?
+        let through = std.meta.attr_str(a, "through", "")?
+        let via = std.meta.attr_str(a, "via", "")?
+        let target = std.meta.attr_str(a, "target", "id")?
+        let order = std.meta.attr_str(a, "order", "id")?
+        let filter = std.meta.attr_str(a, "filter", "")?
+        let column = std.meta.attr_str(a, "column", "")?
+        let root = source == query
+        if root && (parent != "" || many || required || through != "" || result != "id" || kind != "uuid") {
+            return .Refuse { field: f.name.clone(), reason: "relationship options require an owner" }
+        }
+        if !root && (parent == "" || page != "" || filter != "" || (many && required)) {
+            return .Refuse { field: f.name.clone(), reason: "relationships need a parent key, and page/filter only apply to roots" }
+        }
+        if kind != "uuid" && kind != "integer" && kind != "text" {
+            return .Refuse { field: f.name.clone(), reason: "expected uuid, integer or text key" }
+        }
+        if (filter == "") != (column == "") || (through == "") != (via == "") || (through == "" && target != "id") {
+            return .Refuse { field: f.name.clone(), reason: "pair filter with column, and through with via" }
+        }
+        let config: std.meta.Expr = quote { $(s.uses[6]) {
+            query: $query, owner: $source, name: $name, page: $page, parent: $parent, result: $result,
+            many: $many, required: $required, kind: $kind, through: $through,
+            via: $via, target: $target, order: $order, filter: $filter, column: $column,
+        } }
+        let route: std.meta.Expr = quote { $(s.uses[0])::<$(f.ty)>($config) }
+        routes.push(route)
+        let call: std.meta.Expr = quote { $(s.uses[2])::<$(f.ty)>($config, $args, $parents)? }
+        dispatch = quote { if $owner == $source && $field == $name { $call } else { $dispatch } }
+    }
+    let schema: std.meta.Expr = quote { $(s.uses[1])($query, [..$routes])? }
+    let codecs = std.meta.param(mut b, 0)
+    let enums = std.meta.param(mut b, 1)
+    let configured: std.meta.Expr = quote { $(s.uses[8])($query, [..$routes], move $codecs, $enums)? }
+    let model = std.meta.named_ty(mut b, s.target)
+    let db = std.meta.named_ty(mut b, s.uses[5])
+    let access = std.meta.named_ty(mut b, s.uses[7])
+    let needs: Vec<std.meta.Ty> = [db, access]
+    // Read-only graphs never require a write policy.
+    if writes { needs.push(std.meta.named_ty(mut b, s.uses[10])) }
+    std.meta.items(b, [
+        .Impl { trait_def: s.trait_def, self_type: model, fns: [
+            std.meta.ImplFn { name: "pg_schema", overflow: .Default, body: schema },
+            std.meta.ImplFn { name: "pg_schema_with", overflow: .Default, body: configured },
+        ] },
+        .Layer { name: "${info.name}.Routes", params: [], needs, target: .Some(s.uses[4]), ops: [
+            std.meta.ImplFn { name: "load", overflow: .Default, body: dispatch },
+        ] },
+    ])
+}
+
+/// One compiled declaration. The registry resolves owners after collecting targets
+/// so forward references and recursive relationships work in either order.
+pub struct PgRoute {
+    priv spec: PgGraphAttrs,
+    priv model: graft.ObjectType,
+    priv keys: Map<str, str>,
+    priv model_path: str,
+    priv column: str,
+    priv joined: bool,
+    priv columns: Vec<PgColumn>,
+}
+
+pub fn pg_route<T: graft.Object + PgModel + sql.Row>(config: PgGraphAttrs) -> PgRoute {
+    let names = sql.Row.columns<T>()
+    let kinds = PgModel.pg_key_types<T>()
+    let keys: Map<str, str> = Map.new()
+    for i in 0..std.num.min(names.len(), kinds.len()) {
+        if kinds[i] != "" && PgModel.pg_column<T>(names[i]) != "" {
+            keys.insert(names[i].clone(), kinds[i].clone())
+        }
+    }
+    PgRoute {
+        spec: config.clone(),
+        model: graft.Object.description<T>(),
+        keys,
+        model_path: PgModel.pg_model_path<T>(),
+        column: PgModel.pg_column<T>(config.result),
+        joined: PgModel.pg_joined<T>(),
+        columns: PgModel.pg_columns<T>(),
+    }
+}
+
+// Order terms use database column names. Never interpolate a raw order clause.
+priv fn graph_order(order: str) -> sql.Query fails { sql.Error } {
+    let parts: Vec<str> = []
+    for term in order.split(",") {
+        let desc = term.starts_with("-")
+        let column = if desc { term[1..term.len()].clone() } else { term.clone() }
+        if !pg_ident(column) { fail .Usage }
+        let dir = if desc { "DESC" } else { "ASC" }
+        parts.push("t.\"$column\" $dir")
+    }
+    if parts.is_empty() { fail .Usage }
+    sql.frag("ORDER BY ${std.text.join(parts, ", ")}")
+}
+
+priv fn valid_join(spec: PgGraphAttrs) -> bool {
+    if spec.through == "" { return spec.via == "" }
+    let path = spec.through.split(".")
+    path.len() == 2 && pg_ident(path[0]) && pg_ident(path[1]) && pg_ident(spec.via) && pg_ident(spec.target)
+}
+
+priv fn graph_root(route: PgRoute, mut types: Vec<graft.ObjectType>, mut inputs: Vec<graft.InputObject>) -> graft.Field {
+    let spec = route.spec
+    let items = graft.TypeRef { name: route.model.name.clone(), required: true }.list(true)
+    let field = graft.Field { name: spec.name.clone(), ty: items.clone(), args: [
+        graft.Input { name: "limit", ty: graft.TypeRef { name: "Int" } },
+        graft.Input { name: "offset", ty: graft.TypeRef { name: "Int" } },
+    ] }
+    if spec.page != "" {
+        types.push(graft.ObjectType { name: spec.page.clone(), fields: [
+            graft.describe_field("totalCount", "Int", true),
+            graft.Field { name: "items", ty: items.clone() },
+        ] })
+        field.ty = graft.TypeRef { name: spec.page.clone(), required: true }
+    }
+    if spec.filter != "" {
+        let name = "${route.model.name}Filter"
+        inputs.push(graft.InputObject { name: name.clone(), fields: [
+            graft.Input { name: spec.filter.clone(), ty: graft.TypeRef { name: "Boolean" } },
+        ] })
+        field.args.push(graft.Input { name: "filter", ty: graft.TypeRef { name } })
+    }
+    field
+}
+
+pub fn register_graph(routes: Vec<PgRoute>) -> graft.Registry fails { graft.SchemaError } {
+    register_graph_with_root("Query", routes)?
+}
+
+pub fn register_graph_with_root(query: str, routes: Vec<PgRoute>) -> graft.Registry fails { graft.SchemaError } {
+    register_graph_with_leaves(query, routes, [], [])?
+}
+
+pub fn register_graph_with_leaves(query: str, routes: Vec<PgRoute>, move codecs: Vec<graft.ScalarCodec>, enums: Vec<graft.EnumType>) -> graft.Registry fails { graft.SchemaError } {
+    let types: Vec<graft.ObjectType> = []
+    let inputs: Vec<graft.InputObject> = []
+    let strings: Vec<str> = []
+    let inferred: Set<str> = Set.new()
+    let root = graft.ObjectType { name: query.clone(), fields: [] }
+    let writes = graft.ObjectType { name: "", fields: [] }
+    let models: Map<str, u64> = Map.new()
+    for i in 0..routes.len() {
+        let route = routes[i]
+        let spec = route.spec
+        if spec.query != query || (try graph_order(spec.order)).is_err() || !valid_join(spec) ||
+            (spec.filter != "" && !pg_ident(spec.column)) ||
+            route.joined != (spec.through != "") {
+            fail .InvalidRoute { owner: spec.owner.clone(), field: spec.name.clone() }
+        }
+        if spec.write != "" {
+            let .Some(action) = write_action(spec.write) else {
+                fail .InvalidRoute { owner: spec.owner.clone(), field: spec.name.clone() }
+            }
+            if spec.owner != spec.mutation || (writes.name != "" && writes.name != spec.mutation) { fail .InvalidMutationRoot }
+            let .Some(field) = write_field(route, action, mut inputs) else {
+                fail .InvalidRoute { owner: spec.owner.clone(), field: spec.name.clone() }
+            }
+            writes.name = spec.mutation.clone()
+            writes.fields.push(move field)
+        } else if spec.owner == spec.query { root.fields.push(graph_root(route, mut types, mut inputs)) }
+        let model = route.model
+        if models.lookup(model.name) is .Some(prev) {
+            if routes[prev].model_path != route.model_path {
+                fail .DuplicateType { name: model.name.clone() }
+            }
+            continue
+        }
+        models.insert(model.name.clone(), i)
+        for f in model.fields {
+            if graft.builtin(f.ty.name) { continue }
+            if !f.variants.is_empty() {
+                let _ = inferred.insert(f.ty.name.clone())
+            } else if f.string_backed {
+                if !strings.contains(f.ty.name) { strings.push(f.ty.name.clone()) }
+            } else {
+                let found = false
+                for codec in codecs {
+                    if codec.name == f.ty.name { found = true }
+                }
+                if !found { fail .UnknownType { name: f.ty.name.clone() } }
+            }
+        }
+    }
+    if root.fields.is_empty() { fail .MissingQuery }
+    for route in routes {
+        let spec = route.spec
+        if spec.owner == spec.query || spec.write != "" { continue }
+        let .Some(idx) = models.lookup(spec.owner) else { fail .UnknownType { name: spec.owner.clone() } }
+        let kind = if spec.kind == "integer" { "integer" } else { "string" }
+        if routes[idx].keys.lookup(spec.parent) != .Some(kind.clone()) ||
+            route.keys.lookup(spec.result) != .Some(kind.clone()) || route.column == "" ||
+            (route.joined && !route.column.starts_with("j.")) {
+            fail .InvalidRoute { owner: spec.owner.clone(), field: spec.name.clone() }
+        }
+    }
+    for name in models.keys_view() {
+        let .Some(idx) = models.lookup(name) else { fail .InvalidConnection }
+        let obj = routes[idx].model.clone()
+        for route in routes {
+            let spec = route.spec
+            if spec.owner != name || spec.write != "" { continue }
+            let ty = graft.TypeRef { name: route.model.name.clone(), required: spec.many || spec.required }
+            if spec.many { ty = ty.list(true) }
+            obj.fields.push(graft.Field { name: spec.name.clone(), ty })
+        }
+        types.push(move obj)
+    }
+    types.push(move root)
+    let mutation: Option<str> = .None
+    if writes.name != "" {
+        mutation = .Some(writes.name.clone())
+        types.push(move writes)
+    }
+    for name in strings {
+        if inferred.contains(name) { continue }
+        let registered = false
+        for codec in codecs {
+            if codec.name == name { registered = true }
+        }
+        for def in enums {
+            if def.name == name { registered = true }
+        }
+        if !registered { codecs.push(graft.ScalarCodec.string(name)) }
+    }
+    graft.Registry.with_roots(query, mutation, types, move codecs, enums, inputs, [], [])?
+}
+
+pub fn load_route<T: PgModel + sql.Row + std.Json + graft.Object>(spec: PgGraphAttrs, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> needs { sql.Db, SqlAccess } fails { sql.Error } {
+    let deleted = PgModel.pg_deleted<T>()
+    let predicate = sql"TRUE"
+    if deleted != "" { predicate = sql"t.${sql.ident(deleted)} IS NULL" }
+    let order = graph_order(spec.order)?
+    if spec.owner == spec.query {
+        if spec.filter != "" {
+            let filter = args.get("filter") ?? .Null
+            if (try filter.get(spec.filter)) is .Ok(.Bool { value }) {
+                predicate = sql"$predicate AND t.${sql.ident(spec.column)} = $value"
+            }
+        }
+        return [.Ok(pg_page<T>(args, predicate, order, spec.page != "")?)]
+    }
+    let join = sql.frag("")
+    if spec.through != "" {
+        if !valid_join(spec) { fail .Usage }
+        let path = spec.through.split(".")
+        let bridge = sql"${sql.ident(path[0])}.${sql.ident(path[1])}"
+        join = sql"JOIN $bridge j ON j.${sql.ident(spec.via)} = t.${sql.ident(spec.target)}"
+    }
+    let kind: PgKey = match spec.kind {
+        "integer" => .Integer,
+        "uuid" => .Uuid,
+        "text" => .Text,
+        _ => fail .Usage,
+    }
+    let column = PgModel.pg_column<T>(spec.result)
+    if column == "" { fail .Usage }
+    pg_related<T>(parents, PgRelation {
+        parent: spec.parent.clone(), result: spec.result.clone(), many: spec.many, kind,
+        column: sql.frag(column), join, predicate, ordering: order,
+    })?
+}

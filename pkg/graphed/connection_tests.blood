@@ -1,0 +1,68 @@
+namespace graphed
+
+// A one-row connection fixture exercises a different root, key and SQL mapping.
+@derive(sql.Table, graft.Object, Link)
+@sql.Table(name: "pages")
+pub struct Page {
+    @sql.Table(pk: true) @Link(connection: "departments") pub number: i64,
+    @graft.Object(expose: true) pub label: str,
+}
+
+@derive(sql.Table, graft.Object, Link)
+@sql.Table(name: "units")
+pub struct Department {
+    @graft.Object(scalar: "UUID") pub id: str,
+    @graft.Object(expose: true) pub name: str,
+    @sql.Table(column: "page_id") @Link(list: "items") pub page: i64,
+}
+
+priv fn create_page() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(Page.create_table_sql(.Sqlite))?
+    sql.exec_script(Department.create_table_sql(.Sqlite))?
+    let _ = Page.insert(Page { number: 9, label: "fixture" })?
+}
+
+test "connection uses derived names and renamed foreign key" {
+    let s = schema_for<Page, Department>()?
+    assert s.contains("departments(limit: Int, offset: Int): Page!")
+    assert s.contains("items: [Department!]!")
+    assert !s.contains("page_id")
+    provide { Unrestricted, std.sys.Clock.Live, sql.sqlite.Memory } {
+        create_page()?
+        let _ = Department.insert(Department { id: "00000000-0000-4000-8000-000000000001", name: "Support", page: 9 })?
+        provide { sql.QueryBudget(2) } {
+            let result = execute_for<Page, Department>("{ departments { items { id name } } }")?
+            assert result == r#"{"data":{"departments":{"items":[{"id":"00000000-0000-4000-8000-000000000001","name":"Support"}]}}}"#
+            assert sql.QueryBudgetCtrl.used() == 2
+        }
+    }
+}
+
+test "single object requires exactly one row" {
+    provide { Unrestricted, std.sys.Clock.Live, sql.sqlite.Memory } {
+        create_page()?
+        let _ = Page.insert(Page { number: 10, label: "second" })?
+        let query = "{ departments { label } }"
+        assert (execute_for<Page, Department>(query) catch {
+            graft.QueryError.Cardinality { field } => field,
+            _ => ?,
+        }) == "departments"
+        sql.exec_script("DELETE FROM pages")?
+        assert (execute_for<Page, Department>(query) catch {
+            graft.QueryError.Cardinality { field } => field,
+            _ => ?,
+        }) == "departments"
+    }
+}
+
+test "connection aliases share child reads while completing distinct windows" {
+    provide { Unrestricted, std.sys.Clock.Live, sql.sqlite.Memory } {
+        create_page()?
+        let _ = Department.insert(Department { id: "unit", name: "Support", page: 9 })?
+        provide { sql.QueryBudget(2) } {
+            let query = "{a:departments(limit:0){items{name}} b:departments(limit:1){label items{kind:__typename name}}}"
+            assert execute_for<Page, Department>(query)? == r#"{"data":{"a":{"items":[]},"b":{"label":"fixture","items":[{"kind":"Department","name":"Support"}]}}}"#
+            assert sql.QueryBudgetCtrl.used() == 2
+        }
+    }
+}

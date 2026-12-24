@@ -58,8 +58,7 @@ def failure(field, message):
     return 294, {"data": None, "errors": [{"message": message, "path": [field]}]}
 
 
-ADD = """mutation($t:String!, $tenant:Int = 1, $author:UUID = "%s") {
-  createNote(input:{title:$t, tenantId:$tenant, authorId:$author}) { title author { name } } }""" % ADA
+ADD = "mutation($t:String!) { createNote(input:{title:$t}) { title author { name } } }"
 
 
 def scenarios(server):
@@ -71,8 +70,13 @@ def scenarios(server):
 
     check("create with relationship", send(ADD, {"t": "First"}),
           (200, {"data": {"createNote": {"title": "First", "author": {"name": "Ada"}}}}))
-    check("create in another tenant", send(ADD, {"t": "Spy", "tenant": 2, "author": EVE}), failure("createNote", "Forbidden"))
-    check("create as another author", send(ADD, {"t": "Forged", "author": LIN}), failure("createNote", "Forbidden"))
+    check("session assigns ownership", psql("SELECT tenant_id, author_id FROM notes WHERE title = 'First'", DB), f"1|{ADA}")
+    for name, value in (("tenantId", 2), ("authorId", f'"{EVE}"')):
+        check(f"client {name} refused", send(f'mutation{{createNote(input:{{title:"Forged",{name}:{value}}}){{id}}}}'),
+              (422, {"errors": [{"message": f"Invalid input {name}"}]}))
+    check("same title in another tenant", send(ADD, {"t": "First"}, "eve-token"),
+          (200, {"data": {"createNote": {"title": "First", "author": {"name": "Eve"}}}}))
+    psql(f"DELETE FROM notes WHERE author_id = '{EVE}'", DB)
     check("duplicate title", send(ADD, {"t": "First"}), failure("createNote", "Constraint violation"))
     check("nested read", send("{notes{totalCount items{title author{name notes{title}}}}}", get=True),
           (200, {"data": {"notes": {"totalCount": 1, "items": [
@@ -80,7 +84,7 @@ def scenarios(server):
     check("mutation over GET", send('mutation{deleteNote(id:"x"){id}}', get=True)[0], 405)
 
     batch = 'mutation{%s}' % " ".join(
-        f'{key}:createNote(input:{{title:"{title}",tenantId:1,authorId:"{ADA}"}}){{title}}'
+        f'{key}:createNote(input:{{title:"{title}"}}){{title}}'
         for key, title in (("a", "Temp"), ("b", "First")))
     check("atomic rollback response", send(batch), failure("b", "Constraint violation"))
     check("atomic rollback state", count("title = 'Temp'"), 0)

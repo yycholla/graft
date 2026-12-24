@@ -104,6 +104,7 @@ graft.validate against an independent schema with multiple root fields
 graft.variable types preserve nullability at each list level
 graphed.SQL scope filters before pagination and applies to child batches
 graphed.aliases and merged selections share reads and escape text
+graphed.assigned columns stay out of inputs and reach the policy check
 graphed.atomic generated mutations share SQL state and roll back nullable errors
 graphed.atomic generated writes roll back after a missing row
 graphed.authors and posts in two queries
@@ -128,6 +129,7 @@ graphed.introspection alone reads no SQL and mixed roots retain order and concre
 graphed.link
 graphed.loaded SQL rows use Graft leaf completion and aliased error paths
 graphed.merge selections and reject invalid documents
+graphed.missing or null assigned values cancel the write without naming the column
 graphed.nested payload completion reads pending SQL and can abort the operation
 graphed.no parent rows skip the child lookup
 graphed.operation selection precedes SQL and isolates relationship reads

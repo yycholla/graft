@@ -24,6 +24,12 @@ CREATE TABLE notes (
     locked boolean NOT NULL DEFAULT false,
     deleted_at timestamptz
 );
+CREATE TABLE entries (
+    id uuid PRIMARY KEY,
+    label text NOT NULL,
+    owner_id bigint NOT NULL,
+    editor text
+);
 SQL
 cp -r "$root"/{workspace.blood,package.lock,pkg,apps,examples} "$work"
 cp "$root/tools/writes.blood.in" "$work/pkg/graphed/live_tests.blood"

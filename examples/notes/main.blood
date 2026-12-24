@@ -12,8 +12,8 @@ pub struct MemberRow {
 @graphed.PgModel(table: "notes", deleted: "deleted_at")
 pub struct NoteRow {
     @graft.Object(scalar: "UUID") @graphed.PgModel(key: true, format: "text") pub id: str,
-    @graphed.PgModel(column: "tenant_id", create: true) pub tenantId: i32,
-    @graft.Object(scalar: "UUID") @graphed.PgModel(column: "author_id", create: true, format: "text") pub authorId: str,
+    @graphed.PgModel(column: "tenant_id", assign: "create") pub tenantId: i32,
+    @graft.Object(scalar: "UUID") @graphed.PgModel(column: "author_id", assign: "create", format: "text") pub authorId: str,
     @graft.Object(expose: true) @graphed.PgModel(create: true, update: true) pub title: str,
     @graft.Object(expose: true) @graphed.PgModel(create: true, update: true) pub body: Option<str>,
 }
@@ -59,6 +59,13 @@ layer MemberPolicy(me: Viewer): graft.Access, graphed.SqlAccess, graphed.SqlWrit
         let id = me.id
         if me.admin && action != .Create { return .Where { predicate: sql"t.tenant_id = $tenant" } }
         .Where { predicate: sql"t.tenant_id = $tenant AND t.author_id = $id::uuid" }
+    }
+    fn assign(model: str, action: graphed.WriteAction, field: str) -> Option<std.json.Value> {
+        match field {
+            "tenantId" => .Some(graft.id_value(me.tenant)),
+            "authorId" => .Some(graft.string_value(me.id)),
+            _ => .None,
+        }
     }
 }
 

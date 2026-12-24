@@ -51,6 +51,15 @@ test "live generated writes" {
                 assert r.execute(drop, "{}")?.contains("Not found")
             }
             assert sql"SELECT count(*) FROM notes WHERE deleted_at IS NOT NULL".scalar<i64>()? == 1
+
+            let entries = EntryGraph.pg_schema()?
+            provide { EntryWrites(9, "ada"), EntryGraph.Routes, PgResolver } {
+                assert entries.execute(r#"mutation {createEntry(input:{label:"A"}){id label}}"#, "{}")? == r#"{"data":{"createEntry":{"id":"00000000-0000-0000-0000-0000000000aa","label":"A"}}}"#
+                assert sql"SELECT owner_id FROM entries WHERE editor IS NULL".scalar<i64>()? == 9
+                let edit = r#"mutation {updateEntry(id:"00000000-0000-0000-0000-0000000000aa",input:{label:"B"}){label}}"#
+                assert entries.execute(edit, "{}")? == r#"{"data":{"updateEntry":{"label":"B"}}}"#
+                assert sql"SELECT editor FROM entries WHERE owner_id = 9 AND label = 'B'".scalar<str>()? == "ada"
+            }
         }
     }
 }

@@ -1,7 +1,7 @@
 namespace graphed
 
-/// One projected column's write metadata. A column with every flag false can
-/// never receive client input.
+/// One projected column's write metadata. Only create and update accept client
+/// input. The assign flags take their value from the SqlWrite policy.
 pub struct PgColumn {
     pub name: str,
     pub column: str,
@@ -11,6 +11,8 @@ pub struct PgColumn {
     pub create: bool = false,
     pub update: bool = false,
     pub optional: bool = false,
+    pub assign_create: bool = false,
+    pub assign_update: bool = false,
 }
 
 @derive(Copy, Eq)
@@ -26,6 +28,10 @@ pub enum WriteAction {
 /// Update checks the stored row and the proposed row. Delete checks the stored row.
 pub service SqlWrite {
     fn write_rows(model: str, action: WriteAction, args: std.json.Value) -> RowScope from {}
+
+    /// Supply an `assign` column, named by its Blood field. The row predicate
+    /// also checks this value. None cancels the write before any SQL.
+    fn assign(model: str, action: WriteAction, field: str) -> Option<std.json.Value> from {} { .None }
 }
 
 /// Explicit opt-in for trusted tools and test fixtures.
@@ -46,6 +52,14 @@ priv fn writes_column(c: PgColumn, action: WriteAction) -> bool {
     match action {
         .Create => c.create,
         .Update => c.update,
+        .Delete => false,
+    }
+}
+
+priv fn assigns_column(c: PgColumn, action: WriteAction) -> bool {
+    match action {
+        .Create => c.assign_create,
+        .Update => c.assign_update,
         .Delete => false,
     }
 }
@@ -102,8 +116,9 @@ priv struct WritePlan {
 
 // The allowlist decides which columns appear in SQL. Values travel in one
 // bound JSON object keyed by database column.
-priv fn write_plan(columns: Vec<PgColumn>, action: WriteAction, args: std.json.Value) -> Result<WritePlan, str> {
+priv fn write_plan(model: str, columns: Vec<PgColumn>, action: WriteAction, args: std.json.Value) -> Result<WritePlan, str> needs { SqlWrite } {
     let plan = WritePlan {}
+    let supplied = false
     let payload = std.json.object()
     let input = args.get("input") ?? .Null
     for c in columns {
@@ -113,13 +128,22 @@ priv fn write_plan(columns: Vec<PgColumn>, action: WriteAction, args: std.json.V
             plan.keys.push("t.\"${c.column}\" = n.\"${c.column}\"")
             payload.push(c.column, value)
         }
+        if assigns_column(c, action) {
+            // A missing value is a policy defect, so keep the column private.
+            let .Some(value) = SqlWrite.assign(model, action, c.name) else { return .Err("Database write failed") }
+            if value == .Null && c.required { return .Err("Database write failed") }
+            plan.columns.push(c.column.clone())
+            payload.push(c.column, value)
+            continue
+        }
         if !writes_column(c, action) { continue }
         let .Ok(value) = try input.get(c.name) else { continue }
         if value == .Null && c.required { return .Err("${c.name} cannot be null") }
+        supplied = true
         plan.columns.push(c.column.clone())
         payload.push(c.column, value)
     }
-    if action != .Delete && plan.columns.is_empty() { return .Err("No fields to write") }
+    if action != .Delete && !supplied { return .Err("No fields to write") }
     if action != .Create && plan.keys.is_empty() { return .Err("Missing row key") }
     plan.payload = std.json.encode(payload.finish())
     .Ok(plan)
@@ -186,7 +210,7 @@ pub fn write_route<T: PgModel + sql.Row + std.Json + graft.Object>(spec: PgGraph
     let model = graft.Object.description<T>().name
     let allowed = SqlWrite.write_rows(model, action, args)
     if allowed is .Deny { return [.Err("Forbidden")] }
-    let plan = match write_plan(PgModel.pg_columns<T>(), action, args) {
+    let plan = match write_plan(model, PgModel.pg_columns<T>(), action, args) {
         .Ok(value) => value,
         .Err(message) => return [.Err(message.clone())],
     }

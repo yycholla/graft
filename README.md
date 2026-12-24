@@ -569,7 +569,7 @@ A write needs three separate opt-ins: a column allowlist on the model, a write f
 pub struct NoteRow {
     @graft.Object(scalar: "UUID") @PgModel(key: true, format: "text") pub id: str,
     @graft.Object(expose: true) @PgModel(create: true, update: true) pub title: str,
-    @PgModel(column: "tenant_id", create: true) pub tenantId: i32,
+    @PgModel(column: "tenant_id", assign: "create") pub tenantId: i64,
     @graft.Object(expose: true) pub locked: bool,
 }
 
@@ -582,7 +582,7 @@ pub struct NoteGraph {
 }
 ```
 
-This generates the following fields. `locked` is readable but cannot be written.
+This generates the following fields. `locked` is readable but cannot be written. `tenantId` appears in neither input nor output because the server fills it in.
 
 ```graphql
 type Mutation {
@@ -598,6 +598,7 @@ type Mutation {
 | `create: true` | Accepted by create. A non-`Option` field is required. |
 | `optional: true` | A required column that create may omit so the database default applies. |
 | `update: true` | Accepted by update. Omission keeps the stored value. Explicit null clears an `Option` field and is an error for others. |
+| `assign: "create"` | Filled in by the write policy when creating a row, and absent from the input. Use `"update"` for updates, such as a last editor, or `"both"`. |
 
 Input types follow the exposed GraphQL type, including enums and custom scalars. A hidden allowlisted column uses its Blood type. The derive refuses to write joined projections, `upper` formatted columns and the soft-delete column. Use `@PgGraph(mutation: "Write")` on the graph to rename the root and `name` on a field to rename a write.
 
@@ -611,6 +612,10 @@ priv layer TenantWrites(tenant: i64): SqlWrite {
         if model != "NoteRow" || action == .Delete { return .Deny }
         .Where { predicate: sql"t.tenant_id = $tenant" }
     }
+    fn assign(model: str, action: WriteAction, field: str) -> Option<std.json.Value> {
+        if field == "tenantId" { return .Some(graft.id_value(tenant)) }
+        .None
+    }
 }
 
 provide { MemberReads, TenantWrites(tenant), SqlTransaction, NoteGraph.Routes, PgResolver } {
@@ -620,6 +625,7 @@ provide { MemberReads, TenantWrites(tenant), SqlTransaction, NoteGraph.Routes, P
 
 - `.Deny` returns `Forbidden` before any SQL. Inspect `args` to restrict individual columns or values. `graft.Access.select_field` also runs with the mutation root as owner.
 - For create, a `.Where` predicate checks the proposed row. Columns filled by database defaults or triggers are still null at that point, so a predicate on them rejects the row.
+- `assign` supplies each `assign` column by its Blood field name. Take the value from the session. PostgreSQL casts it like client input, and the predicate checks the row that contains it. Returning `.None`, or null for a non-`Option` field, cancels the write before any SQL with `Database write failed`. The default implementation returns `.None`.
 - For update, the predicate must hold for the stored row and for the row after the change. A caller cannot move a row out of its scope.
 - Update and delete also apply `SqlAccess` and skip soft-deleted rows. A missing row and a row outside the scope both report `Not found`.
 - The policy does not check rows referenced by a foreign key. Validate those in the predicate or with a composite foreign key.
@@ -663,7 +669,7 @@ DATABASE_URL='postgres://notes_app:choose-one@127.0.0.1/app?sslmode=disable' blo
 
 - **One request at a time.** Resolvers call PostgreSQL on the server's event loop, so a slow query delays every other request on that process. The example ends each statement after five seconds. Run several processes behind a proxy for parallel work.
 - The pool probes idle connections before reuse, so requests recover after PostgreSQL restarts.
-- Clients send `tenantId` and `authorId` when creating a note, and the policy rejects any value but their own. Generated writes cannot yet fill in columns from the session.
+- The session [assigns](#write-permissions) the tenant and author of each new note. Clients cannot send either one.
 
 [Offline tests](examples/notes/main_tests.blood) cover sign-in and policy denials. The [live check](tools/check-server.py) starts the server against a temporary database and role in the disposable stack described below. It covers cross-tenant access, rollback, concurrent requests, timeouts, dropped connections and shutdown.
 

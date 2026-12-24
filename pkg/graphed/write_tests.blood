@@ -187,3 +187,82 @@ test "write registration requires keys, allowlists and a separate root" {
     assert (try UnlistedGraph.pg_schema()) is .Err(.InvalidRoute { .. })
     assert (try SharedRootGraph.pg_schema_with([], [NoteLevel.enum_type()])) is .Err(.InvalidMutationRoot)
 }
+
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(table: "entries")
+pub struct EntryRow {
+    @graft.Object(scalar: "UUID") @PgModel(key: true, assign: "create", format: "text") pub id: str,
+    @graft.Object(expose: true) @PgModel(create: true, update: true) pub label: str,
+    @PgModel(column: "owner_id", assign: "create") pub ownerId: i64,
+    @graft.Object(expose: true) @PgModel(assign: "update") pub editor: Option<str>,
+}
+
+@derive(PgGraph)
+pub struct EntryGraph {
+    pub entries: EntryRow,
+    @PgGraph(write: "create") pub createEntry: EntryRow,
+    @PgGraph(write: "update") pub updateEntry: EntryRow,
+}
+
+priv layer EntryWrites(owner: i64, editor: str): SqlWrite {
+    fn write_rows(model: str, action: WriteAction, args: std.json.Value) -> RowScope {
+        .Where { predicate: sql"t.owner_id = $owner" }
+    }
+    fn assign(model: str, action: WriteAction, field: str) -> Option<std.json.Value> {
+        match field {
+            "id" => .Some(graft.string_value("00000000-0000-0000-0000-0000000000aa")),
+            "ownerId" => .Some(graft.id_value(owner)),
+            "editor" => .Some(graft.string_value(editor)),
+            _ => .None,
+        }
+    }
+}
+
+priv fn entry_result() -> sql.Rows {
+    sql.Rows { columns: ["id", "label", "ownerId", "editor"], items: [
+        sql.Record { vals: [.Text("e1"), .Text("A"), .Int(9), .Null] },
+    ] }
+}
+
+test "assigned columns stay out of inputs and reach the policy check" {
+    let r = EntryGraph.pg_schema()?
+    assert r.sdl().contains("input EntryRowCreateInput {\n  label: String!\n}")
+    assert r.sdl().contains("input EntryRowUpdateInput {\n  label: String\n}")
+    provide { Unrestricted, EntryWrites(9, "ada"), sql.Recorder(.Postgres), EntryGraph.Routes, PgResolver } {
+        assert (try r.execute(r#"mutation {createEntry(input:{label:"A",ownerId:1}){id}}"#, "{}")) is .Err(.InvalidInput { name: "ownerId" })
+        assert r.execute(r#"mutation {updateEntry(id:"e1",input:{}){id}}"#, "{}")?.contains("No fields to write")
+        assert sql.RecorderCtrl.call_count() == 0
+
+        sql.RecorderCtrl.push_rows(entry_result())
+        let _ = r.execute(r#"mutation {createEntry(input:{label:"A"}){id}}"#, "{}")?
+        let (created, sent) = last_write()
+        assert created.contains(r#"("id", "label", "owner_id") SELECT"#)
+        assert created.contains("AND (t.owner_id = $2)")
+        assert sent[0] == .Text(r#"{"id":"00000000-0000-0000-0000-0000000000aa","label":"A","owner_id":"9"}"#)
+
+        sql.RecorderCtrl.push_rows(entry_result())
+        let _ = r.execute(r#"mutation {updateEntry(id:"e1",input:{label:"B"}){id}}"#, "{}")?
+        let (updated, params) = last_write()
+        assert updated.contains(r#"SET "label" = n."label", "editor" = n."editor" FROM"#)
+        assert params[0] == .Text(r#"{"id":"e1","label":"B","editor":"ada"}"#)
+    }
+}
+
+priv layer NullOwner: SqlWrite {
+    fn write_rows(model: str, action: WriteAction, args: std.json.Value) -> RowScope { .All }
+    fn assign(model: str, action: WriteAction, field: str) -> Option<std.json.Value> {
+        if field == "id" { return .Some(graft.string_value("e1")) }
+        .Some(.Null)
+    }
+}
+
+test "missing or null assigned values cancel the write without naming the column" {
+    let r = EntryGraph.pg_schema()?
+    let q = r#"mutation {createEntry(input:{label:"A"}){id}}"#
+    let failed = r#"{"data":{"createEntry":null},"errors":[{"message":"Database write failed","path":["createEntry"]}]}"#
+    provide { Unrestricted, sql.Recorder(.Postgres) } {
+        provide { UnrestrictedWrites, EntryGraph.Routes, PgResolver } { assert r.execute(q, "{}")? == failed }
+        provide { NullOwner, EntryGraph.Routes, PgResolver } { assert r.execute(q, "{}")? == failed }
+        assert sql.RecorderCtrl.call_count() == 0
+    }
+}

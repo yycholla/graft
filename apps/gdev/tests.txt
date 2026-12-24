@@ -24,6 +24,7 @@ graft.http.atomic endpoint rolls back and hides commit failures
 graft.http.damaged requests always get a response
 graft.http.media types are negotiated in both directions
 graft.http.request errors use the recommended status codes before any resolver
+graft.http.slow requests leave the server responsive and overload is refused
 graft.input object defaults and required cycles
 graft.invalid enum definitions and leaf type collisions fail registration
 graft.invalid schema inputs fail at registration

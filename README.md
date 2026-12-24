@@ -511,7 +511,30 @@ layer Api(registry: graft.Registry): http.App {
 - The HTTP server limits bodies to 1 MiB by default. Graft's limits on documents, variables and execution still apply. Add rate limits and resolver timeouts in your application.
 - `http.serve` binds to loopback. Blood's TLS is unaudited, so terminate HTTPS in a reverse proxy.
 
-[Tests](pkg/graft_http/endpoint_tests.blood) cover the protocol rules and check that damaged requests always get a response.
+### Parallel requests
+
+`http.serve` runs every resolver on its event loop, so a slow one delays all other requests. That suits in-memory resolvers. If resolvers wait for a database or another service, run them on worker threads with [`graft.http.serve`](pkg/graft_http/serve.blood). Wrap the application's `http.App` layer in an `http.WorkerHandler`:
+
+```blood
+layer Worker(pool: sql.pg.Pool): http.WorkerHandler
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let .Ok(registry) = try NotesGraph.pg_schema() else { return .Reply(http.Response.status(500)) }
+        provide { sql.pg.Pooled(pool), Api(registry) } { .Reply(http.App.handle(mut req)) }
+    }
+}
+```
+
+Provide it with `std.tasks.PoolTasks` and `graft.http.WorkerEndpoint("/graphql")`, open the signals, bind an `http.BoundServer` and call `serve(move server, workers, signals)`. The [notes server](examples/notes/main.blood) shows the complete setup.
+
+- `http.WorkerConfig.workers` sets the number of threads. `offload.max_in_flight` limits running and waiting requests together. Any more get `503` with `Retry-After` at once, with a plain text body.
+- Requests share only what the layer captures, and Blood refuses to compile a capture that is unsafe to share. A `graft.Registry` is refused because its codecs hold function pointers. Build it inside `handle`, and once at startup to report a schema error early. The notes schema takes about 14 microseconds. The cost grows with the schema.
+- On a signal the server stops accepting connections and gives open requests `drain_ms` to finish.
+- To serve other paths too, write your own `http.Exchange` and register GraphQL with `worker_routes`.
+- Workers are shared by all callers, so one caller's slow queries can occupy all of them. Add per-user limits in your application.
+
+[Tests](pkg/graft_http/endpoint_tests.blood) cover the protocol rules and check that damaged requests always get a response. A [socket test](pkg/graft_http/serve_tests.blood) covers slow requests, overload and shutdown.
 
 ## Generated PostgreSQL graphs
 
@@ -667,11 +690,11 @@ DATABASE_URL='postgres://notes_app:choose-one@127.0.0.1/app?sslmode=disable' blo
 
 `PORT` defaults to 8080. Issue sessions from your own sign-in flow.
 
-- **One request at a time.** Resolvers call PostgreSQL on the server's event loop, so a slow query delays every other request on that process. The example ends each statement after five seconds. Run several processes behind a proxy for parallel work.
+- Eight workers with one pooled connection each run requests in [parallel](#parallel-requests), and 56 more can wait. Each statement ends after five seconds, so a blocked query cannot hold a worker for long.
 - The pool probes idle connections before reuse, so requests recover after PostgreSQL restarts.
 - The session [assigns](#write-permissions) the tenant and author of each new note. Clients cannot send either one.
 
-[Offline tests](examples/notes/main_tests.blood) cover sign-in and policy denials. The [live check](tools/check-server.py) starts the server against a temporary database and role in the disposable stack described below. It covers cross-tenant access, rollback, concurrent requests, timeouts, dropped connections and shutdown.
+[Offline tests](examples/notes/main_tests.blood) cover sign-in and policy denials. The [live check](tools/check-server.py) starts the server against a temporary database and role in the disposable stack described below. It covers cross-tenant access, rollback, concurrent requests, blocked queries, overload, dropped connections and shutdown.
 
 ```sh
 python3 tools/check-server.py "$compose"

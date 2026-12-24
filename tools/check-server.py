@@ -54,10 +54,42 @@ def check(name, actual, expected):
     print("ok", name)
 
 
+def check_quiet(name, actual, expected):
+    if actual != expected:
+        check(name, actual, expected)
+
+
+def wait_for(name, sql, expected):
+    limit = time.monotonic() + 3
+    while int(psql(sql, DB)) < expected:
+        if time.monotonic() > limit:
+            raise SystemExit(f"FAIL {name} did not appear")
+        time.sleep(0.05)
+
+
+def status(query):
+    """Overload responses come from the HTTP server and are not JSON."""
+    request = Request(URL, json.dumps(dict(query=query)).encode(),
+                      {"Authorization": "Bearer ada-token", "Content-Type": "application/json"})
+    try:
+        with urlopen(request, timeout=20) as response:
+            return response.status
+    except HTTPError as error:
+        return error.code
+
+
+def missing_path():
+    try:
+        return urlopen(URL + "/missing", timeout=2).status
+    except HTTPError as error:
+        return error.code
+
+
 def failure(field, message):
     return 294, {"data": None, "errors": [{"message": message, "path": [field]}]}
 
 
+BLOCKED = f"SELECT count(*) FROM pg_stat_activity WHERE usename = '{ROLE}' AND wait_event_type = 'Lock'"
 ADD = "mutation($t:String!) { createNote(input:{title:$t}) { title author { name } } }"
 
 
@@ -108,19 +140,24 @@ def scenarios(server):
     check("no leaked transactions", psql(
         f"SELECT count(*) FROM pg_stat_activity WHERE datname = '{DB}' AND state LIKE 'idle in transaction%'"), "0")
 
-    # A blocked query must end at the statement timeout. Requests share one
-    # event loop, so an unrelated request waits for it.
-    with ThreadPoolExecutor(3) as pool:
+    # Blocked queries end at the statement timeout. While seven of the eight
+    # workers wait for the lock, other requests still finish quickly.
+    with ThreadPoolExecutor(8) as pool:
         lock = pool.submit(psql, "BEGIN; LOCK TABLE notes; SELECT pg_sleep(7); COMMIT;", DB)
-        time.sleep(0.7)
+        wait_for("table lock", "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation "
+                 "WHERE c.relname = 'notes' AND l.mode = 'AccessExclusiveLock' AND l.granted", 1)
         began = time.monotonic()
-        slow = pool.submit(send, "{notes{totalCount}}")
-        time.sleep(0.2)
-        other = pool.submit(send, "{members{name}}")
-        check("blocked query times out", slow.result(), failure("notes", "Database read failed"))
+        slow = [pool.submit(send, "{notes{totalCount}}") for _ in range(7)]
+        wait_for("blocked queries", BLOCKED, 7)
+        waits = []
+        for _ in range(20):
+            sent = time.monotonic()
+            check_quiet("request beside blocked queries", send("{members{name}}")[0], 200)
+            waits.append(time.monotonic() - sent)
+        check("requests beside blocked queries stay fast", (max(waits) < 1, any(q.done() for q in slow)), (True, False))
+        print(f"note: slowest of 20 requests beside 7 blocked queries took {max(waits) * 1000:.0f} ms")
+        check("blocked queries time out", [q.result() for q in slow], [failure("notes", "Database read failed")] * 7)
         check("timeout bound", 4 < time.monotonic() - began < 6.5, True)
-        check("next request succeeds", other.result()[0], 200)
-        print(f"note: the unrelated request waited {time.monotonic() - began - 0.2:.1f}s")
         lock.result()
 
     psql(f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '{ROLE}'")
@@ -136,7 +173,23 @@ def scenarios(server):
     check("database unavailable", send("{members{name}}"), (503, {"code": "unavailable", "message": "Database unavailable"}))
     psql(f"ALTER ROLE {ROLE} LOGIN")
     check("database back", send("{members{name}}")[0], 200)
-    server.send_signal(signal.SIGTERM)
+
+    # Fill all 8 workers and the 56 waiting places. The rest must be refused at
+    # once, and shutdown must still answer everything that was accepted.
+    with ThreadPoolExecutor(81) as pool:
+        lock = pool.submit(psql, "BEGIN; LOCK TABLE notes; SELECT pg_sleep(3); COMMIT;", DB)
+        wait_for("table lock", "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation "
+                 "WHERE c.relname = 'notes' AND l.mode = 'AccessExclusiveLock' AND l.granted", 1)
+        flood = [pool.submit(status, "{notes{totalCount}}") for _ in range(80)]
+        wait_for("busy workers", BLOCKED, 8)
+        limit = time.monotonic() + 2
+        while sum(f.done() for f in flood) < 16 and time.monotonic() < limit:
+            time.sleep(0.02)
+        check("overload refused at once", [f.result() for f in flood if f.done()], [503] * 16)
+        check("event loop answers during overload", missing_path(), 404)
+        server.send_signal(signal.SIGTERM)
+        check("shutdown answers accepted requests", sorted(f.result() for f in flood), [200] * 64 + [503] * 16)
+        lock.result()
     check("clean shutdown", server.wait(10), 0)
 
 

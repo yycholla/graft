@@ -8,6 +8,8 @@ Graft is a GraphQL query and mutation library for Blood 0.0.22. The core uses on
 |---|---|
 | [pkg/graft](pkg/graft/) | Schema registry, derives, parsing, input coercion, access checks and batched execution |
 | [pkg/graphed](pkg/graphed/) | SQL adapters, PostgreSQL graph generation and two-model example |
+| [pkg/graft_http](pkg/graft_http/) | GraphQL over HTTP endpoint for Blood's `http` server |
+| [examples/server](examples/server/main.blood) | A runnable authenticated HTTP server |
 | [examples/viewer](examples/viewer/main.blood) | A runnable consumer with only `graft` as a dependency |
 | [apps/gdev](apps/gdev/main.blood) | Local and CI verification |
 | [tools](tools/) | Optional MoncuraHR comparison harness and live PostgreSQL write check |
@@ -41,7 +43,7 @@ Run `blood run gdev.main -- spec` to check the [September 2025 GraphQL specifica
 | [§6 Execution](https://spec.graphql.org/September2025/#sec-Coercing-Variable-Values) | Operation selection, serial mutations, runtime type resolution, defaults, explicit null, rejection before resolution, field order and [error propagation](https://spec.graphql.org/September2025/#sec-Handling-Execution-Errors) |
 | [§7 Response](https://spec.graphql.org/September2025/#sec-Response-Position) | Partial data, aliased paths, list indices and root failures |
 
-These cases cover a subset. Graft lacks custom directives and subscriptions. Request failures surface as Blood errors. The suite checks that these prevent execution and leaves transport error formatting to callers.
+These cases cover a subset. Graft lacks custom directives and subscriptions. Request failures surface as Blood errors. The suite checks that these prevent execution. [HTTP endpoint](#http-endpoint) covers how they reach clients.
 
 ## SQLite example
 
@@ -82,7 +84,7 @@ blood show --expanded graphed.Author
 
 ## Scope
 
-This is a library milestone inspired by [Seaography](https://github.com/SeaQL/seaography). It has no HTTP server or custom directives. The two-model SQL adapter reads complete rows. Applications supply access policies and result-size limits. Use trusted fixtures. The direct PostgreSQL comparison uses only the disposable local database. Blood 0.0.22’s PostgreSQL authentication and TLS stack is pre-alpha and unaudited. Do not use it in production.
+This is a library milestone inspired by [Seaography](https://github.com/SeaQL/seaography). It has no custom directives. The HTTP endpoint covers one request per response, without subscriptions, batching or a schema browser. The two-model SQL adapter reads complete rows. Applications supply access policies and result-size limits. Use trusted fixtures. The direct PostgreSQL comparison uses only the disposable local database. Blood 0.0.22’s PostgreSQL authentication and TLS stack is pre-alpha and unaudited. Do not use it in production.
 
 ## General resolver engine
 
@@ -455,6 +457,60 @@ Register `UserFilter.input_type()` and refer to it with `TypeRef { name: "UserFi
 [Link](pkg/graphed/link.blood) derives the GraphQL edge name, cardinality and key accessor. Mark the parent's primary key with `@Link(list: "authors")` and the child's foreign key with `@Link(list: "posts")`. SQL column names come from the derived row metadata, including column overrides. A link does not expose its key as a scalar. Use `@Link(one: "viewer")` for a required single object. Zero rows or multiple rows raise `QueryError.Cardinality`.
 
 Use `schema_for<Parent, Child>()?` and `execute_for<Parent, Child>(query)?` to choose the pair. The SQL executor supports one root edge and one child edge, each a required object or a required list of required objects. Both keys must be i64. Pairing is explicit and does not verify a database foreign-key constraint. Use `Registry.execute` with a provider for other registry graphs. [The second model pair](pkg/graphed/connection_tests.blood) exercises a single connection, a different primary key, a renamed foreign key and a hidden join column.
+
+## HTTP endpoint
+
+The [`graft.http`](pkg/graft_http/endpoint.blood) package answers GraphQL requests inside an ordinary Blood `http.App`. It follows the [GraphQL over HTTP draft](https://graphql.github.io/graphql-over-http/draft/) as read in December 2026. The core `graft` package stays free of dependencies.
+
+```sh
+GRAFT_TOKEN=secret blood run server.main
+curl http://127.0.0.1:8080/graphql -H 'Authorization: Bearer secret' \
+  -H 'Content-Type: application/json' -d '{"query":"{ viewer }"}'
+```
+
+Depend on `graft.http` and `http`, copying the capabilities from the [example manifest](examples/server/package.blood) and the `http` grants from the [workspace](workspace.blood). Build the registry once. Authenticate each request, then provide its policy and resolver around `respond`.
+
+```blood
+layer Api(registry: graft.Registry): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        graft.http.routes(mut b, "/graphql", 0, 1)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let .Some(user) = sign_in(req) else { return http.Response.status_json(401) }
+        provide { MemberAccess(user), Directory.Session(user), Directory.Routes } {
+            graft.http.respond(registry, req)
+        }
+    }
+}
+```
+
+`respond_atomic` also needs a `graft.Transaction` and rolls back a mutation when any field fails. For PostgreSQL, provide `SqlTransaction` as shown in [Write permissions](#write-permissions).
+
+| Request | Behavior |
+|---|---|
+| POST | Requires `Content-Type: application/json` in UTF-8. Accepts `query`, `operationName`, `variables` and `extensions`. Null means omitted and unknown members are ignored. |
+| GET | Takes the same parameters in the query string, with JSON for `variables`. Mutations get `405` before access checks or resolvers. |
+| `Accept` | Chooses `application/graphql-response+json` or `application/json` by weight, preferring the first. Anything else gets `406`. |
+
+| Status | Meaning |
+|---|---|
+| 200 | Complete result, or a partial result for a client that accepts only `application/json` |
+| 294 | Result with field errors, as the draft recommends for the GraphQL media type |
+| 400 | Invalid JSON, query string or GraphQL syntax |
+| 403 | Refused by `Access.select_field` |
+| 405, 406, 415 | Wrong method, response type or request type |
+| 422 | Malformed parameters, or failed validation or variable coercion |
+| 500 | Failed transaction or inconsistent schema |
+
+- Errors use the GraphQL shape `{"errors":[{"message":"..."}]}`. Messages come from `QueryError.message` and name only client input and schema elements.
+- Requiring JSON makes browsers send a CORS preflight before a cross-site POST. The endpoint adds no CORS headers. Use `http.Request.cors_preflight` and `apply_cors` if browsers on other origins need access.
+- Responses carry `Cache-Control: no-store` because they depend on the caller.
+- The HTTP server limits bodies to 1 MiB by default. Graft's limits on documents, variables and execution still apply. Add rate limits and resolver timeouts in your application.
+- `http.serve` binds to loopback. Blood's TLS is unaudited, so terminate HTTPS in a reverse proxy.
+
+[Tests](pkg/graft_http/endpoint_tests.blood) cover the protocol rules and check that damaged requests always get a response.
 
 ## Generated PostgreSQL graphs
 

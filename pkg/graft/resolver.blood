@@ -299,6 +299,14 @@ pub fn Registry.execute_operation(r: Registry, source: str, operation_name: Opti
     execute_fields(r, fields, false)?
 }
 
+/// Refuse a selected mutation before access checks or resolvers run. Use this
+/// for transports whose requests must be free of side effects, such as HTTP GET.
+pub fn Registry.execute_query(r: Registry, source: str, operation_name: Option<str>, variables_json: str) -> str needs { Resolver, Access } fails { QueryError } {
+    let fields = resolve_fields(r, source, operation_name, variables_json, true)?
+    if fields[0].owner != r.query_root { fail .MutationNotAllowed }
+    execute_fields(r, fields, false)?
+}
+
 /// A request-local plan bound to its schema. Loaders inspect a copy so they
 /// cannot substitute unchecked selections or change the plan after validation.
 pub struct Execution {

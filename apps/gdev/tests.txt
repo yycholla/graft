@@ -17,6 +17,13 @@ graft.fragment work is bounded across distinct response parents
 graft.generated registration rejects unknown owners and projected field collisions
 graft.generated resolver respects field authorization and directive exclusion
 graft.generated schemas accept explicit custom codecs and refuse missing ones
+graft.http.GET decodes form encoding and never runs a mutation
+graft.http.POST executes with variables and an operation name
+graft.http.access denial maps to 403 without resolver calls
+graft.http.atomic endpoint rolls back and hides commit failures
+graft.http.damaged requests always get a response
+graft.http.media types are negotiated in both directions
+graft.http.request errors use the recommended status codes before any resolver
 graft.input object defaults and required cycles
 graft.invalid enum definitions and leaf type collisions fail registration
 graft.invalid schema inputs fail at registration
@@ -30,6 +37,7 @@ graft.parse input values
 graft.prepare variables
 graft.prepared execution isolates loader edits and rechecks the active policy
 graft.query output wrappers preserve enum names and independent nullability
+graft.query-only execution refuses the selected mutation before access and resolvers
 graft.recursive object fields and nested list wrappers
 graft.reject invalid schemas before queries
 graft.request scoped resolver
@@ -136,6 +144,7 @@ graphed.update and delete stay inside the read scope
 graphed.update keeps omitted columns and rejects null for required ones
 graphed.write policy denies before SQL and scopes both row versions
 graphed.write registration requires keys, allowlists and a separate root
+server.server authenticates before running GraphQL
 viewer.standalone viewer
 viewer.typed ID binding rejects opaque keys on numeric resolvers with an alias path
 viewer.typed viewer derives field arguments and resolves exposed properties

@@ -117,3 +117,15 @@ test "mutation root cannot be returned by a query or used as both roots" {
     assert (try Registry.with_roots("Read", .Some("Write"), types, [], [], [], [], [])) is .Err(.InvalidMutationRoot)
     assert (try Registry.with_roots("Read", .Some("Read"), types, [], [], [], [], [])) is .Err(.InvalidMutationRoot)
 }
+
+test "query-only execution refuses the selected mutation before access and resolvers" {
+    let r = Counter.schema()?
+    let doc = "query Read {current} mutation Update {add}"
+    provide { Unrestricted, Counter.Memory, Counter.Routes } {
+        assert r.execute_query(doc, .Some("Read"), "{}")? == r#"{"data":{"current":"0"}}"#
+        let refused = try r.execute_query(doc, .Some("Update"), "{}")
+        assert refused is .Err(.MutationNotAllowed)
+        assert (try r.execute_query("mutation {__typename}", .None, "{}")).is_err()
+        assert Counter.current() == "0"
+    }
+}

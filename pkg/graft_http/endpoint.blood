@@ -1,0 +1,226 @@
+namespace graft.http
+
+priv const GRAPHQL: str = "application/graphql-response+json"
+priv const JSON: str = "application/json"
+
+/// Register one endpoint. The router requires unique route ids, and the GET
+/// route also answers HEAD. To refuse GET, add only a POST route yourself.
+pub fn routes(mut b: http.RouterBuilder, path: str, get_id: u32, post_id: u32) fails { http.RouteConflict } {
+    b.add(.Get, path, get_id)?
+    b.add(.Post, path, post_id)?
+}
+
+/// Answer one GraphQL request. Authenticate first, then provide the request's
+/// access policy and resolver around this call.
+pub fn respond(r: graft.Registry, req: http.Request) -> http.Response needs { graft.Resolver, graft.Access } {
+    let call = match read_call(req) {
+        .Ok(value) => value,
+        .Err(refusal) => return refuse(refusal),
+    }
+    let result = if call.write {
+        try r.execute_operation(call.query, call.operation, call.variables)
+    } else {
+        try r.execute_query(call.query, call.operation, call.variables)
+    }
+    answer(call, result)
+}
+
+/// Like `respond`, but roll back a whole mutation when any field fails.
+pub fn respond_atomic(r: graft.Registry, req: http.Request) -> http.Response needs { graft.Resolver, graft.Access, graft.Transaction } {
+    let call = match read_call(req) {
+        .Ok(value) => value,
+        .Err(refusal) => return refuse(refusal),
+    }
+    let result = if call.write {
+        try r.execute_atomic(call.query, call.operation, call.variables)
+    } else {
+        try r.execute_query(call.query, call.operation, call.variables)
+    }
+    answer(call, result)
+}
+
+priv struct Call {
+    priv media: str,
+    priv write: bool,
+    priv query: str = "",
+    priv operation: Option<str> = .None,
+    priv variables: str = "{}",
+}
+
+priv struct Refusal {
+    priv status: u16,
+    priv message: str,
+    priv media: str = GRAPHQL,
+}
+
+priv fn refuse(refusal: Refusal) -> http.Response {
+    let body = "{\"errors\":[{\"message\":${std.json.encode(refusal.message)}}]}"
+    let response = send(refusal.status, refusal.media, body)
+    if refusal.status == 405 { return response.with_header("Allow", "POST") }
+    response
+}
+
+// Responses depend on the caller's identity, so shared caches must not keep them.
+priv fn send(status: u16, media: str, move body: str) -> http.Response {
+    http.Response.text(status, move body)
+        .with_content_type("$media; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+}
+
+priv fn answer(call: Call, result: Result<str, graft.QueryError>) -> http.Response {
+    match result {
+        .Ok(body) => {
+            // Data is an object or null, so only an errors list ends in a bracket.
+            let partial = body.ends_with("]}")
+            let status: u16 = if partial && call.media == GRAPHQL { 294 } else { 200 }
+            send(status, call.media, body.clone())
+        },
+        .Err(error) => refuse(Refusal { status: error_status(error), message: error.message() }),
+    }
+}
+
+priv fn error_status(error: graft.QueryError) -> u16 {
+    match error {
+        .Syntax => 400,
+        .Forbidden => 403,
+        .MutationNotAllowed => 405,
+        .TransactionFailed | .InvalidSchema | .Cardinality { .. } => 500,
+        _ => 422,
+    }
+}
+
+priv fn read_call(req: http.Request) -> Result<Call, Refusal> {
+    let media = match req.header("Accept") {
+        .None => GRAPHQL,
+        .Some(accept) => {
+            let best = negotiate(accept)
+            if best == "" {
+                return .Err(Refusal { status: 406, message: "Accept $GRAPHQL or $JSON", media: JSON })
+            }
+            best
+        },
+    }
+    match req.method() {
+        .Get | .Head => read_get(req, media),
+        .Post => read_post(req, media),
+        _ => .Err(Refusal { status: 405, message: "Use GET or POST" }),
+    }
+}
+
+priv fn read_get(req: http.Request, media: str) -> Result<Call, Refusal> {
+    let .Ok(raw) = try std.text.from_utf8_slice(req.query()) else { return bad_request("Invalid query string") }
+    let .Ok(pairs) = try http.parse_query_pairs(raw) else { return bad_request("Invalid query string") }
+    let fields = std.json.object()
+    let seen: Set<str> = Set.new()
+    for pair in pairs {
+        let (key, text) = pair
+        if key != "query" && key != "operationName" && key != "variables" && key != "extensions" { continue }
+        if !seen.insert(key.clone()) { return malformed("Duplicate parameter $key") }
+        if text == "" { continue }
+        if key == "query" || key == "operationName" {
+            fields.push(key, .Str { value: text.clone() })
+        } else {
+            let .Ok(value) = try std.json.decode_value_bytes(text, 34) else { return bad_request("Invalid JSON in $key") }
+            fields.push(key, value)
+        }
+    }
+    parameters(fields.finish(), media, false)
+}
+
+priv fn read_post(req: http.Request, media: str) -> Result<Call, Refusal> {
+    // Browsers send JSON across origins only after a preflight, which keeps
+    // cross-site forms from reaching a cookie-authenticated endpoint.
+    if !json_content(req.header("Content-Type") ?? "") {
+        return .Err(Refusal { status: 415, message: "Send $JSON encoded as UTF-8" })
+    }
+    if req.header("Content-Encoding") is .Some(coding) {
+        if std.text.ascii_lower_str(coding) != "identity" {
+            return .Err(Refusal { status: 415, message: "Compressed requests are not supported" })
+        }
+    }
+    let bytes = req.body_bytes()
+    if (try std.text.from_utf8_slice(bytes)).is_err() { return bad_request("Request body is not UTF-8") }
+    let .Ok(body) = try std.json.decode_value_bytes(bytes, 34) else { return bad_request("Request body is not valid JSON") }
+    parameters(body, media, true)
+}
+
+priv fn bad_request(message: str) -> Result<Call, Refusal> {
+    .Err(Refusal { status: 400, message: message.clone() })
+}
+
+priv fn malformed(message: str) -> Result<Call, Refusal> {
+    .Err(Refusal { status: 422, message: message.clone() })
+}
+
+// Ignore unknown members and treat null as omission, as the protocol requires.
+priv fn parameters(body: std.json.Value, media: str, write: bool) -> Result<Call, Refusal> {
+    let .Object { keys, .. } = body else { return malformed("Expected a single request object") }
+    let seen: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        if !seen.insert(keys.get(i).clone()) { return malformed("Duplicate request member") }
+    }
+    let .Str { value: query } = body.get("query") ?? .Null else { return malformed("query must be a string") }
+    let call = Call { media: media.clone(), write, query: query.clone() }
+    match body.get("operationName") ?? .Null {
+        .Null => (),
+        .Str { value } => { call.operation = .Some(value.clone()) },
+        _ => return malformed("operationName must be a string"),
+    }
+    let variables = body.get("variables") ?? .Null
+    match variables {
+        .Null => (),
+        .Object { .. } => { call.variables = std.json.encode(variables) },
+        _ => return malformed("variables must be an object"),
+    }
+    match body.get("extensions") ?? .Null {
+        .Null | .Object { .. } => (),
+        _ => return malformed("extensions must be an object"),
+    }
+    .Ok(call)
+}
+
+priv fn json_content(header: str) -> bool {
+    let parts = std.text.ascii_lower_str(header).split(";")
+    if parts.is_empty() || parts[0].trim() != JSON { return false }
+    for i in 1..parts.len() {
+        let part = parts[i].trim()
+        if part.starts_with("charset=") {
+            let charset = part.replace("\"", "").replace("charset=", "")
+            if charset != "utf-8" && charset != "utf8" { return false }
+        }
+    }
+    true
+}
+
+/// Choose the response type with the highest weight. Prefer the GraphQL type
+/// on a tie. An empty result means neither type is acceptable.
+priv fn negotiate(accept: str) -> str {
+    let graphql = weight(accept, GRAPHQL)
+    let json = weight(accept, JSON)
+    if graphql <= 0.0 && json <= 0.0 { return "" }
+    if graphql >= json { GRAPHQL } else { JSON }
+}
+
+// The most specific matching range decides, so `application/json;q=0, */*`
+// still excludes application/json.
+priv fn weight(accept: str, media: str) -> f64 {
+    let best: u64 = 0
+    let result = 0.0
+    for range in std.text.ascii_lower_str(accept).split(",") {
+        let parts = range.split(";")
+        let name = parts[0].trim()
+        let rank: u64 = if name == media { 3 } else if name == "application/*" { 2 } else if name == "*/*" { 1 } else { 0 }
+        if rank <= best { continue }
+        let q = 1.0
+        for i in 1..parts.len() {
+            let part = parts[i].trim()
+            if part.starts_with("q=") {
+                let parsed = std.num.parse_f64(part[2..part.len()]) ?? 0.0
+                q = if parsed >= 0.0 && parsed <= 1.0 { parsed } else { 0.0 }
+            }
+        }
+        best = rank
+        result = q
+    }
+    result
+}

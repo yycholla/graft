@@ -3,6 +3,7 @@ namespace graft
 pub enum QueryError {
     Forbidden,
     MutationUnavailable,
+    MutationNotAllowed,
     TransactionFailed,
     OperationNameRequired,
     UnknownOperation { name: str },
@@ -18,6 +19,30 @@ pub enum QueryError {
     UnknownField { name: str },
     Conflict { key: str },
     Limit,
+}
+
+/// A public message for a request error. It names only client input and schema elements.
+pub fn QueryError.message(error: QueryError) -> str {
+    match error {
+        .Forbidden => "Forbidden",
+        .MutationUnavailable => "The schema has no mutations",
+        .MutationNotAllowed => "Mutations are not allowed here",
+        .TransactionFailed => "Transaction failed",
+        .OperationNameRequired => "An operation name is required",
+        .UnknownOperation { name } => "Unknown operation $name",
+        .LoneAnonymousOperation => "An anonymous operation must be the only operation",
+        .Fragment { name } => "Invalid fragment $name",
+        .Directive { name } => "Invalid directive $name",
+        .Syntax => "Syntax error",
+        .Duplicate { name } => "Duplicate name $name",
+        .InvalidInput { name } => "Invalid input $name",
+        .Variable { name } => "Invalid variable $name",
+        .InvalidSchema => "Internal error",
+        .Cardinality { .. } => "Internal error",
+        .UnknownField { name } => "Unknown field $name",
+        .Conflict { key } => "Conflicting selections for $key",
+        .Limit => "Request exceeds an execution limit",
+    }
 }
 
 priv struct Parser {

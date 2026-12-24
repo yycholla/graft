@@ -1,0 +1,187 @@
+namespace graft.http
+
+@derive(graft.Arguments)
+priv struct Item { pub name: str }
+
+@derive(graft.Query)
+priv service Shop {
+    fn hello(input: Item) -> str
+    fn broken() -> Result<Option<str>, str>
+    @graft.mutation
+    fn add(input: Item) -> Result<Option<str>, str>
+}
+
+priv layer Shop.Fixed: Shop {
+    fn hello(input: Item) -> str { "hi ${input.name}" }
+    fn broken() -> Result<Option<str>, str> { .Err("Out of stock") }
+    fn add(input: Item) -> Result<Option<str>, str> {
+        if input.name == "bad" { return .Err("Rejected") }
+        .Ok(.Some(input.name.clone()))
+    }
+}
+
+priv layer Shop.Untouched: Shop {
+    fn hello(input: Item) -> str { assert false; "" }
+    fn broken() -> Result<Option<str>, str> { assert false; .Ok(.None) }
+    fn add(input: Item) -> Result<Option<str>, str> { assert false; .Ok(.None) }
+}
+
+priv layer Endpoint(r: graft.Registry): http.App needs { graft.Access, Shop } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { routes(mut b, "/graphql", 0, 1)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        provide { Shop.Routes } { respond(r, req) }
+    }
+}
+
+priv const TYPE: str = "Content-Type: application/json\r\n"
+
+priv fn text(r: http.Response) -> str {
+    if r.body is .Text(value) { value.clone() } else { "" }
+}
+
+priv fn post(body: str) -> http.Response needs { http.App } {
+    http.call(.Post, "/graphql", TYPE, body)
+}
+
+test "POST executes with variables and an operation name" {
+    provide { graft.Unrestricted, Shop.Fixed, Endpoint(Shop.schema()?) } {
+        let r = post(r#"{"query":"query A($n:String!){hello(name:$n)} query B{broken}","operationName":"A","variables":{"n":"Ada"},"future":1}"#)
+        assert r.status == 200
+        assert r.content_type == "application/graphql-response+json; charset=utf-8"
+        assert r.header("Cache-Control") == .Some("no-store")
+        assert text(r) == r#"{"data":{"hello":"hi Ada"}}"#
+        assert text(post(r#"{"query":"mutation{add(name:\"x\")}","operationName":null,"variables":null,"extensions":null}"#)) == r#"{"data":{"add":"x"}}"#
+    }
+}
+
+test "GET decodes form encoding and never runs a mutation" {
+    provide { graft.Unrestricted, Shop.Fixed, Endpoint(Shop.schema()?) } {
+        let q = "query=query+A(%24n%3AString!)%7Bhello(name%3A%24n)%7D"
+        let r = http.call(.Get, "/graphql?$q&variables=%7B%22n%22%3A%22A+%26%20B%22%7D&operationName=")
+        assert r.status == 200
+        assert text(r) == r#"{"data":{"hello":"hi A & B"}}"#
+        assert http.call(.Get, "/graphql?$q&query=%7Bbroken%7D").status == 422
+        assert http.call(.Get, "/graphql?$q&variables=nope").status == 400
+        assert http.call(.Get, "/graphql?query=%zz").status == 400
+        assert http.call(.Get, "/graphql").status == 422
+    }
+    provide { graft.Unrestricted, Shop.Untouched, Endpoint(Shop.schema()?) } {
+        let denied = http.call(.Get, "/graphql?query=mutation%7Badd(name%3A%22x%22)%7D")
+        assert denied.status == 405
+        assert denied.header("Allow") == .Some("POST")
+        assert text(denied) == r#"{"errors":[{"message":"Mutations are not allowed here"}]}"#
+    }
+}
+
+test "request errors use the recommended status codes before any resolver" {
+    provide { graft.Unrestricted, Shop.Untouched, Endpoint(Shop.schema()?) } {
+        for body in ["NONSENSE", r#"{"query":"#, "", r#"{"query":"{"}"#] {
+            assert post(body).status == 400
+        }
+        for body in [
+            r#"{"qeury":"{broken}"}"#, r#"[{"query":"{broken}"}]"#, r#"{"query":1}"#,
+            r#"{"query":"{broken}","variables":[7]}"#, r#"{"query":"{broken}","operationName":1}"#,
+            r#"{"query":"{broken}","extensions":"x"}"#, r#"{"query":"{broken}","query":"{broken}"}"#,
+            r#"{"query":"{missing}"}"#, r#"{"query":"query A{broken} query B{broken}"}"#,
+            r#"{"query":"query A($n:String!){hello(name:$n)}","variables":{"n":1}}"#,
+        ] {
+            let r = post(body)
+            assert r.status == 422
+            assert text(r).starts_with(r#"{"errors":[{"message":"#)
+        }
+        assert text(post(r#"{"query":"{missing}"}"#)) == r#"{"errors":[{"message":"Unknown field missing"}]}"#
+    }
+}
+
+test "media types are negotiated in both directions" {
+    provide { graft.Unrestricted, Shop.Fixed, Endpoint(Shop.schema()?) } {
+        let body = r#"{"query":"{broken}"}"#
+        let partial = r#"{"data":{"broken":null},"errors":[{"message":"Out of stock","path":["broken"]}]}"#
+        let modern = post(body)
+        assert modern.status == 294
+        assert text(modern) == partial
+        let legacy = http.call(.Post, "/graphql", "${TYPE}Accept: application/json\r\n", body)
+        assert legacy.status == 200
+        assert legacy.content_type == "application/json; charset=utf-8"
+        assert text(legacy) == partial
+        assert http.call(.Post, "/graphql", "${TYPE}Accept: text/html\r\n", body).status == 406
+        for kind in ["text/plain", "application/x-www-form-urlencoded", "application/json; charset=latin1"] {
+            assert http.call(.Post, "/graphql", "Content-Type: $kind\r\n", body).status == 415
+        }
+        assert http.call(.Post, "/graphql", "", body).status == 415
+        assert http.call(.Post, "/graphql", "Content-Type: Application/JSON; Charset=\"UTF-8\"\r\n", body).status == 294
+        assert http.call(.Post, "/graphql", "${TYPE}Content-Encoding: gzip\r\n", body).status == 415
+    }
+    assert negotiate("application/graphql-response+json, application/json;q=0.9") == GRAPHQL
+    assert negotiate("application/graphql-response+json;q=0.5, application/json") == JSON
+    assert negotiate("*/*") == GRAPHQL
+    assert negotiate("application/graphql-response+json;q=0, */*") == JSON
+    assert negotiate("application/json;q=nan") == ""
+}
+
+priv layer NoReads: graft.Access {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { false }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { false }
+    fn visible(model: str, row: std.json.Value) -> bool { false }
+}
+
+test "access denial maps to 403 without resolver calls" {
+    provide { NoReads, Shop.Untouched, Endpoint(Shop.schema()?) } {
+        let r = post(r#"{"query":"{broken}"}"#)
+        assert r.status == 403
+        assert text(r) == r#"{"errors":[{"message":"Forbidden"}]}"#
+    }
+}
+
+priv layer Counted(log: std.sync.Shared<std.sync.Mutex<str>>, commits: bool): graft.Transaction {
+    fn start() -> bool { std.sync.Shared.with_mutex(log, { mut s => s.push("start ") }); true }
+    fn finish() -> bool { std.sync.Shared.with_mutex(log, { mut s => s.push("finish ") }); commits }
+    fn cancel() -> bool { std.sync.Shared.with_mutex(log, { mut s => s.push("cancel ") }); true }
+}
+
+priv layer Atomic(r: graft.Registry): http.App needs { graft.Access, graft.Transaction, Shop } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { routes(mut b, "/graphql", 0, 1)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        provide { Shop.Routes } { respond_atomic(r, req) }
+    }
+}
+
+test "atomic endpoint rolls back and hides commit failures" {
+    let first = Shop.schema()?
+    let second = Shop.schema()?
+    let log = std.sync.Shared.new_mutex<str>("")
+    provide { graft.Unrestricted, Shop.Fixed, Counted(log, true), Atomic(first) } {
+        let r = post(r#"{"query":"mutation{a:add(name:\"x\") b:add(name:\"bad\")}"}"#)
+        assert r.status == 294
+        assert text(r) == r#"{"data":null,"errors":[{"message":"Rejected","path":["b"]}]}"#
+        assert std.sync.Shared.with_mutex(log, { s => s.clone() }) == "start cancel "
+    }
+    provide { graft.Unrestricted, Shop.Fixed, Counted(log, false), Atomic(second) } {
+        let r = post(r#"{"query":"mutation{add(name:\"x\")}"}"#)
+        assert r.status == 500
+        assert text(r) == r#"{"errors":[{"message":"Transaction failed"}]}"#
+    }
+    std.sync.Shared.release_mutex(move log)
+}
+
+// A trap would end the server process, so damaged input must always get an answer.
+test "damaged requests always get a response" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { graft.Unrestricted, Shop.Fixed, Endpoint(Shop.schema()?) } {
+        let base = r#"{"query":"query A($n:String!=\"é\"){...F hello(name:$n) @include(if:true)} fragment F on Query{x:broken}","operationName":"A","variables":{"n":"\ud83d\ude00"}}"#
+        for _ in 0..40 {
+            let bytes = std.bytes.of_str(base)
+            for _ in 0..1 + rng.below(3) {
+                let at = rng.below(bytes.len())
+                bytes[at] = rng.below(256).to_u8()
+            }
+            let cut = if rng.below(4) == 0 { rng.below(bytes.len()) } else { bytes.len() }
+            let wire = std.bytes.Bytes.new()
+            wire.push_str("POST /graphql HTTP/1.1\r\nHost: x\r\n${TYPE}Content-Length: $cut\r\n\r\n")
+            wire.push_bytes(bytes[0..cut])
+            let r = http.call_raw(wire, http.Config {})
+            assert r.status >= 200 && r.status < 500
+        }
+    }
+}

@@ -3,8 +3,9 @@ Workspace {
     members: ["pkg/**", "apps/*", "examples/*"]
     grants: [
         Grant { via: ["sql.pg", "pg"], caps: [.Clock, .Fs, .Net, .Random] },
-        Grant { via: ["sql.pg", "tls"], caps: [.Fs] },
-        Grant { via: ["sql.pg", "pg", "tls.io"], caps: [.Fs, .Net] },
-        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+        Grant { via: ["http", "tls"], caps: [.Fs] },
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] },
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] },
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
     ]
 }

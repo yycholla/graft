@@ -10,9 +10,10 @@ Graft is a GraphQL query and mutation library for Blood 0.0.22. The core uses on
 | [pkg/graphed](pkg/graphed/) | SQL adapters, PostgreSQL graph generation and two-model example |
 | [pkg/graft_http](pkg/graft_http/) | GraphQL over HTTP endpoint for Blood's `http` server |
 | [examples/server](examples/server/main.blood) | A runnable authenticated HTTP server |
+| [examples/notes](examples/notes/main.blood) | A multi-tenant PostgreSQL server with sessions, per-user policies and transactions |
 | [examples/viewer](examples/viewer/main.blood) | A runnable consumer with only `graft` as a dependency |
 | [apps/gdev](apps/gdev/main.blood) | Local and CI verification |
-| [tools](tools/) | Optional MoncuraHR comparison harness and live PostgreSQL write check |
+| [tools](tools/) | Optional MoncuraHR comparison harness and live PostgreSQL checks |
 
 ## Getting started
 
@@ -606,7 +607,7 @@ Input types follow the exposed GraphQL type, including enums and custom scalars.
 
 ```blood
 priv layer TenantWrites(tenant: i64): SqlWrite {
-    fn rows(model: str, action: WriteAction, args: std.json.Value) -> RowScope {
+    fn write_rows(model: str, action: WriteAction, args: std.json.Value) -> RowScope {
         if model != "NoteRow" || action == .Delete { return .Deny }
         .Where { predicate: sql"t.tenant_id = $tenant" }
     }
@@ -634,6 +635,40 @@ provide { MemberReads, TenantWrites(tenant), SqlTransaction, NoteGraph.Routes, P
 
 ```sh
 tools/check-writes.sh "$compose"
+```
+
+## PostgreSQL example server
+
+[examples/notes](examples/notes/main.blood) combines generated reads and writes, connection pooling, request transactions and the HTTP endpoint. Each request takes these steps:
+
+1. Hash the bearer token and look up an unexpired session. A missing or unknown session gets `401`. A database failure gets `503`.
+2. Build `MemberPolicy` from that session. One layer implements `graft.Access`, `graphed.SqlAccess` and `graphed.SqlWrite`.
+3. Run `respond_atomic` inside `SqlTransaction`, so a mutation commits completely or not at all.
+
+Members read their own tenant and change only their own notes. Administrators can edit or delete any note in the tenant. Email addresses are visible to their owner and to administrators.
+
+The [schema](examples/notes/schema.sql) expects a `notes_app` role. The role owns no tables and has column-level write grants, so PostgreSQL limits the damage of a mistake in the application policy.
+
+```sh
+psql "$ADMIN_URL" -c "CREATE ROLE notes_app LOGIN PASSWORD 'choose-one'" -f examples/notes/schema.sql
+token=$(openssl rand -hex 32)
+psql "$ADMIN_URL" <<SQL
+WITH m AS (INSERT INTO members (tenant_id, name, email) VALUES (1, 'Ada', 'ada@example.com') RETURNING id)
+INSERT INTO sessions SELECT '$(printf %s "$token" | sha256sum | cut -d' ' -f1)', id, now() + interval '1 day' FROM m;
+SQL
+DATABASE_URL='postgres://notes_app:choose-one@127.0.0.1/app?sslmode=disable' blood run notes.main
+```
+
+`PORT` defaults to 8080. Issue sessions from your own sign-in flow.
+
+- **One request at a time.** Resolvers call PostgreSQL on the server's event loop, so a slow query delays every other request on that process. The example ends each statement after five seconds. Run several processes behind a proxy for parallel work.
+- The pool probes idle connections before reuse, so requests recover after PostgreSQL restarts.
+- Clients send `tenantId` and `authorId` when creating a note, and the policy rejects any value but their own. Generated writes cannot yet fill in columns from the session.
+
+[Offline tests](examples/notes/main_tests.blood) cover sign-in and policy denials. The [live check](tools/check-server.py) starts the server against a temporary database and role in the disposable stack described below. It covers cross-tenant access, rollback, concurrent requests, timeouts, dropped connections and shutdown.
+
+```sh
+python3 tools/check-server.py "$compose"
 ```
 
 ## PostgreSQL resolver adapter

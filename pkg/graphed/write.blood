@@ -25,12 +25,12 @@ pub enum WriteAction {
 /// arguments. A Where predicate uses alias t. Create checks the proposed row.
 /// Update checks the stored row and the proposed row. Delete checks the stored row.
 pub service SqlWrite {
-    fn rows(model: str, action: WriteAction, args: std.json.Value) -> RowScope from {}
+    fn write_rows(model: str, action: WriteAction, args: std.json.Value) -> RowScope from {}
 }
 
 /// Explicit opt-in for trusted tools and test fixtures.
 pub layer UnrestrictedWrites: SqlWrite {
-    fn rows(model: str, action: WriteAction, args: std.json.Value) -> RowScope { .All }
+    fn write_rows(model: str, action: WriteAction, args: std.json.Value) -> RowScope { .All }
 }
 
 priv fn write_action(name: str) -> Option<WriteAction> {
@@ -184,7 +184,7 @@ priv fn write_error(error: sql.Error) -> str {
 pub fn write_route<T: PgModel + sql.Row + std.Json + graft.Object>(spec: PgGraphAttrs, args: std.json.Value) -> Vec<Result<std.json.Value, str>> needs { sql.Db, SqlAccess, SqlWrite } fails { sql.Error } {
     let .Some(action) = write_action(spec.write) else { fail .Usage }
     let model = graft.Object.description<T>().name
-    let allowed = SqlWrite.rows(model, action, args)
+    let allowed = SqlWrite.write_rows(model, action, args)
     if allowed is .Deny { return [.Err("Forbidden")] }
     let plan = match write_plan(PgModel.pg_columns<T>(), action, args) {
         .Ok(value) => value,

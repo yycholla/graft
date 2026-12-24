@@ -34,7 +34,7 @@ priv fn note_result(title: str) -> sql.Rows {
 
 /// Tenant 1 may write its own rows and may never delete.
 priv layer TenantWrites: SqlWrite {
-    fn rows(model: str, action: WriteAction, args: std.json.Value) -> RowScope {
+    fn write_rows(model: str, action: WriteAction, args: std.json.Value) -> RowScope {
         if model != "NoteRow" || action == .Delete { return .Deny }
         let tenant: i64 = 1
         .Where { predicate: sql"t.tenant_id = $tenant" }

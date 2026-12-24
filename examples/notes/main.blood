@@ -1,0 +1,145 @@
+namespace notes
+
+@derive(graphed.PgModel, graft.Object, sql.Row, std.Json)
+@graphed.PgModel(table: "members")
+pub struct MemberRow {
+    @graft.Object(scalar: "UUID") @graphed.PgModel(format: "text") pub id: str,
+    @graft.Object(expose: true) pub name: str,
+    @graft.Object(expose: true) pub email: Option<str>,
+}
+
+@derive(graphed.PgModel, graft.Object, sql.Row, std.Json)
+@graphed.PgModel(table: "notes", deleted: "deleted_at")
+pub struct NoteRow {
+    @graft.Object(scalar: "UUID") @graphed.PgModel(key: true, format: "text") pub id: str,
+    @graphed.PgModel(column: "tenant_id", create: true) pub tenantId: i32,
+    @graft.Object(scalar: "UUID") @graphed.PgModel(column: "author_id", create: true, format: "text") pub authorId: str,
+    @graft.Object(expose: true) @graphed.PgModel(create: true, update: true) pub title: str,
+    @graft.Object(expose: true) @graphed.PgModel(create: true, update: true) pub body: Option<str>,
+}
+
+@derive(graphed.PgGraph)
+pub struct NotesGraph {
+    @graphed.PgGraph(order: "name,id") pub members: MemberRow,
+    @graphed.PgGraph(page: "NotePage", order: "-created_at,id") pub notes: NoteRow,
+    @graphed.PgGraph(owner: "NoteRow", parent: "authorId") pub author: MemberRow,
+    @graphed.PgGraph(owner: "MemberRow", parent: "id", result: "authorId", many: true, name: "notes", order: "-created_at,id")
+    pub memberNotes: NoteRow,
+    @graphed.PgGraph(write: "create") pub createNote: NoteRow,
+    @graphed.PgGraph(write: "update") pub updateNote: NoteRow,
+    @graphed.PgGraph(write: "delete") pub deleteNote: NoteRow,
+}
+
+/// The signed-in member. Loaded from the session, never from GraphQL input.
+@derive(sql.Row)
+pub struct Viewer {
+    pub id: str,
+    pub tenant: i64,
+    pub admin: bool,
+}
+
+/// Members read their own tenant. They create and edit only their own notes.
+/// Administrators edit and delete any note in the tenant.
+layer MemberPolicy(me: Viewer): graft.Access, graphed.SqlAccess, graphed.SqlWrite {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool {
+        if owner != "MemberRow" || field != "email" || me.admin { return true }
+        (parent.get("id") ?? std.json.Value.Null) == .Str { value: me.id.clone() }
+    }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+
+    fn rows(model: str) -> graphed.RowScope {
+        if model != "MemberRow" && model != "NoteRow" { return .Deny }
+        let tenant = me.tenant
+        .Where { predicate: sql"t.tenant_id = $tenant" }
+    }
+    fn write_rows(model: str, action: graphed.WriteAction, args: std.json.Value) -> graphed.RowScope {
+        if model != "NoteRow" || (action == .Delete && !me.admin) { return .Deny }
+        let tenant = me.tenant
+        let id = me.id
+        if me.admin && action != .Create { return .Where { predicate: sql"t.tenant_id = $tenant" } }
+        .Where { predicate: sql"t.tenant_id = $tenant AND t.author_id = $id::uuid" }
+    }
+}
+
+priv fn token_hash(token: str) -> str {
+    let digest = std.crypto.sha256(token)
+    let hex = std.bytes.Bytes.new()
+    for i in 0..32 { hex.push_hex(digest[i].to_u64(), 2, .Lower) }
+    hex.to_str() ?? ""
+}
+
+/// None means an unknown or expired session.
+priv fn sign_in(token: str) -> Option<Viewer> needs { sql.Db } fails { sql.Error } {
+    let hash = token_hash(token)
+    sql"SELECT m.id::text AS id, m.tenant_id::bigint AS tenant, m.role = 'ADMIN' AS admin FROM sessions s JOIN members m ON m.id = s.member_id WHERE s.token_hash = $hash AND s.expires_at > now()".query_opt<Viewer>()?
+}
+
+priv fn unauthorized() -> http.Response {
+    http.Response.error_json(401, "unauthorized", "Send a valid bearer token").with_header("WWW-Authenticate", "Bearer")
+}
+
+layer Api(registry: graft.Registry): http.App needs { sql.Db } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        graft.http.routes(mut b, "/graphql", 0, 1)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let .Some(token) = req.bearer() else { return unauthorized() }
+        let .Ok(session) = try sign_in(token) else {
+            return http.Response.error_json(503, "unavailable", "Database unavailable").with_header("Retry-After", "1")
+        }
+        let .Some(me) = session else { return unauthorized() }
+        provide { MemberPolicy(me), graphed.SqlTransaction, NotesGraph.Routes, graphed.PgResolver } {
+            graft.http.respond_atomic(registry, req)
+        }
+    }
+}
+
+priv fn open_pool(url: str) -> sql.pg.Pool fails { pg.Error, sql.Error } {
+    let config = pg.Config.from_url(url)?
+    // Bound each statement because resolvers run on the server's event loop.
+    config.options = "-c statement_timeout=5000 -c idle_in_transaction_session_timeout=10000"
+    config.connect_timeout_ms = 3000
+    let settings = sql.pg.PoolConfig.from_pg(config)
+    settings.test_on_checkout = true
+    settings.acquire_timeout_ms = 2000
+    sql.pg.Pool.open(settings)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "8080") ?? 0
+        if port == 0 || port > 65535 {
+            std.sys.Stdio.eprintln("PORT must be between 1 and 65535")
+            return 2
+        }
+        let .Ok(registry) = try NotesGraph.pg_schema() else {
+            std.sys.Stdio.eprintln("Invalid GraphQL schema")
+            return 1
+        }
+        let opened: Option<sql.pg.Pool> = try open_pool(std.sys.Env.var("DATABASE_URL") ?? "")
+        let .Some(pool) = opened else {
+            std.sys.Stdio.eprintln("Set DATABASE_URL to a PostgreSQL connection URL")
+            return 2
+        }
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), Api(registry) } {
+            serve(port.to_u16()) catch { _ => {
+                std.sys.Stdio.eprintln("Could not serve on port $port")
+                return 1
+            } }
+        }
+    }
+    0
+}
+
+priv fn serve(port: u16) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError, http.RouteConflict } {
+    let listener = http.listen(port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    std.sys.Stdio.eprintln("http://127.0.0.1:$port/graphql")
+    http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+}

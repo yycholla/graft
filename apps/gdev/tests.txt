@@ -144,6 +144,8 @@ graphed.update and delete stay inside the read scope
 graphed.update keeps omitted columns and rejects null for required ones
 graphed.write policy denies before SQL and scopes both row versions
 graphed.write registration requires keys, allowlists and a separate root
+notes.members cannot delete and cannot read another email
+notes.session tokens are hashed before they reach SQL
 server.server authenticates before running GraphQL
 viewer.standalone viewer
 viewer.typed ID binding rejects opaque keys on numeric resolvers with an alias path

@@ -40,7 +40,7 @@ priv fn sql_batch(owner: str, field: str, parents: Vec<std.json.Value>) -> Vec<R
 }
 
 priv layer WriterResolver: graft.Resolver needs { sql.Db } {
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, graft.Fault>> {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, graft.Fault>> {
         sql_batch(owner, field, parents) catch {
             _ => Vec.filled<Result<std.json.Value, graft.Fault>>(parents.len(), .Err(graft.fault("TEST", "Failed to load authors"))),
         }

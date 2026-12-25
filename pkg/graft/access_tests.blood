@@ -14,7 +14,7 @@ priv layer DirectoryAccess(viewer: str): Access {
 }
 
 priv layer DirectoryData: Resolver {
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, Fault>> {
         if owner == "Query" {
             let data = r#"[{"name":"hidden","contact":"secret"},{"name":"Ada","contact":"A"},{"name":"Lin","contact":"L"}]"#
             return [.Ok(std.json.decode<std.json.Value>(data) ?? .Null)]

@@ -9,7 +9,7 @@ pub struct SaleRow {
     @graft.Object(scalar: "Money") @PgModel(aggregate: true) pub amount: Option<i64>,
     @graft.Object(expose: true) @PgModel(filter: true, aggregate: true) pub units: i32,
     @graft.Object(expose: true) @PgModel(filter: true, aggregate: true, group: true) pub price: Option<f64>,
-    @graft.Object(scalar: "DateTime") @PgModel(aggregate: true, group: true, format: "utc", periods: "day,week,month,year") pub sold: Option<str>,
+    @graft.Object(scalar: "DateTime") @PgModel(aggregate: true, group: true, format: "utc", periods: "hour,day,week,month,quarter,year") pub sold: Option<str>,
     @graft.Object(expose: true) @PgModel(group: true) pub paid: bool,
     @PgModel(aggregate: true, group: true, filter: true) pub margin: Option<i32>,
     @PgModel(column: "shop_id") pub shopId: Option<i64>,
@@ -30,12 +30,21 @@ pub struct ShopRow {
     @PgModel(column: "main_id") pub mainId: Option<i64>,
 }
 
+// A date has no time zone.
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(table: "sales", deleted: "deleted_at")
+pub struct DateRow {
+    @graft.Object(id: true) pub id: i64,
+    @graft.Object(expose: true) @PgModel(column: "sold_on", format: "text", filter: true, periods: "week,quarter") pub soldOn: Option<str>,
+}
+
 @derive(PgGraph)
 pub struct SaleGraph {
     pub sales: SaleRow,
     @PgGraph(order: "id") pub shops: ShopRow,
     @PgGraph(aggregate: true, name: "saleStats") pub saleStats: SaleRow,
     @PgGraph(aggregate: true) pub shopStats: ShopRow,
+    @PgGraph(aggregate: true) pub dateStats: DateRow,
     @PgGraph(owner: "ShopRow", parent: "id", result: "shopId", kind: "integer", aggregate: true, name: "stats") pub stats: SaleRow,
     @PgGraph(owner: "ShopRow", parent: "mainId", result: "shopId", kind: "integer", aggregate: true) pub mainStats: SaleRow,
     @PgGraph(owner: "ShopRow", parent: "id", result: "shopId", kind: "integer", aggregate: true,
@@ -72,29 +81,22 @@ priv fn records(rows: Vec<Vec<sql.Val>>) -> sql.Rows {
     sql.Rows { columns: ["id", "mainId"], items }
 }
 
-// The values of one result without the margin: the count, the sums, the
-// averages, the least and the greatest values.
-priv fn sale_values(count: i64, price: sql.Val) -> Vec<sql.Val> {
-    [
-        .Int(count), .Text("18446744073709551614"), .Text("7"), .Real(1.5), .Real(2.5), .Real(3.5), .Null,
-        .Text("east"), .Text("LOW"), .Int(std.i64.MAX), .Int(3), .Real(0.5), .Null,
-        .Text("west"), .Text("HIGH"), .Null, .Int(4), price.clone(), .Text("2026-01-01T00:00:00.000000+00:00"),
-    ]
-}
-
 test "aggregates describe only columns that opted in" {
     let sdl = sale_schema()?.sdl()
     for name in ["saleStats", "stats"] {
         let args = sdl.split("\n  $name(")[1].split("[SaleRowAggregate!]!")[0]
-        for arg in ["filter: SaleRowFilter", "groupBy: [SaleRowGroupColumn!]", "orderBy: [SaleRowAggregateOrder!]", "timeZone: String! = \"UTC\"", "limit: Int", "offset: Int"] {
+        for arg in ["filter: SaleRowFilter", "groupBy: [SaleRowGroupColumn!]", "orderBy: [SaleRowAggregateOrder!]", "timeZone: String! = \"UTC\"", "emptyPeriods: SaleRowPeriodRange", "limit: Int", "offset: Int"] {
             assert args.contains(arg)
         }
     }
     // Only a model with periods needs a time zone.
     assert !sdl.split("\n  shopStats")[1].split("\n")[0].contains("timeZone")
+    let dates = sdl.split("\n  dateStats(")[1].split("[DateRowAggregate!]!")[0]
+    assert !dates.contains("timeZone") && dates.contains("emptyPeriods: DateRowPeriodRange")
+    assert sdl.split("input SaleRowPeriodRange ")[1].split("}")[0].contains("from: String\n")
     assert sdl.split("type SaleRowAggregate ").len() == 2
     for (name, fields) in [
-        ("type SaleRowKey ", "place: String, level: Level, price: Float, sold: DateTime, soldDay: String, soldWeek: String, soldMonth: String, soldYear: String, paid: Boolean, margin: Int"),
+        ("type SaleRowKey ", "place: String, level: Level, price: Float, sold: DateTime, soldHour: DateTime, soldDay: String, soldWeek: String, soldMonth: String, soldQuarter: String, soldYear: String, paid: Boolean, margin: Int"),
         ("type SaleRowSum ", "amount: String, units: String, price: Float, margin: String"),
         ("type SaleRowAvg ", "amount: Float, units: Float, price: Float, margin: Float"),
         ("type SaleRowMin ", "place: String, level: Level, amount: Money, units: Int, price: Float, sold: DateTime, margin: Int"),
@@ -114,7 +116,10 @@ test "aggregates describe only columns that opted in" {
 test "a total binds its filter and applies the policy and soft delete" {
     let r = sale_schema()?
     provide { sql.Recorder(.Postgres), Seller(7, false), SaleGraph.Routes, PgResolver } {
-        sql.RecorderCtrl.push_rows(records([sale_values(3, .Real(9.5))]))
+        sql.RecorderCtrl.push_rows(records([[
+            .Int(3), .Text("18446744073709551614"), .Text("7"), .Real(1.5), .Real(2.5), .Real(3.5),
+            .Text("LOW"), .Int(std.i64.MAX), .Null, .Text("west"), .Real(9.5), .Text("2026-01-01T00:00:00.000000+00:00"),
+        ]]))
         let answer = r.execute(r#"{saleStats(filter:{place:{ne:"x' --"}}){count sum{amount units price} avg{amount units} min{level amount sold} max{place price sold}}}"#, "{}")?
         assert answer == r#"{"data":{"saleStats":[{"count":3,"sum":{"amount":"18446744073709551614","units":"7","price":1.5},"avg":{"amount":2.5,"units":3.5},"min":{"level":"LOW","amount":"$9223372036854775807","sold":null},"max":{"place":"west","price":9.5,"sold":"2026-01-01T00:00:00.000000+00:00"}}]}}"#
         let (text, params) = last_statement()
@@ -124,6 +129,8 @@ test "a total binds its filter and applies the policy and soft delete" {
         assert text.contains(r#"min(t."level")::text"#) && text.contains(r#"to_char(max(t."sold") AT TIME ZONE 'UTC'"#)
         assert text.contains(r#"t."deleted_at" IS NULL"#) && text.contains("AND (t.tenant_id = ")
         assert !text.contains("margin") && !text.contains("x'")
+        // Only what the query selects.
+        assert !text.contains("avg(t.\"price\")") && !text.contains("max(t.\"units\")")
         assert params == [.Text(r#"{"sales_place":"x' --"}"#), .Int(7), .Int(100), .Int(0)]
     }
 }
@@ -131,7 +138,7 @@ test "a total binds its filter and applies the policy and soft delete" {
 test "a refused column fails only where a query selects it" {
     let r = sale_schema()?
     provide { sql.Recorder(.Postgres), Seller(7, false), SaleGraph.Routes, PgResolver } {
-        sql.RecorderCtrl.push_rows(records([sale_values(3, .Null)]))
+        sql.RecorderCtrl.push_rows(records([[.Int(3), .Text("7")]]))
         let answer = r.execute("{saleStats{count sum{units margin} key{place}}}", "{}")?
         assert answer.contains(r#""data":{"saleStats":[{"count":3,"sum":{"units":"7","margin":null},"key":{"place":null}}]}"#)
         assert answer.contains(r#""message":"Forbidden""#) && answer.contains(r#""path":["saleStats",0,"sum","margin"]"#)
@@ -150,7 +157,7 @@ test "numbers that JSON cannot hold are field errors" {
         let zero: f64 = 0.0
         let one: f64 = 1.0
         for bad in [zero / zero, one / zero, -one / zero] {
-            sql.RecorderCtrl.push_rows(records([sale_values(1, .Real(bad))]))
+            sql.RecorderCtrl.push_rows(records([[.Int(1), .Int(4), .Real(bad)]]))
             let answer = r.execute("{saleStats{count max{price units}}}", "{}")?
             assert answer.contains(r#""data":{"saleStats":[{"count":1,"max":{"price":null,"units":4}}]}"#)
             assert answer.contains("Float cannot represent a non-finite number") && answer.contains(r#""path":["saleStats",0,"max","price"]"#)
@@ -161,10 +168,7 @@ test "numbers that JSON cannot hold are field errors" {
 test "groups have a total order and a limited number" {
     let r = sale_schema()?
     provide { sql.Recorder(.Postgres), Seller(7, false), SaleGraph.Routes, PgResolver } {
-        let row = sale_values(2, .Null)
-        let values: Vec<sql.Val> = [row[0].clone(), .Text("east"), .Null]
-        for i in 1..row.len() { values.push(row[i].clone()) }
-        sql.RecorderCtrl.push_rows(records([values]))
+        sql.RecorderCtrl.push_rows(records([[.Int(2), .Text("east"), .Null]]))
         // Repeated columns count once, and the result keeps the order of the model.
         let answer = r.execute("{saleStats(groupBy:[level,place,level],limit:5000,offset:2,orderBy:[{sum:{units:DESC}},{count:DESC},{key:{place:DESC}},{count:ASC}]){key{place level} count}}", "{}")?
         assert answer == r#"{"data":{"saleStats":[{"key":{"place":"east","level":null},"count":2}]}}"#
@@ -190,6 +194,13 @@ test "refused aggregates never reach SQL" {
             ("groupBy:[soldDay],timeZone:\"a/b' --\"", "timeZone needs a name such as UTC or Europe/Berlin"),
             ("groupBy:[soldDay],orderBy:[{key:{sold:ASC}}]", "sold is not in groupBy"),
             ("groupBy:[soldDay],orderBy:[{key:{soldMonth:ASC}}]", "soldMonth is not in groupBy"),
+            ("groupBy:[place],emptyPeriods:{}", "emptyPeriods needs exactly one period in groupBy"),
+            ("emptyPeriods:{}", "emptyPeriods needs exactly one period in groupBy"),
+            ("groupBy:[soldDay,place],emptyPeriods:{}", "emptyPeriods needs exactly one period in groupBy"),
+            ("groupBy:[soldDay],emptyPeriods:{from:\"2026-02-29\"}", "from needs a date as YYYY-MM-DD"),
+            ("groupBy:[soldDay],emptyPeriods:{to:\"0000-01-01\"}", "to needs a date as YYYY-MM-DD"),
+            ("groupBy:[soldDay],emptyPeriods:{to:\"2026-1-1\"}", "to needs a date as YYYY-MM-DD"),
+            ("groupBy:[soldDay],emptyPeriods:{from:\"2026-02-02\",to:\"2026-02-01\"}", "emptyPeriods ends before it begins"),
             ("limit:-1", "limit cannot be negative"),
             ("offset:-1", "offset cannot be negative"),
         ] {
@@ -210,16 +221,19 @@ test "refused aggregates never reach SQL" {
 test "periods group in the given time zone" {
     let r = sale_schema()?
     provide { sql.Recorder(.Postgres), Seller(7, false), SaleGraph.Routes, PgResolver } {
-        let row = sale_values(2, .Null)
-        let values: Vec<sql.Val> = [row[0].clone(), .Text("2026-01-01")]
-        for i in 1..row.len() { values.push(row[i].clone()) }
-        sql.RecorderCtrl.push_rows(records([values]))
+        sql.RecorderCtrl.push_rows(records([[.Int(2), .Text("2026-01-01")]]))
         let answer = r.execute("{saleStats(groupBy:[soldMonth],timeZone:\"Europe/Berlin\",orderBy:[{key:{soldMonth:DESC}}]){key{soldMonth} count}}", "{}")?
         assert answer == r#"{"data":{"saleStats":[{"key":{"soldMonth":"2026-01-01"},"count":2}]}}"#
         let (text, params) = last_statement()
         let month = r##"date_trunc('month', t."sold"::timestamptz AT TIME ZONE "#zone".name)"##
         assert text.contains("to_char($month, 'YYYY-MM-DD')") && text.contains("GROUP BY $month ORDER BY $month DESC LIMIT")
         assert !text.contains("Berlin") && params[0] == .Text("Europe/Berlin")
+        // An hour is a point in time, in the format of the column.
+        let _ = r.execute("{saleStats(groupBy:[soldHour]){key{soldHour}}}", "{}")?
+        let hour = r##"date_trunc('hour', t."sold"::timestamptz, "#zone".name)"##
+        assert last_statement().0.contains("to_char($hour AT TIME ZONE 'UTC'") && last_statement().0.contains("GROUP BY $hour ORDER BY")
+        let _ = r.execute("{dateStats(groupBy:[soldOnQuarter]){key{soldOnQuarter}}}", "{}")?
+        assert last_statement().0.contains(r#"to_char(date_trunc('quarter', t."sold_on"::timestamp), 'YYYY-MM-DD')"#) && !last_statement().0.contains("#zone")
         // Other statements need no zone.
         let _ = r.execute("{saleStats(groupBy:[sold]){count}}", "{}")?
         assert !last_statement().0.contains("#zone")
@@ -228,6 +242,33 @@ test "periods group in the given time zone" {
     provide { sql.Recorder(.Postgres), NoDates, SaleGraph.Routes, PgResolver } {
         assert r.execute("{saleStats(groupBy:[soldDay]){count}}", "{}")?.contains("\"message\":\"Forbidden\"")
         assert statements().is_empty()
+    }
+}
+
+test "empty periods come from a bounded series" {
+    let r = sale_schema()?
+    provide { sql.Recorder(.Postgres), Seller(7, false), SaleGraph.Routes, PgResolver } {
+        sql.RecorderCtrl.push_rows(records([[.Int(2), .Text("2026-01-01"), .Text("7")], [.Int(0), .Text("2026-02-01"), .Null]]))
+        let answer = r.execute("{saleStats(groupBy:[soldMonth],emptyPeriods:{from:\"2026-01-15\"},orderBy:[{max:{units:DESC}},{count:ASC}]){key{soldMonth} count sum{units}}}", "{}")?
+        assert answer == r#"{"data":{"saleStats":[{"key":{"soldMonth":"2026-01-01"},"count":2,"sum":{"units":"7"}},{"key":{"soldMonth":"2026-02-01"},"count":0,"sum":{"units":null}}]}}"#
+        let (text, params) = last_statement()
+        assert text.starts_with("WITH g AS (SELECT count(*)") && text.contains(r##"max(t."units") AS "#by0""##)
+        assert text.contains(r##"ORDER BY g."#by0" DESC, coalesce(g."#count", 0) ASC, coalesce(g."#key", s.at) ASC LIMIT"##)
+        assert params == [.Text("UTC"), .Int(7), .Text("2026-01-15"), .Int(10001), .Int(100), .Int(0)]
+        // The statement reports a series that is too long as a count below 0.
+        sql.RecorderCtrl.push_rows(records([[.Int(-1)]]))
+        let endless = r.execute("{saleStats(groupBy:[soldDay],emptyPeriods:{}){count}}", "{}")?
+        assert endless.contains("covers more than 10000 periods") && endless.contains("LIMIT_EXCEEDED")
+    }
+}
+
+test "aliases of one aggregate share a statement with all their values" {
+    let r = sale_schema()?
+    provide { sql.Recorder(.Postgres), Seller(7, false), SaleGraph.Routes, PgResolver } {
+        sql.RecorderCtrl.push_rows(records([[.Int(3), .Text("7"), .Real(2.5)]]))
+        let answer = r.execute("{a:saleStats{sum{__typename n:units}} b:saleStats{...Rest} c:saleStats{min{__typename}}} fragment Rest on SaleRowAggregate{count avg{units}}", "{}")?
+        assert answer == r#"{"data":{"a":[{"sum":{"__typename":"SaleRowSum","n":"7"}}],"b":[{"count":3,"avg":{"units":2.5}}],"c":[{"min":{"__typename":"SaleRowMin"}}]}}"#
+        assert statements().len() == 1
     }
 }
 
@@ -240,8 +281,8 @@ priv layer NoDates: graft.Access, SqlAccess {
 }
 
 test "a column names each period once" {
-    for good in ["day", "month,day", "day,week,month,year"] { assert valid_periods(good) }
-    for bad in ["", "hour", "day,day", "day, month", "day,", "Day"] { assert !valid_periods(bad) }
+    for good in ["day", "month,day", "hour,day,week,month,quarter,year"] { assert valid_periods(good) }
+    for bad in ["", "minute", "day,day", "day, month", "day,", "Day"] { assert !valid_periods(bad) }
 }
 
 test "a denied model has nothing to count" {
@@ -256,10 +297,7 @@ test "one statement serves every parent" {
     let r = sale_schema()?
     provide { sql.Recorder(.Postgres), Seller(7, false), SaleGraph.Routes, PgResolver } {
         sql.RecorderCtrl.push_rows(records([[.Int(1), .Int(9)], [.Int(2), .Null], [.Int(3), .Int(9)]]))
-        let values: Vec<sql.Val> = [.Int(1), .Int(5), .Int(1)]
-        let row = sale_values(5, .Null)
-        for i in 1..row.len() { values.push(row[i].clone()) }
-        sql.RecorderCtrl.push_rows(records([values]))
+        sql.RecorderCtrl.push_rows(records([[.Int(1), .Int(5), .Int(1), .Text("7")]]))
         // A shop without a key has no sales, which is still a count.
         let answer = r.execute("{shops{mainStats(filter:{units:{gt:2}}){count sum{units}}}}", "{}")?
         let five = r#"{"mainStats":[{"count":5,"sum":{"units":"7"}}]}"#
@@ -287,8 +325,7 @@ test "all parents together read a bounded number of groups" {
     let r = sale_schema()?
     provide { sql.Recorder(.Postgres), Seller(7, false), SaleGraph.Routes, PgResolver } {
         sql.RecorderCtrl.push_rows(records([[.Int(1), .Null]]))
-        let row: Vec<sql.Val> = [.Int(1), .Int(1), .Int(1), .Bool(true)]
-        for value in sale_values(1, .Null).slice(1, 19) { row.push(value.clone()) }
+        let row: Vec<sql.Val> = [.Int(1), .Int(1), .Int(1)]
         sql.RecorderCtrl.push_rows(records(Vec.filled<Vec<sql.Val>>(ROWS_MOST + 1, row)))
         let answer = r.execute("{shops{stats(groupBy:[paid]){count}}}", "{}")?
         assert answer.contains("Too many groups") && answer.contains("LIMIT_EXCEEDED")

@@ -77,6 +77,7 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let field = std.meta.param(mut b, 1)
     let args = std.meta.param(mut b, 2)
     let parents = std.meta.param(mut b, 3)
+    let selected = std.meta.param(mut b, 4)
     let model = std.meta.named_ty(mut b, s.target)
     let routes: Vec<std.meta.Expr> = []
     let edges: Vec<std.meta.Expr> = []
@@ -187,7 +188,7 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
             edges.push(edge)
         }
         let call: std.meta.Expr = quote { $(s.uses[2])::<$(f.ty), $model>($config, $args, $parents)? }
-        if aggregate { call = quote { $(s.uses[23])::<$(f.ty), $model>($config, $args, $parents)? } }
+        if aggregate { call = quote { $(s.uses[23])::<$(f.ty), $model>($config, $args, $parents, $selected)? } }
         dispatch = quote { if $owner == $source && $field == $name { $call } else { $dispatch } }
         if cursors || (!root && page != "") {
             // Several fields can share a page type, so a page names its own.

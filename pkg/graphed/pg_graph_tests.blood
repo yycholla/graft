@@ -22,7 +22,7 @@ test "graph registration" {
     assert WriterRow.pg_column("bossId") == r#"t."boss_id""#
     r.validate("{ writers(filter:{active:true}) { items { boss { reports { id } } } } }")?
     provide { Unrestricted, sql.Recorder(.Postgres), DemoGraph.Routes } {
-        assert PgRoutes.load("WriterRow", "reports", .Null, [])?.is_empty()
+        assert PgRoutes.load("WriterRow", "reports", .Null, [], [])?.is_empty()
     }
 }
 

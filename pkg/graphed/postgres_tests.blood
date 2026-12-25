@@ -16,7 +16,7 @@ test "derived postgres projection" {
 }
 
 priv layer PgFailure: PgRoutes {
-    fn load(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, graft.Fault>> fails { sql.Error } {
+    fn load(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, graft.Fault>> fails { sql.Error } {
         fail .Connection
     }
 }

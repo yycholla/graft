@@ -441,11 +441,30 @@ test "live generated schema check covers bulk writes, upserts and aggregates" {
         let url = std.sys.Env.var("GRAPHED_WRITE_URL") ?? ""
         assert problems_of<CheckedTasks>(url)? == ""
         assert problems_of<CheckedEntries>(url)? == """
-            error: CheckedEntry.id: PostgreSQL has no min and max for type uuid, so every aggregate of this model fails. Use `group` alone
+            error: CheckedEntry.id: PostgreSQL has no min and max for type uuid, so selecting them fails. Use `group` alone
             error: Mutation.createEntries: this create never writes columns of public.entries that are NOT NULL without a default (owner_id)
             error: Mutation.saveById: this create never writes columns of public.entries that are NOT NULL without a default (owner_id)
             error: Mutation.saveEntry: no unique index has exactly the columns of `conflict` (label) on public.entries
             error: Mutation.saveEntry: this create never writes columns of public.entries that are NOT NULL without a default (owner_id)
             """
+    }
+}
+
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(schema: "verify", table: "samples")
+priv struct DatedSample {
+    @graft.Object(expose: true) @PgModel(format: "text", periods: "day") pub a_date: Option<str>,
+    @graft.Object(expose: true) @PgModel(format: "utc", periods: "hour") pub a_timestamptz: Option<str>,
+    @graft.Object(expose: true) @PgModel(format: "text", periods: "day,quarter") pub a_uuid: Option<str>,
+}
+
+@derive(PgGraph)
+priv struct DatedSamples {
+    @PgGraph(aggregate: true) pub sampleStats: DatedSample,
+}
+
+test "live generated schema check wants a date for periods without a time zone" {
+    provide { std.sys.Host } {
+        assert problems_of<DatedSamples>(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")? == "error: DatedSample.a_uuid: verify.samples.a_uuid has type uuid, but `periods` with `format: \"text\"` needs a date"
     }
 }

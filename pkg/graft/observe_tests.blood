@@ -53,7 +53,7 @@ priv layer Staff: Resolver, EventSource, Transaction {
         .Value { value: parse_json(if i == 1 { r#"{"tick":1}"# } else { "{}" }) }
     }
     fn close(stream: u64) {}
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, Fault>> {
         match field {
             "people" => [.Ok(parse_json(TREE))],
             "lost" => [],
@@ -171,9 +171,9 @@ test "a planned execution is reported and errors of dropped branches are not cou
 
 // Runs two statements in every batch, as an SQL layer below a resolver would.
 priv layer Querying: Resolver needs { Resolver, Observation } {
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, Fault>> {
         for rows in 1..=2 { Observation.statement(StatementReport { kind: "query", rows, started: Observation.now() }) }
-        Resolver.batch(owner, field, args, parents)
+        Resolver.batch(owner, field, args, parents, selected)
     }
     ..
 }

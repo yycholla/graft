@@ -1,7 +1,7 @@
 namespace graft
 
 priv layer FixtureResolver(viewer: str): Resolver {
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, Fault>> {
         if owner == "Query" {
             return [.Ok(.Str { value: viewer.clone() })]
         }
@@ -45,7 +45,7 @@ priv service Counts {
 priv layer Directory(viewer: str): Resolver, Counts {
     let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     fn calls() -> u64 { count.load(.Relaxed) }
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, Fault>> {
         let _ = count.fetch_add(1, .Relaxed)
         if owner == "Query" {
             if field == "viewer" { return [.Ok(.Str { value: viewer.clone() })] }

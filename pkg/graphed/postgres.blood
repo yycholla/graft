@@ -224,10 +224,13 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
         }
         if periods != "" {
             if !valid_periods(periods) {
-                return .Refuse { field: f.name.clone(), reason: "expected periods: day, week, month or year, separated by commas and each once" }
+                return .Refuse { field: f.name.clone(), reason: "expected periods: hour, day, week, month, quarter or year, separated by commas and each once" }
             }
-            if format != "utc" || alias == "j" || pg_input_scalar(s, ty) != "String" {
-                return .Refuse { field: f.name.clone(), reason: "periods need a str column of the model's own table with the utc format" }
+            if (format != "utc" && format != "text") || alias == "j" || pg_input_scalar(s, ty) != "String" {
+                return .Refuse { field: f.name.clone(), reason: "periods need a str column of the model's own table, with the utc format for a timestamptz or the text format for a date" }
+            }
+            if format == "text" && periods.split(",").contains("hour") {
+                return .Refuse { field: f.name.clone(), reason: "a date has no hours" }
             }
         }
         if optional && !create {
@@ -402,12 +405,12 @@ pub fn pg_related<T: PgModel + sql.Row + std.Json + graft.Object>(parents: Vec<s
 /// Supply routes in an application layer that holds the request's authorization
 /// context and needs sql.Db. Database failures stay out of the public response.
 pub service PgRoutes {
-    fn load(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, graft.Fault>> from {} fails { sql.Error }
+    fn load(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, graft.Fault>> from {} fails { sql.Error }
 }
 
 pub layer PgResolver: graft.Resolver needs { PgRoutes } {
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, graft.Fault>> {
-        let .Ok(rows) = try PgRoutes.load(owner, field, args, parents) else {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, graft.Fault>> {
+        let .Ok(rows) = try PgRoutes.load(owner, field, args, parents, selected) else {
             return Vec.filled<Result<std.json.Value, graft.Fault>>(parents.len(), .Err(graft.fault(graft.DATABASE_ERROR, "Database read failed")))
         }
         rows

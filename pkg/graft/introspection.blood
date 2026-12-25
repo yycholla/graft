@@ -397,7 +397,7 @@ priv fn meta_value(r: Registry, owner: str, field: str, args: std.json.Value, pa
 
 // Only implicit fields and introspection objects can be reached here.
 priv layer MetadataOnly: Resolver {
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, Fault>> {
         [.Err(internal("Unexpected application field"))]
     }
 }

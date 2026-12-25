@@ -448,6 +448,9 @@ priv fn check_model(mut r: Report, c: Catalog, route: PgRoute) {
         if live.required { r.add(.Error, model, "", "$id.${route.deleted} is never null, so `deleted` hides every row") }
     }
     for column in route.columns {
+        if column.periods != "" && column.format == "text" && c.columns.lookup("$id.${column.column}") is .Some(live) && live.oid != DATE {
+            r.add(.Error, model, column.name, "$id.${column.column} has type ${live.shown}, but `periods` with `format: \"text\"` needs a date")
+        }
         if !column.filter && !column.sort && !column.group && !column.aggregate { continue }
         let .Some(live) = c.columns.lookup("$id.${column.column}") else { continue }
         if column.filter || column.sort || column.group {
@@ -456,7 +459,7 @@ priv fn check_model(mut r: Report, c: Catalog, route: PgRoute) {
         if column.aggregate {
             r.extremes.push(Extreme { oid: live.oid, problem: PgProblem {
                 severity: .Error, owner: model.clone(), field: column.name.clone(),
-                message: "PostgreSQL has no min and max for type ${live.shown}, so every aggregate of this model fails. Use `group` alone",
+                message: "PostgreSQL has no min and max for type ${live.shown}, so selecting them fails. Use `group` alone",
             } })
         }
     }

@@ -13,6 +13,8 @@ pub struct PgAttrs {
     pub update: bool = false,
     pub optional: bool = false,
     pub assign: str = "",
+    pub filter: bool = false,
+    pub sort: bool = false,
 }
 
 @deriver(graphed.derive_pg, attrs: graphed.PgAttrs, uses: [graphed.PgColumn])
@@ -117,6 +119,8 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
         let optional = false
         let assign_create = false
         let assign_update = false
+        let filter = false
+        let sort = false
         keys.push(std.meta.str_lit(mut b, pg_key_type(s, ty)))
         let column = f.name.clone()
         let format = ""
@@ -136,6 +140,10 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
                 update = value
             } else if a.key == "optional" && a.value is .Bool { value } {
                 optional = value
+            } else if a.key == "filter" && a.value is .Bool { value } {
+                filter = value
+            } else if a.key == "sort" && a.value is .Bool { value } {
+                sort = value
             } else if a.key == "assign" && a.value is .Str { value } {
                 assign_create = value == "create" || value == "both"
                 assign_update = value == "update" || value == "both"
@@ -143,7 +151,7 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
                     return .Refuse { field: f.name.clone(), reason: "expected assign: create, update or both" }
                 }
             } else {
-                return .Refuse { field: f.name.clone(), reason: "expected column, joined, format, key, create, update, optional or assign" }
+                return .Refuse { field: f.name.clone(), reason: "expected column, joined, format, key, create, update, optional, assign, filter or sort" }
             }
         }
         if !pg_ident(column) || !pg_ident(f.name) {
@@ -151,6 +159,15 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
         }
         let col = "$alias.\"$column\""
         if alias == "j" { joined = true }
+        if (filter || sort) && alias == "j" {
+            return .Refuse { field: f.name.clone(), reason: "a joined column cannot be filtered or sorted" }
+        }
+        if filter && format == "upper" {
+            return .Refuse { field: f.name.clone(), reason: "the upper format cannot be compared with the stored value" }
+        }
+        if filter && (f.name == "and" || f.name == "or" || f.name == "not") {
+            return .Refuse { field: f.name.clone(), reason: "and, or and not combine filters" }
+        }
         if optional && !create {
             return .Refuse { field: f.name.clone(), reason: "optional applies to create columns" }
         }
@@ -178,6 +195,7 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
             name: $(f.name), column: $column, scalar: $scalar, required: $required,
             key: $is_key, create: $create, update: $update, optional: $optional,
             assign_create: $assign_create, assign_update: $assign_update,
+            filter: $filter, sort: $sort,
         } })
         lookup = quote { if $key == $(f.name) { $col } else { $lookup } }
         let expr = match format {

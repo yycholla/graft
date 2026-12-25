@@ -1,0 +1,216 @@
+// Cursor pages over a total order, following the Relay connection arguments.
+// A cursor holds the order values of one row. The next page starts from those
+// values, so rows that are added or removed elsewhere do not shift it.
+namespace graphed
+
+priv const PAGE_DEFAULT: u64 = 100
+priv const PAGE_MOST: u64 = 1000
+
+// No Blood field and no client argument can have these names.
+priv const CURSOR: str = "#cursor"
+priv const FILTER: str = "#filter"
+
+priv fn page_args(cursors: bool) -> Vec<graft.Input> {
+    let out: Vec<graft.Input> = []
+    let names = if cursors { ["first", "last"] } else { ["limit", "offset"] }
+    for name in names { out.push(graft.Input { name: name.clone(), ty: graft.TypeRef { name: "Int" } }) }
+    if !cursors { return out }
+    for name in ["after", "before"] { out.push(graft.Input { name: name.clone(), ty: graft.TypeRef { name: "String" } }) }
+    out
+}
+
+priv fn add_type(mut types: Vec<graft.ObjectType>, move ty: graft.ObjectType) {
+    for known in types {
+        if known.name == ty.name { return }
+    }
+    types.push(move ty)
+}
+
+priv fn describe_cursors(model: str, mut page: graft.ObjectType, mut types: Vec<graft.ObjectType>) {
+    let edge = "${model}Edge"
+    page.fields.push(graft.Field { name: "edges", ty: graft.TypeRef { name: edge.clone(), required: true }.list(true) })
+    page.fields.push(graft.describe_field("pageInfo", "PageInfo", true))
+    add_type(mut types, graft.ObjectType { name: edge, fields: [
+        graft.describe_field("cursor", "String", true),
+        graft.describe_field("node", model, true),
+    ] })
+    add_type(mut types, graft.ObjectType { name: "PageInfo", fields: [
+        graft.describe_field("hasNextPage", "Boolean", true),
+        graft.describe_field("hasPreviousPage", "Boolean", true),
+        graft.describe_field("startCursor", "String", false),
+        graft.describe_field("endCursor", "String", false),
+    ] })
+}
+
+// A row with its position.
+priv struct Placed<T> {
+    priv row: T,
+    priv place: str,
+}
+
+impl<T: sql.Row> sql.Row for Placed<T> {
+    fn columns() -> Vec<str> {
+        let out = T.columns()
+        out.push(CURSOR.clone())
+        out
+    }
+    fn from_indexed(r: sql.Record, map: [u32]) -> Placed<T> fails { sql.Error } {
+        if map.len == 0 { fail .Decode }
+        let last = map.len - 1
+        let at = map[last].to_u64()
+        if at >= r.vals.len() { fail .Decode }
+        let .Text(place) = r.vals[at] else { fail .Decode }
+        Placed { row: T.from_indexed(r, map[0..last])?, place: place.clone() }
+    }
+}
+
+// Tells apart the cursors of different orders without naming the columns.
+priv fn order_mark(terms: Vec<OrderTerm>) -> str {
+    let text = ""
+    for term in terms { text.push("${if term.desc { "-" } else { "+" }}${term.column}") }
+    let digest = std.crypto.sha256(text)
+    let hex = std.bytes.Bytes.new()
+    for i in 0..4 { hex.push_hex(digest[i].to_u64(), 2, .Lower) }
+    hex.to_str() ?? ""
+}
+
+priv fn encode_cursor(mark: str, place: str) -> str {
+    let plain = std.bytes.of_str("$mark$place")
+    let out = Vec.filled<u8>(std.enc.base64_encoded_len(plain.len(), .UrlNoPad), 0)
+    let _ = std.enc.base64_encode_into(plain, .UrlNoPad, mut out.items.slice_mut(0, out.len()))
+    std.text.from_utf8(out) ?? ""
+}
+
+// Clients can change a cursor. That only moves the start of the page, because
+// its values are bound and the row policy applies as always.
+priv fn decode_cursor(mark: str, count: u64, text: str) -> Option<Vec<std.json.Value>> {
+    if text.len() > 65536 { return .None }
+    let bytes: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(text), .UrlNoPad)
+    let .Some(raw) = bytes else { return .None }
+    let .Ok(plain) = try std.text.from_utf8(raw) else { return .None }
+    if !plain.starts_with(mark) { return .None }
+    let .Ok(.List { items }) = try std.json.decode<std.json.Value>(plain[mark.len()..]) else { return .None }
+    if items.len() != count { return .None }
+    let out: Vec<std.json.Value> = []
+    for i in 0..count {
+        let value = items.get(i)
+        if value is .List { .. } || value is .Object { .. } { return .None }
+        out.push(value.clone())
+    }
+    .Some(out)
+}
+
+// The rows after `place`, or before it when `reverse`. Compares term by term,
+// because the directions can differ and values can be null.
+priv fn beyond(relation: str, terms: Vec<OrderTerm>, place: Vec<std.json.Value>, reverse: bool) -> sql.Query {
+    let any: Vec<sql.Query> = []
+    let same: Vec<sql.Query> = []
+    let bound: Option<sql.Query> = .None
+    for i in 0..terms.len() {
+        let term = terms[i]
+        let column = sql"t.${sql.ident(term.column)}"
+        let value = operand(relation, term.column, place[i])
+        let desc = term.desc != reverse
+        // Nulls come first in descending order and last in ascending order.
+        let past = if place[i] == .Null {
+            if desc { sql"$column IS NOT NULL" } else { sql"FALSE" }
+        } else if desc { sql"$column < $value" } else if term.required { sql"$column > $value" } else {
+            sql"($column > $value OR $column IS NULL)"
+        }
+        // Implied by the rest, but PostgreSQL can turn it into an index range.
+        if i == 0 && place[i] != .Null {
+            if desc { bound = .Some(sql"$column <= $value") } else if term.required { bound = .Some(sql"$column >= $value") }
+        }
+        let parts = same.clone()
+        parts.push(move past)
+        any.push(sql"(${all_of(parts)})")
+        same.push(if place[i] == .Null { sql"$column IS NULL" } else { sql"$column = $value" })
+    }
+    let out = sql"(${any_of(any)})"
+    if bound is .Some(range) { return sql"$range AND $out" }
+    out
+}
+
+// `.None` when the argument is missing. The error is public.
+priv fn page_size(args: std.json.Value, name: str) -> Result<Option<u64>, str> {
+    if (args.get(name) ?? .Null) == .Null { return .Ok(.None) }
+    let .Ok(size) = try page_number(args, name, 0) else { return .Err("$name cannot be negative") }
+    .Ok(.Some(std.num.min<u64>(size, PAGE_MOST)))
+}
+
+// Reads one row more than the page needs, to learn whether another page follows.
+priv fn cursor_page<T: PgModel + sql.Row + std.Json + graft.Object>(t: Target, args: std.json.Value, predicate: sql.Query, terms: Vec<OrderTerm>) -> Result<std.json.Value, str> needs { sql.Db, SqlAccess } fails { sql.Error } {
+    let first = match page_size(args, "first") { .Ok(size) => size, .Err(message) => return .Err(message.clone()) }
+    let last = match page_size(args, "last") { .Ok(size) => size, .Err(message) => return .Err(message.clone()) }
+    if first.is_some() && last.is_some() { return .Err("Use first or last, not both") }
+    let backward = last.is_some()
+    let size = last ?? first ?? PAGE_DEFAULT
+    let mark = order_mark(terms)
+    let where_page = predicate.clone()
+    let bounded = [false, false]
+    for (i, name) in [(0u64, "after"), (1u64, "before")] {
+        let .Ok(.Str { value: text }) = try args.get(name) else { continue }
+        let .Some(place) = decode_cursor(mark, terms.len(), text) else { return .Err("Invalid $name cursor for this order") }
+        where_page = sql"$where_page AND ${beyond(t.relation, terms, place, i == 1)}"
+        bounded[i] = true
+    }
+    let scoped = scoped_where(where_page, SqlAccess.rows(t.model))?
+    let columns: Vec<str> = []
+    for term in terms { columns.push("t.\"${term.column}\"") }
+    let place = "jsonb_build_array(${std.text.join(columns, ", ")})::text AS \"$CURSOR\""
+    let table = sql.frag(PgModel.pg_table<T>())
+    let projection = sql.frag("${PgModel.pg_projection<T>()}, $place")
+    let most = size + 1
+    let rows = sql"SELECT $projection FROM $table $scoped ${order_sql(terms, backward, (args.get("orderBy") ?? .Null) != .Null)} LIMIT $most".query_as<Placed<T>>()?
+    let more = rows.len() > size
+    let count = std.num.min<u64>(rows.len(), size)
+
+    let items = std.buf.new<std.json.Value>()
+    let edges = std.buf.new<std.json.Value>()
+    let start: std.json.Value = .Null
+    let end: std.json.Value = .Null
+    for i in 0..count {
+        let found = if backward { count - 1 - i } else { i }
+        let row = pg_json(rows[found].row)?
+        let cursor = graft.string_value(encode_cursor(mark, rows[found].place))
+        if i == 0 { start = cursor.clone() }
+        if i == count - 1 { end = cursor.clone() }
+        let edge = std.json.object()
+        edge.push("cursor", cursor)
+        edge.push("node", row)
+        edges.push(edge.finish())
+        items.push(move row)
+    }
+    let info = std.json.object()
+    info.push("hasNextPage", .Bool { value: if backward { bounded[1] } else { more } })
+    info.push("hasPreviousPage", .Bool { value: if backward { more } else { bounded[0] } })
+    info.push("startCursor", start)
+    info.push("endCursor", end)
+    let page = std.json.object()
+    page.push("items", .List { items })
+    page.push("edges", .List { items: edges })
+    page.push("pageInfo", info.finish())
+    page.push(FILTER, args.get("filter") ?? .Null)
+    .Ok(page.finish())
+}
+
+/// Counts the rows of cursor pages, only when a query selects `totalCount`.
+pub fn count_route<T: PgModel + graft.Object>(parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> needs { sql.Db, SqlAccess } fails { sql.Error } {
+    let t = arranged<T>()
+    let out: Vec<Result<std.json.Value, str>> = []
+    for page in parents {
+        let filter = page.get(FILTER) ?? .Null
+        let left = CONDITIONS
+        let clause = sql"TRUE"
+        if filter != .Null {
+            // The page already accepted this filter.
+            let .Ok(value) = try filter_sql(t, filter, mut left) else { fail .Usage }
+            clause = move value
+        }
+        let deleted = PgModel.pg_deleted<T>()
+        let live = if deleted == "" { sql"TRUE" } else { sql"t.${sql.ident(deleted)} IS NULL" }
+        let scoped = scoped_where(sql"$live AND ($clause)", SqlAccess.rows(t.model))?
+        out.push(.Ok(pg_json(sql"SELECT count(*) FROM ${sql.frag(PgModel.pg_table<T>())} $scoped".scalar<i64>()?)?))
+    }
+    out
+}

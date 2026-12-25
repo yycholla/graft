@@ -1,0 +1,296 @@
+// Generated filter and orderBy arguments. Only columns that a model opts in take
+// part. Values travel as bound JSON, and column names come from the model.
+namespace graphed
+
+priv enum BadArguments {
+    // The message is public.
+    Refused { message: str },
+    // The graph's own order is wrong. Registration reports this first.
+    InvalidOrder,
+}
+
+// What generated predicates need to know about a model.
+priv struct Target {
+    priv model: str,
+    priv relation: str,
+    priv columns: Vec<PgColumn>,
+}
+
+priv struct OrderTerm {
+    priv column: str,
+    priv desc: bool,
+    // Lets PostgreSQL use an index range in ascending order.
+    priv required: bool = false,
+}
+
+priv struct Arrangement {
+    priv filter: sql.Query,
+    priv terms: Vec<OrderTerm>,
+}
+
+priv fn arranged<T: PgModel + graft.Object>() -> Target {
+    Target { model: graft.Object.description<T>().name, relation: PgModel.pg_relation<T>(), columns: PgModel.pg_columns<T>() }
+}
+
+// Order terms use database column names. Never interpolate a raw order clause.
+priv fn order_terms(order: str) -> Vec<OrderTerm> fails { BadArguments } {
+    let terms: Vec<OrderTerm> = []
+    for term in order.split(",") {
+        let desc = term.starts_with("-")
+        let column = if desc { term[1..term.len()].clone() } else { term.clone() }
+        if !pg_ident(column) { fail .InvalidOrder }
+        terms.push(OrderTerm { column, desc })
+    }
+    if terms.is_empty() { fail .InvalidOrder }
+    terms
+}
+
+// PostgreSQL puts nulls last in ascending and first in descending order, so
+// swapping every direction gives the exact reverse.
+//
+// Clients can ask for many different orders. `chosen` keeps those out of the
+// cache of prepared statements.
+priv fn order_sql(terms: Vec<OrderTerm>, reverse: bool, chosen: bool) -> sql.Query {
+    let parts: Vec<str> = []
+    for term in terms { parts.push("t.\"${term.column}\" ${if term.desc != reverse { "DESC" } else { "ASC" }}") }
+    let text = "ORDER BY ${std.text.join(parts, ", ")}"
+    if chosen { sql.unsafe_raw(text) } else { sql.frag(text) }
+}
+
+priv fn add_input(mut inputs: Vec<graft.InputObject>, move input: graft.InputObject) {
+    for known in inputs {
+        if known.name == input.name { return }
+    }
+    inputs.push(move input)
+}
+
+// Whether every opted-in column has a GraphQL type and cursors have a unique key.
+priv fn arranges(route: PgRoute) -> bool {
+    let keyed = false
+    for c in route.columns {
+        if c.key { keyed = true }
+        if !c.filter { continue }
+        // One type name cannot describe two sets of filters.
+        if route.spec.filter != "" || write_input(route.model, c, false).is_none() { return false }
+    }
+    keyed || !route.spec.cursors
+}
+
+priv fn text_operators() -> Vec<str> { ["contains", "containsInsensitive", "startsWith"] }
+
+// The comparisons for one GraphQL type, such as StringFilter.
+priv fn operators(column: graft.Input) -> graft.InputObject {
+    let ty = graft.TypeRef { name: column.ty.name.clone() }
+    let one = graft.Input { name: "eq", ty: ty.clone(), variants: column.variants.clone() }
+    let item = graft.TypeRef { name: ty.name.clone(), required: true }
+    let fields: Vec<graft.Input> = []
+    let names: Vec<str> = if ty.name == "Boolean" { ["eq", "ne"] } else { ["eq", "ne", "lt", "lte", "gt", "gte"] }
+    for name in names {
+        let input = one.clone()
+        input.name = name.clone()
+        fields.push(move input)
+    }
+    if ty.name != "Boolean" {
+        fields.push(graft.Input { name: "in", ty: item.list(false), variants: column.variants.clone() })
+    }
+    if ty.name == "String" {
+        for name in text_operators() { fields.push(graft.Input { name: name.clone(), ty: ty.clone() }) }
+    }
+    fields.push(graft.Input { name: "isNull", ty: graft.TypeRef { name: "Boolean" } })
+    graft.InputObject { name: "${ty.name}Filter", fields }
+}
+
+// Adds `filter` and `orderBy` to a field that returns many rows.
+priv fn arrange_args(route: PgRoute, mut field: graft.Field, mut inputs: Vec<graft.InputObject>) {
+    let model = route.model.name
+    let name = "${model}Filter"
+    let nested = graft.TypeRef { name: name.clone() }
+    let list = graft.TypeRef { name: name.clone(), required: true }.list(false)
+    let filters: Vec<graft.Input> = []
+    let sorts: Vec<graft.Input> = []
+    for c in route.columns {
+        if c.filter {
+            // Registration already refused a column without a type.
+            let .Some(column) = write_input(route.model, c, false) else { continue }
+            let ops = operators(column)
+            filters.push(graft.Input { name: c.name.clone(), ty: graft.TypeRef { name: ops.name.clone() } })
+            add_input(mut inputs, move ops)
+        }
+        if c.sort {
+            sorts.push(graft.Input { name: c.name.clone(), ty: graft.TypeRef { name: "SortDirection" }, variants: ["ASC", "DESC"] })
+        }
+    }
+    if !filters.is_empty() {
+        filters.push(graft.Input { name: "and", ty: list.clone() })
+        filters.push(graft.Input { name: "or", ty: list.clone() })
+        filters.push(graft.Input { name: "not", ty: nested.clone() })
+        add_input(mut inputs, graft.InputObject { name: name.clone(), fields: filters })
+        field.args.push(graft.Input { name: "filter", ty: nested })
+    }
+    if !sorts.is_empty() {
+        let order = "${model}Order"
+        add_input(mut inputs, graft.InputObject { name: order.clone(), one_of: true, fields: sorts })
+        field.args.push(graft.Input { name: "orderBy", ty: graft.TypeRef { name: order, required: true }.list(false) })
+    }
+}
+
+// Each condition costs SQL text and a bound value.
+priv const CONDITIONS: u64 = 100
+
+priv fn arrange(t: Target, spec: PgGraphAttrs, args: std.json.Value) -> Arrangement needs { SqlAccess } fails { BadArguments } {
+    let filter = args.get("filter") ?? .Null
+    let left = CONDITIONS
+    // `filter` and `column` on the graph belong to the caller.
+    let clause = if filter == .Null || spec.filter != "" { sql"TRUE" } else { filter_sql(t, filter, mut left)? }
+    Arrangement { filter: clause, terms: chosen_terms(t, spec, args.get("orderBy") ?? .Null)? }
+}
+
+// The caller's terms come first. The rest makes the order total, so that pages
+// neither repeat nor skip rows.
+priv fn chosen_terms(t: Target, spec: PgGraphAttrs, order: std.json.Value) -> Vec<OrderTerm> needs { SqlAccess } fails { BadArguments } {
+    let terms: Vec<OrderTerm> = []
+    if order is .List { items } {
+        for i in 0..items.len() {
+            let .Object { keys, values } = items.get(i) else { fail .Refused { message: "Invalid order" } }
+            for k in 0..keys.len() {
+                let c = opted(t, keys.get(k), false)?
+                add_term(mut terms, OrderTerm { column: c.column.clone(), desc: values.get(k) == .Str { value: "DESC" }, required: c.required })
+            }
+        }
+    }
+    let chosen = !terms.is_empty()
+    let keyed = false
+    for c in t.columns {
+        if c.key { keyed = true }
+    }
+    if !chosen || !keyed {
+        for term in order_terms(spec.order)? { add_term(mut terms, term.clone()) }
+    }
+    if chosen || spec.cursors {
+        for c in t.columns {
+            if c.key { add_term(mut terms, OrderTerm { column: c.column.clone(), desc: false }) }
+        }
+    }
+    for i in 0..terms.len() {
+        for c in t.columns {
+            if c.column == terms[i].column && c.required { terms[i].required = true }
+        }
+    }
+    terms
+}
+
+// Repeating a column has no effect on the order.
+priv fn add_term(mut terms: Vec<OrderTerm>, move term: OrderTerm) {
+    for known in terms {
+        if known.column == term.column { return }
+    }
+    terms.push(move term)
+}
+
+priv fn opted(t: Target, name: str, filter: bool) -> PgColumn needs { SqlAccess } fails { BadArguments } {
+    for c in t.columns {
+        if c.name != name || !(if filter { c.filter } else { c.sort }) { continue }
+        if !SqlAccess.queryable(t.model, name) { fail .Refused { message: "Forbidden" } }
+        return c.clone()
+    }
+    fail .Refused { message: "Unknown column $name" }
+}
+
+// The table's own column type decides how the text is read. The subquery runs
+// once per statement and can still use an index.
+priv fn operand(relation: str, column: str, value: std.json.Value) -> sql.Query {
+    let item = std.json.object()
+    item.push(column, value)
+    let text = std.json.encode(item.finish())
+    sql"(SELECT (jsonb_populate_record(NULL::${sql.frag(relation)}, $text::jsonb)).${sql.ident(column)})"
+}
+
+priv fn all_of(parts: Vec<sql.Query>) -> sql.Query {
+    let out = sql"TRUE"
+    for i in 0..parts.len() { out = if i == 0 { parts[i].clone() } else { sql"$out AND ${parts[i]}" } }
+    out
+}
+
+priv fn any_of(parts: Vec<sql.Query>) -> sql.Query {
+    let out = sql"FALSE"
+    for i in 0..parts.len() { out = if i == 0 { parts[i].clone() } else { sql"$out OR ${parts[i]}" } }
+    out
+}
+
+priv fn spend_condition(mut left: u64) fails { BadArguments } {
+    if left == 0 { fail .Refused { message: "The filter has more than $CONDITIONS conditions" } }
+    left -= 1
+}
+
+// An ignored null could turn a missing variable into an unfiltered result.
+priv fn filter_sql(t: Target, filter: std.json.Value, mut left: u64) -> sql.Query needs { SqlAccess } fails { BadArguments } {
+    let .Object { keys, values } = filter else { fail .Refused { message: "A filter cannot be null" } }
+    let parts: Vec<sql.Query> = []
+    for i in 0..keys.len() {
+        let name = keys.get(i)
+        let value = values.get(i)
+        if name == "and" || name == "or" {
+            let .List { items } = value else { fail .Refused { message: "$name cannot be null" } }
+            let inner: Vec<sql.Query> = []
+            for k in 0..items.len() {
+                spend_condition(mut left)?
+                let part = filter_sql(t, items.get(k), mut left)?
+                inner.push(sql"($part)")
+            }
+            let joined = if name == "and" { all_of(inner) } else { any_of(inner) }
+            parts.push(sql"($joined)")
+        } else if name == "not" {
+            spend_condition(mut left)?
+            // Rows for which the condition is unknown do not match it either.
+            let inner = filter_sql(t, value, mut left)?
+            parts.push(sql"(($inner) IS NOT TRUE)")
+        } else {
+            let column = opted(t, name, true)?
+            let .Object { keys: ops, values: operands } = value else { fail .Refused { message: "$name cannot be null" } }
+            for k in 0..ops.len() {
+                spend_condition(mut left)?
+                parts.push(compare(t.relation, column, ops.get(k), operands.get(k))?)
+            }
+        }
+    }
+    all_of(parts)
+}
+
+priv fn compare(relation: str, c: PgColumn, op: str, value: std.json.Value) -> sql.Query fails { BadArguments } {
+    let column = sql"t.${sql.ident(c.column)}"
+    if value == .Null { fail .Refused { message: "$op cannot be null. Use isNull" } }
+    if op == "isNull" {
+        if (value.as_bool() ?? false) { return sql"$column IS NULL" }
+        return sql"$column IS NOT NULL"
+    }
+    if op == "in" {
+        let .List { items } = value else { fail .Refused { message: "in needs a list" } }
+        let rows = std.buf.new<std.json.Value>()
+        for i in 0..items.len() {
+            let row = std.json.object()
+            row.push(c.column, items.get(i))
+            rows.push(row.finish())
+        }
+        let text = std.json.encode(std.json.Value.List { items: rows })
+        return sql"$column IN (SELECT r.${sql.ident(c.column)} FROM jsonb_populate_recordset(NULL::${sql.frag(relation)}, $text::jsonb) AS r)"
+    }
+    if text_operators().contains(op) {
+        let .Str { value: text } = value else { fail .Refused { message: "$op needs text" } }
+        // Exact matches need no pattern syntax, so nothing has to be escaped.
+        return match op {
+            "contains" => sql"strpos($column::text, $text::text) > 0",
+            "startsWith" => sql"starts_with($column::text, $text::text)",
+            _ => sql"strpos(lower($column::text), lower($text::text)) > 0",
+        }
+    }
+    let right = operand(relation, c.column, value)
+    match op {
+        "eq" => sql"$column = $right",
+        "ne" => sql"$column IS DISTINCT FROM $right",
+        "lt" => sql"$column < $right",
+        "lte" => sql"$column <= $right",
+        "gt" => sql"$column > $right",
+        "gte" => sql"$column >= $right",
+        _ => fail .Refused { message: "Unknown comparison $op" },
+    }
+}

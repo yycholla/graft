@@ -697,15 +697,65 @@ The [complete MoncuraHR example](tools/pg.blood.in) includes the row definitions
 | Declaration | Behavior |
 |---|---|
 | No `owner` | Query root returning a list. Set `page` to generate a connection with `items` and `totalCount`. Roots accept limit and offset. |
+| `cursors: true` | Replace limit and offset on a `page` root with [cursor arguments](#filters-sorting-and-cursors). |
 | `name` | Override the GraphQL field name, for example when two owners use the same field name. |
 | `owner`, `parent`, `result` | Read a projected key from the owner and match the target's projected result key, defaulting to `id`. Use Blood field names even for renamed SQL columns. Keys can be hidden from GraphQL. |
 | `many` or `required` | Default is a nullable object. Use `many: true` for a non-null list of non-null objects, or `required: true` for a non-null object. |
 | `kind` | Defaults to `uuid`. Use `text` for text columns or `integer` for i32/i64 keys. Optional keys are supported. |
 | `through`, `via`, `target` | Join a schema-qualified bridge table on its `via` column and the target table's `target` column (default `id`). Mark the bridge result key with `@PgModel(joined: true, column: "user_id")`. |
 | `order` | Comma-separated target SQL columns, default `id`. Prefix a descending column with `-`. |
-| `filter`, `column` | Generate one optional Boolean filter on a root. The SQL column need not be part of the projection. |
+| `filter`, `column` | Generate one optional Boolean filter on a root. The SQL column need not be part of the projection. Cannot be combined with column filters on the same model. |
 
 Set `@PgModel(deleted: "deleted_at", ...)` on a row to exclude soft-deleted targets on both root and relationship reads. Registration checks owners, projected keys, key types, identifiers and field collisions before database access. It cannot verify physical database columns, foreign keys or access policies.
+
+### Filters, sorting and cursors
+
+Columns opt in on the model. Every root and `many` relationship of that model then accepts `filter` and `orderBy`.
+
+```blood
+@graft.Object(expose: true) @PgModel(filter: true, sort: true) pub title: str,
+```
+
+```graphql
+{
+  notes(
+    first: 20
+    after: "Y3Vyc29y"
+    filter: { title: { contains: "plan" }, not: { authorId: { eq: "…" } } }
+    orderBy: [{ title: ASC }, { createdAt: DESC }]
+  ) {
+    totalCount
+    items { title }
+    edges { cursor node { title } }
+    pageInfo { hasNextPage hasPreviousPage startCursor endCursor }
+  }
+}
+```
+
+| Comparison | Available for |
+|---|---|
+| `eq`, `ne`, `isNull` | Every type. `ne` also matches null. |
+| `lt`, `lte`, `gt`, `gte`, `in` | Every type except Boolean. The order is the database's. |
+| `contains`, `containsInsensitive`, `startsWith` | `String`. The text is matched as written, without wildcards. |
+
+- Conditions side by side must all hold. Combine others with `and`, `or` and `not`. `not` also matches rows for which the condition is unknown because of a null. One filter may have 100 conditions.
+- **Filtering and sorting reveal values, even if `read_field` hides them.** Implement `SqlAccess.queryable(model, field)` to refuse columns per caller. The default allows every column that opted in. The [notes server](examples/notes/main.blood) lets only administrators filter by email.
+- A null comparison is an error, so that a missing variable cannot return every row. Use `isNull`. `filter: null` means no filter.
+- Hidden columns can opt in too, and use their Blood type. Joined columns cannot, and `upper` formatted ones can only be sorted.
+- Values are bound and cast to the column's type. One that does not fit, such as a malformed UUID, reports `Database read failed`.
+- Nulls come last in ascending and first in descending order, as in PostgreSQL.
+- Filters on a relationship apply to every parent. Relationships have no page arguments.
+
+Cursor pages follow the [Relay connection specification](https://relay.dev/graphql/connections.htm). Name the page type `…Connection` if your client is Relay.
+
+- The model needs a `key: true` column. Generated orders end with the key, so pages neither repeat nor skip rows that stay unchanged.
+- Use `first` with `after`, or `last` with `before`. The default is 100 rows and the most is 1,000.
+- A cursor belongs to one `orderBy`, and any other refuses it. It encodes the order values of its row, and clients can decode them. Do not sort by a secret column.
+- `totalCount` runs its own query only if it is selected.
+- `hasPreviousPage` with `first`, and `hasNextPage` with `last`, only tell whether a cursor was given.
+- Give frequent orders an index that ends with the key. A page 250,000 rows deep took 0.1 ms, against 21 ms with `offset`. In ascending order this needs a first column that the model has as a non-`Option` field.
+
+[Offline tests](pkg/graphed/arrange_tests.blood) check the generated SQL and refusals. The [live tests](tools/queries.blood.in) page through every order in both directions, across nulls and ties, and compare the results with plain SQL. They run with [check-writes.sh](#behavior).
 
 ## Generated PostgreSQL writes
 
@@ -850,11 +900,12 @@ DATABASE_URL='postgres://notes_app:choose-one@127.0.0.1/app?sslmode=disable' blo
 
 - Eight workers with one pooled connection each run requests in [parallel](#parallel-requests), and 56 more can wait. Each statement ends after five seconds, so a blocked query cannot hold a worker for long.
 - The pool probes idle connections before reuse, so requests recover after PostgreSQL restarts.
+- Notes use [cursor pages](#filters-sorting-and-cursors) and can be filtered and sorted. Members can be found by email only by administrators.
 - `subscription { noteChanged { action id row { title } } }` sends [live updates](#live-postgresql-updates) of the tenant's notes, from every server process. Up to 64 streams share four more connections, so they cannot take those of requests. One more connection listens.
 - A stream looks its session up again every five seconds. It ends if the session was revoked or the member's role changed.
 - The session [assigns](#write-permissions) the tenant and author of each new note. Clients cannot send either one.
 
-[Offline tests](examples/notes/main_tests.blood) cover sign-in and policy denials. The [live check](tools/check-server.py) starts the server against a temporary database and role in the disposable stack described below. It covers cross-tenant access, rollback, concurrent requests, blocked queries, overload, dropped connections and shutdown. The [live update check](tools/check-live.py) runs two server processes and covers policies per subscriber, rollback, forged notifications, revoked sessions, 64 streams, and lost and silent connections.
+[Offline tests](examples/notes/main_tests.blood) cover sign-in, email filters and policy denials. The [live check](tools/check-server.py) starts the server against a temporary database and role in the disposable stack described below. It covers cross-tenant access, cursor pages, rollback, concurrent requests, blocked queries, overload, dropped connections and shutdown. The [live update check](tools/check-live.py) runs two server processes and covers policies per subscriber, rollback, forged notifications, revoked sessions, 64 streams, and lost and silent connections.
 
 ```sh
 python3 tools/check-server.py "$compose"

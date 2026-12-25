@@ -10,6 +10,11 @@ pub enum RowScope {
 
 pub service SqlAccess {
     fn rows(model: str) -> RowScope from {}
+
+    /// Whether this caller may filter or sort by a column, named by its Blood
+    /// field. Doing so reveals values even when `Access.read_field` hides them.
+    /// Asked only for columns that the model opts in.
+    fn queryable(model: str, field: str) -> bool from {} { true }
 }
 
 /// Explicit opt-in for public datasets and trusted test fixtures.

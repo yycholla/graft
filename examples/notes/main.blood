@@ -4,8 +4,8 @@ namespace notes
 @graphed.PgModel(table: "members")
 pub struct MemberRow {
     @graft.Object(scalar: "UUID") @graphed.PgModel(format: "text") pub id: str,
-    @graft.Object(expose: true) pub name: str,
-    @graft.Object(expose: true) pub email: Option<str>,
+    @graft.Object(expose: true) @graphed.PgModel(filter: true, sort: true) pub name: str,
+    @graft.Object(expose: true) @graphed.PgModel(filter: true) pub email: Option<str>,
 }
 
 @derive(graphed.PgModel, graft.Object, sql.Row, std.Json)
@@ -13,15 +13,16 @@ pub struct MemberRow {
 pub struct NoteRow {
     @graft.Object(scalar: "UUID") @graphed.PgModel(key: true, format: "text") pub id: str,
     @graphed.PgModel(column: "tenant_id", assign: "create") pub tenantId: i32,
-    @graft.Object(scalar: "UUID") @graphed.PgModel(column: "author_id", assign: "create", format: "text") pub authorId: str,
-    @graft.Object(expose: true) @graphed.PgModel(create: true, update: true) pub title: str,
+    @graft.Object(scalar: "UUID") @graphed.PgModel(column: "author_id", assign: "create", format: "text", filter: true) pub authorId: str,
+    @graft.Object(expose: true) @graphed.PgModel(create: true, update: true, filter: true, sort: true) pub title: str,
     @graft.Object(expose: true) @graphed.PgModel(create: true, update: true) pub body: Option<str>,
+    @graft.Object(scalar: "DateTime") @graphed.PgModel(column: "created_at", format: "utc", filter: true, sort: true) pub createdAt: str,
 }
 
 @derive(graphed.PgGraph)
 pub struct NotesGraph {
     @graphed.PgGraph(order: "name,id") pub members: MemberRow,
-    @graphed.PgGraph(page: "NotePage", order: "-created_at,id") pub notes: NoteRow,
+    @graphed.PgGraph(page: "NoteConnection", cursors: true, order: "-created_at,id") pub notes: NoteRow,
     @graphed.PgGraph(owner: "NoteRow", parent: "authorId") pub author: MemberRow,
     @graphed.PgGraph(owner: "MemberRow", parent: "id", result: "authorId", many: true, name: "notes", order: "-created_at,id")
     pub memberNotes: NoteRow,
@@ -54,6 +55,8 @@ layer MemberPolicy(me: Viewer): graft.Access, graphed.SqlAccess, graphed.SqlWrit
         let tenant = me.tenant
         .Where { predicate: sql"t.tenant_id = $tenant" }
     }
+    // A filter would reveal the addresses that `read_field` hides.
+    fn queryable(model: str, field: str) -> bool { field != "email" || me.admin }
     fn write_rows(model: str, action: graphed.WriteAction, args: std.json.Value) -> graphed.RowScope {
         if model != "NoteRow" || (action == .Delete && !me.admin) { return .Deny }
         let tenant = me.tenant

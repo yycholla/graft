@@ -63,3 +63,16 @@ test "subscribers follow only the notes of their own tenant" {
         assert graphed.SqlWatch.topic("MemberRow").is_none()
     }
 }
+
+test "only administrators can search for an email address" {
+    provide { sql.Recorder(.Postgres), Api(schema()?) } {
+        let find = r#"{"query":"{members(filter:{email:{startsWith:\"lin\"}}){id}}"}"#
+        sql.RecorderCtrl.push_rows(session(false))
+        assert http.call(.Post, "/graphql", ASK, find).body == .Text(r#"{"data":null,"errors":[{"message":"Forbidden","locations":[{"line":1,"column":2}],"path":["members"]}]}"#)
+        sql.RecorderCtrl.push_rows(session(true))
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id", "name", "email"], items: [
+            sql.Record { vals: [.Text("m2"), .Text("Lin"), .Text("lin@example.com")] },
+        ] })
+        assert http.call(.Post, "/graphql", ASK, find).body == .Text(r#"{"data":{"members":[{"id":"m2"}]}}"#)
+    }
+}

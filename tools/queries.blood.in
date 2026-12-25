@@ -1,0 +1,110 @@
+namespace graphed
+
+// Runs against the scratch database created by tools/check-writes.sh. Pages are
+// compared with the plain SQL answer for the same order.
+priv fn listed(answer: str, root: str, list: str) -> str fails { std.json.Bad, NotFound } {
+    let items = std.json.decode<std.json.Value>(answer)?.get("data")?.get(root)?
+    if list != "" { items = items.get(list)? }
+    let .List { items: rows } = items else { fail std.NotFound {} }
+    let ids: Vec<str> = []
+    for i in 0..rows.len() {
+        let .Str { value } = rows.get(i).get("id")? else { fail std.NotFound {} }
+        ids.push(value.clone())
+    }
+    std.text.join(ids, ",")
+}
+
+priv fn wanted(tail: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT coalesce(string_agg(book_id::text, ','), '') FROM (SELECT book_id FROM books t WHERE deleted_at IS NULL AND ${sql.frag(tail)}) AS t".scalar<str>()?
+}
+
+priv fn walk(r: graft.Registry, order: str, backward: bool, size: u64) -> str
+    needs { graft.Access, graft.Resolver } fails { graft.QueryError, std.json.Bad, NotFound }
+{
+    let (count, from, more, edge) = if backward { ("last", "before", "hasPreviousPage", "startCursor") } else { ("first", "after", "hasNextPage", "endCursor") }
+    let query = "query($$c:String){books($count:$size,$from:$$c,orderBy:[$order]){items{id} pageInfo{more:$more edge:$edge}}}"
+    let seen = ""
+    let cursor = "null"
+    for _ in 0..60 {
+        let answer = r.execute(query, "{\"c\":$cursor}")?
+        let ids = listed(answer, "books", "items")?
+        if ids != "" {
+            seen = if seen == "" { ids } else if backward { "$ids,$seen" } else { "$seen,$ids" }
+        }
+        let info = std.json.decode<std.json.Value>(answer)?.get("data")?.get("books")?.get("pageInfo")?
+        if !(info.get("more")?.as_bool() ?? false) { return seen }
+        cursor = std.json.encode(info.get("edge")?)
+    }
+    "endless"
+}
+
+test "live generated queries page through every order" {
+    provide { std.sys.Host } {
+        let r = book_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), sql.ReadOnly, Unrestricted, BookGraph.Routes, PgResolver } {
+            let columns = [("title", "title"), ("rating", "rating"), ("level", "level"), ("added", "added"), ("id", "book_id")]
+            for (one, first) in columns {
+                for (two, second) in columns {
+                    for (a, b) in [("ASC", "ASC"), ("ASC", "DESC"), ("DESC", "ASC"), ("DESC", "DESC")] {
+                        if one == two && a != b { continue }
+                        let want = wanted("TRUE ORDER BY $first $a, $second $b, book_id")?
+                        assert walk(r, "{$one:$a},{$two:$b}", false, 7)? == want
+                        assert walk(r, "{$one:$a},{$two:$b}", true, 7)? == want
+                    }
+                }
+            }
+            let want = wanted("TRUE ORDER BY shelf DESC, book_id")?
+            for size in [1u64, 3, 40, 1000] {
+                assert walk(r, "", false, size)? == want
+                assert walk(r, "", true, size)? == want
+            }
+        }
+    }
+}
+
+test "live generated queries filter like plain SQL" {
+    provide { std.sys.Host } {
+        let r = book_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), sql.ReadOnly, Unrestricted, BookGraph.Routes, PgResolver } {
+            for (filter, condition) in [
+                ("{}", "TRUE"),
+                ("{and:[]}", "TRUE"),
+                ("{or:[]}", "FALSE"),
+                ("{id:{eq:\"9\"}}", "book_id = 9"),
+                ("{id:{in:[\"1\",\"2\",\"99\"]}}", "book_id IN (1, 2)"),
+                ("{id:{in:[]}}", "FALSE"),
+                ("{id:{gt:\"3\",lte:\"8\"}}", "book_id > 3 AND book_id <= 8"),
+                ("{level:{eq:LOW}}", "level = 'LOW'"),
+                ("{level:{ne:LOW}}", "level IS DISTINCT FROM 'LOW'"),
+                ("{level:{gt:LOW}}", "level > 'LOW'"),
+                ("{level:{in:[LOW,HIGH]}}", "level IS NOT NULL"),
+                ("{not:{level:{eq:LOW}}}", "(level = 'LOW') IS NOT TRUE"),
+                ("{rating:{lt:1}}", "rating < 1"),
+                ("{rating:{isNull:true}}", "rating IS NULL"),
+                ("{rating:{isNull:false}}", "rating IS NOT NULL"),
+                ("{added:{eq:\"2025-12-31T22:00:00.000003Z\"}}", "added = '2026-01-01 00:00:00.000003+02'"),
+                ("{ownerId:{eq:\"00000000-0000-0000-0000-000000000001\"}}", "owner_id::text LIKE '%1'"),
+                ("{title:{startsWith:\"Book\"}}", "title LIKE 'Book%'"),
+                ("{title:{contains:\"%_\"}}", "book_id = 9"),
+                ("{title:{contains:\"book\"}}", "FALSE"),
+                ("{title:{containsInsensitive:\"äö\"}}", "book_id = 9"),
+                ("{title:{eq:\"100%_\\\"a\\\\b' ÄÖ\"}}", "book_id = 9"),
+                ("{or:[{title:{eq:\"Book 1\"}},{rating:{gte:1}}],not:{and:[{level:{eq:HIGH}},{title:{ne:\"Book 3\"}}]}}",
+                    "(title = 'Book 1' OR rating >= 1) AND (level = 'HIGH' AND title <> 'Book 3') IS NOT TRUE"),
+            ] {
+                let want = wanted("$condition ORDER BY book_id")?
+                assert listed(r.execute("{shelf(orderBy:[{id:ASC}],filter:$filter){id}}", "{}")?, "shelf", "")? == want
+                let total = if want == "" { 0u64 } else { want.split(",").len() }
+                assert r.execute("{books(filter:$filter){totalCount}}", "{}")? == "{\"data\":{\"books\":{\"totalCount\":$total}}}"
+            }
+            // Relationships take the same arguments for every parent.
+            assert r.execute(r#"{shelf(orderBy:[{id:DESC}],limit:2){id copies(filter:{id:{ne:"40"}}){id}}}"#, "{}")? == r#"{"data":{"shelf":[{"id":"40","copies":[]},{"id":"39","copies":[{"id":"39"}]}]}}"#
+            // A value that the column type cannot hold is an error, not an empty page.
+            assert r.execute(r#"{shelf(filter:{ownerId:{eq:"x"}}){id}}"#, "{}")?.contains("Database read failed")
+        }
+    }
+}

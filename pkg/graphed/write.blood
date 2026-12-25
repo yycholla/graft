@@ -13,6 +13,8 @@ pub struct PgColumn {
     pub optional: bool = false,
     pub assign_create: bool = false,
     pub assign_update: bool = false,
+    pub filter: bool = false,
+    pub sort: bool = false,
 }
 
 @derive(Copy, Eq)

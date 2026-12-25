@@ -144,6 +144,19 @@ def scenarios(server):
 
     # This number once overflowed while the server read it, which stopped the process.
     check("extreme number", send_raw('{"query":"query($n:Int){members(limit:$n){id}}","variables":{"n":10e9223372036854775807}}'), 422)
+    # Cursor pages. A note added in front does not shift the next page.
+    page = "query($a:String){notes(first:2,after:$a,filter:{title:{startsWith:\"Page\"}},orderBy:[{title:DESC}]){totalCount items{title} pageInfo{hasNextPage endCursor}}}"
+    psql(f"INSERT INTO notes (tenant_id, author_id, title) SELECT 1, '{ADA}', 'Page ' || n FROM generate_series(1, 3) n", DB)
+    one = send(page)[1]["data"]["notes"]
+    psql(f"INSERT INTO notes (tenant_id, author_id, title) VALUES (1, '{ADA}', 'Page 9')", DB)
+    two = send(page, {"a": one["pageInfo"]["endCursor"]})[1]["data"]["notes"]
+    check("cursor pages", [[i["title"] for i in p["items"]] + [p["totalCount"], p["pageInfo"]["hasNextPage"]] for p in (one, two)],
+          [["Page 3", "Page 2", 3, True], ["Page 1", 4, False]])
+    check("a cursor does not cross tenants", send(page, {"a": one["pageInfo"]["endCursor"]}, "eve-token")[1]["data"]["notes"]["items"], [])
+    who = '{members(filter:{email:{containsInsensitive:"lin@"}}){name}}'
+    check("email filter", (send(who)[1]["data"], send(who, token="root-token")[1]["data"]), (None, {"members": [{"name": "Lin"}]}))
+    psql("DELETE FROM notes WHERE title LIKE 'Page %'", DB)
+
     many = "{%s}" % " ".join(f"a{n}:members(offset:{n}){{id}}" for n in range(100))
     code, answer = send(many)
     check("statement budget", (code, sum(v is not None for v in (answer["data"] or {}).values()), len(answer["errors"])), (294, 0, 50))

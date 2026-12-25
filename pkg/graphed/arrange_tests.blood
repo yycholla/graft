@@ -1,0 +1,161 @@
+namespace graphed
+
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(table: "books", deleted: "deleted_at")
+pub struct BookRow {
+    @graft.Object(id: true) @PgModel(key: true, column: "book_id", filter: true, sort: true) pub id: i64,
+    @graft.Object(expose: true) @PgModel(filter: true, sort: true) pub title: str,
+    @graft.Object(expose: true) @PgModel(filter: true, sort: true) pub rating: Option<f64>,
+    @graft.Object(scalar: "Level") @PgModel(filter: true, sort: true, format: "text") pub level: Option<str>,
+    @graft.Object(scalar: "DateTime") @PgModel(filter: true, sort: true, format: "utc") pub added: Option<str>,
+    @PgModel(column: "owner_id", format: "text", filter: true) pub ownerId: str,
+    @graft.Object(expose: true) pub shelf: i32,
+}
+
+@derive(PgGraph)
+pub struct BookGraph {
+    @PgGraph(page: "BookConnection", cursors: true, order: "-shelf") pub books: BookRow,
+    @PgGraph(name: "shelf", order: "title,book_id") pub allBooks: BookRow,
+    @PgGraph(owner: "BookRow", parent: "id", result: "id", kind: "integer", many: true, name: "copies", order: "book_id") pub copies: BookRow,
+}
+
+// The owner of a book is private.
+priv layer Reader: graft.Access, SqlAccess {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+    fn rows(model: str) -> RowScope { .Where { predicate: sql"t.shelf < 3" } }
+    fn queryable(model: str, field: str) -> bool { field != "ownerId" }
+}
+
+priv fn book_schema() -> graft.Registry fails { graft.SchemaError } {
+    BookGraph.pg_schema_with([graft.ScalarCodec.string("DateTime")], [graft.EnumType { name: "Level", values: ["LOW", "HIGH"] }])?
+}
+
+priv fn book_rows(count: i64, place: str) -> sql.Rows {
+    let items: Vec<sql.Record> = []
+    for i in 0..count {
+        items.push(sql.Record { vals: [.Int(i), .Text("B$i"), .Null, .Null, .Null, .Text("o"), .Int(1), .Text(place.replace("#", "$i"))] })
+    }
+    sql.Rows { columns: ["id", "title", "rating", "level", "added", "ownerId", "shelf", "#cursor"], items }
+}
+
+priv fn last_statement() -> (str, Vec<sql.Val>) needs { sql.RecorderCtrl } {
+    let all = statements()
+    all[all.len() - 1].clone()
+}
+
+test "opted-in columns get filter and order types" {
+    let sdl = book_schema()?.sdl()
+    assert sdl.contains("books(first: Int, last: Int, after: String, before: String, filter: BookRowFilter, orderBy: [BookRowOrder!]): BookConnection!")
+    assert sdl.contains("shelf(limit: Int, offset: Int, filter: BookRowFilter, orderBy: [BookRowOrder!]): [BookRow!]!")
+    assert sdl.contains("copies(filter: BookRowFilter, orderBy: [BookRowOrder!]): [BookRow!]!")
+    assert sdl.contains("input BookRowOrder @oneOf")
+    assert sdl.contains("enum SortDirection")
+    for name in ["IDFilter", "StringFilter", "FloatFilter", "LevelFilter", "DateTimeFilter"] { assert sdl.contains("input $name") }
+    // Shelf did not opt in, and only text has text comparisons.
+    assert !sdl.contains("IntFilter")
+    assert sdl.split("startsWith").len() == 2
+    assert sdl.contains("edges: [BookRowEdge!]!")
+    // Graphs that do not opt in stay as they were.
+    assert !DemoGraph.pg_schema()?.sdl().contains("orderBy")
+}
+
+test "filters bind every value and combine with the policy" {
+    let r = book_schema()?
+    provide { sql.Recorder(.Postgres), Reader, BookGraph.Routes, PgResolver } {
+        let injection = "x' OR 1=1; --"
+        let _ = r.execute(r#"query($t:String){shelf(filter:{title:{ne:$t,contains:"%"},or:[{rating:{gte:1.5}},{not:{level:{in:[LOW]}}}],added:{isNull:true}}){id}}"#, "{\"t\":\"$injection\"}")?
+        let (text, params) = last_statement()
+        assert !text.contains("OR 1=1")
+        assert params[0] == .Text("{\"title\":\"$injection\"}")
+        assert params[1] == .Text("%")
+        assert text.contains(r#"t."title" IS DISTINCT FROM (SELECT (jsonb_populate_record(NULL::"public"."books", "#)
+        assert text.contains(r#"strpos(t."title"::text, "#)
+        assert text.contains(r#") IS NOT TRUE)"#)
+        assert text.contains(r#"t."added" IS NULL"#) && text.contains(") AND (t.shelf < 3)")
+    }
+}
+
+test "refused arguments never reach SQL" {
+    let r = book_schema()?
+    provide { sql.Recorder(.Postgres), Reader, BookGraph.Routes, PgResolver } {
+        for (args, message) in [
+            ("filter:{title:{eq:$$n}}", "eq cannot be null. Use isNull"),
+            ("filter:{title:null}", "title cannot be null"),
+            ("filter:{or:null}", "or cannot be null"),
+            ("filter:{not:null}", "A filter cannot be null"),
+            ("filter:{ownerId:{eq:\"a\"}}", "Forbidden"),
+            ("filter:{not:{and:[{ownerId:{isNull:true}}]}}", "Forbidden"),
+            ("first:-1", "first cannot be negative"),
+            ("last:-1", "last cannot be negative"),
+            ("first:1,last:1", "Use first or last, not both"),
+            ("after:\"junk\"", "Invalid after cursor for this order"),
+            ("before:\"\"", "Invalid before cursor for this order"),
+            ("filter:{or:[${"{}, ".repeat(101)}]}", "The filter has more than 100 conditions"),
+        ] {
+            let head = if args.contains("$$n") { "query($$n:String)" } else { "" }
+            let answer = r.execute("$head{books($args){items{id}} __typename}", r#"{"n":null}"#)?
+            assert answer.contains("\"message\":\"$message\"")
+        }
+        assert statements().is_empty()
+        // Columns that did not opt in are not part of the schema.
+        assert (try r.execute("{books(filter:{shelf:{eq:1}}){items{id}}}", "{}")).is_err()
+        assert (try r.execute("{books(orderBy:[{ownerId:ASC}]){items{id}}}", "{}")).is_err()
+        assert (try r.execute("{books(orderBy:[{id:ASC,title:ASC}]){items{id}}}", "{}")).is_err()
+    }
+}
+
+test "cursor pages read one extra row and count only on request" {
+    let r = book_schema()?
+    provide { sql.Recorder(.Postgres), Reader, BookGraph.Routes, PgResolver } {
+        let query = "query($$a:String){books(first:2,after:$$a,filter:{title:{eq:\"T\"}}){items{id} edges{cursor node{title}} pageInfo{hasNextPage hasPreviousPage startCursor endCursor}}}"
+        sql.RecorderCtrl.push_rows(book_rows(3, "[1,#]"))
+        let page = std.json.decode<std.json.Value>(r.execute(query, "{}")?)?.get("data")?.get("books")?
+        assert std.json.encode(page.get("items")?) == r#"[{"id":"0"},{"id":"1"}]"#
+        let info = page.get("pageInfo")?
+        assert info.get("hasNextPage")? == .Bool { value: true }
+        assert info.get("hasPreviousPage")? == .Bool { value: false }
+        let edges = page.get("edges")?
+        assert edges.at(0)?.get("cursor")? == info.get("startCursor")?
+        assert edges.at(1)?.get("cursor")? == info.get("endCursor")?
+        assert edges.at(1)?.get("node")?.get("title")? == .Str { value: "B1" }
+        assert statements().len() == 1
+        // The key makes the order total.
+        let (sql_text, _) = last_statement()
+        assert sql_text.contains(r#"jsonb_build_array(t."shelf", t."book_id")::text AS "#)
+        assert sql_text.contains(r#"ORDER BY t."shelf" DESC, t."book_id" ASC LIMIT"#)
+
+        let end = std.json.encode(info.get("endCursor")?)
+        sql.RecorderCtrl.push_rows(book_rows(1, "[1,#]"))
+        let second = r.execute(query, "{\"a\":$end}")?
+        assert second.contains(r#""hasNextPage":false,"hasPreviousPage":true"#)
+        let (next, params) = last_statement()
+        assert next.contains(r#"t."shelf" <= "#) && next.contains(r#"t."book_id" > "#)
+        assert params.contains(.Text(r#"{"shelf":1}"#)) && params.contains(.Text(r#"{"book_id":1}"#))
+        // A cursor of another order is refused.
+        assert r.execute("query($$a:String){books(after:$$a,orderBy:[{title:ASC}]){items{id}}}", "{\"a\":$end}")?.contains("Invalid after cursor for this order")
+
+        sql.RecorderCtrl.push_rows(book_rows(0, ""))
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["count"], items: [sql.Record { vals: [.Int(7)] }] })
+        assert r.execute(r#"{books(last:5,filter:{title:{eq:"T"}}){totalCount pageInfo{endCursor}}}"#, "{}")? == r#"{"data":{"books":{"totalCount":7,"pageInfo":{"endCursor":null}}}}"#
+        let (count, bound) = last_statement()
+        assert count.starts_with("SELECT count(*)") && count.contains("t.shelf < 3") && count.contains(r#"t."deleted_at" IS NULL"#)
+        assert bound == [.Text(r#"{"title":"T"}"#)]
+    }
+}
+
+@derive(Copy, PgGraph)
+priv struct KeylessPages {
+    @PgGraph(page: "WriterPage", cursors: true) pub writers: WriterRow,
+}
+
+@derive(PgGraph)
+priv struct TwoFilters {
+    @PgGraph(filter: "active", column: "active") pub books: BookRow,
+}
+
+test "cursors need a key and one model has one kind of filter" {
+    assert (try KeylessPages.pg_schema()) is .Err(.InvalidRoute { owner: "Query", field: "writers" })
+    assert (try TwoFilters.pg_schema()) is .Err(.InvalidRoute { owner: "Query", field: "books" })
+}

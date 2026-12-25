@@ -9,6 +9,7 @@ pub struct PgGraphAttrs {
     pub owner: str = "Query",
     pub name: str = "",
     pub page: str = "",
+    pub cursors: bool = false,
     pub parent: str = "",
     pub result: str = "id",
     pub many: bool = false,
@@ -26,6 +27,7 @@ pub struct PgGraphAttrs {
     graphed.pg_route, graphed.register_graph_with_root, graphed.load_route, graft.properties, graphed.PgRoutes, sql.Db, graphed.PgGraphAttrs, graphed.SqlAccess, graphed.register_graph_with_leaves,
     graphed.write_route, graphed.SqlWrite,
     graft.EventSource, graphed.open_watch, graphed.next_change, graphed.close_watch, graft.Topics, graphed.SqlWatch, graft.Access, graphed.unknown_watch, graphed.no_change,
+    graphed.count_route,
 ])
 pub trait PgGraph {
     fn pg_schema() -> graft.Registry fails { graft.SchemaError }
@@ -121,6 +123,7 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         let source = std.meta.attr_str(a, "owner", query)?
         let name = std.meta.attr_str(a, "name", f.name)?
         let page = std.meta.attr_str(a, "page", "")?
+        let cursors = std.meta.attr_bool(a, "cursors")?
         let parent = std.meta.attr_str(a, "parent", "")?
         let result = std.meta.attr_str(a, "result", "id")?
         let many = std.meta.attr_bool(a, "many")?
@@ -139,6 +142,9 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         if !root && (parent == "" || page != "" || filter != "" || (many && required)) {
             return .Refuse { field: f.name.clone(), reason: "relationships need a parent key, and page/filter only apply to roots" }
         }
+        if cursors && page == "" {
+            return .Refuse { field: f.name.clone(), reason: "cursors need a page" }
+        }
         if kind != "uuid" && kind != "integer" && kind != "text" {
             return .Refuse { field: f.name.clone(), reason: "expected uuid, integer or text key" }
         }
@@ -146,7 +152,7 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
             return .Refuse { field: f.name.clone(), reason: "pair filter with column, and through with via" }
         }
         let config: std.meta.Expr = quote { $(s.uses[6]) {
-            query: $query, owner: $source, name: $name, page: $page, parent: $parent, result: $result,
+            query: $query, owner: $source, name: $name, page: $page, cursors: $cursors, parent: $parent, result: $result,
             many: $many, required: $required, kind: $kind, through: $through,
             via: $via, target: $target, order: $order, filter: $filter, column: $column,
         } }
@@ -154,6 +160,10 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         routes.push(route)
         let call: std.meta.Expr = quote { $(s.uses[2])::<$(f.ty)>($config, $args, $parents)? }
         dispatch = quote { if $owner == $source && $field == $name { $call } else { $dispatch } }
+        if cursors {
+            let count: std.meta.Expr = quote { $(s.uses[20])::<$(f.ty)>($parents)? }
+            dispatch = quote { if $owner == $page && $field == "totalCount" { $count } else { $dispatch } }
+        }
     }
     let schema: std.meta.Expr = quote { $(s.uses[1])($query, [..$routes])? }
     let codecs = std.meta.param(mut b, 0)
@@ -221,20 +231,6 @@ pub fn pg_route<T: graft.Object + PgModel + sql.Row>(config: PgGraphAttrs) -> Pg
     }
 }
 
-// Order terms use database column names. Never interpolate a raw order clause.
-priv fn graph_order(order: str) -> sql.Query fails { sql.Error } {
-    let parts: Vec<str> = []
-    for term in order.split(",") {
-        let desc = term.starts_with("-")
-        let column = if desc { term[1..term.len()].clone() } else { term.clone() }
-        if !pg_ident(column) { fail .Usage }
-        let dir = if desc { "DESC" } else { "ASC" }
-        parts.push("t.\"$column\" $dir")
-    }
-    if parts.is_empty() { fail .Usage }
-    sql.frag("ORDER BY ${std.text.join(parts, ", ")}")
-}
-
 priv fn valid_join(spec: PgGraphAttrs) -> bool {
     if spec.through == "" { return spec.via == "" }
     let path = spec.through.split(".")
@@ -244,15 +240,14 @@ priv fn valid_join(spec: PgGraphAttrs) -> bool {
 priv fn graph_root(route: PgRoute, mut types: Vec<graft.ObjectType>, mut inputs: Vec<graft.InputObject>) -> graft.Field {
     let spec = route.spec
     let items = graft.TypeRef { name: route.model.name.clone(), required: true }.list(true)
-    let field = graft.Field { name: spec.name.clone(), ty: items.clone(), args: [
-        graft.Input { name: "limit", ty: graft.TypeRef { name: "Int" } },
-        graft.Input { name: "offset", ty: graft.TypeRef { name: "Int" } },
-    ] }
+    let field = graft.Field { name: spec.name.clone(), ty: items.clone(), args: page_args(spec.cursors) }
     if spec.page != "" {
-        types.push(graft.ObjectType { name: spec.page.clone(), fields: [
+        let page = graft.ObjectType { name: spec.page.clone(), fields: [
             graft.describe_field("totalCount", "Int", true),
             graft.Field { name: "items", ty: items.clone() },
-        ] })
+        ] }
+        if spec.cursors { describe_cursors(route.model.name, mut page, mut types) }
+        types.push(move page)
         field.ty = graft.TypeRef { name: spec.page.clone(), required: true }
     }
     if spec.filter != "" {
@@ -262,6 +257,7 @@ priv fn graph_root(route: PgRoute, mut types: Vec<graft.ObjectType>, mut inputs:
         ] })
         field.args.push(graft.Input { name: "filter", ty: graft.TypeRef { name } })
     }
+    arrange_args(route, mut field, mut inputs)
     field
 }
 
@@ -285,8 +281,8 @@ pub fn register_graph_with_leaves(query: str, routes: Vec<PgRoute>, move codecs:
     for i in 0..routes.len() {
         let route = routes[i]
         let spec = route.spec
-        if spec.query != query || (try graph_order(spec.order)).is_err() || !valid_join(spec) ||
-            (spec.filter != "" && !pg_ident(spec.column)) ||
+        if spec.query != query || (try order_terms(spec.order)).is_err() || !valid_join(spec) ||
+            (spec.filter != "" && !pg_ident(spec.column)) || !arranges(route) ||
             route.joined != (spec.through != "") {
             fail .InvalidRoute { owner: spec.owner.clone(), field: spec.name.clone() }
         }
@@ -356,7 +352,9 @@ pub fn register_graph_with_leaves(query: str, routes: Vec<PgRoute>, move codecs:
             if spec.owner != name || spec.write != "" || spec.watch { continue }
             let ty = graft.TypeRef { name: route.model.name.clone(), required: spec.many || spec.required }
             if spec.many { ty = ty.list(true) }
-            obj.fields.push(graft.Field { name: spec.name.clone(), ty })
+            let edge = graft.Field { name: spec.name.clone(), ty }
+            if spec.many { arrange_args(route, mut edge, mut inputs) }
+            obj.fields.push(move edge)
         }
         types.push(move obj)
     }
@@ -391,7 +389,15 @@ pub fn load_route<T: PgModel + sql.Row + std.Json + graft.Object>(spec: PgGraphA
     let deleted = PgModel.pg_deleted<T>()
     let predicate = sql"TRUE"
     if deleted != "" { predicate = sql"t.${sql.ident(deleted)} IS NULL" }
-    let order = graph_order(spec.order)?
+    let target = arranged<T>()
+    let arrangement = match (try arrange(target, spec, args)) {
+        .Ok(value) => value,
+        .Err(.Refused { message }) => {
+            return Vec.filled<Result<std.json.Value, str>>(if spec.owner == spec.query { 1 } else { parents.len() }, .Err(message.clone()))
+        },
+        .Err(.InvalidOrder) => fail .Usage,
+    }
+    let order = order_sql(arrangement.terms, false, (args.get("orderBy") ?? .Null) != .Null)
     if spec.owner == spec.query {
         if spec.filter != "" {
             let filter = args.get("filter") ?? .Null
@@ -399,8 +405,11 @@ pub fn load_route<T: PgModel + sql.Row + std.Json + graft.Object>(spec: PgGraphA
                 predicate = sql"$predicate AND t.${sql.ident(spec.column)} = $value"
             }
         }
+        predicate = sql"$predicate AND (${arrangement.filter})"
+        if spec.cursors { return [cursor_page<T>(target, args, predicate, arrangement.terms)?] }
         return [.Ok(pg_page<T>(args, predicate, order, spec.page != "")?)]
     }
+    predicate = sql"$predicate AND (${arrangement.filter})"
     let join = sql.frag("")
     if spec.through != "" {
         if !valid_join(spec) { fail .Usage }

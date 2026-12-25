@@ -306,10 +306,13 @@ graphed.child scopes reserve parameter space across bind batches
 graphed.connection aliases share child reads while completing distinct windows
 graphed.connection uses derived names and renamed foreign key
 graphed.create binds one payload and omits defaulted columns
+graphed.cursor pages read one extra row and count only on request
+graphed.cursors need a key and one model has one kind of filter
 graphed.delete honors the soft-delete column
 graphed.derived postgres projection
 graphed.derived schema and values exclude storage fields
 graphed.empty postgres relation and negative pagination never query
+graphed.filters bind every value and combine with the policy
 graphed.generated graph binds enum and scalar serializers without SQL format expressions
 graphed.generated graph rejects unregistered numeric custom scalars before SQL
 graphed.generated layer batches both directions and preserves nulls
@@ -327,10 +330,12 @@ graphed.missing or null assigned values cancel the write without naming the colu
 graphed.nested payload completion reads pending SQL and can abort the operation
 graphed.no parent rows skip the child lookup
 graphed.operation selection precedes SQL and isolates relationship reads
+graphed.opted-in columns get filter and order types
 graphed.page aliases authorize only selected parents and skip empty relationship reads
 graphed.pagination variables and aliases share one SQL read
 graphed.pg.only objects with a topic are forwarded
 graphed.postgres resolver keeps driver failures private
+graphed.refused arguments never reach SQL
 graphed.scope cannot be widened by an OR filter or empty policy
 graphed.service batches SQL and never emits hidden join keys
 graphed.shared root batches preserve public policy rows and enforce child field denial
@@ -343,6 +348,7 @@ graphed.write policy denies before SQL and scopes both row versions
 graphed.write registration requires keys, allowlists and a separate root
 notes.members cannot delete and cannot read another email
 notes.one request cannot run an unbounded number of statements
+notes.only administrators can search for an email address
 notes.session tokens are hashed before they reach SQL
 notes.subscribers follow only the notes of their own tenant
 server.server authenticates before running GraphQL

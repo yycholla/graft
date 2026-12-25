@@ -5,6 +5,8 @@ pub struct PgGraphAttrs {
     pub mutation: str = "Mutation",
     pub subscription: str = "Subscription",
     pub write: str = "",
+    pub conflict: str = "",
+    pub limit: u64 = BROAD_ROWS,
     pub watch: bool = false,
     pub owner: str = "Query",
     pub name: str = "",
@@ -30,6 +32,7 @@ pub struct PgGraphAttrs {
     graphed.write_route, graphed.SqlWrite,
     graft.EventSource, graphed.open_watch, graphed.next_change, graphed.close_watch, graft.Topics, graphed.SqlWatch, graft.Access, graphed.unknown_watch, graphed.no_change,
     graphed.count_route, graphed.pages_of, graphed.pg_edge, graphed.aggregate_route,
+    graphed.broad_route,
 ])
 pub trait PgGraph {
     fn pg_schema() -> graft.Registry fails { graft.SchemaError }
@@ -109,24 +112,26 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         }
         let write = std.meta.attr_str(a, "write", "")?
         if std.meta.has_attr(a, "write")? {
-            if write_action(write).is_none() {
-                return .Refuse { field: f.name.clone(), reason: "expected write: create, update or delete" }
-            }
-            for attr in a {
-                if attr.key != "write" && attr.key != "name" {
-                    return .Refuse { field: f.name.clone(), reason: "a write accepts only name" }
-                }
-            }
+            if broad_refusal(write, a)? is .Some(reason) { return .Refuse { field: f.name.clone(), reason } }
             writes = true
             let label = std.meta.attr_str(a, "name", f.name)?
+            let conflict = std.meta.attr_str(a, "conflict", "")?
+            let limit = std.meta.attr_int(a, "limit", BROAD_ROWS.to_i64())?.to_u64()
             let config: std.meta.Expr = quote { $(s.uses[6]) {
                 query: $query, mutation: $mutation, owner: $mutation, name: $label, write: $write,
+                conflict: $conflict, limit: $limit,
             } }
             let route: std.meta.Expr = quote { $(s.uses[0])::<$(f.ty)>($config) }
             routes.push(route)
             let call: std.meta.Expr = quote { $(s.uses[9])::<$(f.ty)>($config, $args)? }
+            if broad_write(write).is_some() { call = quote { $(s.uses[24])::<$(f.ty), $model>($config, $args)? } }
             dispatch = quote { if $owner == $mutation && $field == $label { $call } else { $dispatch } }
             continue
+        }
+        for attr in a {
+            if attr.key == "conflict" || attr.key == "limit" {
+                return .Refuse { field: f.name.clone(), reason: "conflict and limit belong on a write" }
+            }
         }
         let source = std.meta.attr_str(a, "owner", query)?
         let name = std.meta.attr_str(a, "name", f.name)?
@@ -313,11 +318,9 @@ pub fn register_graph_with_leaves(query: str, routes: Vec<PgRoute>, move codecs:
             fail .InvalidRoute { owner: spec.owner.clone(), field: spec.name.clone() }
         }
         if spec.write != "" {
-            let .Some(action) = write_action(spec.write) else {
-                fail .InvalidRoute { owner: spec.owner.clone(), field: spec.name.clone() }
-            }
             if spec.owner != spec.mutation || (writes.name != "" && writes.name != spec.mutation) { fail .InvalidMutationRoot }
-            let .Some(field) = write_field(route, action, mut inputs) else {
+            let field: Option<graft.Field> = if write_action(spec.write) is .Some(action) { write_field(route, action, mut inputs) } else { broad_field(route, routes, mut types, mut inputs) }
+            let .Some(field) = field else {
                 fail .InvalidRoute { owner: spec.owner.clone(), field: spec.name.clone() }
             }
             writes.name = spec.mutation.clone()

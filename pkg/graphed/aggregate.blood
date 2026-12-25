@@ -5,7 +5,7 @@ namespace graphed
 priv const PARTS: Vec<str> = ["key", "sum", "avg", "min", "max"]
 
 // One value of a result row, such as `sum.words`.
-priv struct Cell {
+priv struct AggregateCell {
     priv part: str,
     priv name: str,
     // The Blood type of the value, by its GraphQL name.
@@ -19,7 +19,7 @@ priv struct Cell {
 priv struct Grouping {
     // Database expressions of the key, without output format.
     priv keys: Vec<str>,
-    priv cells: Vec<Cell>,
+    priv cells: Vec<AggregateCell>,
     priv order: Vec<str>,
     priv filter: sql.Query,
     priv limit: u64,
@@ -118,9 +118,9 @@ priv fn aggregate_sql(c: PgColumn, part: str) -> str {
 }
 
 // The value to return. A key or an extreme looks as it does in a row.
-priv fn aggregate_cell(c: PgColumn, part: str) -> Cell {
+priv fn aggregate_cell(c: PgColumn, part: str) -> AggregateCell {
     let plain = aggregate_sql(c, part)
-    let cell = Cell { part: part.clone(), name: c.name.clone(), kind: c.scalar.clone(), text: "" }
+    let cell = AggregateCell { part: part.clone(), name: c.name.clone(), kind: c.scalar.clone(), text: "" }
     if part == "avg" || (part == "sum" && c.scalar == "Float") {
         cell.kind = "Float"
         cell.text = "$plain::float8"
@@ -185,8 +185,8 @@ priv fn order_term(t: Target, groups: Vec<PgColumn>, part: str, value: std.json.
 
 priv fn not_grouped(name: str) -> graft.Fault { bad_input("$name is not in groupBy") }
 
-priv fn result_cells(t: Target, groups: Vec<PgColumn>) -> Vec<Cell> needs { SqlAccess } {
-    let out: Vec<Cell> = []
+priv fn result_cells(t: Target, groups: Vec<PgColumn>) -> Vec<AggregateCell> needs { SqlAccess } {
+    let out: Vec<AggregateCell> = []
     for part in PARTS {
         for c in t.columns {
             if !aggregates(c, part) { continue }
@@ -256,7 +256,7 @@ priv fn cell_value(kind: str, value: sql.Val) -> std.json.Value fails { sql.Erro
 
 // `values` starts with the count. The other values follow the cells that the
 // statement computed.
-priv fn aggregate_row(cells: Vec<Cell>, values: [sql.Val]) -> std.json.Value fails { sql.Error } {
+priv fn aggregate_row(cells: Vec<AggregateCell>, values: [sql.Val]) -> std.json.Value fails { sql.Error } {
     let .Int(count) = values[0] else { fail .Decode }
     let row = std.json.object()
     row.push("count", pg_json(count)?)

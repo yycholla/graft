@@ -1,5 +1,5 @@
 // Compares a graph with the real database before the server takes requests. The
-// catalogs are read in at most four statements, however large the graph is.
+// catalogs are read in at most six statements, however large the graph is.
 namespace graphed
 
 @derive(Copy, Eq, Show)
@@ -107,6 +107,15 @@ priv struct Comparison {
     priv problem: PgProblem,
 }
 
+@derive(Copy, sql.Row)
+priv struct Number { priv n: i64 }
+
+// Values of one type, reported if PostgreSQL has no `min` and `max` for it.
+priv struct Extreme {
+    priv oid: i64,
+    priv problem: PgProblem,
+}
+
 priv struct Catalog {
     priv tables: Map<str, LiveTable>,
     priv columns: Map<str, LiveColumn>,
@@ -118,6 +127,9 @@ priv struct Catalog {
 priv struct Report {
     priv problems: Vec<PgProblem> = [],
     priv comparisons: Vec<Comparison> = [],
+    priv extremes: Vec<Extreme> = [],
+    // Fields whose SQL needs PostgreSQL 17.
+    priv merges: Vec<Need> = [],
     priv hidden: Vec<Hidden> = [],
 }
 
@@ -206,7 +218,7 @@ priv fn check_routes(routes: Vec<PgRoute>) -> Vec<PgProblem> needs { sql.Db } fa
     let seen: Set<str> = Set.new()
     for route in routes {
         if seen.insert(route.model.name.clone()) { check_model(mut report, catalog, route) }
-        if route.spec.write != "" { check_write(mut report, catalog, route) } else if route.spec.watch {
+        if broad_write(route.spec.write) is .Some(kind) { check_broad(mut report, catalog, route, kind) } else if write_action(route.spec.write) is .Some(action) { check_write(mut report, catalog, route, action) } else if route.spec.watch {
             check_partial(mut report, catalog, table_id(route.relation), key_columns(route), route.spec.owner, route.spec.name, "reading a changed row")
         } else {
             check_read(mut report, catalog, route)
@@ -218,6 +230,8 @@ priv fn check_routes(routes: Vec<PgRoute>) -> Vec<PgProblem> needs { sql.Db } fa
         report.add(.Error, table.owner, "", "the role needs SELECT on ${table.id} (${std.text.join(table.columns, ", ")})")
     }
     check_comparisons(mut report)?
+    check_extremes(mut report)?
+    check_version(mut report)?
     report.problems
 }
 
@@ -352,6 +366,53 @@ priv fn check_comparisons(mut r: Report) needs { sql.Db } fails { sql.Error } {
     }
 }
 
+priv fn check_extremes(mut r: Report) needs { sql.Db } fails { sql.Error } {
+    let oids: Vec<i64> = []
+    for e in r.extremes {
+        if !oids.contains(e.oid) { oids.push(e.oid) }
+    }
+    if oids.is_empty() { return }
+    let bad = match (try without_extremes(oids)) {
+        .Ok(value) => value,
+        .Err(error) => {
+            if unanswered(error) { fail error }
+            r.add(.Warning, "PostgreSQL", "", "pg_proc is not readable, so aggregates were not checked")
+            return
+        },
+    }
+    for e in r.extremes {
+        for type_without in bad {
+            if type_without.n == e.oid && !r.problems.contains(e.problem) { r.problems.push(e.problem.clone()) }
+        }
+    }
+}
+
+// `max` exists for the same types as `min`.
+priv fn without_extremes(oids: Vec<i64>) -> Vec<Number> needs { sql.Db } fails { sql.Error } {
+    let json = std.json.encode(oids)
+    sql"""
+        SELECT t.oid::bigint AS n FROM jsonb_array_elements_text($json::jsonb) AS w(oid)
+        JOIN pg_catalog.pg_type t ON t.oid = w.oid::oid
+        WHERE NOT EXISTS (
+            SELECT 1 FROM pg_catalog.pg_proc p WHERE p.proname = 'min' AND p.prokind = 'a' AND p.pronargs = 1
+                AND pg_function_is_visible(p.oid)
+                AND (p.proargtypes[0] = t.oid OR (t.typtype = 'e' AND p.proargtypes[0] = 'anyenum'::regtype)
+                    OR (t.typcategory = 'A' AND p.proargtypes[0] = 'anyarray'::regtype)
+                    OR EXISTS (SELECT 1 FROM pg_catalog.pg_cast k
+                        WHERE k.castsource = t.oid AND k.casttarget = p.proargtypes[0] AND k.castcontext = 'i'))
+        )
+        """.query_as<Number>()?
+}
+
+priv fn check_version(mut r: Report) needs { sql.Db } fails { sql.Error } {
+    if r.merges.is_empty() { return }
+    let found = sql"SELECT current_setting('server_version_num')::bigint AS n".query_as<Number>()?
+    for version in found {
+        if version.n >= 170000 { return }
+    }
+    for need in std.mem.take(mut r.merges) { r.add(.Error, need.owner, need.field, "createMany needs PostgreSQL 17 or newer") }
+}
+
 // The table, if its columns can be checked.
 priv fn known_table(c: Catalog, id: str) -> Option<LiveTable> { c.tables.lookup(id) }
 
@@ -392,9 +453,17 @@ priv fn check_model(mut r: Report, c: Catalog, route: PgRoute) {
     }
     for column in route.columns {
         if column.filter { check_partial(mut r, c, id, [column.column.clone()], model, column.name, "this filter") }
-        if !column.filter && !column.sort { continue }
+        if !column.filter && !column.sort && !column.group && !column.aggregate { continue }
         let .Some(live) = c.columns.lookup("$id.${column.column}") else { continue }
-        r.compare(live.oid, live.oid, model, column.name, "PostgreSQL cannot compare values of type ${live.shown}, so this column cannot be filtered or sorted")
+        if column.filter || column.sort || column.group {
+            r.compare(live.oid, live.oid, model, column.name, "PostgreSQL cannot compare values of type ${live.shown}, so this column cannot be filtered, sorted or grouped")
+        }
+        if column.aggregate {
+            r.extremes.push(Extreme { oid: live.oid, problem: PgProblem {
+                severity: .Error, owner: model.clone(), field: column.name.clone(),
+                message: "PostgreSQL has no min and max for type ${live.shown}, so every aggregate of this model fails. Use `group` alone",
+            } })
+        }
     }
     check_unique(mut r, c, route, id, key_columns(route))
 }
@@ -523,7 +592,8 @@ priv fn PgGraphAttrs.need(spec: PgGraphAttrs, why: str) -> Need {
 priv fn check_read(mut r: Report, c: Catalog, route: PgRoute) {
     let spec = route.spec
     let id = table_id(route.relation)
-    if known_table(c, id).is_none() { return }
+    // An aggregate sorts only by its own values.
+    if known_table(c, id).is_none() || spec.aggregate { return }
     // Registration reports an invalid order.
     for term in order_terms(spec.order) ?? [] {
         let .Some(live) = read_column(mut r, c, id, term.column, spec.need(", which `order` names")) else { continue }
@@ -609,11 +679,55 @@ priv fn check_index(mut r: Report, c: Catalog, id: str, column: str, spec: PgGra
     r.add(.Warning, spec.owner, spec.name, "no index starts with $id.$column, so this relationship scans the whole table")
 }
 
-priv fn check_write(mut r: Report, c: Catalog, route: PgRoute) {
+priv fn check_broad(mut r: Report, c: Catalog, route: PgRoute, kind: BroadWrite) {
+    match kind {
+        .CreateMany => {
+            check_write(mut r, c, route, .Create)
+            r.merges.push(route.spec.need(""))
+        },
+        .UpdateMany => check_write(mut r, c, route, .Update),
+        .DeleteMany => check_write(mut r, c, route, .Delete),
+        .Upsert => {
+            check_write(mut r, c, route, .Create)
+            check_conflict(mut r, c, route)
+        },
+    }
+}
+
+// ON CONFLICT fails without a unique index on exactly these columns. It writes
+// the first of them even if nothing else changes.
+priv fn check_conflict(mut r: Report, c: Catalog, route: PgRoute) {
+    let spec = route.spec
+    let id = table_id(route.relation)
+    // Registration reports an invalid conflict.
+    let .Some(target) = conflict_columns(route.columns, spec.conflict) else { return }
+    let changed: Vec<str> = []
+    for column in route.columns {
+        if column.assign_update || (column.create && column.update && !target.contains(column.column)) { changed.push(column.column.clone()) }
+    }
+    if changed.is_empty() { changed.push(target[0].clone()) }
+    let denied: Vec<str> = []
+    for name in changed {
+        if c.columns.lookup("$id.$name") is .Some(live) && !live.updatable { denied.push(name.clone()) }
+    }
+    if !denied.is_empty() { r.add(.Error, spec.owner, spec.name, "the role needs UPDATE on $id (${std.text.join(denied, ", ")})") }
+    if !c.indexed || known_table(c, id).is_none() { return }
+    for index in c.indexes {
+        let names = index_names(index)
+        if index.id != id || !index.single || (index.partial && route.deleted == "") || names.len() != target.len() { continue }
+        let same = true
+        for name in names {
+            if !target.contains(name) { same = false }
+        }
+        if same { return }
+    }
+    r.add(.Error, spec.owner, spec.name, "no unique index has exactly the columns of `conflict` (${std.text.join(target, ", ")}) on $id")
+}
+
+priv fn check_write(mut r: Report, c: Catalog, route: PgRoute, action: WriteAction) {
     let spec = route.spec
     let id = table_id(route.relation)
     let .Some(table) = known_table(c, id) else { return }
-    let .Some(action) = write_action(spec.write) else { return }
     let (accepted, verb) = match action {
         .Create => (CAN_INSERT, "INSERT"),
         .Update => (CAN_UPDATE, "UPDATE"),

@@ -150,7 +150,7 @@ priv fn problems_of<G: PgGraph>(url: str) -> str
     let pool = sql.pg.Pool.open_url(url)?
     defer pool.close()
     let lines: Vec<str> = []
-    provide { sql.pg.Pooled(pool), sql.ReadOnly, sql.QueryBudget(4) } {
+    provide { sql.pg.Pooled(pool), sql.ReadOnly, sql.QueryBudget(6) } {
         for p in pg_check<G>()? { lines.push(p.text()) }
     }
     lines.sort()
@@ -185,7 +185,7 @@ test "live generated schema check reports each mistake" {
             error: BadLabel.novelId: verify.novel_labels.novel_ref does not exist
             error: BadRow.active: verify.bad.active has type boolean, which cannot be read as str. Add `format: "text"`
             error: BadRow.clock: verify.bad.clock has type time without time zone, but `format: "utc"` needs timestamptz
-            error: BadRow.doc: PostgreSQL cannot compare values of type json, so this column cannot be filtered or sorted
+            error: BadRow.doc: PostgreSQL cannot compare values of type json, so this column cannot be filtered, sorted or grouped
             error: BadRow.labels: verify.labels.ident does not exist, which `target` names
             error: BadRow.labels: verify.novel_labels.labl_id does not exist, which `via` names
             error: BadRow.lost: table verify.nowhere does not exist
@@ -389,5 +389,54 @@ test "live generated schema check compares types like PostgreSQL" {
                 }
             }
         }
+    }
+}
+
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(table: "tasks", deleted: "deleted_at")
+priv struct CheckedTask {
+    @graft.Object(id: true) @PgModel(key: true, aggregate: true) pub id: i64,
+    @PgModel(column: "tenant_id", assign: "create", group: true) pub tenantId: i64,
+    @graft.Object(expose: true) @PgModel(create: true, filter: true, group: true) pub slug: str,
+    @graft.Object(expose: true) @PgModel(create: true, update: true, aggregate: true) pub title: str,
+}
+
+@derive(PgGraph)
+priv struct CheckedTasks {
+    pub tasks: CheckedTask,
+    @PgGraph(aggregate: true) pub taskStats: CheckedTask,
+    @PgGraph(write: "createMany") pub createTasks: CheckedTask,
+    @PgGraph(write: "updateMany") pub updateTasks: CheckedTask,
+    @PgGraph(write: "deleteMany") pub deleteTasks: CheckedTask,
+    @PgGraph(write: "upsert", conflict: "slug,tenantId") pub saveTask: CheckedTask,
+}
+
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(table: "entries")
+priv struct CheckedEntry {
+    @graft.Object(scalar: "UUID") @PgModel(key: true, format: "text", create: true, aggregate: true) pub id: str,
+    @graft.Object(expose: true) @PgModel(create: true, update: true) pub label: str,
+}
+
+@derive(PgGraph)
+priv struct CheckedEntries {
+    pub entries: CheckedEntry,
+    @PgGraph(aggregate: true) pub entryStats: CheckedEntry,
+    @PgGraph(write: "createMany") pub createEntries: CheckedEntry,
+    @PgGraph(write: "upsert", conflict: "label") pub saveEntry: CheckedEntry,
+    @PgGraph(write: "upsert", conflict: "id") pub saveById: CheckedEntry,
+}
+
+test "live generated schema check covers bulk writes, upserts and aggregates" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("GRAPHED_WRITE_URL") ?? ""
+        assert problems_of<CheckedTasks>(url)? == ""
+        assert problems_of<CheckedEntries>(url)? == """
+            error: CheckedEntry.id: PostgreSQL has no min and max for type uuid, so every aggregate of this model fails. Use `group` alone
+            error: Mutation.createEntries: this create never writes columns of public.entries that are NOT NULL without a default (owner_id)
+            error: Mutation.saveById: this create never writes columns of public.entries that are NOT NULL without a default (owner_id)
+            error: Mutation.saveEntry: no unique index has exactly the columns of `conflict` (label) on public.entries
+            error: Mutation.saveEntry: this create never writes columns of public.entries that are NOT NULL without a default (owner_id)
+            """
     }
 }

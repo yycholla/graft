@@ -1,0 +1,91 @@
+// The PostgreSQL graph behind the filter example. The browser has no database,
+// so the engine records the SQL that Graft writes. The build runs that SQL on
+// PostgreSQL, and the page hands the rows back to Graft for the answer.
+namespace orchard
+
+@derive(graphed.PgModel, graft.Object, sql.Row, std.Json)
+@graphed.PgModel(table: "trees")
+pub struct TreeRow {
+    @graft.Object(id: true) @graphed.PgModel(key: true) pub id: i64,
+    @graft.Object(expose: true) pub variety: str,
+}
+
+@derive(graphed.PgModel, graft.Object, sql.Row, std.Json)
+@graphed.PgModel(table: "notes")
+pub struct NoteRow {
+    @graft.Object(id: true) @graphed.PgModel(key: true) pub id: i64,
+    @graft.Object(expose: true) @graphed.PgModel(filter: true) pub text: str,
+    @graphed.PgModel(column: "tree_id") pub treeId: i64,
+}
+
+@derive(graphed.PgGraph)
+pub struct Records {
+    pub trees: TreeRow,
+    @graphed.PgGraph(owner: "TreeRow", parent: "id", result: "treeId",
+        kind: "integer", many: true, filterable: true)
+    pub notes: NoteRow,
+}
+
+// [scope]
+priv layer Reader(name: str): graphed.SqlAccess {
+    // The rows that exist for this reader.
+    fn rows(model: str) -> graphed.RowScope {
+        if model != "NoteRow" || name == "head gardener" {
+            return .All
+        }
+        .Where { predicate: sql"t.author = $name" }
+    }
+    // What this reader may filter by.
+    fn queryable(model: str, field: str) -> bool {
+        name != "visitor"
+    }
+}
+// [/scope]
+
+priv layer Open: graft.Access {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+}
+
+/// A row of `trees`, as PostgreSQL returned it.
+@derive(std.Json)
+priv struct Found { priv id: i64, priv variety: str }
+
+@derive(std.Json)
+priv struct Statement { priv text: str, priv values: Vec<str> }
+
+priv fn shown(v: sql.Val) -> str {
+    match v {
+        .Text(s) => s.clone(),
+        .Int(n) => "$n",
+        .Bool(b) => "$b",
+        .Real(x) => "$x",
+        _ => "null",
+    }
+}
+
+/// Runs one request for `viewer`. `rows` answers the only statement it may send.
+/// The reply also holds the SQL, with its bound values as text.
+priv fn search(query: str, viewer: str, rows: str) -> str {
+    let .Ok(r) = try Records.pg_schema() else { return "" }
+    let .Ok(found) = try std.json.decode<Vec<Found>>(rows) else { return "" }
+    let items: Vec<sql.Record> = []
+    for f in found { items.push(sql.Record { vals: [.Int(f.id), .Text(f.variety.clone())] }) }
+    provide { sql.Recorder(.Postgres), Open, Reader(viewer), Records.Routes, graphed.PgResolver } {
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id", "variety"], items })
+        let body = match (try r.execute(query, "{}")) {
+            .Ok(b) => b.clone(),
+            .Err(error) => graft.refusal([graft.RequestError { error: error.clone() }]),
+        }
+        let sent: Vec<Statement> = []
+        for call in sql.RecorderCtrl.calls() {
+            if call is .Query { sql, params } {
+                let values: Vec<str> = []
+                for p in params { values.push(shown(p)) }
+                sent.push(Statement { text: sql.clone(), values })
+            }
+        }
+        "{\"body\":$body,\"sql\":${std.json.encode(sent)}}"
+    }
+}

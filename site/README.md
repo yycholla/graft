@@ -16,6 +16,8 @@ You need Blood on `PATH`, plus Clang and `wasm-ld`. `bun build.ts --page` reuses
 | Path | Purpose |
 |---|---|
 | [engine/orchard.blood](engine/orchard.blood) | The example schema, data, access policy and transaction |
+| [engine/ledger.blood](engine/ledger.blood) | The PostgreSQL graph and policy of the filter example, which records its SQL |
+| [records.ts](records.ts) | Runs that SQL on PostgreSQL (PGlite) during the build and keeps the rows |
 | [engine/tree.blood](engine/tree.blood) | Lays out a JSON response as a tree |
 | [engine/ink.blood](engine/ink.blood) | Draws it as a halftone |
 | [engine/forest.blood](engine/forest.blood) | Grows the forest and moves the fog around the cursor |
@@ -25,7 +27,7 @@ You need Blood on `PATH`, plus Clang and `wasm-ld`. `bun build.ts --page` reuses
 | [src/query.ts](src/query.ts) | Edits the query when you click a branch or a field |
 | [src/demos.ts](src/demos.ts) | The queries on the page |
 
-`build.ts` runs the engine and prints its answers into `index.html`, so the page reads well without JavaScript. Without WebGL 2, a plain moon stands in for the forest. The fog stays still for readers who prefer reduced motion, and a button stills it for everyone else. The Blood code on the page is cut from `orchard.blood` between `// [name]` markers, the schema is Graft's own SDL, and the status table comes from [CONFORMANCE.md](../CONFORMANCE.md).
+`build.ts` runs the engine and prints its answers into `index.html`, so the page reads well without JavaScript. Without WebGL 2, a plain moon stands in for the forest. The fog stays still for readers who prefer reduced motion, and a button stills it for everyone else. The Blood code on the page is cut from `orchard.blood` and `ledger.blood` between `// [name]` markers, the schema is Graft's own SDL, and the status table comes from [CONFORMANCE.md](../CONFORMANCE.md).
 
 After changing the Blood tests, run `blood run gdev.main -- ratchet` from the repository root.
 

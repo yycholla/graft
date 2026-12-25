@@ -1,0 +1,525 @@
+// Everything the explorer knows and does, without a window. The window turns
+// input into `Act`s and carries out the `Effect`s that an update asks for.
+namespace graft.explorer
+
+@derive(Copy, Eq)
+pub enum Box { Query, Variables, Headers, Reply, Sdl }
+
+@derive(Copy, Eq)
+pub enum Mode { Workbench, Overview }
+@derive(Copy, Eq)
+pub enum LeftTab { Builder, Docs, Sdl, History }
+@derive(Copy, Eq)
+pub enum ReplyTab { Json, Tree }
+
+pub enum Link {
+    Asking,
+    Open,
+    Refused { message: str },
+}
+
+pub enum Act {
+    Ready { answer: Answer },
+    Run,
+    Reload,
+    Undo,
+    Redo,
+    CopyReply,
+    Press { pane: Box, stroke: Stroke, extend: bool },
+    Type { pane: Box, text: str },
+    Place { pane: Box, at: u64, extend: bool, clicks: u32 },
+    Pull { pane: Box, at: u64 },
+    Wheel { pane: Box, columns: f32, points: f32 },
+    Copy { pane: Box, cut: bool },
+    Paste { pane: Box },
+    Pasted { pane: Box, text: str },
+    ToggleField { path: str },
+    ToggleArgument { path: str, name: str },
+    SetValue { path: str, name: str, text: str },
+    Expand { path: str },
+    Root { keyword: str },
+    Show { mode: Mode },
+    Left { tab: LeftTab },
+    Lower { pane: Box },
+    Reply { tab: ReplyTab },
+    Climb { path: str },
+    Topic { name: str },
+    TopicBack,
+    Search { text: str },
+    Restore { at: u64 },
+    Repair { at: u64 },
+    Visit { at: u64 },
+    Accept { at: u64 },
+    Suggest,
+    Dismiss,
+}
+
+pub enum Effect {
+    Send { call: Call },
+    Copy { text: str },
+    Paste { pane: Box },
+}
+
+/// One request that ran.
+pub struct Past {
+    pub title: str,
+    pub keyword: str,
+    pub query: str,
+    pub variables: str,
+    pub status: u64,
+    pub micros: u64,
+    pub failed: bool,
+}
+
+priv struct Snapshot { priv query: str, priv caret: u64, priv variables: str }
+
+pub struct Desk {
+    pub label: str = "",
+    pub link: Link = .Asking,
+    pub book: Option<Book> = .None,
+    pub mode: Mode = .Workbench,
+    pub left: LeftTab = .Builder,
+    pub lower: Box = .Variables,
+    pub reply_tab: ReplyTab = .Json,
+    pub query: Pane = Pane {},
+    pub variables: Pane = Pane {},
+    pub headers: Pane = Pane {},
+    pub reply: Pane = Pane { read_only: true },
+    pub sdl: Pane = Pane { read_only: true },
+    /// The operation keyword that the builder and the overview show.
+    pub keyword: str = "query",
+    /// Open rows of the builder, as `keyword:path`.
+    pub open: Set<str> = Set.new(),
+    /// Where the overview stands.
+    pub perch: str = "",
+    /// Types and `Owner.field`s visited in the docs, the current one last.
+    pub topics: Vec<str> = [],
+    pub search: str = "",
+    pub problems: Vec<Problem> = [],
+    pub sight: Sight = Sight { word: Span { at: 0, end: 0 } },
+    /// Whether the offers at the caret show, and which one is marked.
+    pub offering: bool = false,
+    pub offer: u64 = 0,
+    pub answer: Option<Answer> = .None,
+    /// Errors in the last answer.
+    pub errors: Vec<str> = [],
+    /// The answer's `data`, for the tree.
+    pub data: std.json.Value = .Null,
+    pub past: Vec<Past> = [],
+    pub note: str = "",
+    /// Work for whoever runs this desk.
+    pub outbox: Vec<Effect> = [],
+    pub pending: Option<u64> = .None,
+    priv sent: Option<Past> = .None,
+    // The schema question in flight, and whether it is the older one.
+    priv asking: Option<u64> = .None,
+    priv older: bool = false,
+    priv next: u64 = 1,
+    priv undo: Vec<Snapshot> = [],
+    priv redo: Vec<Snapshot> = [],
+    // A run of typing is one step to undo.
+    priv typing: bool = false,
+}
+
+/// A desk that asks its endpoint for the schema first.
+pub fn Desk.new(label: str) -> Desk {
+    let s = Desk { label: label.clone() }
+    s.ask(false)
+    s
+}
+
+priv fn Desk.ask(mut s: Desk, older: bool) {
+    let id = s.next
+    s.next += 1
+    s.asking = .Some(id)
+    s.older = older
+    s.link = .Asking
+    let query = if older { graft.INTROSPECTION_2018.clone() } else { graft.INTROSPECTION.clone() }
+    s.outbox.push(.Send { call: Call { id, query, headers: s.header_list() } })
+}
+
+/// The next thing to do outside this desk.
+pub fn Desk.next_effect(mut s: Desk) -> Option<Effect> {
+    let .Ok(first) = try s.outbox.remove(0) else { return .None }
+    .Some(first)
+}
+
+/// Whether an answer is still to come.
+pub fn Desk.waiting(s: Desk) -> bool { s.pending is .Some(_) || s.asking is .Some(_) }
+
+/// Lines of `Name: value`. Lines that start with `#` do not count.
+pub fn Desk.header_list(s: Desk) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for l in s.headers.text.split("\n") {
+        let line = l.trim().clone()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let at = line.find(":") catch { NotFound {} => continue }
+        out.push((line[0..at].trim().clone(), line[at + 1..line.len()].trim().clone()))
+    }
+    out
+}
+
+pub fn Desk.draft(s: Desk) -> Draft { Draft { query: s.query.text.clone(), variables: s.variables.text.clone(), caret: s.query.caret } }
+
+priv fn Desk.remember(mut s: Desk) {
+    s.undo.push(Snapshot { query: s.query.text.clone(), caret: s.query.caret, variables: s.variables.text.clone() })
+    if s.undo.len() > 300 { s.undo = s.undo.slice(1, s.undo.len()) }
+    s.redo = []
+    s.typing = false
+}
+
+priv fn Desk.recall(mut s: Desk, to: Snapshot) {
+    s.query.show(to.query)
+    s.query.place(to.caret, false)
+    s.variables.show(to.variables)
+    s.typing = false
+    s.look()
+}
+
+// Takes a builder edit into the panes.
+priv fn Desk.adopt(mut s: Desk, d: Draft) {
+    if d.query != s.query.text || d.variables != s.variables.text { s.remember() }
+    s.query.show(d.query)
+    s.query.place(d.caret, false)
+    s.variables.show(d.variables)
+    s.note = d.note.clone()
+    s.look()
+}
+
+// Brings everything that depends on the text or the caret up to date.
+priv fn Desk.look(mut s: Desk) {
+    let .Some(book) = s.book else { return }
+    let d = s.draft()
+    let operation = s.operation().1
+    s.problems = problems(book, d, operation)
+    s.sight = sight(book, d.query, d.caret)
+    if s.sight.offers.is_empty() { s.offering = false }
+    s.offer = 0
+}
+
+priv fn Desk.look_here(mut s: Desk) {
+    let .Some(book) = s.book else { return }
+    s.sight = sight(book, s.query.text, s.query.caret)
+    s.offering = false
+    s.offer = 0
+    // The builder shows the operation that the caret is in.
+    if s.sight.keyword != "fragment" && s.sight.keyword != s.keyword && !s.query.text.is_empty() { s.turn(s.sight.keyword.clone()) }
+}
+
+priv fn Desk.turn(mut s: Desk, keyword: str) {
+    if s.keyword == keyword { return }
+    s.keyword = keyword.clone()
+    s.perch = ""
+}
+
+/// The operation at the caret: its keyword, and its name if the document needs one.
+pub fn Desk.operation(s: Desk) -> (str, Option<str>) {
+    let o = outline(s.query.text)
+    let real = o.blocks.filter { b => b.keyword != "fragment" }
+    if real.is_empty() { return ("query", .None) }
+    let at = real[0].clone()
+    for b in real { if b.span.at <= s.query.caret { at = b.clone() } }
+    (at.keyword.clone(), if real.len() > 1 && !at.name.is_empty() { .Some(at.name.clone()) } else { .None })
+}
+
+priv fn Desk.run(mut s: Desk) {
+    if s.query.text.trim().is_empty() { s.note = "Tick a field or write a query first"; return }
+    let (word, operation) = s.operation()
+    let keyword = word.clone()
+    if keyword == "subscription" { s.note = "A subscription needs a stream, which the explorer cannot open yet"; return }
+    let .Some(_) = members_of(s.variables.text) else { s.note = "Variables must be a JSON object"; s.lower = .Variables; return }
+    let id = s.next
+    s.next += 1
+    s.pending = .Some(id)
+    s.note = ""
+    s.mode = .Workbench
+    let variables = if s.variables.text.trim().is_empty() { "{}" } else { s.variables.text.clone() }
+    let o = outline(s.query.text)
+    let title = operation.clone() ?? ""
+    if title.is_empty() { for b in o.blocks { if b.keyword == keyword && title.is_empty() { title = b.name.clone() } } }
+    if title.is_empty() { for p in o.picks { if p.parent is .None && title.is_empty() { title = p.name.clone() } } }
+    s.sent = .Some(Past { title: title.clone(), keyword: keyword.clone(), query: s.query.text.clone(), variables: s.variables.text.clone(), status: 0, micros: 0, failed: false })
+    s.outbox.push(.Send { call: Call { id, query: s.query.text.clone(), variables, operation: operation.clone(), headers: s.header_list() } })
+}
+
+priv fn error_messages(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view("errors") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let text = if items[i].get_view("message") is .Some(.Str { value }) { value.clone() } else { "Unknown error" }
+            if items[i].get_view("path") is .Some(.List { items: steps }) {
+                let path: Vec<str> = []
+                for j in 0..steps.len() { path.push(match steps[j] { .Str { value } => value.clone(), _ => std.json.encode(steps[j]) }) }
+                text = "$text at ${std.text.join(path, ".")}"
+            }
+            out.push(text)
+        }
+    }
+    out
+}
+
+// Why a schema question failed, in terms of what to do about it.
+priv fn refusal_text(a: Answer) -> str {
+    if !a.problem.is_empty() { return a.problem.clone() }
+    let first = ""
+    if (try std.json.decode<std.json.Value>(a.body)) is .Ok(v) {
+        let found = error_messages(v)
+        if !found.is_empty() { first = found[0].clone() }
+    }
+    if a.status == 401 || a.status == 403 { return "The server answered ${a.status}. Set GRAFT_TOKEN, or add a header, and reload." }
+    if !first.is_empty() { return "The server will not describe its schema: $first" }
+    if a.status != 0 && a.status != 200 { return "The server answered ${a.status} instead of a schema. Check the address." }
+    "The answer is not a GraphQL schema. Check the address."
+}
+
+priv fn Desk.ready(mut s: Desk, a: Answer) {
+    if s.asking == .Some(a.id) {
+        s.asking = .None
+        if (try graft.Schema.from_introspection(a.body)) is .Ok(schema) {
+            s.book = .Some(Book.new(schema))
+            s.link = .Open
+            s.note = ""
+            if s.book is .Some(b) {
+                if b.registry is .None { s.note = "This schema breaks a rule of the specification, so queries are not checked before they run" }
+                if !b.roots().contains(s.keyword) { s.keyword = "query" }
+                s.sdl.show(b.sdl)
+                if b.type_at(s.keyword, s.perch) is .None { s.perch = "" }
+                if s.topics.is_empty() { s.topics = [b.schema.query.clone()] }
+            }
+            s.look()
+        } else if !s.older && a.problem.is_empty() && a.status != 401 && a.status != 403 {
+            s.ask(true)
+        } else { s.link = .Refused { message: refusal_text(a) } }
+        return
+    }
+    if s.pending != .Some(a.id) { return }
+    s.pending = .None
+    s.errors = []
+    s.data = .Null
+    if (try std.json.decode<std.json.Value>(a.body)) is .Ok(v) {
+        s.errors = error_messages(v)
+        if v.get_view("data") is .Some(d) { s.data = d.to_owned() }
+        s.reply = Pane { read_only: true, height: s.reply.height, columns: s.reply.columns, text: std.json.format_pretty(a.body) catch { std.json.Bad { .. } => a.body.clone() } }
+    } else { s.reply = Pane { read_only: true, height: s.reply.height, columns: s.reply.columns, text: a.body.clone() } }
+    if s.sent is .Some(p) {
+        let done = p.clone()
+        done.status = a.status
+        done.micros = a.micros
+        done.failed = !a.problem.is_empty() || !s.errors.is_empty()
+        // Repeating a request updates its entry.
+        let kept = s.past.filter({ x => x.query != done.query || x.variables != done.variables })
+        let past: Vec<Past> = [done]
+        for x in kept { if past.len() < 100 { past.push(x.clone()) } }
+        s.past = past
+        s.sent = .None
+    }
+    s.answer = .Some(a.clone())
+}
+
+pub fn Desk.pane(s: Desk, at: Box) -> Pane {
+    match at { .Query => s.query.clone(), .Variables => s.variables.clone(), .Headers => s.headers.clone(), .Reply => s.reply.clone(), .Sdl => s.sdl.clone() }
+}
+/// Tells the panes how much of them shows, in points and character cells.
+pub fn Desk.fit(mut s: Desk, at: Box, columns: f32, height: f32) {
+    let p = s.pane(at)
+    if p.columns == columns && p.height == height { return }
+    p.columns = columns
+    p.height = height
+    p.scroll(0.0, 0.0)
+    s.put(at, p)
+}
+
+priv fn Desk.put(mut s: Desk, at: Box, p: Pane) {
+    match at { .Query => { s.query = p.clone() }, .Variables => { s.variables = p.clone() }, .Headers => { s.headers = p.clone() }, .Reply => { s.reply = p.clone() }, .Sdl => { s.sdl = p.clone() } }
+}
+
+// Finishes a change that `p` already holds.
+priv fn Desk.edited(mut s: Desk, at: Box, p: Pane, typed: bool) {
+    let old = s.pane(at)
+    if p.text != old.text && (at is .Query | .Variables) {
+        let run = s.typing && typed
+        if !run { s.remember() }
+        s.typing = typed
+    } else if p.text == old.text { s.typing = false }
+    s.put(at, p)
+    if at is .Query | .Variables {
+        s.note = ""
+        if p.text != old.text { s.look() } else if at is .Query { s.look_here() }
+    }
+}
+
+priv fn Desk.accept(mut s: Desk, at: u64) {
+    if at >= s.sight.offers.len() { return }
+    let d = s.draft().accept(s.sight.word, s.sight.offers[at])
+    s.adopt(d)
+    s.offering = false
+}
+
+pub fn Desk.update(mut s: Desk, move act: Act) {
+    match act {
+        .Ready { answer } => s.ready(answer),
+        .Run => s.run(),
+        .Reload => s.ask(false),
+        .Undo => if (try s.undo.pop()) is .Ok(last) {
+            let now = Snapshot { query: s.query.text.clone(), caret: s.query.caret, variables: s.variables.text.clone() }
+            s.redo.push(now)
+            s.recall(last)
+        },
+        .Redo => if (try s.redo.pop()) is .Ok(last) {
+            let now = Snapshot { query: s.query.text.clone(), caret: s.query.caret, variables: s.variables.text.clone() }
+            s.undo.push(now)
+            s.recall(last)
+        },
+        .CopyReply => s.outbox.push(.Copy { text: s.reply.text.clone() }),
+        .Press { pane, stroke, extend } => {
+            if pane is .Query && s.offering {
+                let n = s.sight.offers.len()
+                match stroke {
+                    .Down => { s.offer = (s.offer + 1) % n; return },
+                    .Up => { s.offer = (s.offer + n - 1) % n; return },
+                    .Enter | .Indent => { s.accept(s.offer); return },
+                    _ => {},
+                }
+            }
+            if stroke is .Comment && !(pane is .Query) { return }
+            let p = s.pane(pane)
+            let showing = s.offering && stroke is .Backspace
+            let _ = p.press(stroke, extend)
+            s.edited(pane, p, stroke is .Backspace)
+            if pane is .Query { s.offering = showing && s.sight.word.at < s.sight.word.end && !s.sight.offers.is_empty() }
+        },
+        .Type { pane, text } => {
+            let p = s.pane(pane)
+            p.type_text(text)
+            s.edited(pane, p, true)
+            if pane is .Query {
+                let last: u8 = if text.is_empty() { 0 } else { text.byte(text.len() - 1) }
+                s.offering = (word_byte(last) || last == '$') && !s.sight.offers.is_empty()
+                // Nothing to offer once the word is complete.
+                if s.sight.offers.len() == 1 && s.sight.offers[0].text == s.query.text[s.sight.word.at..s.sight.word.end] { s.offering = false }
+            }
+        },
+        .Place { pane, at, extend, clicks } => {
+            let p = s.pane(pane)
+            match clicks { 2 => p.pick_word(at), 3 => p.pick_line(at), _ => p.place(at, extend) }
+            s.edited(pane, p, false)
+        },
+        .Pull { pane, at } => {
+            let p = s.pane(pane)
+            p.place(at, true)
+            s.edited(pane, p, false)
+        },
+        .Wheel { pane, columns, points } => {
+            let p = s.pane(pane)
+            p.scroll(columns, points)
+            s.put(pane, p)
+            s.offering = false
+        },
+        .Copy { pane, cut } => {
+            let p = s.pane(pane)
+            if p.selected().is_empty() { return }
+            s.outbox.push(.Copy { text: p.selected() })
+            if cut && !p.read_only {
+                let _ = p.press(.Backspace, false)
+                s.edited(pane, p, false)
+            }
+        },
+        .Paste { pane } => s.outbox.push(.Paste { pane }),
+        .Pasted { pane, text } => {
+            let p = s.pane(pane)
+            p.paste(text)
+            s.edited(pane, p, false)
+        },
+        .ToggleField { path } => if s.book is .Some(b) {
+            let d = s.draft().toggle_field(b, s.keyword, path)
+            // Show what a composite field brought with it.
+            if d.has(s.keyword, path) {
+                let steps = ""
+                for step in path.split(".") { steps = joined(steps, step); let _ = s.open.insert("${s.keyword}:$steps") }
+            }
+            s.adopt(d)
+        },
+        .ToggleArgument { path, name } => if s.book is .Some(b) {
+            let d = s.draft().toggle_argument(b, s.keyword, path, name)
+            s.adopt(d)
+            s.lower = .Variables
+        },
+        .SetValue { path, name, text } => if s.book is .Some(b) {
+            let d = s.draft()
+            let o = outline(d.query)
+            let .Some(block) = d.block(o, s.keyword) else { return }
+            let .Some(i) = o.find(block, path) else { return }
+            let .Variable { name: variable, .. } = filling(d, o, o.picks[i], name) else { return }
+            let .Some((owner, last)) = b.owner_at(s.keyword, path) else { return }
+            let .Some(f) = b.field(owner, last) else { return }
+            for a in f.args { if a.name == name {
+                let next = d.set_value(b, a.ty, variable, text)
+                if !s.typing { s.remember() }
+                s.typing = true
+                s.variables.show(next.variables)
+                s.note = next.note.clone()
+                s.look()
+            } }
+        },
+        .Expand { path } => {
+            let key = "${s.keyword}:$path"
+            if !s.open.remove(key) { let _ = s.open.insert(key) }
+        },
+        .Root { keyword } => s.turn(keyword),
+        .Show { mode } => { s.mode = mode; s.offering = false },
+        .Left { tab } => { s.left = tab },
+        .Lower { pane } => { s.lower = pane },
+        .Reply { tab } => { s.reply_tab = tab },
+        .Climb { path } => if s.book is .Some(b) { if b.type_at(s.keyword, path) is .Some(name) && b.composite(name) { s.perch = path } },
+        .Topic { name } => {
+            if s.topics.is_empty() || s.topics[s.topics.len() - 1] != name { s.topics.push(name) }
+            s.left = .Docs
+            s.mode = .Workbench
+            s.search = ""
+        },
+        .TopicBack => if s.topics.len() > 1 { s.topics.truncate(s.topics.len() - 1) },
+        .Search { text } => { s.search = text },
+        .Restore { at } => if at < s.past.len() {
+            let p = s.past[at].clone()
+            s.adopt(Draft { query: p.query, variables: p.variables })
+            s.turn(p.keyword)
+        },
+        .Repair { at } => if at < s.problems.len() {
+            let p = s.problems[at].clone()
+            if p.span is .Some(span) && p.repair is .Some(text) {
+                let d = s.draft().accept(span, Offer { label: "", detail: "", text })
+                s.adopt(d)
+            }
+        },
+        .Visit { at } => if at < s.problems.len() {
+            if s.problems[at].span is .Some(span) {
+                s.query.place(span.at, false)
+                s.query.place(span.end, true)
+                s.look_here()
+            } else { s.lower = .Variables }
+        },
+        .Accept { at } => s.accept(at),
+        .Suggest => { s.look_here(); s.offering = !s.sight.offers.is_empty() },
+        .Dismiss => { s.offering = false; s.note = "" },
+    }
+}
+
+/// `Type` and `Owner.field` names that contain the search text, best first.
+pub fn found(b: Book, text: str) -> Vec<str> {
+    let small = std.text.ascii_lower_str(text.trim())
+    let near: Vec<str> = []
+    let far: Vec<str> = []
+    if small.is_empty() { return near }
+    for name in b.names {
+        let lower = std.text.ascii_lower_str(name)
+        if lower.starts_with(small) { near.push(name.clone()) } else if lower.contains(small) { far.push(name.clone()) }
+        let members: Vec<str> = b.fields(name).map({ f => f.name.clone() })
+        if b.input(name) is .Some(def) { members = def.fields.map({ f => f.name.clone() }) }
+        for m in members {
+            let at = std.text.ascii_lower_str(m)
+            if at.starts_with(small) || "$lower.$at".starts_with(small) { near.push("$name.$m") } else if at.contains(small) { far.push("$name.$m") }
+        }
+    }
+    for x in far { near.push(x.clone()) }
+    near
+}

@@ -1,0 +1,50 @@
+namespace graft.explorer
+
+priv fn need(name: str) -> graft.TypeRef { graft.TypeRef { name: name.clone(), required: true } }
+priv fn maybe(name: str) -> graft.TypeRef { graft.TypeRef { name: name.clone() } }
+priv fn page() -> Vec<graft.Input> {
+    [graft.Input { name: "limit", ty: maybe("Int"), fallback: .Some(std.json.Value.from_i64(10)) }, graft.Input { name: "offset", ty: maybe("Int") }]
+}
+
+// The shape of examples/server, with a union so that fragments are covered.
+priv fn sample_schema() -> graft.Schema {
+    graft.Schema {
+        mutation: .Some("Mutation"),
+        objects: [
+            graft.ObjectType { name: "Query", fields: [
+                graft.Field { name: "notes", ty: need("NotePage"), args: page(), description: .Some("Notes, newest first.") },
+                graft.Field { name: "members", ty: need("Member").list(true), args: page() },
+                graft.Field { name: "find", ty: maybe("Found") },
+            ] },
+            graft.ObjectType { name: "Mutation", fields: [
+                graft.Field { name: "updateNote", ty: maybe("Note"), args: [graft.Input { name: "id", ty: need("UUID") }, graft.Input { name: "input", ty: need("NoteInput") }] },
+                graft.Field { name: "deleteNote", ty: maybe("Note"), args: [graft.Input { name: "id", ty: need("UUID") }] },
+            ] },
+            graft.ObjectType { name: "NotePage", fields: [
+                graft.Field { name: "totalCount", ty: need("Int") },
+                graft.Field { name: "items", ty: need("Note").list(true) },
+            ] },
+            graft.ObjectType { name: "Note", fields: [
+                graft.Field { name: "id", ty: need("UUID") },
+                graft.Field { name: "title", ty: need("String") },
+                graft.Field { name: "body", ty: maybe("String"), deprecated: .Some("Use title") },
+                graft.Field { name: "state", ty: need("State") },
+                graft.Field { name: "author", ty: maybe("Member") },
+            ] },
+            graft.ObjectType { name: "Member", fields: [
+                graft.Field { name: "id", ty: need("UUID") },
+                graft.Field { name: "name", ty: need("String") },
+                graft.Field { name: "email", ty: need("String") },
+                graft.Field { name: "notes", ty: need("Note").list(true) },
+            ] },
+        ],
+        unions: [graft.UnionType { name: "Found", members: ["Note", "Member"] }],
+        enums: [graft.EnumType { name: "State", values: ["DRAFT", "PUBLISHED"] }],
+        scalars: [graft.ScalarCodec.string("UUID")],
+        inputs: [graft.InputObject { name: "NoteInput", fields: [
+            graft.Input { name: "title", ty: need("String") },
+            graft.Input { name: "body", ty: maybe("String") },
+            graft.Input { name: "state", ty: maybe("State") },
+        ] }],
+    }
+}

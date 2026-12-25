@@ -1,0 +1,14 @@
+# Disposable PostgreSQL for the live checks. Data lives in memory, and the port is open to this machine only.
+name: graft-checks
+services:
+  pg:
+    image: postgres:17-alpine
+    command: postgres -c fsync=off
+    environment:
+      POSTGRES_PASSWORD: postgres
+    ports: ["127.0.0.1:15434:5432"]
+    tmpfs: /var/lib/postgresql/data
+    healthcheck:
+      test: pg_isready -h 127.0.0.1 -U postgres
+      interval: 1s
+      retries: 30

@@ -1,0 +1,49 @@
+namespace graft.explorer
+
+test "the outline follows fields, aliases, arguments and fragments" {
+    let source = r#"query Notes($limit: Int = 3, $f: F = {a: 1}) @live(if: true) {
+  # a comment { with braces }
+  page: notes(limit: $limit, where: {a: [1, {b: "}"}]}) @include(if: true) {
+    items { id ... on NoteRow { title } ...Rest }
+  }
+}
+fragment Rest on NoteRow { body }"#
+    let o = outline(source)
+    assert o.blocks.len() == 2 && o.blocks[0].name == "Notes" && o.blocks[1].target == "NoteRow"
+    assert o.blocks[0].defs.map({ d => source[d.span.at..d.span.end].clone() }) == ["$$limit: Int = 3", "$$f: F = {a: 1}"]
+    assert o.picks.map({ p => p.path.clone() }) == ["notes", "notes.items", "notes.items.id", "notes.items.<NoteRow>", "notes.items.<NoteRow>.title", "?Rest.body"]
+    let notes = o.picks[0]
+    assert source[notes.span.at..notes.name_span.end] == "page: notes"
+    assert notes.args.map({ a => source[a.value.at..a.value.end].clone() }) == ["$$limit", r#"{a: [1, {b: "}"}]}"#]
+    let at = source.find("title")?
+    assert o.picks[o.pick_at(at) ?? 0].name == "title"
+    assert o.block_at(source.find("body")?) == .Some(1)
+}
+
+test "unfinished text still has an outline" {
+    for (source, names) in [
+        ("{", ""),
+        ("query {\n  notes(", "notes"),
+        ("{ notes(limit: ", "notes"),
+        ("{ notes(limit: [1, {", "notes"),
+        ("{ notes { it", "notes it"),
+        ("{ a: ", "a"),
+        ("{ ... on", "<>"),
+        ("} ) ] { a }", "a"),
+        ("query Q($$a: ", ""),
+        ("mutation { a(b: \"unclosed) { c } }", "a"),
+    ] {
+        assert std.text.join(outline(source).picks.map({ p => p.name.clone() }), " ") == names
+    }
+}
+
+test "tokens cover every byte that is not space" {
+    let source = "é{ a(b:-1.5e+3,c:\"x\\\"y\")# é\n\"\"\"block \\\"\"\" more\"\"\" @d $$v ... ,"
+    let last: u64 = 0
+    for t in tokens(source) {
+        for i in last..t.at { assert " \t\n\r,".contains(source[i..i + 1]) }
+        assert t.end > t.at
+        last = t.end
+    }
+    assert last == source.len() - 2
+}

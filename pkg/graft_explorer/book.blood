@@ -1,0 +1,202 @@
+// A schema arranged for reading: every type by name, and every path from a root.
+namespace graft.explorer
+
+@derive(Copy, Eq)
+pub enum Kind { Object, Interface, Union, Enum, Scalar, Input }
+
+pub fn Kind.word(k: Kind) -> str {
+    match k {
+        .Object => "type",
+        .Interface => "interface",
+        .Union => "union",
+        .Enum => "enum",
+        .Scalar => "scalar",
+        .Input => "input",
+    }
+}
+
+@derive(Copy)
+priv struct Entry { priv kind: Kind, priv at: u64 }
+
+pub struct Book {
+    pub schema: graft.Schema,
+    /// `.None` when this Graft cannot build the schema. It can still be read
+    /// and queried, but documents are not checked before they are sent.
+    pub registry: Option<graft.Registry> = .None,
+    pub sdl: str = "",
+    /// Named types in reading order: roots first, then as the schema lists them.
+    pub names: Vec<str> = [],
+    priv entries: Map<str, Entry> = Map.new(),
+}
+
+pub fn Book.new(move schema: graft.Schema) -> Book {
+    let from = schema.clone()
+    let book = Book { schema: move schema }
+    for i in 0..from.objects.len() { book.entries.insert(from.objects[i].name.clone(), Entry { kind: .Object, at: i }) }
+    for i in 0..from.interfaces.len() { book.entries.insert(from.interfaces[i].name.clone(), Entry { kind: .Interface, at: i }) }
+    for i in 0..from.unions.len() { book.entries.insert(from.unions[i].name.clone(), Entry { kind: .Union, at: i }) }
+    for i in 0..from.enums.len() { book.entries.insert(from.enums[i].name.clone(), Entry { kind: .Enum, at: i }) }
+    for i in 0..from.inputs.len() { book.entries.insert(from.inputs[i].name.clone(), Entry { kind: .Input, at: i }) }
+    for i in 0..from.scalars.len() { book.entries.insert(from.scalars[i].name.clone(), Entry { kind: .Scalar, at: i }) }
+    for root in book.roots() { book.names.push(book.root_type(root) ?? "") }
+    for kind in [Kind.Object, .Interface, .Union, .Input, .Enum, .Scalar] {
+        let owned = book.names_of(kind)
+        for name in owned { if !book.names.contains(name) { book.names.push(name.clone()) } }
+    }
+    if (try graft.Registry.build(from.clone())) is .Ok(registry) {
+        book.sdl = registry.sdl()
+        book.registry = .Some(registry)
+    }
+    book
+}
+
+pub fn Book.names_of(b: Book, kind: Kind) -> Vec<str> {
+    match kind {
+        .Object => b.schema.objects.map({ t => t.name.clone() }),
+        .Interface => b.schema.interfaces.map({ t => t.name.clone() }),
+        .Union => b.schema.unions.map({ t => t.name.clone() }),
+        .Enum => b.schema.enums.map({ t => t.name.clone() }),
+        .Input => b.schema.inputs.map({ t => t.name.clone() }),
+        .Scalar => b.schema.scalars.map({ t => t.name.clone() }),
+    }
+}
+
+/// The operation keywords that this schema supports.
+pub fn Book.roots(b: Book) -> Vec<str> {
+    let out: Vec<str> = ["query"]
+    if b.schema.mutation is .Some(_) { out.push("mutation") }
+    if b.schema.subscription is .Some(_) { out.push("subscription") }
+    out
+}
+
+pub fn Book.root_type(b: Book, keyword: str) -> Option<str> {
+    match keyword {
+        "query" => .Some(b.schema.query.clone()),
+        "mutation" => b.schema.mutation.clone(),
+        "subscription" => b.schema.subscription.clone(),
+        _ => .None,
+    }
+}
+
+pub fn Book.kind(b: Book, name: str) -> Option<Kind> {
+    if b.entries.get_view(name) is .Some(e) { return .Some(e.kind) }
+    if graft.builtin(name) { return .Some(.Scalar) }
+    .None
+}
+
+/// Whether a field of this type needs a selection set.
+pub fn Book.composite(b: Book, name: str) -> bool {
+    match b.kind(name) { .Some(.Object) | .Some(.Interface) | .Some(.Union) => true, _ => false }
+}
+
+pub fn Book.fields(b: Book, name: str) -> Vec<graft.Field> {
+    let .Some(e) = b.entries.get_view(name) else { return [] }
+    match e.kind {
+        .Object => b.schema.objects[e.at].fields.clone(),
+        .Interface => b.schema.interfaces[e.at].fields.clone(),
+        _ => [],
+    }
+}
+
+pub fn Book.field(b: Book, owner: str, name: str) -> Option<graft.Field> {
+    if name == "__typename" { return .Some(graft.Field { name: "__typename", ty: graft.TypeRef { name: "String", required: true } }) }
+    let .Some(e) = b.entries.get_view(owner) else { return .None }
+    match e.kind {
+        .Object => { for f in b.schema.objects[e.at].fields { if f.name == name { return .Some(f.clone()) } } },
+        .Interface => { for f in b.schema.interfaces[e.at].fields { if f.name == name { return .Some(f.clone()) } } },
+        _ => {},
+    }
+    .None
+}
+
+pub fn Book.input(b: Book, name: str) -> Option<graft.InputObject> {
+    let .Some(e) = b.entries.get_view(name) else { return .None }
+    if e.kind is .Input { return .Some(b.schema.inputs[e.at].clone()) }
+    .None
+}
+
+pub fn Book.choices(b: Book, name: str) -> Vec<str> {
+    if name == "Boolean" { return ["true", "false"] }
+    let .Some(e) = b.entries.get_view(name) else { return [] }
+    if e.kind is .Enum { return b.schema.enums[e.at].values.clone() }
+    []
+}
+
+pub fn Book.enum_type(b: Book, name: str) -> Option<graft.EnumType> {
+    let .Some(e) = b.entries.get_view(name) else { return .None }
+    if e.kind is .Enum { return .Some(b.schema.enums[e.at].clone()) }
+    .None
+}
+
+/// Object types that an interface or union can turn out to be.
+pub fn Book.members(b: Book, name: str) -> Vec<str> {
+    let .Some(e) = b.entries.get_view(name) else { return [] }
+    match e.kind {
+        .Union => b.schema.unions[e.at].members.clone(),
+        .Interface => b.schema.objects.filter({ t => t.interfaces.contains(name) }).map({ t => t.name.clone() }),
+        _ => [],
+    }
+}
+
+pub fn Book.description(b: Book, name: str) -> str {
+    match name {
+        "String" => return "Text, as UTF-8.",
+        "Int" => return "A whole number that fits in 32 bits.",
+        "Float" => return "A number, as a double.",
+        "Boolean" => return "true or false.",
+        "ID" => return "An opaque key. It is sent as text.",
+        _ => {},
+    }
+    let .Some(e) = b.entries.get_view(name) else { return "" }
+    let found = match e.kind {
+        .Object => b.schema.objects[e.at].description.clone(),
+        .Interface => b.schema.interfaces[e.at].description.clone(),
+        .Union => b.schema.unions[e.at].description.clone(),
+        .Enum => b.schema.enums[e.at].description.clone(),
+        .Scalar => b.schema.scalars[e.at].description.clone(),
+        .Input => b.schema.inputs[e.at].description.clone(),
+    }
+    found ?? ""
+}
+
+/// `Owner.field` for every place that returns or accepts the type.
+pub fn Book.uses(b: Book, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for owner in b.names {
+        for f in b.fields(owner) {
+            if f.ty.name == name { out.push("$owner.${f.name}") }
+            for a in f.args { if a.ty.name == name { out.push("$owner.${f.name}(${a.name})") } }
+        }
+        if b.input(owner) is .Some(def) { for f in def.fields { if f.ty.name == name { out.push("$owner.${f.name}") } } }
+    }
+    out
+}
+
+/// The type at the end of a path from an operation root. An empty path is the root.
+pub fn Book.type_at(b: Book, keyword: str, path: str) -> Option<str> {
+    let .Some(name) = b.root_type(keyword) else { return .None }
+    if path.is_empty() { return .Some(name) }
+    for step in path.split(".") {
+        if step.starts_with("<") {
+            if step.len() > 2 { name = step[1..step.len() - 1].clone() }
+            continue
+        }
+        let .Some(f) = b.field(name, step) else { return .None }
+        name = f.ty.name.clone()
+    }
+    .Some(name)
+}
+
+/// The type that holds the last step of a path, and that step.
+pub fn Book.owner_at(b: Book, keyword: str, path: str) -> Option<(str, str)> {
+    let (before, last) = parted(path)
+    let .Some(owner) = b.type_at(keyword, before) else { return .None }
+    .Some((owner, last))
+}
+
+/// Splits off the last step of a path.
+pub fn parted(path: str) -> (str, str) {
+    let i = path.len()
+    while i > 0 { if path.byte(i - 1) == '.' { return (path[0..i - 1].clone(), path[i..path.len()].clone()) }; i -= 1 }
+    ("", path.clone())
+}

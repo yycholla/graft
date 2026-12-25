@@ -10,11 +10,15 @@ Graft is a GraphQL library for Blood 0.0.22. It implements queries, mutations an
 | [pkg/graphed](pkg/graphed/) | SQL adapters, PostgreSQL graph generation and two-model example |
 | [pkg/graphed_pg](pkg/graphed_pg/) | PostgreSQL `LISTEN` connection that feeds subscriptions |
 | [pkg/graft_http](pkg/graft_http/) | GraphQL over HTTP endpoint for Blood's `http` server |
+| [pkg/graft_explorer](pkg/graft_explorer/) | The explorer's logic, with its [HTTP client](pkg/graft_explorer_remote/) and [window](pkg/graft_explorer_window/) in packages of their own |
+| [apps/explorer](apps/explorer/) | A desktop window for browsing a schema, building requests and running them |
 | [examples/server](examples/server/main.blood) | A runnable authenticated HTTP server |
 | [examples/notes](examples/notes/main.blood) | A multi-tenant PostgreSQL server with sessions, per-user policies, transactions and live updates |
 | [examples/viewer](examples/viewer/main.blood) | A runnable consumer with only `graft` as a dependency |
+| [examples/library](examples/library/main.blood) | A program that opens the explorer on its own schema, with no server |
 | [apps/gdev](apps/gdev/main.blood) | Local and CI verification |
-| [tools](tools/) | Optional MoncuraHR comparison harness and live PostgreSQL checks |
+| [site](site/README.md) | The website, which runs Graft in the browser as WebAssembly |
+| [tools](tools/) | Live PostgreSQL checks |
 
 ## Getting started
 
@@ -81,7 +85,7 @@ blood show --expanded graphed.Author
 
 ## Scope
 
-This is a library milestone inspired by [Seaography](https://github.com/SeaQL/seaography). The HTTP endpoint covers queries, mutations and event streams, without WebSockets, batching or a schema browser. The two-model SQL adapter reads complete rows. Applications supply access policies and result-size limits. Use trusted fixtures. The direct PostgreSQL comparison uses only the disposable local database. Blood 0.0.22’s PostgreSQL authentication and TLS stack is pre-alpha and unaudited. Do not use it in production.
+This is a library milestone inspired by [Seaography](https://github.com/SeaQL/seaography). The HTTP endpoint covers queries, mutations and event streams, without WebSockets, batching or a schema browser in the web browser. The [explorer](apps/explorer/) is a separate desktop program. The two-model SQL adapter reads complete rows. Applications supply access policies and result-size limits. Use trusted fixtures. The live checks use only a disposable local database. Blood 0.0.22’s PostgreSQL authentication and TLS stack is pre-alpha and unaudited. Do not use it in production.
 
 ## General resolver engine
 
@@ -159,7 +163,7 @@ Try `{"name":"Author"}` with the SQLite fixture. Unknown type names return null.
 
 **Access policy.** Schema discovery lists registered fields, including ones that a policy might deny when reading data. It excludes storage-only columns. To disable discovery, deny `__schema` and `__type` in `Access.select_field`. Allow `__typename` separately as needed. Allowlist policies that permit discovery must also handle the introspection object types in field and visibility checks.
 
-**Root names.** Use `Registry.with_query_root("Catalog", types, scalars, inputs)?` with an object named `Catalog`, or annotate the generated graph struct with `@PgGraph(query: "Catalog")`. Access checks, resolver dispatch, type conditions, SDL and introspection use that name. The MoncuraHR fixtures choose `QueryRoot` to match Rust.
+**Root names.** Use `Registry.with_query_root("Catalog", types, scalars, inputs)?` with an object named `Catalog`, or annotate the generated graph struct with `@PgGraph(query: "Catalog")`. Access checks, resolver dispatch, type conditions, SDL and introspection use that name.
 
 ## Selecting a query
 
@@ -256,7 +260,7 @@ Graft batches matching selections by concrete type and restores list order. `sel
 - Generated PostgreSQL routes and the two-model SQL executor also require `SqlAccess`. Return `.Deny` for unknown models, `.All` for unrestricted rows or `.Where { predicate: sql"t.id = $subject::uuid" }` for a bound condition on target table `t`. Use trusted SQL expressions. The adapter combines them with filters and soft-delete checks before counting, paging and loading relationships.
 - The two-model loader passes only exposed scalar values to row checks. It checks visibility before pagination and parent permissions before loading children. Graft checks access again at completion, so keep policies consistent throughout a request. A denied field fails the entire request in this adapter. Other resolvers use partial responses by default.
 
-See [MemberAccess](tools/pg.blood.in) for a policy that permits one account and denies role rows, and [DirectoryAccess](pkg/graft/access_tests.blood) for per-record contact visibility. The local PostgreSQL comparison tests restricted access separately, then uses `Unrestricted` for the Rust baseline.
+See [MemberPolicy](examples/notes/main.blood) for a policy that keeps members inside their own tenant, and [DirectoryAccess](pkg/graft/access_tests.blood) for per-record contact visibility.
 
 These controls apply to execution. Schema validation still sees registered fields, and SQL projections can fetch private columns. Custom resolvers must scope their own reads, counts and pagination. Raw SQL and `pg_select` bypass these services. Database privileges and PostgreSQL row-level security remain separate safeguards.
 
@@ -667,32 +671,32 @@ Provide `graft.http.Streams.Threads(graft.http.StreamConfig {})` before it, and 
 
 ```blood
 @derive(PgGraph)
-priv struct HrGraph {
-    @PgGraph(page: "UserPage", order: "-created_at,id", filter: "isActive", column: "is_active")
-    pub users: UserRow,
+priv struct LibraryGraph {
+    @PgGraph(page: "BookPage", order: "-created_at,id", filter: "isAvailable", column: "is_available")
+    pub books: BookRow,
 
     @PgGraph(order: "-created_at,-id")
-    pub performanceReviews: ReviewRow,
+    pub loans: LoanRow,
 
-    @PgGraph(owner: "ReviewRow", parent: "employeeId")
-    pub employee: UserRow,
+    @PgGraph(owner: "LoanRow", parent: "bookId")
+    pub book: BookRow,
 
-    @PgGraph(owner: "UserRow", parent: "id", result: "userId", many: true,
-        through: "hr_public.user_role_assignments", via: "role_id", order: "-level,name")
-    pub roles: RoleRow,
+    @PgGraph(owner: "BookRow", parent: "id", result: "bookId", many: true,
+        through: "library.book_authors", via: "author_id", order: "-position,name")
+    pub authors: AuthorRow,
 }
 ```
 
 Build the registry once. Provide the generated routes with the resolver inside the scope of your `sql.Db` layer.
 
 ```blood
-let registry = HrGraph.pg_schema()?
-provide { MemberAccess(subject), HrGraph.Routes, PgResolver } {
+let registry = LibraryGraph.pg_schema()?
+provide { MemberAccess(subject), LibraryGraph.Routes, PgResolver } {
     let response = registry.execute(query, variables_json)?
 }
 ```
 
-The [complete MoncuraHR example](tools/pg.blood.in) includes the row definitions. [Offline tests](pkg/graphed/pg_graph_tests.blood) demonstrate a self-referencing graph with integer keys.
+The [notes server](examples/notes/main.blood) is a complete example with its row definitions. [Offline tests](pkg/graphed/pg_graph_tests.blood) demonstrate a self-referencing graph with integer keys.
 
 | Declaration | Behavior |
 |---|---|
@@ -703,7 +707,7 @@ The [complete MoncuraHR example](tools/pg.blood.in) includes the row definitions
 | `owner`, `parent`, `result` | Read a projected key from the owner and match the target's projected result key, defaulting to `id`. Use Blood field names even for renamed SQL columns. Keys can be hidden from GraphQL. |
 | `many` or `required` | Default is a nullable object. Use `many: true` for a non-null list of non-null objects, or `required: true` for a non-null object. `many` accepts [page arguments](#pages-within-relationships). |
 | `kind` | Defaults to `uuid`. Use `text` for text columns or `integer` for i32/i64 keys. Optional keys are supported. |
-| `through`, `via`, `target` | Join a schema-qualified bridge table on its `via` column and the target table's `target` column (default `id`). Mark the bridge result key with `@PgModel(joined: true, column: "user_id")`. |
+| `through`, `via`, `target` | Join a schema-qualified bridge table on its `via` column and the target table's `target` column (default `id`). Mark the bridge result key with `@PgModel(joined: true, column: "book_id")`. |
 | `order` | Comma-separated target SQL columns, default `id`. Prefix a descending column with `-`. |
 | `filterable: true` | Let filters on the owner follow this relationship. See [Filters on related rows](#filters-on-related-rows). |
 | `filter`, `column` | Generate one optional Boolean filter on a root. The SQL column need not be part of the projection. Cannot be combined with other filters on the same model. |
@@ -885,10 +889,10 @@ provide { MemberReads, TenantWrites(tenant), SqlTransaction, NoteGraph.Routes, P
 - With `deleted` set, delete stores `now()` in that column. Otherwise it removes the row.
 - Failures are nullable field errors: `Constraint violation` for unique, foreign key and check failures, and `Database write failed` for the rest. Use `execute_atomic` to roll back the whole operation on any error.
 
-[Offline tests](pkg/graphed/write_tests.blood) check the generated SQL and policies. The [live check](tools/writes.blood.in) executes the same graph against a scratch database in the disposable stack described below.
+[Offline tests](pkg/graphed/write_tests.blood) check the generated SQL and policies. The [live check](tools/writes.blood.in) executes the same graph against a scratch database in the [disposable PostgreSQL](#live-postgresql-checks).
 
 ```sh
-tools/check-writes.sh "$compose"
+tools/check-writes.sh
 ```
 
 ## Live PostgreSQL updates
@@ -955,60 +959,41 @@ DATABASE_URL='postgres://notes_app:choose-one@127.0.0.1/app?sslmode=disable' blo
 - A stream looks its session up again every five seconds. It ends if the session was revoked or the member's role changed.
 - The session [assigns](#write-permissions) the tenant and author of each new note. Clients cannot send either one.
 
-[Offline tests](examples/notes/main_tests.blood) cover sign-in, email filters and policy denials. The [live check](tools/check-server.py) starts the server against a temporary database and role in the disposable stack described below. It covers cross-tenant access, cursor pages, rollback, concurrent requests, blocked queries, overload, dropped connections and shutdown. The [live update check](tools/check-live.py) runs two server processes and covers policies per subscriber, rollback, forged notifications, revoked sessions, 64 streams, and lost and silent connections.
+[Offline tests](examples/notes/main_tests.blood) cover sign-in, email filters and policy denials. The [live check](tools/check-server.py) starts the server against a temporary database and role in the [disposable PostgreSQL](#live-postgresql-checks). It covers cross-tenant access, cursor pages, rollback, concurrent requests, blocked queries, overload, dropped connections and shutdown. The [live update check](tools/check-live.py) runs two server processes and covers policies per subscriber, rollback, forged notifications, revoked sessions, 64 streams, and lost and silent connections.
 
 ```sh
-python3 tools/check-server.py "$compose"
-python3 tools/check-live.py "$compose"
+python3 tools/check-server.py
+python3 tools/check-live.py
 ```
 
 ## PostgreSQL resolver adapter
 
-[PgModel](pkg/graphed/postgres.blood) derives a quoted table reference and SELECT projection from a dedicated row struct. [The local integration](tools/pg.blood.in) wires five models into the general resolver engine. Applications provide `sql.Db` via `sql.pg.Pooled`. This package keeps `sql.pg` in test dependencies so consumers choose their own connection layer.
+[PgModel](pkg/graphed/postgres.blood) derives a quoted table reference and SELECT projection from a dedicated row struct. [`@derive(PgGraph)`](#generated-postgresql-graphs) wires models like this into the general resolver engine. Applications provide `sql.Db` via `sql.pg.Pooled`. This package keeps `sql.pg` in test dependencies so consumers choose their own connection layer.
 
 ```blood
 @derive(PgModel, sql.Row, std.Json, graft.Object)
-@PgModel(schema: "hr_public", table: "users")
-pub struct UserRow {
+@PgModel(schema: "library", table: "books")
+pub struct BookRow {
     @graft.Object(scalar: "UUID") @PgModel(format: "text") pub id: str,
-    @graft.Object(expose: true) @PgModel(column: "effective_display_name") pub displayName: str,
-    @PgModel(column: "department_id", format: "text") pub departmentId: Option<str>,
+    @graft.Object(expose: true) @PgModel(column: "display_title") pub displayTitle: str,
+    @PgModel(column: "shelf_id", format: "text") pub shelfId: Option<str>,
 }
 ```
 
-- Every struct field is projected and available to resolvers. Keep the row narrow. Only fields opted into `Object` appear in the derived GraphQL type. The example keeps the department key for joins. Column names default to Blood field names. The derive checks identifiers and accepts fixed formats for text casts, uppercase text and UTC timestamps. The table alias is `t` and `joined: true` selects from `j`.
+- Every struct field is projected and available to resolvers. Keep the row narrow. Only fields opted into `Object` appear in the derived GraphQL type. The example keeps the shelf key for joins. Column names default to Blood field names. The derive checks identifiers and accepts fixed formats for text casts, uppercase text and UTC timestamps. The table alias is `t` and `joined: true` selects from `j`.
 - For custom policies or queries outside the generated subset, implement `PgRoutes.load` in a request layer with `needs { sql.Db }`. Provide that layer with `PgResolver` to call `registry.execute`. Dispatch by owner and schema field. Choose authorized predicates and ordering in application code, and pass request values through bound SQL interpolation. Use `properties` for registered scalar fields. The adapter returns a generic database error to clients.
 - `pg_page<T>` accepts a boolean predicate without WHERE and binds LIMIT and OFFSET in PostgreSQL. The default page size is 100, capped at 1,000. Negative limits and offsets fail. A list takes one read. A connection takes a second read for totalCount, including empty pages. For consistent snapshots under concurrent writes, supply a transaction with suitable isolation.
 - `pg_related<T>` deduplicates non-null parent keys and sends one bound JSON array per relationship batch. Set `PgRelation.kind` to UUID, text or integer. Supply a trusted `join` fragment (empty for direct relations), a boolean `predicate` without WHERE, a key expression in `column` and deterministic ordering. The adapter groups projected rows by the result key and restores parent order. A missing match yields null or an empty list. All-null keys skip SQL.
-- The fixture generates its schema and routes from `HrGraph`. It does not reproduce MoncuraHR authorization. Use a least-privilege database role and apply row access policies in real applications. The local comparison uses the development account and disables TLS on loopback.
+- Use a least-privilege database role and apply row access policies in real applications. The live checks disable TLS because they connect over loopback.
 
-## Local MoncuraHR comparison
+## Live PostgreSQL checks
 
-Use only the disposable development stack with the local MoncuraHR Docker images. The startup script creates a unique Compose project, publishes loopback ports 14001 and 15434, and runs migrations and synthetic seeding. Wait for the server to start, then use the printed Compose path.
+The live checks need Docker. [tools/compose.yml](tools/compose.yml) starts an empty PostgreSQL on loopback port 15434 and keeps its data in memory. Each check creates and drops its own database.
 
 ```sh
-tools/start-local.sh ~/Projects/MoncuraHR
-compose=/path/printed/by/startup/compose.yml
-python3 tools/compare.py ~/Projects/MoncuraHR --postgres
-# Optional independent in-memory replay
-python3 tools/compare.py ~/Projects/MoncuraHR "$compose"
-docker compose -f "$compose" down
+docker compose -f tools/compose.yml up -d --wait
+tools/check-writes.sh
+python3 tools/check-server.py
+python3 tools/check-live.py
+docker compose -f tools/compose.yml down
 ```
-
-The [comparison](tools/compare.py) signs into the Rust development endpoint on loopback port 14001 with the documented seed account. Direct mode runs the same queries through a Blood PostgreSQL pool on loopback port 15434. It checks decoded JSON including ordering and enforces statement budgets with `sql.QueryBudget`. The optional [in-memory replay](tools/replay.blood.in) uses separate projections loaded by Python.
-
-Observed with Rust image `0ba211bc49c9` and client checkout `72f4aa0f35`. Read counts are Blood statement calls, excluding connection setup.
-
-| Operation | Direct PostgreSQL result | Reads |
-|---|---|---:|
-| GetDepartments | Exact match, 5 departments | 2 |
-| GetEmployeesForSelector | Exact match, 5 active users with roles | 3 |
-| GetPerformanceReviews | Exact match, 4 reviews with employee and reviewer | 3 |
-| Combined three-root query | Exact match | 8 |
-| Department projection and merged alias | Exact matches, 10 departments | 2 each |
-| 15 active users with roles | Exact match | 3 |
-| Department offset past the last row | Exact match, empty items with total count | 2 |
-| Unknown department field | Rust error and Blood UnknownField | 0 |
-| `__schema { queryType { name } }` and `__typename` | Both match the configured `QueryRoot` | 0 each |
-
-All four seeded reviews have null cycles. A populated cycle adds one batched read. These checks cover the seeded operations, not all pagination, access-control or timestamp edge cases.

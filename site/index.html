@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en" data-engine="{{engine}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Graft: a GraphQL library for Blood</title>
+<meta name="description" content="A GraphQL library for Blood. Graft batches every resolver, checks access before it reads, and rolls back failed mutations.">
+<meta name="theme-color" content="#090909">
+<link rel="icon" href="./favicon.svg">
+<link rel="apple-touch-icon" href="./apple-touch-icon.png">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Graft: a GraphQL library for Blood">
+<meta property="og:description" content="Graft batches every resolver, checks access before it reads, and rolls back failed mutations.">
+<meta property="og:url" content="https://yycholla.github.io/graft/">
+<meta property="og:image" content="https://yycholla.github.io/graft/card.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The Graft wordmark beside a bright red tree on black">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="preload" href="./fonts/anton.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="./fonts/openmono-kinky-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="{{css}}">
+</head>
+<body>
+<svg class="defs" width="0" height="0" aria-hidden="true">
+  <filter id="worn" x="-6%" y="-20%" width="112%" height="140%"><feTurbulence type="fractalNoise" baseFrequency=".055 .085" numOctaves="2" seed="7" result="n"/><feDisplacementMap in="SourceGraphic" in2="n" scale="3.4" xChannelSelector="R" yChannelSelector="G"/></filter>
+</svg>
+<a class="skip" href="#types">Skip the live example</a>
+<canvas id="night" class="night" aria-hidden="true"></canvas>
+<header class="dusk">
+  <div class="pitch">
+    <h1 class="lockup" aria-label="Graft"><span aria-hidden="true">GRAFT</span><span aria-hidden="true">GRAFT</span></h1>
+    <p class="lead">A GraphQL library for <a href="https://blood-lang.org">Blood</a>. Graft <a class="stamp" href="#batching">batches every resolver</a> down the whole tree, <a class="stamp" href="#access">checks access</a> before it reads, and <a class="stamp" href="#mutations">rolls back</a> failed writes.</p>
+    <p class="warning"><strong>Early pre-alpha.</strong> Blood’s TLS and PostgreSQL stack is unaudited. Do not use it in production.</p>
+    <p class="links"><a href="#start">Get started</a> <a href="{{repo}}">GitHub</a> <button type="button" id="still" aria-pressed="false" hidden>still the fog</button></p>
+  </div>
+</header>
+
+<main>
+<div class="play" id="play">
+  <div class="ask">
+    <div class="tabs" role="tablist" id="examples" aria-label="Example queries">
+      <button role="tab" data-tab="fields" aria-selected="true">fields</button>
+      <button role="tab" data-tab="arguments" aria-selected="false" tabindex="-1">arguments</button>
+      <button role="tab" data-tab="fragment" aria-selected="false" tabindex="-1">fragment</button>
+      <button role="tab" data-tab="introspect" aria-selected="false" tabindex="-1">introspect</button>
+      <button role="tab" data-tab="mistake" aria-selected="false" tabindex="-1">mistake</button>
+    </div>
+    <div class="editor">
+      <pre id="query-ink" aria-hidden="true">{{query-ink}}</pre>
+      <textarea id="query" aria-label="GraphQL query" aria-describedby="problems" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" rows="7" disabled>{{query}}</textarea>
+    </div>
+    <ul id="problems" class="problems" aria-live="polite"></ul>
+    <div id="chips" class="chips" role="group" aria-label="Fields of a tree">{{chips}}</div>
+  </div>
+  <div class="answer">
+    <div class="tabs" role="tablist" id="views" aria-label="Response as">
+      <button role="tab" data-tab="tree" aria-selected="true">tree</button>
+      <button role="tab" data-tab="json" aria-selected="false" tabindex="-1">JSON</button>
+    </div>
+    <div id="tree" class="tree" role="group" aria-label="The response drawn as a tree"><canvas aria-hidden="true"></canvas><div class="tips"></div></div>
+    <pre id="json" class="json" hidden>{{json}}</pre>
+    <p id="tree-note" class="note" aria-live="polite">This query runs in your browser, in Graft itself.</p>
+  </div>
+</div>
+
+<section id="types">
+  <div class="rail">
+    <h2>Types are the schema</h2>
+    <p><code>@derive(graft.Object)</code> turns a struct into an object type. A field stays private until you mark it, so <code>bed</code> never reaches a client.</p>
+    <p>A service becomes the query and mutation roots. Its arguments and results are checked by the Blood compiler.</p>
+  </div>
+  <div class="body pair code">
+    <figure><figcaption>You write</figcaption><pre><code data-lang="blood">{{model}}
+
+{{service}}</code></pre></figure>
+    <figure><figcaption>Clients see</figcaption><pre><code data-lang="graphql">{{sdl}}</code></pre></figure>
+  </div>
+</section>
+
+<section id="batching">
+  <div class="rail">
+    <h2>One call per field</h2>
+    <p>A resolver receives every parent at once. A list of twelve trees needs one rootstock lookup, not twelve.</p>
+  </div>
+  <div class="body">
+    <label class="slider">Ask for <output id="count-value" for="count">6</output> trees <input id="count" type="range" min="1" max="12" value="6" disabled></label>
+    <div id="calls" aria-live="polite">{{calls}}</div>
+  </div>
+</section>
+
+<section id="access">
+  <div class="rail">
+    <h2>Access comes first</h2>
+    <p>Every request needs a policy. There is no default that lets people in.</p>
+    <p>It can refuse a field for the whole request, hide one value, or leave out an object.</p>
+  </div>
+  <div class="body">
+    <div class="tabs" role="tablist" id="viewers" aria-label="Signed in as">
+      <button role="tab" data-tab="visitor" aria-selected="false" tabindex="-1">visitor</button>
+      <button role="tab" data-tab="Ada" aria-selected="true">Ada</button>
+      <button role="tab" data-tab="head gardener" aria-selected="false" tabindex="-1">head gardener</button>
+    </div>
+    <div id="orchard" aria-live="polite">{{orchard}}</div>
+    <pre><code data-lang="blood">{{access}}</code></pre>
+  </div>
+</section>
+
+<section id="mutations">
+  <div class="rail">
+    <h2>All of it, or none</h2>
+    <p>This mutation makes two grafts. A plum will not take on a cherry, so the second one fails.</p>
+    <p><code>execute</code> keeps the first write, as the specification says. <code>execute_atomic</code> cancels the transaction.</p>
+  </div>
+  <div class="body">
+    <div class="tabs" role="tablist" id="modes" aria-label="Execution mode">
+      <button role="tab" data-tab="plain" aria-selected="true">execute</button>
+      <button role="tab" data-tab="atomic" aria-selected="false" tabindex="-1">execute_atomic</button>
+    </div>
+    <div class="grafts">
+      <figure><div id="graft-1" class="tree small"><canvas aria-hidden="true"></canvas></div><figcaption>Discovery onto an apple <b class="stamp">saved</b></figcaption></figure>
+      <figure><div id="graft-3" class="tree small"><canvas aria-hidden="true"></canvas></div><figcaption>Victoria onto a cherry <b class="stamp">refused</b></figcaption></figure>
+    </div>
+    <div class="pair">
+      <pre><code data-lang="graphql">{{mutation}}</code></pre>
+      <pre id="mutation-response" class="json" aria-live="polite">{{mutation-response}}</pre>
+    </div>
+  </div>
+</section>
+
+<section id="packages">
+  <div class="rail">
+    <h2>Take what you need</h2>
+    <p>The core has no dependencies and asks for no capabilities. That is why it can run on this page.</p>
+  </div>
+  <div class="body">
+    <dl class="packages">
+      <dt>graft</dt><dd>Schema, validation, access checks, execution and subscriptions. This page runs it, with the drawing code, in {{size}} of gzipped WebAssembly.</dd>
+      <dt>graft.http</dt><dd>A GraphQL over HTTP endpoint for Blood’s <code>http</code> server, with subscriptions as event streams.</dd>
+      <dt>graphed</dt><dd>PostgreSQL graphs generated from table types, with filters, paging and relationships. SQLite works for simple parent and child models.</dd>
+    </dl>
+  </div>
+</section>
+
+<section id="conformance">
+  <div class="rail">
+    <h2>To the letter</h2>
+    <p>Graft follows the <a href="https://spec.graphql.org/September2025/">September 2025 specification</a>. Random requests were compared with graphql-js 16 and 17.</p>
+  </div>
+  <div class="body">
+    <table class="spec">
+      <thead><tr><th>Section</th><th>Status</th></tr></thead>
+      <tbody>{{conformance}}</tbody>
+    </table>
+    <p class="tally"><a href="{{repo}}/blob/master/CONFORMANCE.md">Every known deviation</a></p>
+  </div>
+</section>
+
+<section id="start">
+  <div class="rail">
+    <h2>Get started</h2>
+    <p>You need Blood {{toolchain}} and Clang 16 or later. The viewer example is a complete program with one dependency.</p>
+  </div>
+  <div class="body">
+    <div class="command"><pre><code id="commands" data-lang="sh">git clone {{repo}}
+cd graft
+blood pkg fetch
+blood run viewer.main</code></pre><button type="button" data-copy="#commands" hidden>copy</button></div>
+    <p class="tally">In your own workspace, copy <code>pkg/graft</code> and add <code>Dep { name: "graft" }</code>.</p>
+  </div>
+</section>
+</main>
+<footer><p>The orchard is made up. The answers are not: Graft computed each one. Blood also grew this forest and moves its fog.</p><p class="links"><a href="#start">Get started</a> <a href="{{repo}}">Source</a></p></footer>
+<script type="module" src="{{js}}"></script>
+</body>
+</html>

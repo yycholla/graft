@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Run generated writes, filters, orders and cursor pages against a scratch database in the disposable stack
-# started by tools/start-local.sh. The seeded database is never touched.
+# Run generated writes, filters, orders and pages against a scratch database in
+# the disposable PostgreSQL from tools/compose.yml.
 set -euo pipefail
-compose="${1:?Pass the compose.yml printed by tools/start-local.sh}"
 root=$(cd "$(dirname "$0")/.." && pwd)
+compose="${1:-$root/tools/compose.yml}"
 db="graphed_writes_$$"
 work=$(mktemp -d "${TMPDIR:-/tmp}/graphed-writes.XXXXXX")
 pg() { docker compose -f "$compose" exec -T pg psql -XqU postgres -v ON_ERROR_STOP=1 "$@"; }
@@ -55,7 +55,9 @@ CREATE TABLE book_links (from_id bigint NOT NULL, to_id bigint NOT NULL, PRIMARY
 INSERT INTO book_links SELECT a, b FROM generate_series(1, 6) a, generate_series(1, 45) b WHERE b % a = 0 AND b > a;
 UPDATE books SET title = '100%_"a\b'' ÄÖ' WHERE book_id = 9;
 SQL
+mkdir "$work/site"
 cp -r "$root"/{workspace.blood,package.lock,pkg,apps,examples} "$work"
+cp -r "$root/site/engine" "$work/site"
 cp "$root/tools/writes.blood.in" "$work/pkg/graphed/live_tests.blood"
 cp "$root/tools/queries.blood.in" "$work/pkg/graphed/live_query_tests.blood"
 cd "$work"

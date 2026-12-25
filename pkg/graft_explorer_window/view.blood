@@ -1,0 +1,511 @@
+// The whole window as a function of the stage.
+namespace graft.explorer.window
+
+pub enum Msg {
+    Do { act: graft.explorer.Act },
+    Focus { pane: Option<graft.explorer.Box> },
+    Release,
+    Hover { at: Option<u64>, tree: bool },
+    Poll,
+    Grow,
+}
+
+priv struct Stage {
+    priv desk: graft.explorer.Desk,
+    priv kit: Kit = Kit {},
+    priv crown: Canopy = Canopy {},
+    priv answer: Canopy = Canopy {},
+    priv focus: Option<graft.explorer.Box> = .None,
+    /// The pane that a drag started in.
+    priv held: Option<graft.explorer.Box> = .None,
+    priv hover: Option<u64> = .None,
+    priv hover_tree: bool = false,
+    priv polling: bool = false,
+    priv growing: bool = false,
+}
+
+priv const HEAD: f32 = 48.0
+priv const FOOT: f32 = 28.0
+priv const BAR: f32 = 36.0
+priv const STRIP: f32 = 28.0
+
+/// Where everything is, in points.
+@derive(Copy)
+priv struct Frame { priv body: f32, priv left: f32, priv middle: f32, priv right: f32, priv query: f32, priv lower: f32, priv reply: f32, priv problems: u64, priv errors: u64 }
+
+priv fn frame(s: graft.explorer.Desk, size: ui.Size) -> Frame {
+    let body = std.num.max(200.0, size.h - HEAD - FOOT)
+    let problems = std.num.min(3, s.problems.len())
+    let errors = std.num.min(3, s.errors.len())
+    let lower = std.num.clamp(body * 0.24, 96.0, 240.0)
+    let overview = s.mode is .Overview
+    let left = if overview { std.num.max(420.0, size.w - std.num.clamp(size.w * 0.34, 380.0, 560.0)) } else { std.num.clamp(size.w * 0.25, 290.0, 380.0) }
+    let right = if overview { 0.0f32 } else { std.num.clamp(size.w * 0.34, 320.0, 760.0) }
+    Frame {
+        body, left, right,
+        middle: std.num.max(240.0, size.w - left - right - (if overview { 1.0 } else { 2.0 })),
+        query: std.num.max(40.0, body - BAR * 2.0 - lower - 3.0 - problems.to_f32() * STRIP),
+        lower,
+        reply: std.num.max(40.0, body - BAR - 1.0 - errors.to_f32() * STRIP),
+        problems, errors,
+    }
+}
+
+priv fn draw(s: Stage, mut v: ui.View<Msg>) {
+    let size = v.vp()
+    let f = frame(s.desk, size)
+    v.col("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(grey(9)) }) }) { mut v =>
+        head(mut v, s)
+        rule(mut v, "r1")
+        v.row("body", ui.Box { h: .Fixed(f.body - 2.0) }) { mut v =>
+            if s.desk.mode is .Overview {
+                overview(mut v, s, f)
+                upright(mut v, "u1")
+                request(mut v, s, f)
+            } else {
+                schema(mut v, s, f)
+                upright(mut v, "u1")
+                request(mut v, s, f)
+                upright(mut v, "u2")
+                response(mut v, s, f)
+            }
+        }
+        rule(mut v, "r2")
+        foot(mut v, s, size)
+        let ctrl = ui.Mods { cmd: true }
+        v.key(.Enter, ctrl, act(.Run))
+        v.key(.Char { ch: 'r' }, ctrl, act(.Reload))
+        v.key(.Char { ch: 'z' }, ctrl, act(.Undo))
+        v.key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, act(.Redo))
+        v.key(.Char { ch: 'y' }, ctrl, act(.Redo))
+        v.key(.Char { ch: '1' }, ctrl, act(.Show { mode: .Workbench }))
+        v.key(.Char { ch: '2' }, ctrl, act(.Show { mode: .Overview }))
+    }
+}
+
+priv fn act(a: graft.explorer.Act) -> Msg { .Do { act: a.clone() } }
+
+priv fn head(mut v: ui.View<Msg>, s: Stage) {
+    v.row("head", ui.Box { h: .Fixed(HEAD - 1.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+        say(mut v, "name", "Graft", 17.0, grey(248))
+        gap(mut v, "g0", 10.0)
+        tab(mut v, s.kit, "work", "Workbench", s.desk.mode is .Workbench, act(.Show { mode: .Workbench }))
+        tab(mut v, s.kit, "over", "Overview", s.desk.mode is .Overview, act(.Show { mode: .Overview }))
+        v.space()
+        let (color, state) = match s.desk.link {
+            .Asking => (grey(SOFT), "Reading the schema"),
+            .Open => (green(), "Connected"),
+            .Refused { .. } => (blood(), "No schema"),
+        }
+        v.rect("dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: v.style(ui.Style { bg: .Some(color) }) })
+        gap(mut v, "g1", 4.0)
+        say(mut v, "state", state, 12.5, grey(SOFT))
+        gap(mut v, "g2", 6.0)
+        clipped(mut v, "where", s.desk.label, 12.5, grey(TEXT), std.num.max(120.0, v.width() - 760.0))
+        word(mut v, "reload", "Reload", grey(SOFT), act(.Reload))
+        gap(mut v, "g3", 6.0)
+        stamp(mut v, s.kit, "run", if s.desk.pending is .Some(_) { "Running" } else { "Run" }, act(.Run))
+    }
+}
+
+priv fn foot(mut v: ui.View<Msg>, s: Stage, size: ui.Size) {
+    v.row("foot", ui.Box { h: .Fixed(FOOT), align: .Center, gap: 12.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+        let d = s.desk
+        let text = if !d.note.is_empty() { d.note.clone() } else if hovered_signature(s) is .Some(found) { found } else { d.sight.signature.clone() }
+        let more = if d.note.is_empty() && !d.sight.description.is_empty() && s.hover is .None { "  ${d.sight.description}" } else { "" }
+        clipped(mut v, "sig", "$text$more", 12.5, if d.note.is_empty() { grey(SOFT) } else { ui.Color.srgb(255, 174, 128, 1.0) }, size.w - 330.0)
+        v.space()
+        let (row, column) = d.query.spot(d.query.caret)
+        say(mut v, "at", "Ln ${row + 1}, Col ${column + 1}", 12.0, grey(120))
+        say(mut v, "keys", "Ctrl+Enter runs", 12.0, grey(120))
+    }
+}
+
+priv fn hovered_signature(s: Stage) -> Option<str> {
+    let .Some(at) = s.hover else { return .None }
+    let .Some(b) = s.desk.book else { return .None }
+    if !s.hover_tree { return .None }
+    let all = tips(s.crown, 8.0, true)
+    if at >= all.len() { return .None }
+    let .Some((owner, name)) = b.owner_at(s.desk.keyword, all[at].path) else { return .None }
+    let .Some(f) = b.field(owner, name) else { return .None }
+    let text = graft.explorer.signature(owner, f)
+    .Some(if f.description is .Some(more) { "$text  $more" } else { text })
+}
+
+priv fn bar(mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { h: .Fixed(BAR - 1.0), align: .Center, gap: 2.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => body(mut v) }
+}
+
+priv fn roots(mut v: ui.View<Msg>, s: Stage, b: graft.explorer.Book) {
+    let all = b.roots()
+    if all.len() < 2 { return }
+    for word_ in all {
+        let on = s.desk.keyword == word_
+        let label = match word_ { "mutation" => "Mutation", "subscription" => "Subscription", _ => "Query" }
+        let style = v.style(ui.Style { bg: .Some(if on { grey(38) } else { grey(9) }), hover_bg: .Some(grey(44)) })
+        v.row(word_, ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style }) { mut v => say(mut v, "t", label, 12.0, grey(if on { 244 } else { SOFT })) }
+        v.on_click(act(.Root { keyword: word_.clone() }))
+    }
+}
+
+// ---- Left: the schema ----
+
+priv fn schema(mut v: ui.View<Msg>, s: Stage, f: Frame) {
+    v.col("schema", ui.Box { w: .Fixed(f.left), h: .Fill }) { mut v =>
+        bar(mut v, "tabs") { mut v =>
+            tab(mut v, s.kit, "builder", "Builder", s.desk.left is .Builder, act(.Left { tab: .Builder }))
+            tab(mut v, s.kit, "docs", "Docs", s.desk.left is .Docs, act(.Left { tab: .Docs }))
+            tab(mut v, s.kit, "sdl", "SDL", s.desk.left is .Sdl, act(.Left { tab: .Sdl }))
+            tab(mut v, s.kit, "past", "History", s.desk.left is .History, act(.Left { tab: .History }))
+        }
+        rule(mut v, "r")
+        let room = f.body - BAR - 2.0
+        let .Some(b) = s.desk.book else { return absent(mut v, s, f.left) }
+        match s.desk.left {
+            .Builder => builder(mut v, s, b, f.left, room),
+            .Docs => docs(mut v, s, b, f.left, room),
+            .Sdl => code_pane(mut v, s, .Sdl, "sdl_text", .Query, f.left, room, "This schema cannot be printed"),
+            .History => history(mut v, s, f.left, room),
+        }
+    }
+}
+
+// What stands in for the schema while there is none.
+priv fn absent(mut v: ui.View<Msg>, s: Stage, w: f32) {
+    v.col("absent", ui.Box { gap: 12.0, pad: ui.Insets.all(16.0) }) { mut v =>
+        if s.desk.link is .Refused { message } {
+            v.text_box("why", message, .Fixed(w - 32.0), .Hug, v.style(ui.Style { font: font(13.5), color: .Some(grey(TEXT)) }))
+            v.text_box("still", "You can still write and run queries.", .Fixed(w - 32.0), .Hug, v.style(ui.Style { font: font(13.0), color: .Some(grey(SOFT)) }))
+            word(mut v, "again", "Try again", blood(), act(.Reload))
+        } else { say(mut v, "wait", "Reading the schema", 13.5, grey(SOFT)) }
+    }
+}
+
+priv fn builder(mut v: ui.View<Msg>, s: Stage, b: graft.explorer.Book, w: f32, h: f32) {
+    let many = b.roots().len() > 1
+    if many { v.row("roots", ui.Box { h: .Fixed(34.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => roots(mut v, s, b) } }
+    v.scroll("rows", ui.Box { h: .Fixed(h - (if many { 34.0 } else { 0.0 })), pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+        for r in graft.explorer.rows(b, s.desk) {
+            if r.argument is .Some(fill) { argument_row(mut v, r, fill, w) } else { field_row(mut v, r, w) }
+        }
+    }
+}
+
+priv fn field_row(mut v: ui.View<Msg>, r: graft.explorer.Row, w: f32) {
+    let left = 10.0 + r.depth.to_f32() * 16.0
+    v.row("f${r.path}", ui.Box { h: .Fixed(26.0), align: .Center, pad: ui.Insets { left, right: 10.0, top: 0.0, bottom: 0.0 }, style: v.style(ui.Style { hover_bg: .Some(grey(20)) }) }) { mut v =>
+        // The arrow opens, the tick picks, and the type explains.
+        v.row("open", ui.Box { w: .Fixed(18.0), h: .Fill, align: .Center }) { mut v =>
+            if r.deep { say(mut v, "t", if r.open { "-" } else { "+" }, 14.0, grey(150)) }
+        }
+        if r.deep { v.on_click(act(.Expand { path: r.path.clone() })) }
+        v.row("pick", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 9.0, pad: ui.Insets { left: 0.0, right: 8.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+            tick(mut v, "tick", r.on)
+            clipped(mut v, "name", r.name, 13.5, grey(if r.deprecated { 124 } else if r.on { 246 } else { 206 }), w - left - 60.0)
+        }
+        v.on_click(act(.ToggleField { path: r.path.clone() }))
+        v.space()
+        let ty = r.ty.sdl()
+        let room = w - left - 66.0 - columns(r.name, 0, r.name.len()).to_f32() * 8.2
+        v.row("type", ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
+            clipped(mut v, "t", if r.deprecated { "deprecated $ty" } else { ty }, 12.0, grey(128), room)
+        }
+        v.on_click(act(.Topic { name: r.ty.name.clone() }))
+    }
+}
+
+priv fn argument_row(mut v: ui.View<Msg>, r: graft.explorer.Row, fill: graft.explorer.Filling, w: f32) {
+    let left = 28.0 + r.depth.to_f32() * 16.0
+    v.row("a${r.path}(${r.name}", ui.Box { h: .Fixed(28.0), align: .Center, gap: 8.0, pad: ui.Insets { left, right: 10.0, top: 0.0, bottom: 0.0 }, style: v.style(ui.Style { hover_bg: .Some(grey(20)) }) }) { mut v =>
+        v.row("pick", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 9.0 }) { mut v =>
+            tick(mut v, "tick", r.on)
+            say(mut v, "name", "${r.name}${if r.required { "*" } else { "" }}", 13.0, ui.Color.srgb(255, 147, 126, 1.0))
+        }
+        v.on_click(act(.ToggleArgument { path: r.path.clone(), name: r.name.clone() }))
+        match fill {
+            .Variable { text, .. } => {
+                let path = r.path.clone()
+                let name = r.name.clone()
+                let style = v.style(ui.Style { bg: .Some(grey(18)), border: .Some(grey(52)), border_w: 1.0, color: .Some(grey(236)), font: font(13.0), pad: ui.Insets.xy(7.0, 0.0) })
+                v.field("value", r.name, text, ui.FieldSpec { h: .Fixed(22.0), style }) { move next => act(.SetValue { path: path.clone(), name: name.clone(), text: next }) }
+            },
+            .Literal { text } => clipped(mut v, "literal", text, 13.0, grey(200), w - left - 90.0),
+            .Absent => {
+                v.space()
+                clipped(mut v, "type", r.ty.sdl(), 12.0, grey(120), w - left - 90.0)
+            },
+        }
+    }
+}
+
+priv fn history(mut v: ui.View<Msg>, s: Stage, w: f32, h: f32) {
+    if s.desk.past.is_empty() {
+        v.col("none", ui.Box { pad: ui.Insets.all(16.0) }) { mut v => say(mut v, "t", "Requests you run show up here.", 13.0, grey(SOFT)) }
+        return
+    }
+    v.scroll("past", ui.Box { h: .Fixed(h) }) { mut v =>
+        for i in 0..s.desk.past.len() {
+            let p = s.desk.past[i].clone()
+            v.row_ix(i, ui.Box { h: .Fixed(44.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(14.0, 0.0), style: v.style(ui.Style { hover_bg: .Some(grey(22)) }) }) { mut v =>
+                v.rect("dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: v.style(ui.Style { bg: .Some(if p.failed { blood() } else { green() }) }) })
+                v.col("what", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    clipped(mut v, "title", p.title, 13.5, grey(228), w - 120.0)
+                    clipped(mut v, "vars", "${p.keyword} ${std.text.join(p.variables.split("\n").map({ l => l.trim().clone() }), " ")}", 11.5, grey(128), w - 120.0)
+                }
+                say(mut v, "ms", took(p.micros), 11.5, grey(140))
+            }
+            v.on_click(act(.Restore { at: i }))
+        }
+    }
+}
+
+priv fn took(micros: u64) -> str {
+    if micros < 1000 { return "0.${micros / 100}${micros / 10 % 10} ms" }
+    if micros < 100000 { return "${micros / 1000}.${micros / 100 % 10} ms" }
+    if micros < 1000000 { return "${micros / 1000} ms" }
+    "${micros / 1000000}.${micros / 100000 % 10} s"
+}
+
+// ---- Docs ----
+
+priv fn docs(mut v: ui.View<Msg>, s: Stage, b: graft.explorer.Book, w: f32, h: f32) {
+    let style = v.style(ui.Style { bg: .Some(grey(16)), border: .Some(grey(44)), border_w: 1.0, color: .Some(grey(236)), font: font(13.0), pad: ui.Insets.xy(9.0, 0.0) })
+    v.col("find", ui.Box { h: .Fixed(46.0), pad: ui.Insets.xy(12.0, 9.0) }) { mut v =>
+        v.field("search", "Search types and fields", s.desk.search, ui.FieldSpec { h: .Fixed(28.0), style }) { move text => act(.Search { text }) }
+    }
+    v.scroll("page", ui.Box { h: .Fixed(h - 46.0), pad: ui.Insets { left: 14.0, right: 14.0, top: 2.0, bottom: 16.0 }, gap: 2.0 }) { mut v =>
+        if !s.desk.search.trim().is_empty() {
+            let all = graft.explorer.found(b, s.desk.search)
+            if all.is_empty() { say(mut v, "none", "Nothing has that name.", 13.0, grey(SOFT)) }
+            for i in 0..std.num.min(200, all.len()) { link(mut v, "hit$i", Lead { label: all[i].clone(), topic: all[i].clone() }, w - 28.0) }
+            return
+        }
+        let topic = if s.desk.topics.is_empty() { b.schema.query.clone() } else { s.desk.topics[s.desk.topics.len() - 1].clone() }
+        if s.desk.topics.len() > 1 {
+            v.row("back", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, style: v.style(ui.Style { hover_bg: .Some(grey(24)) }) }) { mut v => say(mut v, "t", "Back to ${s.desk.topics[s.desk.topics.len() - 2]}", 12.5, grey(SOFT)) }
+            v.on_click(act(.TopicBack))
+        }
+        page(mut v, b, topic, w - 28.0)
+    }
+}
+
+priv fn para(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color, w: f32) {
+    if text.is_empty() { return }
+    v.text_box(key, text, .Fixed(w), .Hug, v.style(ui.Style { font: font(13.0), color: .Some(color), pad: ui.Insets.xy(0.0, 4.0) }))
+}
+
+priv fn title(mut v: ui.View<Msg>, key: str, text: str) {
+    v.row(key, ui.Box { h: .Fixed(34.0), align: .End, pad: ui.Insets { left: 0.0, right: 0.0, top: 0.0, bottom: 5.0 } }) { mut v => say(mut v, "t", text, 12.0, blood()) }
+}
+
+// A name that leads to its page, with its type or note beside it.
+priv struct Lead { priv label: str, priv topic: str, priv detail: str = "" }
+
+priv fn link(mut v: ui.View<Msg>, key: str, to: Lead, w: f32) {
+    let f = 13.0f32
+    v.row(key, ui.Box { h: .Fixed(24.0), align: .Center, gap: 10.0, style: v.style(ui.Style { hover_bg: .Some(grey(24)) }) }) { mut v =>
+        let used = columns(to.label, 0, to.label.len()).to_f32() * 8.0 + 18.0
+        clipped(mut v, "t", to.label, f, grey(224), w)
+        v.space()
+        clipped(mut v, "d", to.detail, 12.0, grey(136), std.num.max(0.0, w - used))
+    }
+    v.on_click(act(.Topic { name: to.topic.clone() }))
+}
+
+priv fn page(mut v: ui.View<Msg>, b: graft.explorer.Book, topic: str, w: f32) {
+    let (owner, name) = graft.explorer.parted(topic)
+    if !owner.is_empty() {
+        // A field or an input member.
+        say(mut v, "of", owner, 12.5, grey(SOFT))
+        say(mut v, "title", name, 19.0, grey(248))
+        if b.field(owner, name) is .Some(f) {
+            para(mut v, "about", f.description ?? "", grey(TEXT), w)
+            if f.deprecated is .Some(why) { para(mut v, "old", "Deprecated: $why", ui.Color.srgb(255, 174, 128, 1.0), w) }
+            title(mut v, "returns", "Type")
+            link(mut v, "type", Lead { label: f.ty.sdl(), topic: f.ty.name.clone(), detail: kind_word(b, f.ty.name) }, w)
+            if !f.args.is_empty() { title(mut v, "takes", "Arguments") }
+            for a in f.args { member(mut v, a, w) }
+            return
+        }
+        if b.input(owner) is .Some(def) { for a in def.fields { if a.name == name {
+            para(mut v, "about", a.description ?? "", grey(TEXT), w)
+            title(mut v, "returns", "Type")
+            link(mut v, "type", Lead { label: a.ty.sdl(), topic: a.ty.name.clone(), detail: kind_word(b, a.ty.name) }, w)
+        } } }
+        return
+    }
+    say(mut v, "of", kind_word(b, topic), 12.5, grey(SOFT))
+    say(mut v, "title", topic, 19.0, grey(248))
+    para(mut v, "about", b.description(topic), grey(TEXT), w)
+    let fields = b.fields(topic)
+    if !fields.is_empty() { title(mut v, "fields", "Fields") }
+    for f in fields { link(mut v, "f${f.name}", Lead { label: "${f.name}${if f.args.is_empty() { "" } else { "(…)" }}", topic: "$topic.${f.name}", detail: if f.deprecated is .Some(_) { "deprecated ${f.ty.sdl()}" } else { f.ty.sdl() } }, w) }
+    let members = b.members(topic)
+    if !members.is_empty() { title(mut v, "members", "Possible types") }
+    for m in members { link(mut v, "m$m", Lead { label: m.clone(), topic: m.clone() }, w) }
+    if b.input(topic) is .Some(def) {
+        title(mut v, "inputs", if def.one_of { "Exactly one of" } else { "Fields" })
+        for a in def.fields { member(mut v, a, w) }
+    }
+    if b.enum_type(topic) is .Some(def) {
+        title(mut v, "values", "Values")
+        for value in def.values {
+            say(mut v, "v$value", value, 13.0, grey(224))
+            for n in def.notes { if n.value == value { para(mut v, "n$value", n.description ?? "", grey(SOFT), w) } }
+        }
+    }
+    let uses = b.uses(topic)
+    if !uses.is_empty() {
+        title(mut v, "uses", "Used by")
+        for i in 0..std.num.min(60, uses.len()) {
+            let cut = uses[i].find("(") catch { NotFound {} => uses[i].len() }
+            link(mut v, "u$i", Lead { label: uses[i].clone(), topic: uses[i][0..cut].clone() }, w)
+        }
+    }
+}
+
+priv fn member(mut v: ui.View<Msg>, a: graft.Input, w: f32) {
+    let fallback = if a.fallback is .Some(x) { " = ${graft.explorer.literal(x, a.ty)}" } else { "" }
+    link(mut v, "a${a.name}", Lead { label: a.name.clone(), topic: a.ty.name.clone(), detail: "${a.ty.sdl()}$fallback" }, w)
+    para(mut v, "d${a.name}", a.description ?? "", grey(SOFT), w)
+}
+
+priv fn kind_word(b: graft.explorer.Book, name: str) -> str { if b.kind(name) is .Some(k) { k.word() } else { "" } }
+
+// ---- Middle: the request ----
+
+priv fn request(mut v: ui.View<Msg>, s: Stage, f: Frame) {
+    v.col("request", ui.Box { w: .Fixed(f.middle), h: .Fill }) { mut v =>
+        bar(mut v, "tabs") { mut v =>
+            gap(mut v, "g", 6.0)
+            say(mut v, "t", "Request", 13.0, grey(240))
+            v.space()
+            word(mut v, "undo", "Undo", grey(SOFT), act(.Undo))
+            word(mut v, "redo", "Redo", grey(SOFT), act(.Redo))
+        }
+        rule(mut v, "r")
+        v.stack("editor", ui.Box { h: .Fixed(f.query) }) { mut v =>
+            code_pane(mut v, s, .Query, "query", .Query, f.middle, f.query, "Tick a field, or write a query")
+            if s.desk.offering && s.focus == .Some(graft.explorer.Box.Query) { offers(mut v, s, f) }
+        }
+        for i in 0..f.problems { problem(mut v, s, i, f.middle) }
+        rule(mut v, "r2")
+        bar(mut v, "lower") { mut v =>
+            tab(mut v, s.kit, "vars", "Variables", s.desk.lower is .Variables, act(.Lower { pane: .Variables }))
+            tab(mut v, s.kit, "heads", "Headers", s.desk.lower is .Headers, act(.Lower { pane: .Headers }))
+        }
+        rule(mut v, "r3")
+        if s.desk.lower is .Headers { code_pane(mut v, s, .Headers, "headers", .Plain, f.middle, f.lower, "Name: value, one on each line") }
+        else { code_pane(mut v, s, .Variables, "variables", .Json, f.middle, f.lower, "{}") }
+    }
+}
+
+priv fn problem(mut v: ui.View<Msg>, s: Stage, i: u64, w: f32) {
+    let p = s.desk.problems[i].clone()
+    v.row_at("problem", i, ui.Box { h: .Fixed(STRIP), align: .Center, gap: 8.0, pad: ui.Insets.xy(14.0, 0.0), style: v.style(ui.Style { bg: .Some(ui.Color.srgb(32, 13, 18, 1.0)), hover_bg: .Some(ui.Color.srgb(44, 17, 24, 1.0)) }) }) { mut v =>
+        if p.line > 0 { say(mut v, "at", "${p.line}:${p.column}", 12.0, grey(150)) }
+        clipped(mut v, "what", p.message, 13.0, grey(232), w - 240.0)
+        v.space()
+        if p.repair is .Some(text) { word(mut v, "fix", "Change to $text", blood(), act(.Repair { at: i })) }
+        else if i == 2 && s.desk.problems.len() > 3 { say(mut v, "more", "${s.desk.problems.len() - 3} more", 12.0, grey(150)) }
+    }
+    v.on_click(act(.Visit { at: i }))
+}
+
+priv fn offers(mut v: ui.View<Msg>, s: Stage, f: Frame) {
+    let all = s.desk.sight.offers
+    let cell = std.num.max(1.0, v.measure_text("0000000000", font(CODE)) / 10.0)
+    let (row, column) = s.desk.query.spot(s.desk.sight.word.at)
+    let shown = std.num.min(8, all.len())
+    let height = shown.to_f32() * 24.0 + 2.0
+    let width = std.num.min(340.0, f.middle - 20.0)
+    let left = std.num.clamp(GUTTER + (column.to_f32() - s.desk.query.left) * cell - 9.0, 4.0, std.num.max(4.0, f.middle - width - 8.0))
+    let top = TOP + (row + 1).to_f32() * graft.explorer.LINE - s.desk.query.top + 2.0
+    if top + height > f.query { top = std.num.max(0.0, top - height - graft.explorer.LINE - 4.0) }
+    let first = if s.desk.offer >= shown { s.desk.offer + 1 - shown } else { 0 }
+    let layer = ui.Style { overlay: true, blocks_input: false }
+    v.row("offers", ui.Box { w: .Hug, h: .Fixed(top + height), pad: ui.Insets { left, right: 0.0, top, bottom: 0.0 }, style: v.style(layer) }) { mut v =>
+        v.col("list", ui.Box { w: .Fixed(width), h: .Fixed(height), pad: ui.Insets.all(1.0), style: v.style(ui.Style { overlay: true, bg: .Some(grey(17)), border: .Some(grey(60)), border_w: 1.0 }) }) { mut v =>
+            for i in first..std.num.min(all.len(), first + shown) {
+                let o = all[i].clone()
+                let on = i == s.desk.offer
+                v.row_ix(i, ui.Box { h: .Fixed(24.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { overlay: true, bg: .Some(grey(if on { 42 } else { 17 })), hover_bg: .Some(grey(48)) }) }) { mut v =>
+                    v.text("label", o.label, v.style(ui.Style { font: font(13.5), color: .Some(grey(if o.deprecated { 128 } else if on { 252 } else { 210 })), ..layer }))
+                    v.space()
+                    v.text("detail", o.detail, v.style(ui.Style { font: font(12.0), color: .Some(grey(140)), ..layer }))
+                }
+                v.on_click(act(.Accept { at: i }))
+            }
+        }
+    }
+}
+
+// ---- Right: the response ----
+
+priv fn bytes_text(n: u64) -> str { if n < 1024 { "$n B" } else if n < 1048576 { "${n / 1024}.${n % 1024 * 10 / 1024} KB" } else { "${n / 1048576}.${n % 1048576 * 10 / 1048576} MB" } }
+
+priv fn response(mut v: ui.View<Msg>, s: Stage, f: Frame) {
+    v.col("response", ui.Box { w: .Fixed(f.right), h: .Fill }) { mut v =>
+        bar(mut v, "tabs") { mut v =>
+            tab(mut v, s.kit, "json", "Response", s.desk.reply_tab is .Json, act(.Reply { tab: .Json }))
+            tab(mut v, s.kit, "tree", "Tree", s.desk.reply_tab is .Tree, act(.Reply { tab: .Tree }))
+            v.space()
+            if s.desk.answer is .Some(a) {
+                let bad = !a.problem.is_empty() || !s.desk.errors.is_empty() || a.status >= 400
+                if a.status > 0 { say(mut v, "status", "${a.status}", 12.5, if bad { blood() } else { green() }) }
+                gap(mut v, "g1", 6.0)
+                say(mut v, "ms", took(a.micros), 12.5, grey(SOFT))
+                gap(mut v, "g2", 6.0)
+                if f.right > 400.0 { say(mut v, "size", bytes_text(a.body.len()), 12.5, grey(SOFT)) }
+                word(mut v, "copy", "Copy", grey(SOFT), act(.CopyReply))
+            }
+        }
+        rule(mut v, "r")
+        for i in 0..f.errors {
+            v.row_at("error", i, ui.Box { h: .Fixed(STRIP), align: .Center, gap: 8.0, pad: ui.Insets.xy(14.0, 0.0), style: v.style(ui.Style { bg: .Some(ui.Color.srgb(32, 13, 18, 1.0)) }) }) { mut v =>
+                clipped(mut v, "what", s.desk.errors[i], 13.0, grey(232), f.right - 28.0)
+            }
+        }
+        let .Some(a) = s.desk.answer else {
+            v.col("none", ui.Box { pad: ui.Insets.all(16.0) }) { mut v => say(mut v, "t", if s.desk.pending is .Some(_) { "Waiting for the answer" } else { "Run a request to see its answer." }, 13.5, grey(SOFT)) }
+            return
+        }
+        if !a.problem.is_empty() {
+            v.col("failed", ui.Box { pad: ui.Insets.all(16.0) }) { mut v => v.text_box("t", a.problem, .Fixed(f.right - 32.0), .Hug, v.style(ui.Style { font: font(13.5), color: .Some(grey(TEXT)) })) }
+            return
+        }
+        if s.desk.reply_tab is .Tree { tree_view(mut v, s, s.answer, "grove", f.right, f.reply, false) }
+        else { code_pane(mut v, s, .Reply, "json_text", .Json, f.right, f.reply, "The answer is empty") }
+    }
+}
+
+// ---- Overview ----
+
+priv fn overview(mut v: ui.View<Msg>, s: Stage, f: Frame) {
+    v.col("overview", ui.Box { w: .Fixed(f.left), h: .Fill }) { mut v =>
+        bar(mut v, "path") { mut v =>
+            if s.desk.book is .Some(b) {
+                roots(mut v, s, b)
+                gap(mut v, "g", 10.0)
+                let at = ""
+                crumb(mut v, "root", b.root_type(s.desk.keyword) ?? "", "", s.desk.perch.is_empty())
+                if !s.desk.perch.is_empty() { for step in s.desk.perch.split(".") {
+                    at = graft.explorer.joined(at, step)
+                    say(mut v, "s$at", "/", 13.0, grey(90))
+                    crumb(mut v, "c$at", step, at, at == s.desk.perch)
+                } }
+                v.space()
+                let name = b.type_at(s.desk.keyword, s.desk.perch) ?? ""
+                word(mut v, "read", "Read about $name", grey(SOFT), act(.Topic { name }))
+            }
+        }
+        rule(mut v, "r")
+        if s.desk.book is .None { absent(mut v, s, std.num.min(520.0, f.left)) }
+        else { tree_view(mut v, s, s.crown, "crown", f.left, f.body - BAR - 2.0, true) }
+    }
+}
+
+priv fn crumb(mut v: ui.View<Msg>, key: str, label: str, path: str, on: bool) {
+    word(mut v, key, label, grey(if on { 246 } else { SOFT }), act(.Climb { path: path.clone() }))
+}

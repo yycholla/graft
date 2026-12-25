@@ -1,0 +1,307 @@
+// Finds operations, fields and arguments in a document that may be half typed.
+// Graft's own parser stops at the first mistake, which is right for a server.
+// The builder, completion and inspector need positions in unfinished text.
+namespace graft.explorer
+
+@derive(Copy, Eq)
+pub enum TokenKind { Word, Variable, Number, Text, Comment, Mark, Spread, Directive }
+
+@derive(Copy, Eq)
+pub struct Token { pub kind: TokenKind, pub at: u64, pub end: u64 }
+
+priv fn word_byte(c: u8) -> bool { std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c == '_' }
+
+priv fn word_end(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && word_byte(s.byte(i)) { i += 1 }
+    i
+}
+
+priv fn block_quote_at(s: str, i: u64) -> bool {
+    i + 2 < s.len() && s.byte(i) == '"' && s.byte(i + 1) == '"' && s.byte(i + 2) == '"'
+}
+
+priv fn string_end(s: str, from: u64) -> u64 {
+    if block_quote_at(s, from) {
+        let i = from + 3
+        while i < s.len() {
+            if s.byte(i) == '\\' && block_quote_at(s, i + 1) { i += 4; continue }
+            if block_quote_at(s, i) { return i + 3 }
+            i += 1
+        }
+        return s.len()
+    }
+    let i = from + 1
+    while i < s.len() && s.byte(i) != '\n' {
+        if s.byte(i) == '"' { return i + 1 }
+        i += if s.byte(i) == '\\' && i + 1 < s.len() && s.byte(i + 1) != '\n' { 2 } else { 1 }
+    }
+    std.num.min(i, s.len())
+}
+
+/// Splits GraphQL or JSON. Every byte outside white space and commas belongs
+/// to one token, and no input makes it fail.
+pub fn tokens(s: str) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ',' { i += 1; continue }
+        let (kind, end) = if c == '#' {
+            let e = i
+            while e < s.len() && s.byte(e) != '\n' { e += 1 }
+            (TokenKind.Comment, e)
+        } else if c == '"' {
+            (TokenKind.Text, string_end(s, i))
+        } else if c == '$' {
+            (TokenKind.Variable, word_end(s, i + 1))
+        } else if c == '@' {
+            (TokenKind.Directive, word_end(s, i + 1))
+        } else if std.text.is_ascii_digit(c) || (c == '-' && i + 1 < s.len() && std.text.is_ascii_digit(s.byte(i + 1))) {
+            let e = i + 1
+            while e < s.len() && (word_byte(s.byte(e)) || s.byte(e) == '.' || ((s.byte(e) == '+' || s.byte(e) == '-') && (s.byte(e - 1) == 'e' || s.byte(e - 1) == 'E'))) { e += 1 }
+            (TokenKind.Number, e)
+        } else if word_byte(c) {
+            (TokenKind.Word, word_end(s, i))
+        } else if c == '.' && i + 2 < s.len() && s.byte(i + 1) == '.' && s.byte(i + 2) == '.' {
+            (TokenKind.Spread, i + 3)
+        } else {
+            // Take a whole character, so that no token splits one.
+            let e = i + 1
+            while e < s.len() && s.byte(e) >= 0x80 && s.byte(e) < 0xc0 { e += 1 }
+            (TokenKind.Mark, e)
+        }
+        out.push(Token { kind, at: i, end })
+        i = end
+    }
+    out
+}
+
+/// A range of the document. `end` is after the last byte.
+@derive(Copy, Eq)
+pub struct Span { pub at: u64, pub end: u64 }
+
+pub struct ArgumentSpan { pub name: str, pub span: Span, pub value: Span }
+
+/// One field or inline fragment, in document order.
+pub struct Pick {
+    /// Field names from the operation root joined by dots. An inline fragment
+    /// adds `<Type>`. Aliases do not appear, because the path follows the schema.
+    pub path: str,
+    /// The field name, or `<Type>`.
+    pub name: str,
+    pub span: Span,
+    pub name_span: Span,
+    /// After the name, arguments and directives, where a selection set may start.
+    pub head_end: u64,
+    /// Between the parentheses.
+    pub arguments: Option<Span> = .None,
+    pub args: Vec<ArgumentSpan> = [],
+    /// Between the braces.
+    pub body: Option<Span> = .None,
+    pub operation: u64,
+    pub parent: Option<u64> = .None,
+}
+
+pub struct VariableSpan { pub name: str, pub span: Span }
+
+/// An operation or a fragment definition.
+pub struct Block {
+    /// `query`, `mutation`, `subscription` or `fragment`.
+    pub keyword: str,
+    /// Whether the keyword was left out, as in `{ field }`.
+    pub shorthand: bool = false,
+    pub name: str = "",
+    /// The type condition of a fragment.
+    pub target: str = "",
+    pub span: Span,
+    /// After the keyword and name, where variables may start.
+    pub head_end: u64,
+    pub variables: Option<Span> = .None,
+    pub defs: Vec<VariableSpan> = [],
+    pub body: Option<Span> = .None,
+}
+
+pub struct Outline {
+    pub blocks: Vec<Block> = [],
+    pub picks: Vec<Pick> = [],
+}
+
+priv struct Walk { priv source: str, priv tokens: Vec<Token>, priv i: u64 = 0, priv out: Outline = Outline {} }
+
+priv fn is_mark(w: Walk, c: u8) -> bool {
+    w.i < w.tokens.len() && w.tokens[w.i].kind is .Mark && w.source.byte(w.tokens[w.i].at) == c
+}
+priv fn is_kind(w: Walk, kind: TokenKind) -> bool { w.i < w.tokens.len() && w.tokens[w.i].kind == kind }
+priv fn token_text(w: Walk) -> str { if w.i < w.tokens.len() { w.source[w.tokens[w.i].at..w.tokens[w.i].end].clone() } else { "" } }
+priv fn here(w: Walk) -> u64 { if w.i < w.tokens.len() { w.tokens[w.i].at } else { w.source.len() } }
+priv fn behind(w: Walk) -> u64 { if w.i > 0 { w.tokens[w.i - 1].end } else { 0 } }
+
+// Skips one value. Brackets nest, and a missing close ends at the next brace
+// that cannot belong to the value.
+priv fn skip_value(mut w: Walk) {
+    if is_mark(w, '[') || is_mark(w, '{') {
+        let depth: u64 = 0
+        while w.i < w.tokens.len() {
+            if is_mark(w, '[') || is_mark(w, '{') { depth += 1 }
+            if is_mark(w, ']') || is_mark(w, '}') { depth -= 1 }
+            if is_mark(w, ')') { return }
+            w.i += 1
+            if depth == 0 { return }
+        }
+        return
+    }
+    if w.i < w.tokens.len() && !is_mark(w, ')') && !is_mark(w, '}') { w.i += 1 }
+}
+
+priv fn read_arguments(mut w: Walk) -> (Option<Span>, Vec<ArgumentSpan>) {
+    let args: Vec<ArgumentSpan> = []
+    if !is_mark(w, '(') { return (.None, args) }
+    w.i += 1
+    let at = behind(w)
+    while w.i < w.tokens.len() && !is_mark(w, ')') && !is_mark(w, '{') && !is_mark(w, '}') {
+        if !is_kind(w, .Word) { w.i += 1; continue }
+        let name = token_text(w)
+        let from = here(w)
+        w.i += 1
+        let value = Span { at: behind(w), end: behind(w) }
+        if is_mark(w, ':') {
+            w.i += 1
+            value.at = here(w)
+            skip_value(mut w)
+            value.end = std.num.max(value.at, behind(w))
+        }
+        args.push(ArgumentSpan { name, span: Span { at: from, end: std.num.max(behind(w), from) }, value })
+    }
+    // An unfinished list runs up to whatever comes next.
+    let end = here(w)
+    if is_mark(w, ')') { w.i += 1 }
+    (.Some(Span { at, end }), args)
+}
+
+priv fn skip_directives(mut w: Walk) {
+    while is_kind(w, .Directive) {
+        w.i += 1
+        let _ = read_arguments(mut w)
+    }
+}
+
+priv fn read_body(mut w: Walk, block: u64, parent: Option<u64>, path: str) -> Option<Span> {
+    if !is_mark(w, '{') { return .None }
+    w.i += 1
+    let at = behind(w)
+    while w.i < w.tokens.len() && !is_mark(w, '}') {
+        let from = here(w)
+        if is_kind(w, .Spread) {
+            w.i += 1
+            let target = ""
+            if token_text(w) == "on" {
+                w.i += 1
+                if is_kind(w, .Word) { target = token_text(w); w.i += 1 }
+            } else if is_kind(w, .Word) {
+                w.i += 1
+                skip_directives(mut w)
+                continue
+            }
+            let named = Span { at: from, end: behind(w) }
+            skip_directives(mut w)
+            let index = w.out.picks.len()
+            // Without a type, the fragment keeps the enclosing one.
+            let step = if target.is_empty() { "$path" } else { joined(path, "<$target>") }
+            w.out.picks.push(Pick { path: step.clone(), name: "<$target>", span: named, name_span: named, head_end: behind(w), operation: block, parent })
+            let body = read_body(mut w, block, .Some(index), step)
+            w.out.picks[index].body = body
+            if body is .Some(b) { w.out.picks[index].span.end = std.num.max(b.end, behind(w)) }
+            continue
+        }
+        if !is_kind(w, .Word) { w.i += 1; continue }
+        let name = token_text(w)
+        w.i += 1
+        if is_mark(w, ':') {
+            w.i += 1
+            if is_kind(w, .Word) { name = token_text(w); w.i += 1 }
+        }
+        let name_span = Span { at: w.tokens[w.i - 1].at, end: behind(w) }
+        let (arguments, args) = read_arguments(mut w)
+        skip_directives(mut w)
+        let index = w.out.picks.len()
+        let step = joined(path, name)
+        let reach = if arguments is .Some(list) { std.num.max(list.end, behind(w)) } else { behind(w) }
+        w.out.picks.push(Pick { path: step.clone(), name, span: Span { at: from, end: reach }, name_span, head_end: behind(w), arguments, args, operation: block, parent })
+        let body = read_body(mut w, block, .Some(index), step)
+        w.out.picks[index].body = body
+        if body is .Some(b) { w.out.picks[index].span.end = std.num.max(b.end, behind(w)) }
+    }
+    let end = here(w)
+    if is_mark(w, '}') { w.i += 1 }
+    .Some(Span { at, end })
+}
+
+pub fn joined(path: str, name: str) -> str { if path.is_empty() { name.clone() } else { "$path.$name" } }
+
+pub fn outline(source: str) -> Outline {
+    let w = Walk { source: source.clone(), tokens: tokens(source).filter({ t => !(t.kind is .Comment) }) }
+    while w.i < w.tokens.len() {
+        let from = here(w)
+        let block = Block { keyword: "query", span: Span { at: from, end: from }, head_end: from }
+        let word = token_text(w)
+        if is_mark(w, '{') {
+            block.shorthand = true
+        } else if word == "query" || word == "mutation" || word == "subscription" || word == "fragment" {
+            block.keyword = word
+            w.i += 1
+            if is_kind(w, .Word) { block.name = token_text(w); w.i += 1 }
+            block.head_end = behind(w)
+            if block.keyword == "fragment" && token_text(w) == "on" {
+                w.i += 1
+                if is_kind(w, .Word) { block.target = token_text(w); w.i += 1 }
+            }
+            if is_mark(w, '(') {
+                w.i += 1
+                let at = behind(w)
+                while w.i < w.tokens.len() && !is_mark(w, ')') && !is_mark(w, '{') {
+                    if !is_kind(w, .Variable) { w.i += 1; continue }
+                    let start = here(w)
+                    let name = token_text(w)
+                    w.i += 1
+                    // A default may hold braces, but the next definition starts with `$`.
+                    while w.i < w.tokens.len() && !is_kind(w, .Variable) && !is_mark(w, ')') {
+                        if is_mark(w, '{') && w.source.byte(w.tokens[w.i - 1].at) != '=' { break }
+                        skip_value(mut w)
+                    }
+                    block.defs.push(VariableSpan { name: name[1..name.len()].clone(), span: Span { at: start, end: behind(w) } })
+                }
+                block.variables = .Some(Span { at, end: if is_mark(w, ')') { here(w) } else { behind(w) } })
+                if is_mark(w, ')') { w.i += 1 }
+            }
+            skip_directives(mut w)
+        } else { w.i += 1; continue }
+        let index = w.out.blocks.len()
+        w.out.blocks.push(block)
+        // Paths in a fragment start at its own type, so they never match an operation.
+        let base = if w.out.blocks[index].keyword == "fragment" { "?${w.out.blocks[index].name}" } else { "" }
+        let body = read_body(mut w, index, .None, base)
+        w.out.blocks[index].body = body
+        w.out.blocks[index].span.end = std.num.max(behind(w), from)
+    }
+    move w.out
+}
+
+/// The block that holds `at`, or else the nearest one before it.
+pub fn Outline.block_at(o: Outline, at: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..o.blocks.len() { if found is .None || o.blocks[i].span.at <= at { found = .Some(i) } }
+    found
+}
+
+pub fn Outline.find(o: Outline, block: u64, path: str) -> Option<u64> {
+    for i in 0..o.picks.len() { if o.picks[i].operation == block && o.picks[i].path == path { return .Some(i) } }
+    .None
+}
+
+/// The innermost field whose text holds `at`.
+pub fn Outline.pick_at(o: Outline, at: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..o.picks.len() { if o.picks[i].span.at <= at && at <= o.picks[i].span.end { found = .Some(i) } }
+    found
+}

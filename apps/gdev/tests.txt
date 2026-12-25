@@ -1,6 +1,9 @@
 gdev.ratchet rejects replacements even with an unchanged count
+graft.a client schema reports the server's own problems
 graft.a document that repeats shared fragments validates in bounded time
 graft.a read-only request cannot reach the mutation root through other types
+graft.a response that is not introspection says what is missing
+graft.a schema survives the trip through introspection
 graft.a shared fragment reports its error once
 graft.a type header accepts only its own attributes
 graft.a waiting source keeps the subscription open
@@ -22,6 +25,44 @@ graft.derived query custom root and renamed list
 graft.derived query routes
 graft.derived recursive inputs describe and bind themselves
 graft.derived schemas take request limits
+graft.explorer.Down remembers its column over a short line
+graft.explorer.a changing tree starts at the old shape and ends at the new one
+graft.explorer.a desk learns its schema, builds a query, runs it and remembers it
+graft.explorer.a late answer to an earlier question changes nothing
+graft.explorer.a mistake can be visited and repaired
+graft.explorer.a read-only pane moves and copies but never changes
+graft.explorer.a recursive schema stays within the row limit
+graft.explorer.a response tree keeps null apart from values and counts what it hides
+graft.explorer.a server that refuses says what to do, and an older one is asked again
+graft.explorer.a ticked argument becomes a variable, and names never clash
+graft.explorer.a type's fields grow in order and red follows the query
+graft.explorer.an operation of another kind goes at the end
+graft.explorer.brackets pair, close over themselves and wrap a selection
+graft.explorer.broken variables are kept and reported
+graft.explorer.edits leave the rest of a handwritten query alone
+graft.explorer.every single tick gives a query that the schema accepts
+graft.explorer.headers are read line by line, and comments are left out
+graft.explorer.keys edit as people expect
+graft.explorer.missing and malformed variables are problems too
+graft.explorer.no key sequence leaves the caret inside a character
+graft.explorer.offers follow the type at the caret, also in unfinished text
+graft.explorer.only near names are repairs
+graft.explorer.possible types become inline fragments
+graft.explorer.problems point at the mistake and offer the nearest name
+graft.explorer.remote.a token only travels encrypted or within this machine
+graft.explorer.remote.the request body is what GraphQL over HTTP asks for
+graft.explorer.required arguments come with the field
+graft.explorer.rows follow the open fields, the query and its arguments
+graft.explorer.scrolling follows the caret and stops at the ends
+graft.explorer.search finds types and fields, with prefixes first
+graft.explorer.selected lines indent and outdent together
+graft.explorer.the caret names the field and argument under it
+graft.explorer.the outline follows fields, aliases, arguments and fragments
+graft.explorer.ticks write a whole query and unticks take it away
+graft.explorer.tips on one side never share a line
+graft.explorer.tokens cover every byte that is not space
+graft.explorer.typing offers names, and one undo takes back the whole word
+graft.explorer.unfinished text still has an outline
 graft.expose: false keeps a field and its value out
 graft.field errors include alias and list path and preserve siblings
 graft.field policy partitions batches and compacts list paths per request
@@ -364,6 +405,18 @@ notes.one request cannot run an unbounded number of statements
 notes.only administrators can search for an email address
 notes.session tokens are hashed before they reach SQL
 notes.subscribers follow only the notes of their own tenant
+orchard.a list of trees asks for each related field once
+orchard.a mistake is refused before any resolver runs
+orchard.a refused request leaves a stump
+orchard.a response lays out as one trunk with a fruit for every scalar
+orchard.a wide response stops at the leaf limit and counts the rest
+orchard.an atomic mutation rolls back the graft that took
+orchard.every depth of the forest leaves sky above and ground below
+orchard.fog clears around the cursor and closes again
+orchard.ink prints red and bone, and leaves the rest clear
+orchard.the bleeding tree stands alone, in the gap that the others leave
+orchard.the policy refuses a field, hides a value or drops an object
+orchard.the walker has six different poses, each inside its own frame
 server.server authenticates before running GraphQL
 viewer.standalone viewer
 viewer.typed ID binding rejects opaque keys on numeric resolvers with an alias path

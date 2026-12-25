@@ -1,0 +1,138 @@
+namespace orchard
+
+test "a list of trees asks for each related field once" {
+    let q = "{ trees(limit: 12) { variety rootstock { name } harvests { kilos } } }"
+    let out = report(q, "{}", "", false)
+    assert out.contains(r#""calls":[{"field":"Query.trees","parents":1},{"field":"Tree.rootstock","parents":12},{"field":"Tree.harvests","parents":12}]"#)
+}
+
+test "a mistake is refused before any resolver runs" {
+    let out = report("{ trees { variety age } }", "{}", "", false)
+    assert out.contains(r#""errors":[{"message":"#) && out.contains(r#""column":19"#)
+    assert out.contains(r#""calls":[]"#)
+}
+
+test "the policy refuses a field, hides a value or drops an object" {
+    let q = "{ trees(limit: 4) { variety sponsor notes } }"
+    let visitor = report(q, "{}", "visitor", false)
+    assert !visitor.contains(r#""data""#) && visitor.contains(r#""calls":[]"#)
+    let ada = report(q, "{}", "Ada", false)
+    assert ada.contains("Canker") && !ada.contains("Prune in July") && !ada.contains("Morello")
+    let head = report(q, "{}", "head gardener", false)
+    assert head.contains("Prune in July") && head.contains("Morello") && !head.contains(r#""errors""#)
+}
+
+test "an atomic mutation rolls back the graft that took" {
+    let q = r#"mutation { a: graft(tree: 1, variety: "Discovery") { scions } b: graft(tree: 3, variety: "Victoria") { scions } }"#
+    let plain = report(q, "{}", "", false)
+    assert plain.contains(r#""data":{"a":{"scions":["Discovery"]},"b":null}"#)
+    assert plain.contains(r#""unions":[{"tree":1,"variety":"Discovery"}]"#)
+    assert plain.contains("a plum will not take on a cherry")
+    let atomic = report(q, "{}", "", true)
+    assert atomic.contains(r#""data":null"#) && atomic.contains(r#""unions":[]"#)
+}
+
+test "a response lays out as one trunk with a fruit for every scalar" {
+    let v = std.json.decode<std.json.Value>(r#"{"a":[{"n":"x","m":1},{"n":null,"m":2}],"b":true}"#)?
+    let plan = layout(v, 600.0, 600.0, 180.0)
+    let fruit: u64 = 0
+    let last = 0.0f32
+    for b in plan.branches {
+        assert std.f32.is_finite(b.x1) && b.x1 >= 0.0 && b.x1 <= 600.0 && b.y1 >= 0.0 && b.y1 <= 600.0
+        if b.kind == "fruit" { fruit += 1 }
+        if b.kind == "cut" { assert b.path == "data.a.1.n" }
+        last = b.y1
+    }
+    assert last > 0.0 && fruit == 4 && plan.hidden == 0
+    assert plan.branches[0].kind == "trunk" && plan.branches[0].leaves == 5
+}
+
+test "a wide response stops at the leaf limit and counts the rest" {
+    let items: Vec<str> = []
+    for i in 0..60 { items.push("$i") }
+    let v = std.json.decode<std.json.Value>("[${std.text.join(items, ",")}]")?
+    let plan = layout(v, 600.0, 600.0, 180.0)
+    assert plan.branches[0].leaves == MAX_LEAVES && plan.hidden == 60 - MAX_LEAVES
+}
+
+test "ink prints red and bone, and leaves the rest clear" {
+    let b: Vec<f32> = [10.0, 60.0, 8.0, 10.0, 40.0, 10.0, 10.0, 6.0, 0.0, 0.0, 50.0, 60.0, 8.0, 50.0, 40.0, 50.0, 10.0, 6.0, 1.0, 1.0]
+    let pixels = Vec.filled<u8>(64 * 64 * 4, 0)
+    let depth = Vec.filled<f32>(64 * 64, 0.0)
+    let light = Vec.filled<f32>(64 * 64, 0.0)
+    ink(b, 64, mut pixels, mut depth, mut light)
+    let bone: u64 = 0
+    let red: u64 = 0
+    for i in 0..4096u64 {
+        if pixels[i * 4 + 3] == 0 { continue }
+        if pixels[i * 4] > 100 { if pixels[i * 4 + 1] > 100 { bone += 1 } else { red += 1 } }
+    }
+    assert bone > 60 && red > 60 && pixels[30 * 4 + 3] == 0
+}
+
+test "a refused request leaves a stump" {
+    let plan = layout(.Null, 600.0, 600.0, 180.0)
+    assert plan.branches[0].kind == "cut" && plan.branches[0].r1 > 10.0
+}
+
+test "every depth of the forest leaves sky above and ground below" {
+    for depth in 0..4u64 {
+        for w in [120u64, 420] {
+            let n = w * 240
+            let tones = Vec.filled<u8>(n, 0)
+            let z = Vec.filled<f32>(n, 0.0)
+            let light = Vec.filled<f32>(n, 0.0)
+            wood(depth, w, mut tones, mut z, mut light)
+            let sky: u64 = 0
+            for t in tones { if t == 0 { sky += 1 } }
+            assert sky > n / 4 && sky < n * 19 / 20
+            for x in 0..w { assert tones[n - 1 - x] > 0 }
+        }
+    }
+}
+
+test "the bleeding tree stands alone, in the gap that the others leave" {
+    let all = thicket(1, 400.0, 240.0)
+    let one = thicket(4, 400.0, 240.0)
+    assert one.len() > STRIDE && all.len() > one.len()
+    let i: u64 = 0
+    while i < all.len() {
+        assert all[i] != one[0]
+        i += STRIDE
+    }
+}
+
+test "the walker has six different poses, each inside its own frame" {
+    let n: u64 = 720 * 160
+    let tones = Vec.filled<u8>(n, 0)
+    let z = Vec.filled<f32>(n, 0.0)
+    let light = z.clone()
+    wood(5, 720, mut tones, mut z, mut light)
+    for pose in 0..6 {
+        let same = true
+        let filled = false
+        for y in 0..160 {
+            assert tones[y * 720 + pose * 120] == 0
+            for x in 0..120 {
+                let here = tones[y * 720 + pose * 120 + x]
+                if here > 0 { filled = true }
+                if here != tones[y * 720 + (pose + 1) % 6 * 120 + x] { same = false }
+            }
+        }
+        assert filled && !same
+    }
+}
+
+test "fog clears around the cursor and closes again" {
+    let n: u64 = 40 * 24
+    let now = Vec.filled<f32>(n * 3, 0.0)
+    let was = now.clone()
+    waft(was, mut now, 40, 10.0, 12.0, 20.0, 12.0, 4.0, 0.03)
+    assert now[12 * 40 + 20] == 1.0 && now[12 * 40 + 15] == 1.0 && now[39] < 0.01
+    assert now[n + 12 * 40 + 20] > 0.0
+    for _ in 0..400 {
+        was = now.clone()
+        waft(was, mut now, 40, 0.0, 0.0, 0.0, 0.0, 0.0, 0.03)
+    }
+    for i in 0..n { assert std.f32.is_finite(now[i]) && now[i] < 0.02 }
+}

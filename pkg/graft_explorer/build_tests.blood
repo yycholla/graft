@@ -1,0 +1,116 @@
+namespace graft.explorer
+
+priv const PAGE: str = r"query Notes($limit: Int) {
+  notes(limit: $limit) {
+    items {
+      id
+    }
+  }
+}
+"
+
+
+test "ticks write a whole query and unticks take it away" {
+    let b = Book.new(sample_schema())
+    let d = Draft {}.toggle_field(b, "query", "notes.items.title")
+    assert d.query == "query Notes {\n  notes {\n    items {\n      title\n    }\n  }\n}\n"
+    assert d.variables == ""
+    d = d.toggle_field(b, "query", "notes.items.author")
+    assert d.query == "query Notes {\n  notes {\n    items {\n      title\n      author {\n        id\n      }\n    }\n  }\n}\n"
+    d = d.toggle_field(b, "query", "notes.items.author.id")
+    assert d.query == "query Notes {\n  notes {\n    items {\n      title\n    }\n  }\n}\n"
+    d = d.toggle_field(b, "query", "notes.items.title")
+    assert d.query == "" && d.caret == 0
+}
+
+test "a ticked argument becomes a variable, and names never clash" {
+    let b = Book.new(sample_schema())
+    let d = Draft {}.toggle_argument(b, "query", "notes", "limit")
+    assert d.query == "query Notes($$limit: Int) {\n  notes(limit: $$limit) {\n    totalCount\n  }\n}\n"
+    assert d.variables == "{\n  \"limit\": 10\n}"
+    d = d.toggle_argument(b, "query", "members", "limit")
+    assert d.query == "query Notes($$limit: Int, $$membersLimit: Int) {\n  notes(limit: $$limit) {\n    totalCount\n  }\n  members(limit: $$membersLimit) {\n    id\n  }\n}\n"
+    d = d.set_value(b, graft.TypeRef { name: "Int" }, "membersLimit", "3")
+    assert d.variables == "{\n  \"limit\": 10,\n  \"membersLimit\": 3\n}"
+    d = d.toggle_argument(b, "query", "notes", "limit")
+    assert d.query == "query Notes($$membersLimit: Int) {\n  notes {\n    totalCount\n  }\n  members(limit: $$membersLimit) {\n    id\n  }\n}\n"
+    assert d.variables == "{\n  \"membersLimit\": 3\n}"
+    d = d.toggle_field(b, "query", "members")
+    assert d.query == "query Notes {\n  notes {\n    totalCount\n  }\n}\n" && d.variables == "{}"
+}
+
+test "required arguments come with the field" {
+    let b = Book.new(sample_schema())
+    let d = Draft {}.toggle_field(b, "mutation", "updateNote")
+    assert d.query == "mutation UpdateNote($$id: UUID!, $$input: NoteInput!) {\n  updateNote(id: $$id, input: $$input) {\n    id\n  }\n}\n"
+    assert d.variables == "{\n  \"id\": \"\",\n  \"input\": {\n    \"title\": \"\"\n  }\n}"
+}
+
+test "edits leave the rest of a handwritten query alone" {
+    let b = Book.new(sample_schema())
+    let source = "# mine\n{ page: notes { items { id } } # why\n}\n"
+    let d = Draft { query: source }.toggle_field(b, "query", "notes.items.title")
+    assert d.query == "# mine\n{ page: notes { items { id title } } # why\n}\n"
+    d = d.toggle_field(b, "query", "notes.items.author.name")
+    assert d.query == "# mine\n{ page: notes { items { id title author { name } } } # why\n}\n"
+    d = d.toggle_argument(b, "query", "notes", "limit")
+    assert d.query == "# mine\nquery ($$limit: Int) { page: notes(limit: $$limit) { items { id title author { name } } } # why\n}\n"
+    d = d.toggle_argument(b, "query", "notes", "limit")
+    assert d.query == "# mine\nquery { page: notes { items { id title author { name } } } # why\n}\n"
+    d = d.toggle_field(b, "query", "notes.items.author")
+    assert d.query == "# mine\nquery { page: notes { items { id title } } # why\n}\n"
+    d = d.toggle_field(b, "query", "members")
+    assert d.query == "# mine\nquery { page: notes { items { id title } } # why\n  members {\n    id\n  }\n}\n"
+}
+
+test "an operation of another kind goes at the end" {
+    let b = Book.new(sample_schema())
+    let d = Draft { query: PAGE, caret: 4 }.toggle_field(b, "mutation", "deleteNote.id")
+    assert d.query == "${PAGE}\nmutation DeleteNote($$id: UUID!) {\n  deleteNote(id: $$id) {\n    id\n  }\n}\n"
+    assert d.has("mutation", "deleteNote.id") && d.has("query", "notes.items.id")
+    // Unticking it leaves the first operation as it was.
+    assert d.toggle_field(b, "mutation", "deleteNote").query.trim() == PAGE.trim()
+}
+
+test "possible types become inline fragments" {
+    let b = Book.new(sample_schema())
+    let d = Draft {}.toggle_field(b, "query", "find.<Note>.title")
+    assert d.query == "query Find {\n  find {\n    ... on Note {\n      title\n    }\n  }\n}\n"
+    assert Draft {}.toggle_field(b, "query", "find").query == "query Find {\n  find {\n    __typename\n  }\n}\n"
+    assert d.toggle_field(b, "query", "find.<Note>.title").query == ""
+}
+
+test "broken variables are kept and reported" {
+    let b = Book.new(sample_schema())
+    let d = Draft { variables: "{ oops" }.toggle_argument(b, "query", "notes", "limit")
+    assert d.variables == "{ oops" && d.note.contains("$$limit")
+}
+
+test "every single tick gives a query that the schema accepts" {
+    let b = Book.new(sample_schema())
+    let .Some(registry) = b.registry else { assert false }
+    for keyword in b.roots() {
+        let queue: Vec<str> = b.fields(b.root_type(keyword) ?? "").map({ f => f.name.clone() })
+        let i: u64 = 0
+        let whole = Draft {}
+        while i < queue.len() {
+            let path = queue[i].clone()
+            i += 1
+            let d = Draft {}.toggle_field(b, keyword, path)
+            assert registry.check(d.query).is_empty()
+            assert d.has(keyword, path)
+            assert d.toggle_field(b, keyword, path).query == ""
+            whole = if whole.has(keyword, path) { whole } else { whole.toggle_field(b, keyword, path) }
+            assert registry.check(whole.query).is_empty()
+            if path.split(".").len() > 3 { continue }
+            let owner = b.type_at(keyword, path) ?? ""
+            for f in b.fields(owner) { queue.push("$path.${f.name}") }
+            for m in b.members(owner) { for f in b.fields(m) { queue.push("$path.<$m>.${f.name}") } }
+        }
+        // And back down to nothing, one at a time.
+        for path in queue { if whole.has(keyword, path) { whole = whole.toggle_field(b, keyword, path) }
+            assert whole.query == "" || registry.check(whole.query).is_empty()
+        }
+        assert whole.query == "" && (whole.variables == "" || whole.variables == "{}")
+    }
+}

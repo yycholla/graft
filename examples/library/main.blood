@@ -1,0 +1,136 @@
+// Opens the explorer on this program's own schema. There is no server: requests
+// go straight to the resolvers below, on the same rules as in production.
+namespace library
+
+@derive(Copy, Eq, graft.Enum, std.Json)
+@graft.Enum(docs: true)
+priv enum Shelf {
+    /// Novels and stories.
+    FICTION,
+    SCIENCE,
+    HISTORY,
+}
+
+/// A book on a shelf.
+@derive(graft.Object)
+@graft.Object(docs: true)
+priv struct Book {
+    @graft.Object(id: true) pub id: i64,
+    @graft.Object(expose: true) pub title: str,
+    /// The year of the first edition.
+    @graft.Object(expose: true) pub year: i32,
+    @graft.Object(expose: true) pub shelf: Shelf,
+    @graft.Object(expose: true, deprecated: "Use shelf") pub section: Option<str>,
+    @graft.Object(expose: true) pub writer: i32,
+}
+
+/// Someone who wrote at least one book here.
+@derive(graft.Object)
+@graft.Object(docs: true)
+priv struct Writer {
+    @graft.Object(expose: true) pub key: i32,
+    @graft.Object(expose: true) pub name: str,
+    /// Unknown for some writers.
+    @graft.Object(expose: true) pub born: Option<i32>,
+}
+
+@derive(Copy, graft.Arguments)
+priv struct Browse {
+    @graft.Arguments(description: "Only this shelf.") pub shelf: Option<Shelf>,
+    @graft.Arguments(description: "How many books to return at most.") pub limit: Option<i32>,
+}
+@derive(graft.Arguments)
+priv struct Donation { pub title: str, pub year: i32, pub shelf: Shelf = .FICTION }
+@derive(graft.Arguments)
+priv struct Search { pub text: str }
+@derive(Copy, graft.Arguments)
+priv struct ByWriter { pub writer: i32 }
+@derive(Copy, graft.Arguments)
+priv struct ByKey { pub key: i32 }
+
+@derive(graft.Query)
+priv service Library {
+    @graft.field(description: "Books in the order they arrived.")
+    fn books(input: Browse) -> Vec<Book>
+    fn writers() -> Vec<Writer>
+    @graft.field(description: "The first book whose title contains the text.")
+    fn find(input: Search) -> Option<Book>
+    @graft.field(owner: "Book", name: "author")
+    fn authors(keys: Vec<ByWriter>) -> Vec<Option<Writer>>
+    @graft.field(owner: "Writer", name: "books")
+    fn written(keys: Vec<ByKey>) -> Vec<Vec<Book>>
+    @graft.mutation(description: "Adds a book. Its writer stays unknown.")
+    fn donate(input: Donation) -> Result<Option<Book>, str>
+}
+
+priv fn writers_here() -> Vec<Writer> {
+    [
+        Writer { key: 1, name: "Mary Shelley", born: .Some(1797) },
+        Writer { key: 2, name: "Charles Darwin", born: .Some(1809) },
+        Writer { key: 3, name: "Herodotus", born: .None },
+    ]
+}
+
+priv fn first_books() -> Vec<Book> {
+    [
+        Book { id: 1, title: "Frankenstein", year: 1818, shelf: .FICTION, section: .Some("A3"), writer: 1 },
+        Book { id: 2, title: "The Last Man", year: 1826, shelf: .FICTION, section: .None, writer: 1 },
+        Book { id: 3, title: "On the Origin of Species", year: 1859, shelf: .SCIENCE, section: .Some("C1"), writer: 2 },
+        Book { id: 4, title: "Histories", year: -430, shelf: .HISTORY, section: .None, writer: 3 },
+    ]
+}
+
+priv layer Library.Memory(shelves: std.sync.Shared<std.sync.Mutex<Vec<Book>>>): Library {
+    fn books(input: Browse) -> Vec<Book> {
+        let out: Vec<Book> = []
+        for b in std.sync.Shared.with_mutex(shelves, { all => all.clone() }) {
+            let wanted = if input.shelf is .Some(s) { b.shelf == s } else { true }
+            let room = if input.limit is .Some(n) { out.len().to_i64() < n.to_i64() } else { true }
+            if wanted && room { out.push(b.clone()) }
+        }
+        out
+    }
+    fn writers() -> Vec<Writer> { writers_here() }
+    fn find(input: Search) -> Option<Book> {
+        for b in std.sync.Shared.with_mutex(shelves, { all => all.clone() }) { if b.title.contains(input.text) { return .Some(b.clone()) } }
+        .None
+    }
+    fn authors(keys: Vec<ByWriter>) -> Vec<Option<Writer>> {
+        keys.map { k =>
+            let found: Option<Writer> = .None
+            for w in writers_here() { if w.key == k.writer { found = .Some(w.clone()) } }
+            found
+        }
+    }
+    fn written(keys: Vec<ByKey>) -> Vec<Vec<Book>> {
+        let all = std.sync.Shared.with_mutex(shelves, { all => all.clone() })
+        keys.map { k => all.filter { b => b.writer == k.key } }
+    }
+    fn donate(input: Donation) -> Result<Option<Book>, str> {
+        if input.title.trim().is_empty() { return .Err("A book needs a title") }
+        let made = std.sync.Shared.with_mutex(shelves, { mut all =>
+            let b = Book { id: all.len().to_i64() + 1, title: input.title.clone(), year: input.year, shelf: input.shelf, section: .None, writer: 0 }
+            all.push(b.clone())
+            b
+        })
+        .Ok(.Some(made))
+    }
+}
+
+pub fn main() -> u8 {
+    let .Ok(registry) = try Library.schema() else { return 1 }
+    let shelves = std.sync.Shared.new_mutex<Vec<Book>>(first_books())
+    let ok = false
+    provide { std.sys.Host, ui.WindowHost, graft.Unrestricted, Library.Memory(shelves), Library.Routes, graft.explorer.Endpoint.Local("library, in this process", registry) } {
+        match graft.explorer.window.options(std.os.args()) {
+            .Ok((found, _)) => {
+                let options = found.clone()
+                options.title = "Library"
+                ok = graft.explorer.window.run(options)
+            },
+            .Err(why) => std.sys.Stdio.eprintln(why),
+        }
+    }
+    std.sync.Shared.release_mutex(move shelves)
+    if ok { 0 } else { 1 }
+}

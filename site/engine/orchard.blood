@@ -1,0 +1,267 @@
+// The schema behind every live example on the site. The page quotes the parts
+// between the `// [name]` and `// [/name]` markers.
+namespace orchard
+
+// [model]
+@derive(graft.Object)
+priv struct Tree {
+    @graft.Object(id: true) pub id: i64,
+    @graft.Object(expose: true) pub variety: str,
+    @graft.Object(expose: true) pub species: Species,
+    @graft.Object(expose: true) pub sponsor: str,
+    @graft.Object(expose: true) pub notes: Option<str>,
+    pub bed: i32,
+}
+// [/model]
+
+@derive(Copy, Eq, graft.Enum, std.Json)
+priv enum Species { APPLE, PEAR, CHERRY, PLUM }
+
+@derive(Copy, Eq, graft.Enum, std.Json)
+priv enum Vigour { DWARFING, SEMI_DWARFING, SEMI_VIGOROUS }
+
+@derive(graft.Object)
+priv struct Rootstock {
+    @graft.Object(expose: true) pub name: str,
+    @graft.Object(expose: true) pub vigour: Vigour,
+}
+
+@derive(Copy, graft.Object)
+priv struct Harvest {
+    @graft.Object(expose: true) pub year: i32,
+    @graft.Object(expose: true) pub kilos: f64,
+}
+
+@derive(Copy, graft.Arguments)
+priv struct Page { pub limit: Option<i32> = .Some(3) }
+
+@derive(Copy, graft.Arguments)
+priv struct Pick { @graft.Arguments(id: true) pub id: i64 }
+
+@derive(Copy, graft.Arguments)
+priv struct TreeKey { @graft.Arguments(id: true) pub id: i64 }
+
+@derive(Copy, graft.Arguments)
+priv struct Span { pub last: Option<i32> = .Some(1) }
+
+@derive(graft.Arguments)
+priv struct NewScion {
+    @graft.Arguments(id: true) pub tree: i64,
+    pub variety: str,
+}
+
+// [service]
+@derive(graft.Query)
+priv service Orchard {
+    fn trees(page: Page) -> Vec<Tree>
+    fn tree(pick: Pick) -> Option<Tree>
+
+    @graft.field(owner: "Tree")
+    fn rootstock(keys: Vec<TreeKey>) -> Vec<Rootstock>
+    @graft.field(owner: "Tree")
+    fn harvests(keys: Vec<TreeKey>, span: Span) -> Vec<Vec<Harvest>>
+    @graft.field(owner: "Tree")
+    fn scions(keys: Vec<TreeKey>) -> Vec<Vec<str>>
+
+    @graft.mutation
+    fn graft(scion: NewScion) -> Result<Option<Tree>, str>
+}
+// [/service]
+
+/// One call from the engine into the service, and how many parents it served.
+@derive(std.Json)
+priv struct Call { priv field: str, priv parents: u64 }
+
+@derive(std.Json)
+priv struct Union { priv tree: i64, priv variety: str }
+
+/// What a request did, for the page to draw.
+priv service Ledger {
+    fn calls() -> Vec<Call>
+    fn unions() -> Vec<Union>
+}
+
+priv struct Book {
+    priv calls: Vec<Call> = [],
+    priv unions: Vec<Union> = [],
+    priv saved: u64 = 0,
+}
+
+priv const VARIETIES: [str; 12] = [
+    "Cox's Orange Pippin", "Conference", "Morello", "Victoria",
+    "Bramley's Seedling", "Egremont Russet", "Stella", "Doyenné du Comice",
+    "Czar", "Discovery", "Concorde", "Ashmead's Kernel",
+]
+
+priv fn species_of(variety: str) -> Option<Species> {
+    match variety {
+        "Cox's Orange Pippin" | "Bramley's Seedling" | "Egremont Russet" | "Discovery" | "Ashmead's Kernel" => .Some(.APPLE),
+        "Conference" | "Doyenné du Comice" | "Concorde" => .Some(.PEAR),
+        "Morello" | "Stella" => .Some(.CHERRY),
+        "Victoria" | "Czar" => .Some(.PLUM),
+        _ => .None,
+    }
+}
+
+priv fn species_name(s: Species) -> str {
+    match s { .APPLE => "an apple", .PEAR => "a pear", .CHERRY => "a cherry", .PLUM => "a plum" }
+}
+
+priv fn note_for(id: i64) -> Option<str> {
+    match id {
+        1 => .Some("Canker on the north side"),
+        2 => .Some("Prune in July"),
+        3 => .Some("Net before June"),
+        4 => .Some("Silver leaf, do not cut"),
+        _ => .None,
+    }
+}
+
+priv fn plant(id: i64) -> Option<Tree> {
+    if id < 1 || id > 12 { return .None }
+    let variety = VARIETIES[(id - 1).to_u64()].clone()
+    let sponsor = match id % 3 { 1 => "Ada", 2 => "Lin", _ => "Eve" }
+    .Some(Tree { id, species: species_of(variety) ?? .APPLE, variety, sponsor: sponsor.clone(), notes: note_for(id), bed: 7 })
+}
+
+priv fn stock_for(id: i64) -> Rootstock {
+    match id {
+        1 | 12 => Rootstock { name: "M9", vigour: .DWARFING },
+        6 | 10 => Rootstock { name: "M26", vigour: .SEMI_DWARFING },
+        5 => Rootstock { name: "MM106", vigour: .SEMI_VIGOROUS },
+        3 | 7 => Rootstock { name: "Gisela 5", vigour: .SEMI_DWARFING },
+        4 | 9 => Rootstock { name: "St Julien A", vigour: .SEMI_VIGOROUS },
+        _ => Rootstock { name: "Quince A", vigour: .SEMI_VIGOROUS },
+    }
+}
+
+priv fn yields(id: i64, last: i32) -> Vec<Harvest> {
+    let out: Vec<Harvest> = []
+    for i in 0..std.num.clamp(last, 0, 6) {
+        let kilos = 8.0 + ((id * 37 + i.to_i64() * 23) % 41).to_f64() * 0.5
+        out.push(Harvest { year: 2026 - i, kilos })
+    }
+    out
+}
+
+priv layer Orchard.Memory: Orchard, Ledger, graft.Transaction {
+    let book: std.sync.Mutex<Book> = std.sync.Mutex.new<Book>(Book {})
+
+    fn trees(page: Page) -> Vec<Tree> {
+        book.with { mut b => b.calls.push(Call { field: "Query.trees", parents: 1 }) }
+        let out: Vec<Tree> = []
+        for id in 1..=std.num.clamp(page.limit ?? 12, 0, 12) {
+            if plant(id.to_i64()) is .Some(t) { out.push(t.clone()) }
+        }
+        out
+    }
+
+    fn tree(pick: Pick) -> Option<Tree> {
+        book.with { mut b => b.calls.push(Call { field: "Query.tree", parents: 1 }) }
+        plant(pick.id)
+    }
+
+    fn rootstock(keys: Vec<TreeKey>) -> Vec<Rootstock> {
+        book.with { mut b => b.calls.push(Call { field: "Tree.rootstock", parents: keys.len() }) }
+        let out: Vec<Rootstock> = []
+        for k in keys { out.push(stock_for(k.id)) }
+        out
+    }
+
+    fn harvests(keys: Vec<TreeKey>, span: Span) -> Vec<Vec<Harvest>> {
+        book.with { mut b => b.calls.push(Call { field: "Tree.harvests", parents: keys.len() }) }
+        let out: Vec<Vec<Harvest>> = []
+        for k in keys { out.push(yields(k.id, span.last ?? 1)) }
+        out
+    }
+
+    fn scions(keys: Vec<TreeKey>) -> Vec<Vec<str>> {
+        book.with { mut b =>
+            b.calls.push(Call { field: "Tree.scions", parents: keys.len() })
+            let out: Vec<Vec<str>> = []
+            for k in keys {
+                let own: Vec<str> = []
+                for u in b.unions { if u.tree == k.id { own.push(u.variety.clone()) } }
+                out.push(move own)
+            }
+            out
+        }
+    }
+
+    fn graft(scion: NewScion) -> Result<Option<Tree>, str> {
+        book.with { mut b => b.calls.push(Call { field: "Mutation.graft", parents: 1 }) }
+        let .Some(tree) = plant(scion.tree) else { return .Err("No tree ${scion.tree}") }
+        let .Some(kind) = species_of(scion.variety) else { return .Err("Unknown variety") }
+        if kind != tree.species {
+            return .Err("${species_name(kind)} will not take on ${species_name(tree.species)}")
+        }
+        book.with { mut b => b.unions.push(Union { tree: scion.tree, variety: scion.variety.clone() }) }
+        .Ok(.Some(tree))
+    }
+
+    fn calls() -> Vec<Call> { book.with { mut b => b.calls.clone() } }
+    fn unions() -> Vec<Union> { book.with { mut b => b.unions.clone() } }
+
+    fn start() -> bool {
+        book.with { mut b => b.saved = b.unions.len() }
+        true
+    }
+    fn finish() -> bool { true }
+    fn cancel() -> bool {
+        book.with { mut b =>
+            while b.unions.len() > b.saved { let _ = b.unions.pop() ?? Union { tree: 0, variety: "" } }
+        }
+        true
+    }
+}
+
+// [access]
+priv layer Member(name: str): graft.Access {
+    // Asked once per selected field, before any resolver runs.
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool {
+        name != "visitor" || field != "notes"
+    }
+    // Asked for each parent. You read the notes on your own trees.
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool {
+        field != "notes" || name == "head gardener" || text(parent, "sponsor") == name
+    }
+    // Asked for each object. Tree 3 is in quarantine.
+    fn visible(model: str, row: std.json.Value) -> bool {
+        model != "Tree" || name == "head gardener" || text(row, "id") != "3"
+    }
+}
+// [/access]
+
+priv fn text(row: std.json.Value, key: str) -> str {
+    if row.get_view(key) is .Some(v) && v is .Str { value } { return value.clone() }
+    ""
+}
+
+priv fn answer(r: graft.Registry, query: str, variables: str, atomic: bool) -> str needs { graft.Access, graft.Resolver, graft.Transaction } {
+    let problems = r.check_request(query, .None, variables)
+    if !problems.is_empty() { return graft.refusal(problems) }
+    let result = if atomic { try r.execute_atomic(query, .None, variables) } else { try r.execute(query, variables) }
+    match result {
+        .Ok(body) => body.clone(),
+        .Err(error) => graft.refusal([graft.RequestError { error: error.clone() }]),
+    }
+}
+
+/// Runs one request against a fresh orchard. `viewer` picks the access policy:
+/// empty for unrestricted. The reply also says what the resolvers were asked.
+priv fn report(query: str, variables: str, viewer: str, atomic: bool) -> str {
+    let .Ok(r) = try Orchard.schema() else { return "" }
+    provide { Orchard.Memory, Orchard.Routes } {
+        let body = if viewer == "" {
+            provide { graft.Unrestricted } { answer(r, query, variables, atomic) }
+        } else {
+            provide { Member(viewer) } { answer(r, query, variables, atomic) }
+        }
+        "{\"body\":$body,\"calls\":${std.json.encode(Ledger.calls())},\"unions\":${std.json.encode(Ledger.unions())}}"
+    }
+}
+
+priv fn schema_text() -> str {
+    let .Ok(r) = try Orchard.schema() else { return "" }
+    r.sdl()
+}

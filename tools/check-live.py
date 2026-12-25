@@ -1,7 +1,7 @@
-"""Check live note updates with two server processes in the disposable stack from tools/start-local.sh.
+"""Check live note updates with two server processes in the disposable PostgreSQL from tools/compose.yml.
 
 Creates and drops its own database and role. The second server reaches PostgreSQL
-through a proxy that can freeze. Usage: check-live.py COMPOSE [SERVER_BINARY]
+through a proxy that can freeze. Usage: check-live.py [COMPOSE [SERVER_BINARY]]
 """
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -17,7 +17,7 @@ import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-COMPOSE = sys.argv[1]
+COMPOSE = sys.argv[1] if len(sys.argv) > 1 else str(ROOT / "tools/compose.yml")
 DB = f"notes_live_{os.getpid()}"
 ROLE = f"notes_live_app_{os.getpid()}"
 ADA, LIN, EVE, ZOE = (f"00000000-0000-0000-0000-00000000000{n}" for n in (1, 2, 3, 4))

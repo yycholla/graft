@@ -1,0 +1,37 @@
+namespace graft
+
+priv fn asked(r: Registry, question: str) -> str fails { QueryError } {
+    provide { NoData, Unrestricted } { r.execute(question, "{}")? }
+}
+
+test "a schema survives the trip through introspection" {
+    let server = Registry.build(library())?
+    let client = Registry.build(Schema.from_introspection(asked(server, INTROSPECTION))?)?
+    assert client.sdl() == server.sdl()
+    // The older question cannot see deprecated inputs, URLs or oneOf.
+    let old = Schema.from_introspection(asked(server, INTROSPECTION_2018))?
+    assert old.objects.len() == library().objects.len()
+    assert old.inputs.all({ i => !i.one_of })
+}
+
+test "a client schema reports the server's own problems" {
+    let client = Registry.build(Schema.from_introspection(asked(Registry.build(library())?, INTROSPECTION))?)?
+    assert client.check("{ node { id } at }").is_empty()
+    let found = client.check("{ nod { id } }")
+    assert found.len() == 1
+    assert found[0].error is .UnknownField { name: "nod" }
+    assert found[0].locations == [Location { line: 1, column: 3 }]
+}
+
+test "a response that is not introspection says what is missing" {
+    for (text, place) in [
+        ("<html>", "response"),
+        (r#"{"errors":[{"message":"no"}]}"#, "__schema"),
+        (r#"{"data":{"__schema":{"queryType":{}}}}"#, "queryType.name"),
+        (r#"{"__schema":{"queryType":{"name":"Q"},"types":[{"kind":"OBJECT","name":"Q","fields":[{"name":"a"}]}]}}"#, "Q.a.type"),
+        (r#"{"__schema":{"queryType":{"name":"Q"},"types":[{"kind":"INPUT_OBJECT","name":"I","inputFields":[{"name":"a","defaultValue":"[1","type":{"kind":"SCALAR","name":"Int"}}]}]}}"#, "I.a.defaultValue"),
+    ] {
+        let .Err(problem) = try Schema.from_introspection(text) else { assert false }
+        assert problem.at == place
+    }
+}

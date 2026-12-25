@@ -1,0 +1,263 @@
+// A text editor without a window: text, caret, selection and scroll position.
+// Columns count characters, because the panes use a monospaced face.
+namespace graft.explorer
+
+/// The height of a line in points.
+pub const LINE: f32 = 20.0
+
+pub struct Pane {
+    pub text: str = "",
+    pub caret: u64 = 0,
+    pub anchor: u64 = 0,
+    pub read_only: bool = false,
+    /// Scroll position and visible size, in points and character cells.
+    pub top: f32 = 0.0,
+    pub left: f32 = 0.0,
+    pub height: f32 = 400.0,
+    pub columns: f32 = 60.0,
+    // The column that Up and Down try to keep.
+    priv goal: Option<u64> = .None,
+}
+
+@derive(Copy, Eq)
+pub enum Stroke {
+    Left, Right, WordLeft, WordRight, Up, Down, Home, End, PageUp, PageDown, Top, Bottom, All,
+    Backspace, Delete, WordBackspace, WordDelete, Enter, Indent, Outdent, Comment,
+}
+
+pub fn Pane.selection(p: Pane) -> Span { Span { at: std.num.min(p.caret, p.anchor), end: std.num.max(p.caret, p.anchor) } }
+
+pub fn Pane.selected(p: Pane) -> str {
+    let s = p.selection()
+    p.text[s.at..s.end].clone()
+}
+
+/// Replaces the whole text, and keeps the caret where it is if it still fits.
+pub fn Pane.show(mut p: Pane, text: str) {
+    p.text = text.clone()
+    p.place(std.num.min(p.caret, text.len()), false)
+}
+
+pub fn Pane.place(mut p: Pane, at: u64, extend: bool) {
+    p.caret = p.text.floor_char_boundary(std.num.min(at, p.text.len()))
+    if !extend { p.anchor = p.caret }
+    p.goal = .None
+    p.follow()
+}
+
+priv fn back(s: str, at: u64) -> u64 { if at == 0 { 0 } else { s.floor_char_boundary(at - 1) } }
+priv fn forth(s: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < s.len() && !s.is_char_boundary(i) { i += 1 }
+    std.num.min(i, s.len())
+}
+priv fn line_end(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && s.byte(i) != '\n' { i += 1 }
+    i
+}
+priv fn columns_between(s: str, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for i in from..to { if s.byte(i) < 0x80 || s.byte(i) >= 0xc0 { n += 1 } }
+    n
+}
+priv fn word_back(s: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && !word_byte(s.byte(i - 1)) { i = back(s, i) }
+    while i > 0 && word_byte(s.byte(i - 1)) { i -= 1 }
+    i
+}
+priv fn word_forth(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && !word_byte(s.byte(i)) { i = forth(s, i) }
+    word_end(s, i)
+}
+
+/// Rows and columns count from zero.
+pub fn Pane.spot(p: Pane, at: u64) -> (u64, u64) {
+    let (line, column) = place_of(p.text, at)
+    (line - 1, column - 1)
+}
+
+/// The offset nearest to a row and column.
+pub fn Pane.offset(p: Pane, row: u64, column: u64) -> u64 { offset_of(p.text, row + 1, column + 1) }
+
+pub fn Pane.rows(p: Pane) -> u64 {
+    let n: u64 = 1
+    for i in 0..p.text.len() { if p.text.byte(i) == '\n' { n += 1 } }
+    n
+}
+
+pub fn Pane.scroll(mut p: Pane, columns: f32, points: f32) {
+    let widest: u64 = 0
+    for l in p.text.split("\n") { widest = std.num.max(widest, columns_between(l, 0, l.len())) }
+    p.top = std.num.clamp(p.top + points, 0.0, std.num.max(0.0, p.rows().to_f32() * LINE + 16.0 - p.height))
+    p.left = std.num.clamp(p.left + columns, 0.0, std.num.max(0.0, widest.to_f32() + 4.0 - p.columns))
+}
+
+/// Scrolls until the caret shows.
+pub fn Pane.follow(mut p: Pane) {
+    let (row, column) = p.spot(p.caret)
+    let y = row.to_f32() * LINE
+    let x = column.to_f32()
+    if y < p.top { p.top = y }
+    if y + LINE + 12.0 > p.top + p.height { p.top = y + LINE + 12.0 - p.height }
+    if x < p.left { p.left = std.num.max(0.0, x - 4.0) }
+    if x + 2.0 > p.left + p.columns { p.left = x + 2.0 - p.columns }
+    p.scroll(0.0, 0.0)
+}
+
+priv fn Pane.replace(mut p: Pane, span: Span, text: str, caret: u64) {
+    p.text = "${p.text[0..span.at]}$text${p.text[span.end..p.text.len()]}"
+    p.place(caret, false)
+}
+
+priv fn closer(open: u8) -> str {
+    match open { '(' => ")", '[' => "]", '{' => "}", '"' => "\"", _ => "" }
+}
+
+/// Types text over the selection. Brackets and quotes come in pairs, and typing
+/// the closing half steps over it.
+pub fn Pane.type_text(mut p: Pane, text: str) {
+    if p.read_only { return }
+    let s = p.selection()
+    let next: u8 = if s.end < p.text.len() { p.text.byte(s.end) } else { 0 }
+    if text.len() == 1 && s.at == s.end {
+        let c = text.byte(0)
+        if (c == ')' || c == ']' || c == '}' || c == '"') && next == c { p.place(s.at + 1, false); return }
+        let before: u8 = if s.at > 0 { p.text.byte(s.at - 1) } else { 0 }
+        let roomy = next == 0 || next == ' ' || next == '\n' || next == ')' || next == ']' || next == '}' || next == ','
+        if !closer(c).is_empty() && roomy && !(c == '"' && (before == '"' || word_byte(before))) {
+            p.replace(s, "$text${closer(c)}", s.at + 1)
+            return
+        }
+    } else if text.len() == 1 && !closer(text.byte(0)).is_empty() {
+        let inner = p.selected()
+        p.replace(s, "$text$inner${closer(text.byte(0))}", s.at + 1)
+        p.caret = s.at + 1 + inner.len()
+        return
+    }
+    p.replace(s, text, s.at + text.len())
+}
+
+/// Puts text in place of the selection exactly as it is.
+pub fn Pane.paste(mut p: Pane, text: str) {
+    if p.read_only { return }
+    let s = p.selection()
+    p.replace(s, text, s.at + text.len())
+}
+
+@derive(Copy)
+priv enum Margin { Indent, Outdent, Comment, Uncomment }
+
+priv fn margin_line(l: str, change: Margin) -> str {
+    let text = l.trim_start().clone()
+    let pad = l[0..l.len() - text.len()].clone()
+    match change {
+        .Indent => if l.is_empty() { "" } else { "  $l" },
+        .Outdent => l[std.num.min(2, pad.len())..l.len()].clone(),
+        .Comment => if text.is_empty() { l.clone() } else { "$pad# $text" },
+        .Uncomment => if text.starts_with("# ") { "$pad${text[2..text.len()]}" } else if text.starts_with("#") { "$pad${text[1..text.len()]}" } else { l.clone() },
+    }
+}
+
+// Changes the start of every selected line.
+priv fn Pane.each_line(mut p: Pane, change: Margin) {
+    let s = p.selection()
+    let from = line_start(p.text, s.at)
+    let to = line_end(p.text, if s.end > s.at && p.text.byte(s.end - 1) == '\n' { s.end - 1 } else { s.end })
+    let lines: Vec<str> = []
+    let body = p.text[from..to].clone()
+    for l in body.split("\n") { lines.push(margin_line(l, change)) }
+    let text = std.text.join(lines, "\n")
+    let one = s.at == s.end
+    let caret = p.caret
+    let old = to - from
+    p.replace(Span { at: from, end: to }, text, from + text.len())
+    if one { p.place(if text.len() >= old { caret + (text.len() - old) } else { std.num.max(from, caret - std.num.min(caret, old - text.len())) }, false) }
+    else { p.anchor = from }
+}
+
+priv fn Pane.cut_to(mut p: Pane, at: u64) {
+    let s = p.selection()
+    if s.at < s.end { p.replace(s, "", s.at); return }
+    let from = std.num.min(at, p.caret)
+    p.replace(Span { at: from, end: std.num.max(at, p.caret) }, "", from)
+}
+
+/// Presses an editing key. Returns whether the text changed.
+pub fn Pane.press(mut p: Pane, stroke: Stroke, extend: bool) -> bool {
+    let before = p.text.clone()
+    let s = p.selection()
+    let folded = !extend && s.at < s.end
+    match stroke {
+        .Left => p.place(if folded { s.at } else { back(p.text, p.caret) }, extend),
+        .Right => p.place(if folded { s.end } else { forth(p.text, p.caret) }, extend),
+        .WordLeft => p.place(word_back(p.text, p.caret), extend),
+        .WordRight => p.place(word_forth(p.text, p.caret), extend),
+        .Up | .Down | .PageUp | .PageDown => {
+            let (row, column) = p.spot(p.caret)
+            let goal = p.goal ?? column
+            let step: u64 = if stroke is .PageUp | .PageDown { std.num.max(1, (p.height / LINE).to_u64() - std.num.min(1, (p.height / LINE).to_u64())) } else { 1 }
+            let last = p.rows() - 1
+            if stroke is .Up | .PageUp {
+                p.place(if row == 0 { 0 } else { p.offset(row - std.num.min(row, step), goal) }, extend)
+            } else { p.place(if row == last { p.text.len() } else { p.offset(std.num.min(last, row + step), goal) }, extend) }
+            p.goal = .Some(goal)
+        },
+        .Home => {
+            // First to the text, then to the margin.
+            let start = line_start(p.text, p.caret)
+            let text = start + indent_at(p.text, p.caret).len()
+            p.place(if p.caret == text { start } else { text }, extend)
+        },
+        .End => p.place(line_end(p.text, p.caret), extend),
+        .Top => p.place(0, extend),
+        .Bottom => p.place(p.text.len(), extend),
+        .All => { p.anchor = 0; p.caret = p.text.len() },
+        _ if p.read_only => {},
+        .Backspace => {
+            let paired = s.at == s.end && s.at > 0 && s.at < p.text.len() && closer(p.text.byte(s.at - 1)) == p.text[s.at..forth(p.text, s.at)]
+            if paired { p.replace(Span { at: s.at - 1, end: s.at + 1 }, "", s.at - 1) } else {
+                // Two spaces of indentation go together.
+                let head = p.text[line_start(p.text, p.caret)..p.caret].clone()
+                let step: u64 = if !head.is_empty() && head.trim().is_empty() && head.len() % 2 == 0 { 2 } else { 0 }
+                p.cut_to(if step == 2 { p.caret - 2 } else { back(p.text, p.caret) })
+            }
+        },
+        .Delete => p.cut_to(forth(p.text, p.caret)),
+        .WordBackspace => p.cut_to(word_back(p.text, p.caret)),
+        .WordDelete => p.cut_to(word_forth(p.text, p.caret)),
+        .Enter => {
+            let pad = indent_at(p.text, s.at)
+            if pad.len() > s.at - line_start(p.text, s.at) { pad = "" }
+            let last: u8 = if s.at > 0 { p.text.byte(s.at - 1) } else { 0 }
+            let opened = last == '{' || last == '(' || last == '['
+            let inner = if opened { "$pad  " } else { pad.clone() }
+            let split = opened && s.end < p.text.len() && closer(last) == p.text[s.end..forth(p.text, s.end)]
+            let tail = if split { "\n$pad" } else { "" }
+            p.replace(s, "\n$inner$tail", s.at + 1 + inner.len())
+        },
+        .Indent => if p.selected().contains("\n") { p.each_line(.Indent) } else { p.replace(s, "  ", s.at + 2) },
+        .Outdent => p.each_line(.Outdent),
+        .Comment => {
+            let from = line_start(p.text, s.at)
+            let on = p.text[from..line_end(p.text, from)].trim().starts_with("#")
+            p.each_line(if on { .Uncomment } else { .Comment })
+        },
+    }
+    p.text != before
+}
+
+/// Selects the word at an offset.
+pub fn Pane.pick_word(mut p: Pane, at: u64) {
+    for t in tokens(p.text) {
+        if t.at <= at && at < t.end { p.anchor = t.at; p.caret = t.end; return }
+    }
+    p.place(at, false)
+}
+
+pub fn Pane.pick_line(mut p: Pane, at: u64) {
+    p.anchor = line_start(p.text, at)
+    p.caret = std.num.min(p.text.len(), line_end(p.text, at) + 1)
+}

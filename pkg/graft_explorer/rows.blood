@@ -1,0 +1,55 @@
+// The builder as a list of rows, which is the schema as far as it is open.
+namespace graft.explorer
+
+pub struct Row {
+    /// The field's path. An argument's row has its field's path.
+    pub path: str,
+    pub name: str,
+    pub ty: graft.TypeRef,
+    pub depth: u64,
+    pub on: bool = false,
+    pub open: bool = false,
+    /// Whether there is anything to open.
+    pub deep: bool = false,
+    pub required: bool = false,
+    pub deprecated: bool = false,
+    /// `.None` for a field. How the query fills it, for an argument.
+    pub argument: Option<Filling> = .None,
+}
+
+priv const MAX_ROWS: u64 = 600
+
+pub fn rows(b: Book, s: Desk) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let d = s.draft()
+    let o = outline(d.query)
+    let block = d.block(o, s.keyword)
+    let root = b.root_type(s.keyword) ?? ""
+    under(b, s, d, o, block, root, "", 0, mut out)
+    out
+}
+
+priv fn under(b: Book, s: Desk, d: Draft, o: Outline, block: Option<u64>, owner: str, path: str, depth: u64, mut out: Vec<Row>) {
+    for f in b.fields(owner) {
+        if out.len() >= MAX_ROWS { return }
+        let at = joined(path, f.name)
+        let pick: Option<u64> = if block is .Some(i) { o.find(i, at) } else { .None }
+        let open = s.open.contains("${s.keyword}:$at")
+        let deep = b.composite(f.ty.name)
+        out.push(Row { path: at.clone(), name: f.name.clone(), ty: f.ty.clone(), depth, on: pick is .Some(_), open, deep: deep || !f.args.is_empty(), deprecated: f.deprecated is .Some(_) })
+        if !open { continue }
+        for a in f.args {
+            let fill: Filling = if pick is .Some(i) { filling(d, o, o.picks[i], a.name) } else { .Absent }
+            out.push(Row { path: at.clone(), name: a.name.clone(), ty: a.ty.clone(), depth: depth + 1, on: !(fill is .Absent), required: a.ty.non_null() && a.fallback is .None, deprecated: a.deprecated is .Some(_), argument: .Some(fill) })
+        }
+        if deep { under(b, s, d, o, block, f.ty.name, at, depth + 1, mut out) }
+    }
+    for m in b.members(owner) {
+        if out.len() >= MAX_ROWS { return }
+        let at = joined(path, "<$m>")
+        let on = if block is .Some(i) { o.find(i, at) is .Some(_) } else { false }
+        let open = s.open.contains("${s.keyword}:$at")
+        out.push(Row { path: at.clone(), name: "on $m", ty: graft.TypeRef { name: m.clone() }, depth, on, open, deep: true })
+        if open { under(b, s, d, o, block, m, at, depth + 1, mut out) }
+    }
+}

@@ -1,0 +1,252 @@
+// The night around the orchard: pines, bare trees, brush and near trunks, and the fog that
+// the reader's cursor pushes aside. The page prints both through one halftone.
+namespace orchard
+
+priv fn roll(mut seed: u64) -> f32 {
+    seed = seed * 48271 % 2147483647
+    (seed % 100000).to_f32() / 100000.0
+}
+
+priv fn stroke(mut out: Vec<f32>, x0: f32, y0: f32, r0: f32, cx: f32, cy: f32, x1: f32, y1: f32, r1: f32) {
+    for n in [x0, y0, r0, cx, cy, x1, y1, r1, 0.0, 0.0] { out.push(n) }
+}
+
+/// A dead tree. Each fork keeps some of its parent's direction and sags or
+/// climbs at random, so no two crowns repeat.
+priv fn fork(mut out: Vec<f32>, mut seed: u64, x: f32, y: f32, angle: f32, len: f32, r: f32, left: u64) {
+    let turn = angle + (roll(mut seed) - 0.5) * 0.9
+    let mx = x + std.f32.cos(angle) * len * 0.5
+    let my = y + std.f32.sin(angle) * len * 0.5
+    let x1 = mx + std.f32.cos(turn) * len * 0.5
+    let y1 = my + std.f32.sin(turn) * len * 0.5
+    stroke(mut out, x, y, r, mx, my, x1, y1, r * 0.68)
+    if left == 0 || r < 0.35 { return }
+    let count: u64 = if roll(mut seed) > 0.62 { 3 } else { 2 }
+    for i in 0..count {
+        let side = if i % 2 == 0 { 1.0f32 } else { -1.0 }
+        let spread = side * (0.24 + 0.55 * roll(mut seed))
+        let reach = len * (0.6 + 0.3 * roll(mut seed))
+        fork(mut out, mut seed, x1, y1, turn + spread, reach, r * (if i == 0 { 0.66 } else { 0.46 }), left - 1)
+    }
+}
+
+priv fn pine(mut out: Vec<f32>, mut seed: u64, x: f32, ground: f32, tall: f32) {
+    let lean = (roll(mut seed) - 0.5) * tall * 0.06
+    stroke(mut out, x, ground, tall * 0.017, x, ground - tall * 0.5, x + lean, ground - tall, 0.8)
+    let rows = (tall / 8.0).to_u64()
+    for i in 1..rows {
+        let t = i.to_f32() / rows.to_f32()
+        let y = ground - tall * (1.0 - t * 0.86)
+        for side in [-1.0f32, 1.0] {
+            let reach = tall * 0.21 * t * (0.55 + 0.6 * roll(mut seed))
+            let at = x + lean * (1.0 - t)
+            stroke(mut out, at, y, 2.4, at + side * reach * 0.6, y + reach * 0.12, at + side * reach, y + reach * 0.5, 0.8)
+        }
+    }
+}
+
+/// A mound of leaf clusters, thick at the heart and ragged at the rim, with a
+/// few bare twigs standing out of it.
+priv fn bush(mut out: Vec<f32>, mut seed: u64, x: f32, ground: f32, wide: f32, tall: f32) {
+    for _ in 0..4 {
+        let angle = 0.0 - 0.6 - 1.94 * roll(mut seed)
+        let foot = x + (roll(mut seed) - 0.5) * wide
+        fork(mut out, mut seed, foot, ground, angle, tall * 0.6, 1.3, 2)
+    }
+    let count = (wide * tall / 11.0).to_u64()
+    for _ in 0..count {
+        let angle = 0.0 - 3.1416 * roll(mut seed)
+        let far = std.f32.sqrt(roll(mut seed)) * (0.8 + 0.3 * roll(mut seed))
+        let px = x + std.f32.cos(angle) * far * wide
+        let py = ground + std.f32.sin(angle) * far * tall
+        // The end of a limb is a ball, here with a radius of two to six.
+        let size = (0.85 - 0.4 * far) * (0.6 + 0.6 * roll(mut seed))
+        for n in [px, py + 1.0, 0.5, px, py + 0.5, px, py, size, 0.0, 1.0] { out.push(n) }
+    }
+}
+
+/// One pose of the thing that walks among the trees, facing right: a hunched trunk on two
+/// legs, with a crown of dead branches and arms that hang to its knees.
+priv fn husk(mut out: Vec<f32>, x: f32, h: f32, phase: f32) {
+    let seed: u64 = 4243
+    let hip = x - h * 0.03
+    let chest = x + h * 0.035
+    for side in [1.0f32, -1.0] {
+        let swing = std.f32.sin(phase) * side
+        let raised = std.num.max(0.0, std.f32.cos(phase) * side)
+        let foot = hip + h * 0.09 * swing
+        let sole = h * (0.985 - 0.045 * raised)
+        let knee = hip + h * (0.05 * swing + 0.035 + 0.03 * raised)
+        stroke(mut out, hip, h * 0.57, h * 0.026, hip + h * 0.02, h * 0.66, knee, h * 0.76, h * 0.015)
+        stroke(mut out, knee, h * 0.76, h * 0.015, knee - h * 0.03, h * 0.86, foot, sole, h * 0.012)
+        for toe in [-0.03f32, 0.025, 0.05] {
+            stroke(mut out, foot, sole - h * 0.01, h * 0.008, foot + h * toe * 0.6, sole - h * 0.012, foot + h * toe, sole + h * 0.008, 0.6)
+        }
+        let shoulder = chest + h * 0.055 * side
+        let elbow = shoulder + h * (0.045 * side - 0.03 * swing)
+        let hand = elbow + h * (0.015 - 0.055 * swing)
+        stroke(mut out, chest, h * 0.3, h * 0.02, shoulder, h * 0.29, shoulder, h * 0.34, h * 0.016)
+        stroke(mut out, shoulder, h * 0.34, h * 0.016, shoulder + h * 0.03 * side, h * 0.42, elbow, h * 0.51, h * 0.011)
+        stroke(mut out, elbow, h * 0.51, h * 0.011, elbow, h * 0.6, hand, h * 0.68, h * 0.008)
+        for finger in [-0.03f32, 0.0, 0.03] {
+            stroke(mut out, hand, h * 0.67, h * 0.006, hand + h * finger, h * 0.71, hand + h * finger * 0.7, h * 0.77, 0.5)
+        }
+    }
+    // The body is a few strands grown round each other, with stubs along its back.
+    for strand in [-0.022f32, 0.0, 0.022] {
+        stroke(mut out, hip + h * strand * 0.6, h * 0.59, h * 0.022, hip - h * (0.03 + strand), h * 0.43, chest + h * strand, h * 0.29, h * 0.027)
+    }
+    for i in 0..5 {
+        let t = i.to_f32() / 4.0
+        let reach = h * (0.035 + 0.03 * roll(mut seed))
+        fork(mut out, mut seed, mix(hip, chest, t) - h * 0.03, h * (0.54 - 0.25 * t), 0.0 - 2.7 + 0.5 * t, reach, h * 0.008, 1)
+    }
+    // The head hangs forward and is longer than it should be.
+    let face = x + h * 0.075
+    stroke(mut out, chest, h * 0.29, h * 0.02, chest + h * 0.02, h * 0.24, face, h * 0.22, h * 0.018)
+    stroke(mut out, face, h * 0.2, h * 0.029, face + h * 0.004, h * 0.24, face + h * 0.008, h * 0.285, h * 0.01)
+    for side in [-1.0f32, 1.0] {
+        fork(mut out, mut seed, face + h * 0.014 * side, h * 0.185, 0.0 - 1.57 + 0.6 * side, h * 0.074, h * 0.011, 3)
+    }
+}
+
+/// Depth 0 is nearest, then bare trees, pines, and the brush at the trees' feet.
+/// Depth 4 is the one bare tree that bleeds. Depth 1 leaves its place empty.
+/// Depth 5 is no depth: it holds the six poses of the walker side by side. Positions follow the shape of the window, so a phone
+/// gets fewer trees and still has a trunk at each edge.
+priv fn thicket(depth: u64, w: f32, h: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let seed: u64 = 7919 * ((if depth == 4 { 1 } else { depth }) + 3)
+    if depth == 5 {
+        for i in 0..6 {
+            let pose = i.to_f32()
+            husk(mut out, (pose + 0.5) * w / 6.0, h, pose * 1.0472)
+        }
+        return out
+    }
+    if depth == 0 {
+        for side in [0.0f32, 1.0] {
+            let inward = 1.0 - 2.0 * side
+            let r = std.num.min(h * (0.05 + 0.014 * side), w * 0.07)
+            let x = w * side + inward * r * 0.7
+            stroke(mut out, x - inward * r * 0.2, h * 1.02, r * 1.5, x + inward * r * 0.3, h * 0.7, x, h * 0.36, r * 0.92)
+            stroke(mut out, x, h * 0.36, r * 0.92, x - inward * r * 0.4, h * 0.12, x + inward * r * 0.3, 0.0 - h * 0.06, r * 0.7)
+            for i in 0..3 {
+                let y = h * (0.04 + 0.13 * i.to_f32() + 0.04 * roll(mut seed))
+                let up = 0.1 + 0.5 * roll(mut seed)
+                let angle = if side < 0.5 { 0.0 - up } else { up - 3.1416 }
+                let reach = std.num.min(h, w * 0.8) * (0.09 + 0.06 * roll(mut seed))
+                fork(mut out, mut seed, x, y, angle, reach, r * 0.24, 3)
+            }
+        }
+        return out
+    }
+    if depth == 3 {
+        let count = std.num.max(5, (w / h * 9.0).to_u64())
+        for i in 0..count {
+            let x = (i.to_f32() + roll(mut seed)) / count.to_f32() * w
+            let size = roll(mut seed)
+            let wide = h * (0.06 + 0.05 * roll(mut seed))
+            bush(mut out, mut seed, x, hill(depth, x, w, h) + 8.0, wide, h * (0.06 + 0.1 * size * size))
+        }
+        return out
+    }
+    let count = std.num.max(3, (w / h * (if depth == 2 { 17.0 } else { 5.0 })).to_u64())
+    for i in 0..count {
+        let x = (i.to_f32() + 0.15 + 0.7 * roll(mut seed)) / count.to_f32() * w
+        let size = roll(mut seed)
+        let base = hill(depth, x, w, h) + 6.0
+        if depth != 2 {
+            // Every tree is grown, so that leaving one out does not change the rest.
+            let tree: Vec<f32> = []
+            fork(mut tree, mut seed, x, base, 0.0 - 1.57 + (size - 0.5) * 0.2, h * (0.15 + 0.07 * size), h * (0.011 + 0.008 * size), 6)
+            if (i == 1) == (depth == 4) { for n in tree { out.push(n) } }
+        } else { pine(mut out, mut seed, x, base, h * (0.2 + 0.24 * size)) }
+    }
+    out
+}
+
+/// The height of the ground at `x`.
+priv fn hill(depth: u64, x: f32, w: f32, h: f32) -> f32 {
+    let u = x / h
+    // Brush and the bleeding tree grow on the same rise as the bare trees.
+    let d = if depth > 2 { 1.0f32 } else { depth.to_f32() }
+    h * (0.95 - 0.075 * d + 0.018 * std.f32.sin(u * 3.1 + d * 2.0) + 0.009 * std.f32.sin(u * 8.3 + d))
+}
+
+/// Writes one tone per pixel. Zero is empty sky.
+priv fn wood(depth: u64, w: u64, mut tones: [u8], mut z: [f32], mut light: [f32]) {
+    let cells = tones.len()
+    if w == 0 || cells % w != 0 || z.len() != cells || light.len() != cells { return }
+    let h = cells / w
+    for d in mut z { d = -1.0 }
+    for l in mut light { l = 0.0 }
+    let trees = thicket(depth, w.to_f32(), h.to_f32())
+    let at: u64 = 0
+    while at + STRIDE <= trees.len() {
+        limb(mut z, mut light, w, h, trees[at..at + STRIDE])
+        at += STRIDE
+    }
+    // Limbs are lit from the left. The moon is on the right, so print mirrored.
+    for x in 0..w {
+        let ground = hill(depth, x.to_f32(), w.to_f32(), h.to_f32())
+        for y in 0..h {
+            let i = y * w + x
+            let tone = std.num.max(light[i], if depth < 4 && y.to_f32() > ground { 0.05f32 } else { 0.0 })
+            tones[y * w + w - 1 - x] = (std.num.min(tone, 1.25) * 204.0).to_u8()
+        }
+    }
+}
+
+priv fn sample(field: [f32], w: u64, h: u64, x: f32, y: f32) -> f32 {
+    let px = std.num.clamp(x, 0.0, (w - 1).to_f32() - 0.001)
+    let py = std.num.clamp(y, 0.0, (h - 1).to_f32() - 0.001)
+    let i = px.to_u64()
+    let j = py.to_u64()
+    let u = px - i.to_f32()
+    let v = py - j.to_f32()
+    let k = j * w + i
+    mix(mix(field[k], field[k + 1], u), mix(field[k + w], field[k + w + 1], u), v)
+}
+
+/// One step of the fog. `was` and `now` each hold three grids in a row: how
+/// clear the air is, then its speed in x and y. The cursor moved from `ax, ay`
+/// to `bx, by`, in cells. A radius of zero means that nobody is here.
+priv fn waft(was: [f32], mut now: [f32], w: u64, ax: f32, ay: f32, bx: f32, by: f32, radius: f32, dt: f32) {
+    if w < 2 || was.len() != now.len() || was.len() % (w * 3) != 0 { return }
+    let n = was.len() / 3
+    let h = n / w
+    if h < 2 || dt <= 0.0 { return }
+    let heal = std.f32.exp(-dt / 2.6)
+    let drag = std.f32.exp(-dt / 0.7)
+    let mx = bx - ax
+    let my = by - ay
+    let len2 = mx * mx + my * my
+    for j in 0..h {
+        for i in 0..w {
+            let k = j * w + i
+            let x = i.to_f32()
+            let y = j.to_f32()
+            // Carry each cell from where its air came from. The wind blows left to right.
+            let fx = x - (was[n + k] + 0.9) * dt
+            let fy = y - was[n * 2 + k] * dt
+            let clear = sample(was[0..n], w, h, fx, fy) * heal
+            let vx = sample(was[n..n * 2], w, h, fx, fy) * drag
+            let vy = sample(was[n * 2..n * 3], w, h, fx, fy) * drag
+            if radius > 0.0 {
+                let t = if len2 > 0.0 { std.num.clamp(((x - ax) * mx + (y - ay) * my) / len2, 0.0, 1.0) } else { 1.0 }
+                let dx = x - ax - mx * t
+                let dy = y - ay - my * t
+                let d = std.f32.hypot(dx, dy) / radius
+                let near = bell(d)
+                clear = std.num.max(clear, std.num.min(1.0, near * 1.35))
+                // The fog parts around the cursor and is dragged along behind it.
+                vx += near * dt * (dx / radius * 9.0 + std.num.clamp(mx / dt, -60.0, 60.0) * 1.6)
+                vy += near * dt * (dy / radius * 9.0 + std.num.clamp(my / dt, -60.0, 60.0) * 1.6)
+            }
+            now[k] = clear
+            now[n + k] = std.num.clamp(vx, -40.0, 40.0)
+            now[n * 2 + k] = std.num.clamp(vy, -40.0, 40.0)
+        }
+    }
+}

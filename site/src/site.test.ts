@@ -61,7 +61,7 @@ test("highlighting keeps the text", () => {
 })
 
 test("the forest fills its frame, and fog clears where the cursor was", () => {
-  for (const depth of [0, 1, 2, 3]) {
+  for (const depth of [0, 1, 2, 3, 4]) {
     const tones = engine.wood(depth, 300, 200)
     expect(tones.length).toBe(60000)
     expect(tones.some(t => t > 0)).toBe(true)

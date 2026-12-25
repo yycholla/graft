@@ -65,11 +65,12 @@ priv fn bush(mut out: Vec<f32>, mut seed: u64, x: f32, ground: f32, wide: f32, t
     }
 }
 
-/// Depth 0 is nearest, then bare trees, pines, and the brush at the trees' feet. Positions follow the shape of the window, so a phone
+/// Depth 0 is nearest, then bare trees, pines, and the brush at the trees' feet.
+/// Depth 4 is the one bare tree that bleeds. Depth 1 leaves its place empty. Positions follow the shape of the window, so a phone
 /// gets fewer trees and still has a trunk at each edge.
 priv fn thicket(depth: u64, w: f32, h: f32) -> Vec<f32> {
     let out: Vec<f32> = []
-    let seed: u64 = 7919 * (depth + 3)
+    let seed: u64 = 7919 * ((if depth == 4 { 1 } else { depth }) + 3)
     if depth == 0 {
         for side in [0.0f32, 1.0] {
             let inward = 1.0 - 2.0 * side
@@ -97,13 +98,17 @@ priv fn thicket(depth: u64, w: f32, h: f32) -> Vec<f32> {
         }
         return out
     }
-    let count = std.num.max(3, (w / h * (if depth == 1 { 5.0 } else { 17.0 })).to_u64())
+    let count = std.num.max(3, (w / h * (if depth == 2 { 17.0 } else { 5.0 })).to_u64())
     for i in 0..count {
         let x = (i.to_f32() + 0.15 + 0.7 * roll(mut seed)) / count.to_f32() * w
         let size = roll(mut seed)
         let base = hill(depth, x, w, h) + 6.0
-        if depth == 1 { fork(mut out, mut seed, x, base, 0.0 - 1.57 + (size - 0.5) * 0.2, h * (0.15 + 0.07 * size), h * (0.011 + 0.008 * size), 6) }
-        else { pine(mut out, mut seed, x, base, h * (0.2 + 0.24 * size)) }
+        if depth != 2 {
+            // Every tree is grown, so that leaving one out does not change the rest.
+            let tree: Vec<f32> = []
+            fork(mut tree, mut seed, x, base, 0.0 - 1.57 + (size - 0.5) * 0.2, h * (0.15 + 0.07 * size), h * (0.011 + 0.008 * size), 6)
+            if (i == 1) == (depth == 4) { for n in tree { out.push(n) } }
+        } else { pine(mut out, mut seed, x, base, h * (0.2 + 0.24 * size)) }
     }
     out
 }
@@ -111,8 +116,8 @@ priv fn thicket(depth: u64, w: f32, h: f32) -> Vec<f32> {
 /// The height of the ground at `x`.
 priv fn hill(depth: u64, x: f32, w: f32, h: f32) -> f32 {
     let u = x / h
-    // Brush grows on the same rise as the bare trees.
-    let d = if depth == 3 { 1.0f32 } else { depth.to_f32() }
+    // Brush and the bleeding tree grow on the same rise as the bare trees.
+    let d = if depth > 2 { 1.0f32 } else { depth.to_f32() }
     h * (0.95 - 0.075 * d + 0.018 * std.f32.sin(u * 3.1 + d * 2.0) + 0.009 * std.f32.sin(u * 8.3 + d))
 }
 
@@ -134,7 +139,7 @@ priv fn wood(depth: u64, w: u64, mut tones: [u8], mut z: [f32], mut light: [f32]
         let ground = hill(depth, x.to_f32(), w.to_f32(), h.to_f32())
         for y in 0..h {
             let i = y * w + x
-            let tone = std.num.max(light[i], if y.to_f32() > ground { 0.05f32 } else { 0.0 })
+            let tone = std.num.max(light[i], if depth != 4 && y.to_f32() > ground { 0.05f32 } else { 0.0 })
             tones[y * w + w - 1 - x] = (std.num.min(tone, 1.25) * 204.0).to_u8()
         }
     }

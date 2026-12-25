@@ -91,6 +91,17 @@ test "every depth of the forest leaves sky above and ground below" {
     }
 }
 
+test "the bleeding tree stands alone, in the gap that the others leave" {
+    let all = thicket(1, 400.0, 240.0)
+    let one = thicket(4, 400.0, 240.0)
+    assert one.len() > STRIDE && all.len() > one.len()
+    let i: u64 = 0
+    while i < all.len() {
+        assert all[i] != one[0]
+        i += STRIDE
+    }
+}
+
 test "fog clears around the cursor and closes again" {
     let n: u64 = 40 * 24
     let now = Vec.filled<f32>(n * 3, 0.0)

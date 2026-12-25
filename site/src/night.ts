@@ -16,7 +16,7 @@ precision highp float;
 uniform vec2 size, look;
 uniform float time, dusk, lift;
 uniform vec3 lamp;
-uniform sampler2D near, mid, far, brush, air, grain;
+uniform sampler2D near, mid, far, brush, heart, air, grain;
 uniform vec2 spots[PAIRS];
 out vec4 ink;
 
@@ -68,7 +68,7 @@ float eyes(vec2 p) {
     seen = max(seen, step(length(q), 1.9 * unit()) * lid * (.6 + .13 * mod(n, 4.)));
   }
   vec2 uv = p / size;
-  return seen > 0. && max(max(tone(mid, uv, 2.2), hedge(uv)), tone(near, uv, 3.2)) < .004 ? seen : 0.;
+  return seen > 0. && max(max(tone(mid, uv, 2.2), tone(heart, uv, 2.2)), max(hedge(uv), tone(near, uv, 3.2))) < .004 ? seen : 0.;
 }
 
 vec3 scene(vec2 p) {
@@ -109,10 +109,11 @@ vec3 scene(vec2 p) {
   light *= 1. - .97 * hollow(p) * open;
   roll(light, mist, bank * .3 * shut);
   stand(light, tone(mid, uv, 2.2), BARK, .3, beam);
+  // One tree bleeds.
+  stand(light, tone(heart, uv, 2.2), HEART, .8, beam);
   roll(light, mist * 1.08, (bank * .6 + smoothstep(.36, .7, b) * .75 - .22) * shut);
   stand(light, hedge(uv), BARK, .07, beam);
-  // The trunk on the right bleeds.
-  stand(light, tone(near, uv, 3.2), uv.x > .5 ? HEART : BARK, uv.x > .5 ? .8 : .34, beam);
+  stand(light, tone(near, uv, 3.2), BARK, .34, beam);
   roll(light, mist * .9, (bank * .42 + smoothstep(.42, .72, c) * .5 - .26) * shut);
   return light;
 }
@@ -140,15 +141,15 @@ void main() {
 }`
 
 const ROWS = 60, WOOD = 760
-const depths = ["near", "mid", "far", "brush"] as const
+const depths = ["near", "mid", "far", "brush", "heart"] as const
 type Layer = typeof depths[number] | "air" | "grain"
 
 /** Places inside the brush for pairs of eyes, clear of anything nearer. A negative x means none. */
-function hides(brush: Uint8Array, trees: Uint8Array, wide: number) {
+function hides(brush: Uint8Array, trees: Uint8Array[], wide: number) {
   const spots = new Float32Array(PAIRS * 2).fill(-1), gap = Math.round(GAP * WOOD / 900)
   const leaf = (x: number, y: number) => brush[y * wide + x]! > 0
   // Undoes the shader's `hedge`, near enough while nothing moves.
-  const free = (x: number, y: number) => !trees[y * wide + x]
+  const free = (x: number, y: number) => trees.every(t => !t[y * wide + x])
     && !leaf(Math.round((.8 - x / wide * .6) * wide), Math.round((y / WOOD * .6 + .225) * WOOD))
   for (let n = 0; n < PAIRS; n++) {
     const start = Math.round((n + .2 + .6 * (n * .618 % 1)) / PAIRS * wide)
@@ -225,7 +226,7 @@ export function night(engine: Engine, canvas: HTMLCanvasElement, button: HTMLBut
         upload(name, wide, WOOD, tones)
         return tones
       })
-      gl.uniform2fv(at("spots[0]"), hides(woods[3]!, woods[1]!, wide))
+      gl.uniform2fv(at("spots[0]"), hides(woods[3]!, [woods[1]!, woods[4]!], wide))
     }
     cols = Math.max(2, Math.round(ROWS * w / h))
     fog = new Float32Array(cols * ROWS * 3)

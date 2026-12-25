@@ -57,7 +57,7 @@ test "derived query batches typed object fields and preserves error paths" {
     let r = Store.schema()?
     provide { Unrestricted, Store.Memory, Store.Routes } {
         let result = r.execute("{labels{d:display(season:SUMMER)}}", "{}")?
-        assert result == r#"{"data":{"labels":[{"d":"A"},{"d":null}]},"errors":[{"message":"Unavailable","path":["labels",1,"d"]}]}"#
+        assert result == r#"{"data":{"labels":[{"d":"A"},{"d":null}]},"errors":[{"message":"Unavailable","locations":[{"line":1,"column":9}],"path":["labels",1,"d"]}]}"#
     }
 }
 

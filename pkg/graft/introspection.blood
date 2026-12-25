@@ -2,82 +2,174 @@ namespace graft
 
 // The schema in GraphQL §4.2. Implicit fields participate in query validation
 // but are omitted from SDL and from the ordinary fields of an object.
-priv fn meta_list(name: str, ty: str, required: bool, deprecated_arg: bool) -> Field {
-    let field = Field { name: name.clone(), ty: TypeRef { name: ty.clone(), required: true }.list(required) }
+priv fn meta_list(name: str, ty: str, required: bool, deprecated_arg: bool, about: str) -> Field {
+    let field = Field {
+        name: name.clone(), ty: TypeRef { name: ty.clone(), required: true }.list(required), description: .Some(about.clone()),
+    }
     if deprecated_arg {
-        field.args.push(Input { name: "includeDeprecated", ty: TypeRef { name: "Boolean", required: true }, fallback: .Some(.Bool { value: false }) })
+        field.args.push(Input {
+            name: "includeDeprecated", ty: TypeRef { name: "Boolean", required: true }, fallback: .Some(.Bool { value: false }),
+            description: .Some("Also list deprecated entries."),
+        })
     }
     field
 }
 
+priv fn meta_field(name: str, ty: str, required: bool, about: str) -> Field {
+    documented_field(describe_field(name, ty, required), about, "")
+}
+
+priv fn meta_object(name: str, about: str, move fields: Vec<Field>) -> ObjectType {
+    documented_object(describe_object(name, move fields), about)
+}
+
 priv fn meta_objects() -> Vec<ObjectType> {
-    let name = describe_field("name", "String", true)
-    let description = describe_field("description", "String", false)
-    let deprecated = describe_field("isDeprecated", "Boolean", true)
-    let reason = describe_field("deprecationReason", "String", false)
-    let ty = describe_field("type", "__Type", true)
-    let args = meta_list("args", "__InputValue", true, true)
+    let description = meta_field("description", "String", false, "Documentation, usually written in Markdown.")
+    let deprecated = meta_field("isDeprecated", "Boolean", true, "Whether clients should stop using it.")
+    let reason = meta_field("deprecationReason", "String", false, "Why it is deprecated and what to use instead.")
     [
-        ObjectType { name: "__Schema", fields: [
-            description.clone(), meta_list("types", "__Type", true, false),
-            describe_field("queryType", "__Type", true), describe_field("mutationType", "__Type", false),
-            describe_field("subscriptionType", "__Type", false), meta_list("directives", "__Directive", true, false),
-        ] },
-        ObjectType { name: "__Type", fields: [
-            describe_field("kind", "__TypeKind", true), describe_field("name", "String", false), description.clone(),
-            describe_field("specifiedByURL", "String", false), meta_list("fields", "__Field", false, true),
-            meta_list("interfaces", "__Type", false, false), meta_list("possibleTypes", "__Type", false, false),
-            meta_list("enumValues", "__EnumValue", false, true), meta_list("inputFields", "__InputValue", false, true),
-            describe_field("ofType", "__Type", false), describe_field("isOneOf", "Boolean", false),
-        ] },
-        ObjectType { name: "__Field", fields: [name.clone(), description.clone(), args.clone(), ty.clone(), deprecated.clone(), reason.clone()] },
-        ObjectType { name: "__InputValue", fields: [name.clone(), description.clone(), ty, describe_field("defaultValue", "String", false), deprecated.clone(), reason.clone()] },
-        ObjectType { name: "__EnumValue", fields: [name.clone(), description.clone(), deprecated, reason] },
-        ObjectType { name: "__Directive", fields: [
-            name, description, describe_field("isRepeatable", "Boolean", true),
-            meta_list("locations", "__DirectiveLocation", true, false), args,
-        ] },
+        meta_object("__Schema", "Everything a client can learn about this service.", [
+            description.clone(),
+            meta_list("types", "__Type", true, false, "Every named type in the schema."),
+            meta_field("queryType", "__Type", true, "Where queries start."),
+            meta_field("mutationType", "__Type", false, "Where mutations start, if there are any."),
+            meta_field("subscriptionType", "__Type", false, "Where subscriptions start, if there are any."),
+            meta_list("directives", "__Directive", true, false, "Every directive the schema defines."),
+        ]),
+        meta_object("__Type", "A named type, or a list or non-null wrapper around another type. The kind says which fields have a value.", [
+            meta_field("kind", "__TypeKind", true, "What sort of type this is."),
+            meta_field("name", "String", false, "The name. Wrappers have none."),
+            description.clone(),
+            meta_field("specifiedByURL", "String", false, "For a custom scalar, where its format is specified."),
+            meta_list("fields", "__Field", false, true, "The fields of an object or interface."),
+            meta_list("interfaces", "__Type", false, false, "The interfaces that an object or interface implements."),
+            meta_list("possibleTypes", "__Type", false, false, "The objects that an interface or union can stand for."),
+            meta_list("enumValues", "__EnumValue", false, true, "The values of an enum."),
+            meta_list("inputFields", "__InputValue", false, true, "The members of an input object."),
+            meta_field("ofType", "__Type", false, "The type inside a list or non-null wrapper."),
+            meta_field("isOneOf", "Boolean", false, "For an input object, whether exactly one member must be given."),
+        ]),
+        meta_object("__Field", "One field of an object or interface.", [
+            meta_field("name", "String", true, "The name used in a selection."),
+            description.clone(),
+            meta_list("args", "__InputValue", true, true, "The arguments the field takes."),
+            meta_field("type", "__Type", true, "The type of the result."),
+            deprecated.clone(), reason.clone(),
+        ]),
+        meta_object("__InputValue", "An argument of a field or directive, or a member of an input object.", [
+            meta_field("name", "String", true, "The name used to pass a value."),
+            description.clone(),
+            meta_field("type", "__Type", true, "The type of value it accepts."),
+            meta_field("defaultValue", "String", false, "The value used when none is given, in GraphQL syntax."),
+            deprecated.clone(), reason.clone(),
+        ]),
+        meta_object("__EnumValue", "One value of an enum.", [
+            meta_field("name", "String", true, "The value as written in a document."),
+            description.clone(), deprecated, reason,
+        ]),
+        meta_object("__Directive", "An annotation that changes how a document or schema is processed.", [
+            meta_field("name", "String", true, "The name, without the at sign."),
+            description,
+            meta_field("isRepeatable", "Boolean", true, "Whether one location may use it more than once."),
+            meta_list("locations", "__DirectiveLocation", true, false, "The places where it may be used."),
+            meta_list("args", "__InputValue", true, true, "The arguments it takes."),
+        ]),
     ]
 }
 
-priv fn register_meta(mut r: Registry, types: Vec<ObjectType>, inputs: Vec<InputObject>) {
+priv fn meta_enum_type(name: str) -> EnumType {
+    let kinds = name == "__TypeKind"
+    let texts: Vec<str> = if kinds { [
+        "A leaf value such as text or a number.",
+        "A set of fields.",
+        "Fields that several types share.",
+        "One of several object types.",
+        "One of a fixed set of names.",
+        "A set of members passed as input.",
+        "A wrapper for a list of items.",
+        "A wrapper for a value that is never null.",
+    ] } else { [
+        "On a query.",
+        "On a mutation.",
+        "On a subscription.",
+        "On a selected field.",
+        "On a named fragment.",
+        "On the use of a named fragment.",
+        "On an inline fragment.",
+        "On a variable of an operation.",
+        "On the schema itself.",
+        "On a scalar.",
+        "On an object type.",
+        "On a field of an object or interface.",
+        "On an argument of a field or directive.",
+        "On an interface.",
+        "On a union.",
+        "On an enum.",
+        "On a value of an enum.",
+        "On an input object.",
+        "On a member of an input object.",
+    ] }
+    let values = meta_enum_values(name)
+    let notes: Vec<EnumNote> = []
+    for i in 0..values.len() { notes.push(enum_note(values[i], texts[i], "")) }
+    let about = if kinds { "The sorts of types that exist." } else { "The places where a directive may be used." }
+    documented_enum(describe_enum(name, values), about, notes)
+}
+
+priv fn scalar_about(name: str) -> Option<str> {
+    match name {
+        "String" => .Some("Unicode text."),
+        "Int" => .Some("A whole number that fits in 32 bits, sign included."),
+        "Float" => .Some("A finite double-precision number."),
+        "Boolean" => .Some("Either true or false."),
+        "ID" => .Some("An opaque identifier. It is written as a string, and input may also be a whole number."),
+        _ => .None,
+    }
+}
+
+priv fn register_meta(mut r: Registry, inputs: Vec<InputObject>) {
     let names: Vec<str> = []
-    let scalars: Set<str> = Set.new()
-    for t in types {
-        names.push(t.name.clone())
+    let used: Set<str> = Set.new()
+    for name in r.objects.keys_view() {
+        names.push(name.clone())
+        let .Some(t) = r.objects.get_view(name) else { continue }
         for f in t.fields {
-            let _ = scalars.insert(f.ty.name.clone())
-            for a in f.args { let _ = scalars.insert(a.ty.name.clone()) }
+            let _ = used.insert(f.ty.name.clone())
+            for a in f.args { let _ = used.insert(a.ty.name.clone()) }
         }
     }
     for t in inputs {
         names.push(t.name.clone())
-        for a in t.fields { let _ = scalars.insert(a.ty.name.clone()) }
+        for a in t.fields { let _ = used.insert(a.ty.name.clone()) }
+    }
+    for def in r.all_directives {
+        for a in def.args { let _ = used.insert(a.ty.name.clone()) }
     }
     for name in r.custom { names.push(name.clone()) }
+    // §3.5: list a built-in scalar only when something refers to it. The
+    // introspection types always refer to String and Boolean.
     for name in ["String", "Boolean", "Int", "Float", "ID"] {
-        if name == "String" || name == "Boolean" || scalars.contains(name) { names.push(name.clone()) }
+        if name == "String" || name == "Boolean" || used.contains(name) { names.push(name.clone()) }
     }
     for obj in meta_objects() {
         names.push(obj.name.clone())
         r.objects.insert(obj.name.clone(), obj.clone())
     }
     for key in ["__TypeKind", "__DirectiveLocation"] {
-        r.enums.insert(key.clone(), EnumType { name: key.clone(), values: meta_enum_values(key) })
+        r.enums.insert(key.clone(), meta_enum_type(key))
+        names.push(key.clone())
     }
-    names.push("__TypeKind")
-    names.push("__DirectiveLocation")
-    for key in names {
-        let .Some(full) = r.objects.remove(key) else { continue }
+    let root = r.query_root.clone()
+    r.objects.for_each_mut { key, mut full =>
         full.fields.push(describe_field("__typename", "String", true))
-        if key == r.query_root {
+        if key == root {
             full.fields.push(describe_field("__schema", "__Schema", true))
             let lookup = describe_field("__type", "__Type", false)
             lookup.args.push(Input { name: "name", ty: TypeRef { name: "String", required: true } })
             full.fields.push(move lookup)
         }
-        r.objects.insert(key.clone(), move full)
     }
+    for name in names { let _ = r.known_types.insert(name.clone()) }
     r.type_names = move names
 }
 
@@ -120,27 +212,45 @@ priv fn meta_ref(r: Registry, ty: TypeRef) -> std.json.Value {
     value
 }
 
-priv fn meta_inputs(r: Registry, defs: Vec<Input>) -> std.json.Value {
+// List entries are small handles: a name and the place of the definition.
+// Their other fields are read from the registry when a client selects them.
+priv fn handle(name: str, owner: str, at: u64) -> std.json.ObjectBuilder {
+    let obj = std.json.object()
+    obj.push("name", meta_string(name))
+    obj.push("owner", meta_string(owner))
+    obj.push("at", std.json.Value.from_u64(at))
+    obj
+}
+
+priv fn handle_text(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(.Str { value }) { return value.clone() }
+    ""
+}
+
+priv fn handle_index(v: std.json.Value, key: str) -> u64 {
+    let .Some(n) = v.get_view(key) else { return std.u64.MAX }
+    n.as_u64() ?? std.u64.MAX
+}
+
+// `kind` says whether `owner` and `at` name a field, an input object or a directive.
+priv fn meta_inputs(kind: str, owner: str, at: u64, defs: Vec<Input>, all: bool) -> std.json.Value {
     let items = std.buf.new<std.json.Value>()
-    for d in defs {
-        let obj = std.json.object()
-        obj.push("name", meta_string(d.name))
-        obj.push("type", meta_ref(r, d.ty))
-        if d.fallback is .Some(v) { obj.push("defaultValue", meta_string(constant_sdl(r, d.ty, v))) }
+    for i in 0..defs.len() {
+        if defs[i].deprecated.is_some() && !all { continue }
+        let obj = handle(defs[i].name, owner, at)
+        obj.push("in", meta_string(kind))
+        obj.push("input", std.json.Value.from_u64(i))
         items.push(obj.finish())
     }
     .List { items }
 }
 
-priv fn meta_fields(r: Registry, obj: ObjectType) -> std.json.Value {
+priv fn meta_fields(owner: str, obj: ObjectType, all: bool) -> std.json.Value {
     let items = std.buf.new<std.json.Value>()
-    for f in obj.fields {
-        if f.name.starts_with("__") { continue }
-        let entry = std.json.object()
-        entry.push("name", meta_string(f.name))
-        entry.push("type", meta_ref(r, f.ty))
-        entry.push("args", meta_inputs(r, f.args))
-        items.push(entry.finish())
+    for i in 0..obj.fields.len() {
+        let f = obj.fields[i]
+        if f.name.starts_with("__") || (f.deprecated.is_some() && !all) { continue }
+        items.push(handle(f.name, owner, i).finish())
     }
     .List { items }
 }
@@ -153,74 +263,136 @@ priv fn meta_enum_values(name: str) -> Vec<str> {
     }
 }
 
-priv fn meta_enum(values: Vec<str>) -> std.json.Value {
+// A value without a note has no `at` entry in `notes`.
+priv fn meta_enum(def: EnumType, all: bool) -> std.json.Value {
+    let notes = enum_notes(def)
     let items = std.buf.new<std.json.Value>()
-    for value in values {
-        let entry = std.json.object()
-        entry.push("name", meta_string(value))
-        items.push(entry.finish())
+    for value in def.values {
+        let at = notes.lookup(value) ?? std.u64.MAX
+        if at < def.notes.len() && def.notes[at].deprecated.is_some() && !all { continue }
+        items.push(handle(value, def.name, at).finish())
     }
     .List { items }
 }
 
 priv fn meta_directives(r: Registry) -> std.json.Value {
     let items = std.buf.new<std.json.Value>()
-    for name in ["skip", "include"] {
-        let obj = std.json.object()
-        obj.push("name", meta_string(name))
-        let locations = std.buf.new<std.json.Value>()
-        for loc in ["FIELD", "FRAGMENT_SPREAD", "INLINE_FRAGMENT"] { locations.push(meta_string(loc)) }
-        obj.push("locations", .List { items: locations })
-        obj.push("args", meta_inputs(r, [condition_argument()]))
-        items.push(obj.finish())
-    }
+    for i in 0..r.all_directives.len() { items.push(handle(r.all_directives[i].name, "", i).finish()) }
     .List { items }
 }
 
+priv fn meta_optional(text: Option<str>) -> std.json.Value {
+    let .Some(value) = text else { return .Null }
+    meta_string(value)
+}
+
+priv fn meta_names(r: Registry, names: Vec<str>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for name in names { items.push(named_type(r, name)) }
+    .List { items }
+}
+
+// The fields shared by everything that can be documented and deprecated.
+priv fn meta_note(field: str, description: Option<str>, deprecated: Option<str>) -> std.json.Value {
+    if field == "description" { return meta_optional(description) }
+    if field == "isDeprecated" { return .Bool { value: deprecated.is_some() } }
+    if field == "deprecationReason" { return meta_optional(deprecated) }
+    .Null
+}
+
+priv fn meta_type(r: Registry, field: str, name: str, all: bool) -> std.json.Value {
+    if r.objects.get_view(name) is .Some(obj) {
+        let union = r.unions.contains(name)
+        if field == "description" { return meta_optional(obj.description) }
+        if field == "fields" && !union { return meta_fields(name, obj, all) }
+        if field == "interfaces" && !union { return meta_names(r, obj.interfaces) }
+        if field == "possibleTypes" && r.possible_types.contains(name) { return meta_names(r, possible(r, name)) }
+    } else if r.inputs.get_view(name) is .Some(input) {
+        if field == "description" { return meta_optional(input.description) }
+        if field == "inputFields" { return meta_inputs("type", name, 0, input.fields, all) }
+        if field == "isOneOf" { return .Bool { value: input.one_of } }
+    } else if r.enums.get_view(name) is .Some(def) {
+        if field == "description" { return meta_optional(def.description) }
+        if field == "enumValues" { return meta_enum(def, all) }
+    } else if r.codecs.get_view(name) is .Some(codec) {
+        if field == "description" { return meta_optional(codec.description) }
+        if field == "specifiedByURL" { return meta_optional(codec.specified_by_url) }
+    } else if field == "description" { return meta_optional(scalar_about(name)) }
+    .Null
+}
+
+priv fn meta_input(r: Registry, field: str, d: Input) -> std.json.Value {
+    if field == "type" { return meta_ref(r, d.ty) }
+    if field == "defaultValue" {
+        let .Some(v) = d.fallback else { return .Null }
+        return meta_string(constant_sdl(r, d.ty, v))
+    }
+    meta_note(field, d.description, d.deprecated)
+}
+
+// Each call does work in proportion to its own result. Entries are found by
+// position, so reading a whole schema stays linear in its size.
 priv fn meta_value(r: Registry, owner: str, field: str, args: std.json.Value, parent: std.json.Value) -> std.json.Value {
     if field == "__typename" { return meta_string(owner) }
     if field == "__schema" { return std.json.object().finish() }
     if field == "__type" {
-        let .Ok(.Str { value }) = try args.get("name") else { return .Null }
-        if !r.type_names.contains(value) { return .Null }
-        return named_type(r, value)
+        let name = handle_text(args, "name")
+        if !r.known_types.contains(name) { return .Null }
+        return named_type(r, name)
     }
+    let all = args.get_view("includeDeprecated") is .Some(.Bool { value: true })
     if owner == "__Schema" {
-        if field == "mutationType" && r.mutation_root is .Some(name) { return named_type(r, name) }
-        if field == "queryType" { return named_type(r, r.query_root) }
-        if field == "directives" { return meta_directives(r) }
-        if field == "types" {
+        let root: Option<str> = match field {
+            "description" => return meta_optional(r.description),
+            "types" => return meta_names(r, r.type_names),
+            "directives" => return meta_directives(r),
+            "queryType" => .Some(r.query_root.clone()),
+            "mutationType" => r.mutation_root.clone(),
+            "subscriptionType" => r.subscription_root.clone(),
+            _ => .None,
+        }
+        let .Some(name) = root else { return .Null }
+        return named_type(r, name)
+    }
+    // What the parent already carries: names, kinds, and the type inside a wrapper.
+    if parent.get_view(field) is .Some(value) { return value.to_owned() }
+    let name = handle_text(parent, "name")
+    if owner == "__Type" { return meta_type(r, field, name, all) }
+    let home = handle_text(parent, "owner")
+    let at = handle_index(parent, "at")
+    if owner == "__Field" {
+        let .Some(obj) = r.objects.get_view(home) else { return .Null }
+        if at >= obj.fields.len() { return .Null }
+        let f = obj.fields[at]
+        if field == "type" { return meta_ref(r, f.ty) }
+        if field == "args" { return meta_inputs("field", home, at, f.args, all) }
+        return meta_note(field, f.description, f.deprecated)
+    }
+    if owner == "__InputValue" {
+        let i = handle_index(parent, "input")
+        let kind = handle_text(parent, "in")
+        if kind == "type" && r.inputs.get_view(home) is .Some(obj) { return meta_input(r, field, obj.fields[i]) }
+        if kind == "field" && r.objects.get_view(home) is .Some(obj) { return meta_input(r, field, obj.fields[at].args[i]) }
+        if kind == "directive" { return meta_input(r, field, r.all_directives[at].args[i]) }
+        return .Null
+    }
+    if owner == "__EnumValue" {
+        let .Some(def) = r.enums.get_view(home) else { return .Null }
+        if at >= def.notes.len() { return meta_note(field, .None, .None) }
+        return meta_note(field, def.notes[at].description, def.notes[at].deprecated)
+    }
+    if owner == "__Directive" && at < r.all_directives.len() {
+        let def = r.all_directives[at]
+        if field == "isRepeatable" { return .Bool { value: def.repeatable } }
+        if field == "args" { return meta_inputs("directive", "", at, def.args, all) }
+        if field == "locations" {
             let items = std.buf.new<std.json.Value>()
-            for name in r.type_names { items.push(named_type(r, name)) }
+            for place in def.locations { items.push(meta_string(place)) }
             return .List { items }
         }
+        return meta_note(field, def.description, .None)
     }
-    if owner == "__Type" && (try parent.get("name")) is .Ok(.Str { value }) {
-        if field == "possibleTypes" && r.possible_types.contains(value) {
-            let members = std.buf.new<std.json.Value>()
-            for name in possible(r, value) { members.push(named_type(r, name)) }
-            return .List { items: members }
-        }
-        if r.unions.contains(value) && (field == "fields" || field == "interfaces") { return .Null }
-        if r.objects.get_view(value) is .Some(obj) {
-            if field == "fields" { return meta_fields(r, obj) }
-            if field == "interfaces" {
-                let items = std.buf.new<std.json.Value>()
-                for name in obj.interfaces { items.push(named_type(r, name)) }
-                return .List { items }
-            }
-        }
-        if r.inputs.get_view(value) is .Some(input) {
-            if field == "inputFields" { return meta_inputs(r, input.fields) }
-            if field == "isOneOf" { return .Bool { value: false } }
-        }
-        if field == "enumValues" && r.enums.get_view(value) is .Some(def) { return meta_enum(def.values) }
-        if field == "specifiedByURL" && r.codecs.get_view(value) is .Some(codec) {
-            if codec.specified_by_url is .Some(url) { return meta_string(url) }
-        }
-    }
-    if field == "isDeprecated" || field == "isRepeatable" { return .Bool { value: false } }
-    parent.get(field) ?? .Null
+    .Null
 }
 
 // Only implicit fields and introspection objects can be reached here.

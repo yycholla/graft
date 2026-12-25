@@ -1,0 +1,655 @@
+// Document validation (GraphQL §5). Each operation and fragment is checked once
+// against its static type. Rules about variables and merging then work on what
+// that pass recorded, so shared fragments are never expanded per spread.
+namespace graft
+
+priv const MAX_PROBLEMS: u64 = 50
+priv const MAX_PLACES: u64 = 10
+
+// One variable at one kind of position. Repeated uses share an entry.
+priv struct VariableUse {
+    priv name: str,
+    // Nothing is expected of a variable inside a custom scalar literal.
+    priv ty: Option<TypeRef>,
+    priv has_default: bool,
+    priv one_of: bool,
+    priv places: Vec<u64>,
+}
+
+@derive(Copy)
+priv struct SpreadUse {
+    // Index into Document.fragments.
+    priv target: u64,
+    priv at: u64,
+}
+
+// What one operation or fragment refers to.
+priv struct Scope {
+    priv uses: Vec<VariableUse> = [],
+    priv index: Map<str, u64> = Map.new(),
+    priv spreads: Vec<SpreadUse> = [],
+}
+
+priv struct Problem {
+    priv error: QueryError,
+    priv places: Vec<u64>,
+}
+
+priv struct Checker {
+    priv problems: Vec<Problem> = [],
+    priv directives: Vec<DirectiveDef>,
+    // Operations first, then fragments.
+    priv scopes: Vec<Scope> = [],
+    priv current: u64 = 0,
+    // The first fragment of each name.
+    priv fragments: Map<str, u64> = Map.new(),
+    // The static type of each selection set. Empty when it is unknown.
+    priv types: Vec<str>,
+    priv overlaps: Map<str, bool> = Map.new(),
+    // Remaining work for the rules that combine operations with fragments.
+    priv steps: u64,
+    priv exhausted: bool = false,
+}
+
+priv fn Checker.full(c: Checker) -> bool { c.problems.len() >= MAX_PROBLEMS }
+
+priv fn Checker.report(mut c: Checker, move error: QueryError, move places: Vec<u64>) {
+    if !c.full() { c.problems.push(Problem { error, places }) }
+}
+
+priv fn Checker.step(mut c: Checker, count: u64) -> bool {
+    if count <= c.steps {
+        c.steps -= count
+        return true
+    }
+    c.exhausted = true
+    false
+}
+
+/// Every violation of the validation rules, up to a fixed number.
+priv fn validate_document(r: Registry, doc: Document) -> Vec<RequestError> {
+    let c = Checker { directives: r.all_directives.clone(), types: Vec.filled(doc.bodies.len(), ""), steps: step_limit(r) }
+    check_definitions(r, doc, mut c)
+    if !c.full() {
+        let cyclic = check_cycles(doc, mut c)
+        for i in 0..doc.operations.len() { check_variables(r, doc, i, mut c) }
+        // A cycle has no finite field set to merge.
+        if !cyclic { check_merging(r, doc, mut c) }
+    }
+    if c.exhausted { c.report(.Limit, []) }
+    let out: Vec<RequestError> = []
+    for p in c.problems {
+        let locations: Vec<Location> = []
+        for at in p.places { locations.push(locate(doc.source, at)) }
+        out.push(RequestError { error: p.error.clone(), locations })
+    }
+    out
+}
+
+// Comparing every pair of selections would take about this many steps.
+priv fn step_limit(r: Registry) -> u64 { std.num.min(r.limits.selections, 1000000) * 1000 }
+
+priv fn check_definitions(r: Registry, doc: Document, mut c: Checker) {
+    for i in 0..doc.fragments.len() {
+        let f = doc.fragments[i]
+        if c.fragments.contains(f.name) {
+            c.report(.Duplicate { name: f.name.clone() }, [f.at])
+        } else { c.fragments.insert(f.name.clone(), i) }
+    }
+    let names: Set<str> = Set.new()
+    for op in doc.operations {
+        c.current = c.scopes.len()
+        c.scopes.push(Scope {})
+        if op.name == "" {
+            if doc.operations.len() > 1 { c.report(.LoneAnonymousOperation, [op.at]) }
+        } else if !names.insert(op.name.clone()) { c.report(.Duplicate { name: op.name.clone() }, [op.at]) }
+        let place = match op.kind {
+            .Query => "QUERY",
+            .Mutation => "MUTATION",
+            .Subscription => "SUBSCRIPTION",
+        }
+        check_definition_types(r, op, mut c)
+        check_applied(r, place, op.directives, mut c)
+        let root = ""
+        match (try operation_root(r, op.kind)) {
+            .Ok(name) => { root = name.clone() },
+            .Err(error) => c.report(error.clone(), [op.at]),
+        }
+        check_selections(r, doc, op.body, root, mut c)
+        if op.kind == .Subscription && root != "" { check_subscription(r, doc, op, root, mut c) }
+    }
+    for f in doc.fragments {
+        c.current = c.scopes.len()
+        c.scopes.push(Scope {})
+        check_applied(r, "FRAGMENT_DEFINITION", f.directives, mut c)
+        let target = f.target.clone()
+        if !r.objects.contains(target) {
+            c.report(.Fragment { name: target.clone() }, [f.at])
+            target = ""
+        }
+        check_selections(r, doc, f.body, target, mut c)
+    }
+    let used: Set<str> = Set.new()
+    for i in 0..c.scopes.len() {
+        for s in c.scopes[i].spreads { let _ = used.insert(doc.fragments[s.target].name.clone()) }
+    }
+    for f in doc.fragments {
+        if !used.contains(f.name) { c.report(.Fragment { name: f.name.clone() }, [f.at]) }
+    }
+}
+
+priv fn check_definition_types(r: Registry, op: Operation, mut c: Checker) {
+    let names: Set<str> = Set.new()
+    for d in op.defs {
+        if c.full() { return }
+        if !names.insert(d.name.clone()) { c.report(.Duplicate { name: d.name.clone() }, [d.at]) }
+        check_applied(r, "VARIABLE_DEFINITION", d.directives, mut c)
+        if !input_type(r, d.ty.name) {
+            c.report(.Variable { name: d.name.clone() }, [d.at])
+        } else if d.fallback is .Some(value) {
+            check_value(r, d.ty, d.ty.lists.len(), value, d.at, false, false, mut c)
+        }
+    }
+}
+
+priv fn field_index(fields: Vec<Field>, name: str) -> Option<u64> {
+    for i in 0..fields.len() {
+        if fields[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn input_index(defs: Vec<Input>, name: str) -> Option<u64> {
+    for i in 0..defs.len() {
+        if defs[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+// An empty parent means an earlier error hid the type. Variables and spreads
+// still count, so one mistake is not reported as several.
+priv fn check_selections(r: Registry, doc: Document, body: u64, parent: str, mut c: Checker) {
+    c.types[body] = parent.clone()
+    for i in doc.bodies[body] {
+        if c.full() { return }
+        let node = doc.nodes[i]
+        match node.kind {
+            .Field { name, args, .. } => {
+                check_applied(r, "FIELD", node.directives, mut c)
+                let child = check_field(r, node, parent, name, args, mut c)
+                if node.body != 0 { check_selections(r, doc, node.body, child, mut c) }
+            },
+            .Inline { target } => {
+                check_applied(r, "INLINE_FRAGMENT", node.directives, mut c)
+                let inner = if target == "" { parent.clone() } else { target.clone() }
+                if !can_spread(r, parent, inner, mut c) { c.report(.Fragment { name: inner.clone() }, [node.at]) }
+                if !r.objects.contains(inner) { inner = "" }
+                check_selections(r, doc, node.body, inner, mut c)
+            },
+            .Spread { name } => {
+                check_applied(r, "FRAGMENT_SPREAD", node.directives, mut c)
+                let .Some(target) = c.fragments.lookup(name) else {
+                    c.report(.Fragment { name: name.clone() }, [node.at])
+                    continue
+                }
+                let current = c.current
+                c.scopes[current].spreads.push(SpreadUse { target, at: node.at })
+                let inner = doc.fragments[target].target
+                // The definition itself reports an unknown type.
+                if r.objects.contains(inner) && !can_spread(r, parent, inner, mut c) {
+                    c.report(.Fragment { name: name.clone() }, [node.at])
+                }
+            },
+        }
+    }
+}
+
+// Returns the type of the field's selection set.
+priv fn check_field(r: Registry, node: Node, parent: str, name: str, args: Vec<Argument>, mut c: Checker) -> str {
+    if r.objects.get_view(parent) is .Some(owner) {
+        if field_index(owner.fields, name) is .Some(index) {
+            let field = owner.fields[index]
+            check_arguments(r, field.args, args, node.at, mut c)
+            let composite = r.objects.contains(field.ty.name)
+            if composite != (node.body != 0) { c.report(.Subselection { name: name.clone() }, [node.at]) }
+            return if composite { field.ty.name.clone() } else { "" }
+        }
+        c.report(.UnknownField { name: name.clone() }, [node.at])
+    }
+    for a in args { let _ = scan_value(a.value, a.at, mut c) }
+    ""
+}
+
+priv fn can_spread(r: Registry, parent: str, target: str, mut c: Checker) -> bool {
+    if parent == "" || parent == target { return parent == "" || r.objects.contains(target) }
+    let key = "$parent $target"
+    if c.overlaps.lookup(key) is .Some(known) { return known }
+    let result = overlaps(r, parent, target)
+    c.overlaps.insert(move key, result)
+    result
+}
+
+priv fn check_applied(r: Registry, place: str, uses: Vec<DirectiveUse>, mut c: Checker) {
+    let seen: Set<str> = Set.new()
+    for d in uses {
+        if c.full() { return }
+        let found = c.directives.find_index({ known => known.name == d.name })
+        let .Some(index) = found else {
+            c.report(.Directive { name: d.name.clone() }, [d.at])
+            for a in d.args { let _ = scan_value(a.value, a.at, mut c) }
+            continue
+        }
+        let def = c.directives[index].clone()
+        if !def.locations.contains(place) { c.report(.Directive { name: d.name.clone() }, [d.at]) }
+        if !seen.insert(d.name.clone()) && !def.repeatable { c.report(.Duplicate { name: d.name.clone() }, [d.at]) }
+        check_arguments(r, def.args, d.args, d.at, mut c)
+    }
+}
+
+priv fn check_arguments(r: Registry, defs: Vec<Input>, args: Vec<Argument>, at: u64, mut c: Checker) {
+    let given = Vec.filled(defs.len(), false)
+    for a in args {
+        if c.full() { return }
+        let .Some(i) = input_index(defs, a.name) else {
+            c.report(.InvalidInput { name: a.name.clone() }, [a.at])
+            let _ = scan_value(a.value, a.at, mut c)
+            continue
+        }
+        if given[i] { c.report(.Duplicate { name: a.name.clone() }, [a.at]) }
+        given[i] = true
+        let d = defs[i]
+        check_value(r, d.ty, d.ty.lists.len(), a.value, a.at, d.fallback.is_some(), false, mut c)
+    }
+    for i in 0..defs.len() {
+        if !given[i] && defs[i].ty.non_null() && defs[i].fallback.is_none() {
+            c.report(.InvalidInput { name: defs[i].name.clone() }, [at])
+        }
+    }
+}
+
+// `layer` counts the list wrappers of `t` that still surround this position.
+priv fn check_value(r: Registry, t: TypeRef, layer: u64, v: std.json.Value, at: u64, has_default: bool, one_of: bool, mut c: Checker) {
+    if c.full() { return }
+    if marker_name(v, VARIABLE) is .Some(name) {
+        c.use_variable(name, .Some(type_at(t, layer)), has_default, one_of, at)
+        return
+    }
+    if v is .Null {
+        if one_of || required_at(t, layer) { c.report(.InvalidInput { name: t.name.clone() }, [at]) }
+        return
+    }
+    if layer > 0 {
+        if v is .List { items } {
+            for i in 0..items.len() { check_value(r, t, layer - 1, items.get(i), at, false, false, mut c) }
+        } else { check_value(r, t, layer - 1, v, at, false, false, mut c) }
+        return
+    }
+    if r.inputs.get_view(t.name) is .Some(def) {
+        check_object(r, def, v, at, mut c)
+        return
+    }
+    if r.codecs.contains(t.name) {
+        // The codec can only judge a literal without variables before execution.
+        // The scan has already reported a repeated member.
+        if !scan_value(v, at, mut c) && repeated_member(v).is_none() {
+            let vars = Variables {}
+            if (try leaf_value(r, t.name, plain_literal(vars, v), .Json)) is .Err(error) { c.report(error.clone(), [at]) }
+        }
+        return
+    }
+    if (try leaf_value(r, t.name, v, .Literal)) is .Err(error) {
+        let _ = scan_value(v, at, mut c)
+        c.report(error.clone(), [at])
+    }
+}
+
+priv fn check_object(r: Registry, def: InputObject, v: std.json.Value, at: u64, mut c: Checker) {
+    let .Object { keys, values } = v else {
+        let _ = scan_value(v, at, mut c)
+        c.report(.InvalidInput { name: def.name.clone() }, [at])
+        return
+    }
+    if marker_name(v, ENUM).is_some() {
+        c.report(.InvalidInput { name: def.name.clone() }, [at])
+        return
+    }
+    if def.one_of && keys.len() != 1 { c.report(.InvalidInput { name: def.name.clone() }, [at]) }
+    let given = Vec.filled(def.fields.len(), false)
+    for i in 0..keys.len() {
+        if c.full() { return }
+        let key = keys.get(i)
+        // The parser sorts members, so equal names are neighbours.
+        if i > 0 && key == keys.get(i - 1) { c.report(.Duplicate { name: key.clone() }, [at]) }
+        let .Some(j) = input_index(def.fields, key) else {
+            c.report(.InvalidInput { name: key.clone() }, [at])
+            let _ = scan_value(values.get(i), at, mut c)
+            continue
+        }
+        given[j] = true
+        let d = def.fields[j]
+        check_value(r, d.ty, d.ty.lists.len(), values.get(i), at, d.fallback.is_some(), def.one_of, mut c)
+    }
+    for j in 0..def.fields.len() {
+        let d = def.fields[j]
+        if !given[j] && d.ty.non_null() && d.fallback.is_none() { c.report(.InvalidInput { name: d.name.clone() }, [at]) }
+    }
+}
+
+// Walks a literal whose type is unknown or decided by a scalar codec. Returns
+// whether it holds a variable.
+priv fn scan_value(v: std.json.Value, at: u64, mut c: Checker) -> bool {
+    if marker_name(v, VARIABLE) is .Some(name) {
+        c.use_variable(name, .None, false, false, at)
+        return true
+    }
+    let found = false
+    if v is .List { items } {
+        for i in 0..items.len() { found = scan_value(items.get(i), at, mut c) || found }
+    } else if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if i > 0 && keys.get(i) == keys.get(i - 1) { c.report(.Duplicate { name: keys.get(i).clone() }, [at]) }
+            found = scan_value(values.get(i), at, mut c) || found
+        }
+    }
+    found
+}
+
+priv fn Checker.use_variable(mut c: Checker, name: str, move ty: Option<TypeRef>, has_default: bool, one_of: bool, at: u64) {
+    let expected = if ty is .Some(t) { t.sdl() } else { "" }
+    let key = "$name $expected $has_default $one_of"
+    let current = c.current
+    if c.scopes[current].index.lookup(key) is .Some(i) {
+        if c.scopes[current].uses[i].places.len() < MAX_PLACES { c.scopes[current].uses[i].places.push(at) }
+        return
+    }
+    c.scopes[current].index.insert(move key, c.scopes[current].uses.len())
+    c.scopes[current].uses.push(VariableUse { name: name.clone(), ty, has_default, one_of, places: [at] })
+}
+
+// CollectSubscriptionFields in §5.2.4.1.
+priv fn check_subscription(r: Registry, doc: Document, op: Operation, root: str, mut c: Checker) {
+    let bodies: Vec<u64> = [op.body]
+    let visited: Set<u64> = Set.new()
+    let keys: Set<str> = Set.new()
+    let extra: Vec<u64> = []
+    let complete = true
+    let next: u64 = 0
+    while next < bodies.len() {
+        for i in doc.bodies[bodies[next]] {
+            if !c.step(1) { return }
+            let node = doc.nodes[i]
+            for d in node.directives {
+                if d.name == "skip" || d.name == "include" { c.report(.SubscriptionRoot { name: op.name.clone() }, [d.at]) }
+            }
+            match node.kind {
+                .Field { key, name, .. } => {
+                    if name.starts_with("__") { c.report(.SubscriptionRoot { name: op.name.clone() }, [node.at]) }
+                    if keys.insert(key.clone()) && keys.len() > 1 && extra.len() < MAX_PLACES { extra.push(node.at) }
+                },
+                .Inline { target } => {
+                    if target == "" || applies(r, target, root) { bodies.push(node.body) }
+                },
+                .Spread { name } => {
+                    if c.fragments.lookup(name) is .Some(f) {
+                        if visited.insert(f) && applies(r, doc.fragments[f].target, root) { bodies.push(doc.fragments[f].body) }
+                    } else { complete = false }
+                },
+            }
+        }
+        next += 1
+    }
+    if keys.is_empty() && complete { extra.push(op.at) }
+    if !extra.is_empty() { c.report(.SubscriptionRoot { name: op.name.clone() }, move extra) }
+}
+
+// Depth-first with an explicit stack, because a chain can hold every fragment.
+priv fn check_cycles(doc: Document, mut c: Checker) -> bool {
+    let first = doc.operations.len()
+    let entered = Vec.filled(doc.fragments.len(), false)
+    let done = Vec.filled(doc.fragments.len(), false)
+    let cyclic = false
+    for start in 0..doc.fragments.len() {
+        if entered[start] { continue }
+        entered[start] = true
+        let path: Vec<u64> = [start]
+        let edges: Vec<u64> = [0]
+        while !path.is_empty() {
+            let top = path.len() - 1
+            let f = path[top]
+            let edge = edges[top]
+            if edge == c.scopes[first + f].spreads.len() {
+                done[f] = true
+                path.truncate(top)
+                edges.truncate(top)
+                continue
+            }
+            edges[top] += 1
+            let target = c.scopes[first + f].spreads[edge].target
+            if done[target] { continue }
+            if entered[target] {
+                cyclic = true
+                let at = c.scopes[first + f].spreads[edge].at
+                c.report(.Fragment { name: doc.fragments[target].name.clone() }, [at])
+                continue
+            }
+            entered[target] = true
+            path.push(target)
+            edges.push(0)
+        }
+    }
+    cyclic
+}
+
+// The operation's scope and those of every fragment it reaches.
+priv fn reachable(doc: Document, operation: u64, mut c: Checker) -> Vec<u64> {
+    let first = doc.operations.len()
+    let seen = Vec.filled(doc.fragments.len(), false)
+    let out: Vec<u64> = [operation]
+    let next: u64 = 0
+    while next < out.len() {
+        let scope = out[next]
+        for s in c.scopes[scope].spreads {
+            if seen[s.target] { continue }
+            seen[s.target] = true
+            out.push(first + s.target)
+        }
+        next += 1
+        if !c.step(1 + c.scopes[scope].spreads.len()) { break }
+    }
+    out
+}
+
+priv fn check_variables(r: Registry, doc: Document, operation: u64, mut c: Checker) {
+    if c.full() || c.exhausted { return }
+    let defs = doc.operations[operation].defs
+    let names: Map<str, u64> = Map.new()
+    for i in 0..defs.len() {
+        if !names.contains(defs[i].name) { names.insert(defs[i].name.clone(), i) }
+    }
+    let used = Vec.filled(defs.len(), false)
+    let found: Vec<Problem> = []
+    for scope in reachable(doc, operation, mut c) {
+        // An incomplete list would make used variables look unused.
+        if c.exhausted || !c.step(c.scopes[scope].uses.len()) { return }
+        for u in c.scopes[scope].uses {
+            if found.len() >= MAX_PROBLEMS { break }
+            if names.lookup(u.name) is .Some(i) {
+                used[i] = true
+                if !input_type(r, defs[i].ty.name) || usage_allowed(defs[i], u) { continue }
+            }
+            found.push(Problem { error: .Variable { name: u.name.clone() }, places: u.places.clone() })
+        }
+    }
+    for p in found { c.report(p.error.clone(), p.places.clone()) }
+    for i in 0..defs.len() {
+        // A duplicate definition is reported once, as a duplicate.
+        if !used[i] && names.lookup(defs[i].name) == .Some(i) { c.report(.Variable { name: defs[i].name.clone() }, [defs[i].at]) }
+    }
+}
+
+// IsVariableUsageAllowed in §5.8.5.
+priv fn usage_allowed(def: VariableDef, u: VariableUse) -> bool {
+    let .Some(place) = u.ty else { return true }
+    let relax = false
+    if (place.non_null() || u.one_of) && !def.ty.non_null() {
+        if !u.has_default && (def.fallback.is_none() || def.fallback == .Some(.Null)) { return false }
+        relax = true
+    }
+    let t = def.ty
+    if t.name != place.name || t.lists.len() != place.lists.len() { return false }
+    for layer in 0..t.lists.len() + 1 {
+        if required_at(place, layer) && !required_at(t, layer) && !(relax && layer == t.lists.len()) { return false }
+    }
+    true
+}
+
+// Numbers stand in for the strings that merging compares again and again.
+priv struct Merging {
+    priv keys: Vec<u64> = [],
+    // The field name and arguments.
+    priv calls: Vec<u64> = [],
+    // Wrappers and leaf type. Composite types compare as equal here.
+    priv shapes: Vec<u64> = [],
+    // The parent object type, or zero for an interface or union.
+    priv parents: Vec<u64> = [],
+    // The selection set entered through each node.
+    priv bodies: Vec<u64> = [],
+    priv marks: Vec<u64> = [],
+    priv mark: u64 = 0,
+    priv reported: Set<u64> = Set.new(),
+}
+
+priv fn intern(mut ids: Map<str, u64>, move key: str) -> u64 {
+    if ids.lookup(key) is .Some(id) { return id }
+    let id = ids.len() + 1
+    ids.insert(move key, id)
+    id
+}
+
+priv fn index_merging(r: Registry, doc: Document, c: Checker) -> Merging {
+    let count = doc.nodes.len()
+    let m = Merging {
+        keys: Vec.filled(count, 0), calls: Vec.filled(count, 0), shapes: Vec.filled(count, 0), parents: Vec.filled(count, 0),
+        bodies: Vec.filled(count, 0), marks: Vec.filled(doc.bodies.len(), 0),
+    }
+    let ids: Map<str, u64> = Map.new()
+    for body in 0..doc.bodies.len() {
+        let parent = c.types[body]
+        for i in doc.bodies[body] {
+            let node = doc.nodes[i]
+            m.bodies[i] = node.body
+            match node.kind {
+                .Field { key, name, args } => {
+                    m.keys[i] = intern(mut ids, key.clone())
+                    m.calls[i] = intern(mut ids, "$name ${std.json.encode(sorted_object(args.clone()))}")
+                    if !r.possible_types.contains(parent) { m.parents[i] = intern(mut ids, parent.clone()) }
+                    let .Some(ty) = r.field(parent, name) else { continue }
+                    if r.objects.contains(ty.name) { ty.name = "{}" }
+                    m.shapes[i] = intern(mut ids, ty.sdl())
+                },
+                .Spread { name } => {
+                    if c.fragments.lookup(name) is .Some(f) { m.bodies[i] = doc.fragments[f].body }
+                },
+                .Inline { .. } => {},
+            }
+        }
+    }
+    m
+}
+
+// The fields of several selection sets, through all fragments, in source order.
+priv fn Merging.collect(mut m: Merging, doc: Document, move bodies: Vec<u64>, mut c: Checker) -> Vec<u64> {
+    m.mark += 1
+    let out: Vec<u64> = []
+    let next: u64 = 0
+    while next < bodies.len() {
+        let body = bodies[next]
+        next += 1
+        if body == 0 || m.marks[body] == m.mark || c.types[body] == "" { continue }
+        m.marks[body] = m.mark
+        if !c.step(doc.bodies[body].len()) { return [] }
+        for i in doc.bodies[body] {
+            if doc.nodes[i].kind is .Field { .. } { out.push(i) } else { bodies.push(m.bodies[i]) }
+        }
+    }
+    out.sort_u64()
+    out
+}
+
+// FieldsInSetCanMerge in §5.3.2 compares pairs. Comparing whole groups is
+// equivalent: every pair that shares a parent field meets in some group.
+priv fn check_merging(r: Registry, doc: Document, mut c: Checker) {
+    if c.full() { return }
+    let m = index_merging(r, doc, c)
+    c.steps = step_limit(r)
+    let starts: Vec<Vec<u64>> = []
+    let reached: Set<u64> = Set.new()
+    for i in 0..doc.operations.len() {
+        for scope in reachable(doc, i, mut c) { let _ = reached.insert(scope) }
+        starts.push(m.collect(doc, [doc.operations[i].body], mut c))
+    }
+    for i in 0..doc.fragments.len() {
+        if !reached.contains(doc.operations.len() + i) { starts.push(m.collect(doc, [doc.fragments[i].body], mut c)) }
+    }
+    merge_sets(doc, mut m, starts.clone(), false, mut c)
+    merge_sets(doc, mut m, move starts, true, mut c)
+}
+
+// The shape rule holds for all fields with one response name. The equality rule
+// holds only for fields that can apply to the same object.
+priv fn merge_sets(doc: Document, mut m: Merging, move queue: Vec<Vec<u64>>, same_object: bool, mut c: Checker) {
+    let seen: Set<Vec<u64>> = Set.new()
+    let next: u64 = 0
+    while next < queue.len() {
+        let fields = std.mem.take(mut queue[next])
+        next += 1
+        // The constant covers the tables built for each set.
+        if c.full() || !c.step(fields.len() + 8) { return }
+        let groups: Map<u64, Vec<u64>> = Map.new()
+        for i in fields { groups.push_entry(m.keys[i], i) }
+        for group in groups.values_view() {
+            let parts: Vec<Vec<u64>> = if same_object { split_by_object(m, group, mut c) } else { [group.clone()] }
+            for part in parts {
+                if !m.agree(doc, part, same_object, mut c) { continue }
+                let bodies: Vec<u64> = []
+                for i in part { bodies.push(m.bodies[i]) }
+                let children = m.collect(doc, move bodies, mut c)
+                if !children.is_empty() && seen.insert(children.clone()) { queue.push(move children) }
+            }
+        }
+    }
+}
+
+// Fields on an interface or union belong with those of every object type.
+priv fn split_by_object(m: Merging, group: Vec<u64>, mut c: Checker) -> Vec<Vec<u64>> {
+    let shared: Vec<u64> = []
+    let concrete: Map<u64, Vec<u64>> = Map.new()
+    for i in group {
+        if m.parents[i] == 0 { shared.push(i) } else { concrete.push_entry(m.parents[i], i) }
+    }
+    if concrete.is_empty() { return [move shared] }
+    let out: Vec<Vec<u64>> = []
+    for own in concrete.values_view() {
+        if !c.step(shared.len() + own.len()) { return [] }
+        let part = shared.clone()
+        part.append_copy(own)
+        out.push(move part)
+    }
+    out
+}
+
+priv fn Merging.agree(mut m: Merging, doc: Document, part: Vec<u64>, same_object: bool, mut c: Checker) -> bool {
+    let first = part[0]
+    for i in part {
+        // An unknown field has its own error and no shape.
+        if !same_object && m.shapes[i] == 0 { continue }
+        if !same_object && m.shapes[first] == 0 { first = i }
+        let equal = if same_object { m.calls[i] == m.calls[first] } else { m.shapes[i] == m.shapes[first] }
+        if equal { continue }
+        if m.reported.insert(first * doc.nodes.len() + i) {
+            if doc.nodes[i].kind is .Field { key, .. } { c.report(.Conflict { key: key.clone() }, [doc.nodes[first].at, doc.nodes[i].at]) }
+        }
+        return false
+    }
+    true
+}

@@ -55,5 +55,5 @@ test "typed viewer derives field arguments and resolves exposed properties" {
 
 test "typed ID binding rejects opaque keys on numeric resolvers with an alias path" {
     let result = response(r#"{viewer p:person(id:"opaque"){name}}"#)?
-    assert result == r#"{"data":{"viewer":"Ada","p":null},"errors":[{"message":"Invalid resolver arguments","path":["p"]}]}"#
+    assert result == r#"{"data":{"viewer":"Ada","p":null},"errors":[{"message":"Invalid resolver arguments","locations":[{"line":1,"column":9}],"path":["p"]}]}"#
 }

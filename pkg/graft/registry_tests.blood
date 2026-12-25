@@ -65,9 +65,10 @@ test "validate against an independent schema with multiple root fields" {
 }
 
 test "fragment work is bounded across distinct response parents" {
-    let r = Registry.new([
+    let r = Registry.build(Schema { limits: Limits { fields: 100 }, objects: [
         ObjectType { name: "Query", fields: [describe_field("next", "Query", false), describe_field("value", "String", false)] },
-    ], [])?
+    ] })?
     let q = "{ ...A } fragment A on Query { a:next{...B} b:next{...B} } fragment B on Query { a:next{...C} b:next{...C} } fragment C on Query { a:next{...D} b:next{...D} } fragment D on Query { a:next{...E} b:next{...E} } fragment E on Query { a:next{...F} b:next{...F} } fragment F on Query { a:value b:value c:value }"
-    assert (try r.validate(q)) is .Err(.Limit)
+    r.validate(q)?
+    assert (try r.prepare(q, "{}")) is .Err(.Limit)
 }

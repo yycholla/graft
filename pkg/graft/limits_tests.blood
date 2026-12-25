@@ -1,0 +1,339 @@
+// Bounds on one execution, and the rules that keep reads free of writes.
+namespace graft
+
+priv const LIMIT_TEXT: str = "Request exceeds an execution limit"
+
+priv fn count_of(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+
+priv fn numbered(n: u64) -> str {
+    let out = ""
+    for i in 0..n { out.push(if i == 0 { "{}" } else { ",{}" }) }
+    out
+}
+
+// `many` returns `n` rows and `v`, `w` and `long` are leaves of a row.
+priv layer Rows(n: u64): Resolver, Trace {
+    let log: std.sync.Mutex<str> = std.sync.Mutex.new<str>("")
+    fn calls() -> str { log.with { s => s.clone() } }
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+        log.with { mut s => s.push("$field ") }
+        let out: Vec<Result<std.json.Value, str>> = []
+        for _ in parents {
+            out.push(match field {
+                "many" => .Ok(parse_json("[${numbered(n)}]")),
+                "one" => .Ok(parse_json("{}")),
+                "must" => .Ok(parse_json("{}")),
+                "long" => .Ok(string_value(std.text.join(Vec.filled<str>(500, "x"), ""))),
+                "bad" => .Err("bad \"row\""),
+                _ => .Ok(string_value("é\n")),
+            })
+        }
+        out
+    }
+}
+
+priv fn rows_schema(limits: Limits) -> Registry fails { SchemaError } {
+    let leaves: Vec<Field> = [
+        describe_field("v", "String", false), describe_field("w", "String", false), describe_field("long", "String", false),
+        describe_field("bad", "String", false), describe_field("one", "Row", false), describe_field("must", "Row", true),
+        Field { name: "many", ty: TypeRef { name: "Row" }.list(false) },
+    ]
+    Registry.build(Schema { mutation: .Some("Mutation"), limits, objects: [
+        ObjectType { name: "Query", fields: leaves.clone() }, ObjectType { name: "Mutation", fields: leaves.clone() },
+        ObjectType { name: "Row", fields: leaves },
+    ] })?
+}
+
+test "spec 7 the byte budget counts exactly the response text" {
+    let q = "{many{a:v b:w one{v} bad} one{many{v}} e:bad}"
+    provide { Unrestricted, Rows(2) } {
+        let full = rows_schema(Limits {})?.execute(q, "{}")?
+        assert full.contains(r#""errors""#)
+        assert rows_schema(Limits { response_bytes: full.len() })?.execute(q, "{}")? == full
+        let less = rows_schema(Limits { response_bytes: full.len() - 1 })?.execute(q, "{}")?
+        assert less.contains(LIMIT_TEXT) && less.len() < full.len()
+    }
+}
+
+test "spec 6.4.4 no response is longer than its byte budget" {
+    let shortest = r#"{"data":null,"errors":[{"message":"Request exceeds an execution limit"}]}"#
+    for q in ["{many{a:v b:long} w}", "mutation{v many{one{long}} w}", "{one{many{bad v} w} v}"] {
+        for size in 1..150 {
+            let r = rows_schema(Limits { response_bytes: size * 20 })?
+            provide { Unrestricted, Rows(3) } {
+                if (try r.execute(q, "{}")) is .Ok(text) {
+                    assert text.len() <= size * 20 || text == shortest
+                    assert std.json.decode<std.json.Value>(text)? is .Object { .. }
+                }
+            }
+        }
+    }
+}
+
+test "spec 6.4.4 a value repeated through aliases counts every time" {
+    let r = rows_schema(Limits { response_bytes: 40000 })?
+    provide { Unrestricted, Rows(3) } {
+        assert !r.execute("{a:long b:long}", "{}")?.contains(LIMIT_TEXT)
+        let q = "{"
+        for i in 0..60 { q.push("a$i:one{b:long c:long} ") }
+        let text = r.execute("$q}", "{}")?
+        assert text.starts_with(r#"{"data":{"a0":{"b":"xxx"#) && text.contains(r#""a59":null}"#) && text.len() <= 40000
+        assert Trace.calls().starts_with("long one long long ")
+    }
+}
+
+test "spec 6.4.4 a null counts too" {
+    provide { Unrestricted, Fixture(r#"{"many":[null,null,null,null,null,null,null,null]}"#) } {
+        let full = rows_schema(Limits {})?.execute("{many{v}}", "{}")?
+        assert rows_schema(Limits { response_bytes: full.len() })?.execute("{many{v}}", "{}")? == full
+        assert (try rows_schema(Limits { response_bytes: full.len() - 1 })?.execute("{many{v}}", "{}")) is .Ok(text) && text.contains(LIMIT_TEXT)
+    }
+}
+
+test "spec 7.1 a long alias is refused before it is repeated for every row" {
+    let alias = std.text.join(Vec.filled<str>(5000, "a"), "")
+    let r = rows_schema(Limits { response_bytes: 1000000 })?
+    provide { Unrestricted, Rows(1000) } {
+        for leaf in ["v", "bad", "one{v}"] {
+            let text = r.execute("{many{$alias:$leaf}}", "{}")?
+            assert text == joined([r#"{"data":{"many":null},"errors":["#, OVER, r#"[{"line":1,"column":2}],"path":["many"]}]}"#])
+        }
+        assert Trace.calls() == "many many many "
+    }
+}
+
+test "spec 6.4.4 one limit gives one error and keeps the fields that finished" {
+    let r = rows_schema(Limits { results: 100 })?
+    provide { Unrestricted, Rows(60) } {
+        assert r.execute("{v one{w many{v}}}", "{}")? == joined([
+            "{\"data\":{\"v\":\"é\\n\",\"one\":{\"w\":\"é\\n\",\"many\":null}},\"errors\":[", OVER, r#"[{"line":1,"column":10}],"path":["one","many"]}]}"#,
+        ])
+        // Each row reaches the limit through its own object, so the list gives up as a whole.
+        let deep = r.execute("{many{one{one{v}}} v}", "{}")?
+        assert deep.starts_with(r#"{"data":{"many":null,"v":null},"errors""#) && count_of(deep, LIMIT_TEXT) == 2
+    }
+    provide { Unrestricted, Rows(60) } {
+        // The missing required field makes `one` null, which covers its siblings.
+        let whole = r.execute("{one{a:many{v} must{many{v}} v w}}", "{}")?
+        assert whole == joined([r#"{"data":{"one":null},"errors":["#, OVER, r#"[{"line":1,"column":6}],"path":["one","a"]},"#, OVER, r#"[{"line":1,"column":16}],"path":["one","must"]}]}"#])
+    }
+}
+
+test "spec 7.1 the byte budget bounds the number of errors" {
+    let r = rows_schema(Limits { response_bytes: 20000 })?
+    provide { Unrestricted, Rows(1000) } {
+        assert r.execute("{w many{bad}}", "{}")? == joined([
+            "{\"data\":{\"w\":\"é\\n\",\"many\":null},\"errors\":[", OVER, r#"[{"line":1,"column":4}],"path":["many"]}]}"#,
+        ])
+        // The abandoned rows give their bytes back, so the error keeps its exact place.
+        assert r.execute("{one{w many{bad}}}", "{}")?.contains(r#""path":["one","many"]"#)
+    }
+}
+
+test "spec 6.2.2 the byte budget keeps earlier writes and stops later ones" {
+    let r = rows_schema(Limits { response_bytes: 3000 })?
+    provide { Unrestricted, Rows(100) } {
+        assert r.execute("mutation{v many{long} w}", "{}")? == joined([
+            "{\"data\":{\"v\":\"é\\n\",\"many\":null,\"w\":null},\"errors\":[", OVER, r#"[{"line":1,"column":12}],"path":["many"]},"#,
+            OVER, r#"[{"line":1,"column":23}],"path":["w"]}]}"#,
+        ])
+        assert Trace.calls() == "v many long "
+    }
+    provide { Unrestricted, Rows(100), RecordingTx("") } {
+        let text = r.execute_atomic("mutation{v many{long} w}", .None, "{}")?
+        assert text == joined([r#"{"data":null,"errors":["#, OVER, r#"[{"line":1,"column":12}],"path":["many"]}]}"#])
+        assert TxEvents.events() == 101
+    }
+}
+
+test "spec 6.4.4 a finished write is kept when a later one fills the budget" {
+    let r = rows_schema(Limits { response_bytes: 3000 })?
+    // Five long values fit, and then there is little room left for errors.
+    provide { Unrestricted, Rows(1) } {
+        let text = r.execute("mutation{a:long b:long c:long d:long e:long f:long g:long}", "{}")?
+        assert text.starts_with(r#"{"data":{"a":"xxx"#) && text.len() <= 3000
+        assert text.contains(r#""path":["f"]"#) && text.contains(r#""path":["g"]"#)
+    }
+}
+
+test "spec 7.1 a response that can never fit is a request error" {
+    let r = rows_schema(Limits { response_bytes: 15 })?
+    provide { Unrestricted, NoExecution } {
+        assert (try r.execute("mutation{v w}", "{}")) is .Err(.Limit)
+    }
+}
+
+// The dog spends the last results inside its own object. The smaller batch of
+// the cat would fit, but no resolver may run after the limit was hit.
+test "spec 6.4.4 nothing runs after a limit, even when it would fit" {
+    let schema = pets()
+    schema.limits.results = 8
+    let r = Registry.build(move schema)?
+    let data = r#"{"pets":[{"__typename":"Dog","friend":{"__typename":"Dog","name":"Rex","bark":1}},{"__typename":"Cat","name":"Tom"}]}"#
+    provide { Unrestricted, Fixture(data) } {
+        let q = "{pets{...on Dog{friend{a:name b:name c:name d:name e:name}} ...on Cat{name}}}"
+        let text = r.execute(q, "{}")?
+        assert text == joined([r#"{"data":{"pets":null},"errors":["#, OVER, r#"[{"line":1,"column":2}],"path":["pets"]}]}"#])
+        assert Trace.calls() == "pets friend "
+    }
+}
+
+test "spec 6.3.2 merged fragments keep document order for each type" {
+    let link = describe_field("o", "I", false)
+    let leaves: Vec<Field> = [link, describe_field("a", "String", false), describe_field("b", "String", false)]
+    let r = Registry.build(Schema {
+        interfaces: [ObjectType { name: "I", fields: leaves.clone() }],
+        objects: [ObjectType { name: "Query", fields: leaves.clone() }, ObjectType { name: "O", interfaces: ["I"], fields: leaves }],
+    })?
+    let data = r#"{"o":{"__typename":"O","o":{"__typename":"O","a":"A","b":"B"}}}"#
+    provide { Unrestricted, Fixture(data) } {
+        assert r.execute("{o{... on O{o{b}} ... on I{o{... on O{a}}} ... on O{o{__typename}}}}", "{}")?
+            == r#"{"data":{"o":{"o":{"b":"B","a":"A","__typename":"O"}}}}"#
+    }
+}
+
+priv fn wide_schema(types: u64, limits: Limits) -> Registry fails { SchemaError } {
+    let objects: Vec<ObjectType> = [ObjectType { name: "Query", fields: [describe_field("first", "T0", false)] }]
+    for i in 0..types {
+        let fields: Vec<Field> = []
+        for j in 0..10 {
+            let name = "T${(i * 3 + j) % types}"
+            fields.push(Field { name: "f$j", ty: TypeRef { name, required: true }.list(true), args: [Input { name: "x", ty: TypeRef { name: "Int" } }] })
+        }
+        objects.push(ObjectType { name: "T$i", fields })
+    }
+    Registry.build(Schema { objects, limits })?
+}
+
+priv const FULL: str = r#"{__schema{description queryType{name kind} mutationType{name kind} subscriptionType{name kind}
+types{...T} directives{name description isRepeatable locations args(includeDeprecated:true){...V}}}}
+fragment T on __Type{kind name description specifiedByURL isOneOf
+fields(includeDeprecated:true){name description args(includeDeprecated:true){...V} type{...R} isDeprecated deprecationReason}
+inputFields(includeDeprecated:true){...V} interfaces{...R} enumValues(includeDeprecated:true){name description isDeprecated deprecationReason} possibleTypes{...R}}
+fragment V on __InputValue{name description type{...R} defaultValue isDeprecated deprecationReason}
+fragment R on __Type{kind name ofType{kind name ofType{kind name ofType{kind name ofType{kind name}}}}}"#
+
+test "spec 4 introspection does not spend the results of the request" {
+    let r = wide_schema(300, Limits { results: 1 })?
+    provide { Unrestricted, NoExecution } {
+        let text = r.execute(FULL, "{}")?
+        assert text.starts_with(r#"{"data":{"__schema":{"#) && !text.contains(r#""errors""#) && text.contains(r#""name":"T299""#)
+        assert r.execute(r#"{__type(name:"T1"){name} __typename}"#, "{}")? == r#"{"data":{"__type":{"name":"T1"},"__typename":"Query"}}"#
+    }
+}
+
+test "spec 4 nested introspection stays bounded" {
+    let r = wide_schema(100, Limits {})?
+    let inner = "name"
+    for _ in 0..5 { inner = "fields{type{ofType{ofType{ofType{$inner}}}}}" }
+    provide { Unrestricted, NoExecution } {
+        let text = r.execute("{__schema{types{$inner}}}", "{}")?
+        assert text == joined([r#"{"data":null,"errors":["#, OVER, r#"[{"line":1,"column":11}],"path":["__schema","types"]}]}"#])
+    }
+    let small = wide_schema(100, Limits { response_bytes: 5000 })?
+    provide { Unrestricted, NoExecution } {
+        assert small.execute(FULL, "{}")?.starts_with(r#"{"data":null,"errors":[{"message":"Request exceeds an execution limit""#)
+    }
+}
+
+priv layer NoReads: Access {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool {
+        assert std.json.encode(parent) == "{}"
+        field != "w" && field != "ticks"
+    }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+}
+
+test "strict execution refuses denied reads, and writes before they run" {
+    provide { NoReads, Rows(1) } {
+        let read = prepare_execution(rows_schema(Limits {})?, "{v w}", .None, "{}")?
+        assert (try read.execute_strict()) is .Err(.Forbidden)
+        assert read.execute()?.contains(r#""w":null"#)
+        assert Trace.calls() == "v v "
+        let write = prepare_execution(rows_schema(Limits {})?, "mutation{v w}", .None, "{}")?
+        assert (try write.execute_strict()) is .Err(.MutationNotAllowed)
+        assert Trace.calls() == "v v "
+    }
+}
+
+test "a read-only request cannot reach the mutation root through other types" {
+    let node = ObjectType { name: "Node", fields: [describe_field("w", "String", false)] }
+    let r = Registry.build(Schema {
+        mutation: .Some("Mut"), allow_root_references: true, interfaces: [node],
+        objects: [
+            ObjectType { name: "Query", fields: [describe_field("t", "T", false), describe_field("node", "Node", false)] },
+            ObjectType { name: "T", fields: [describe_field("mut", "Mut", false), describe_field("v", "String", false)] },
+            ObjectType { name: "Mut", interfaces: ["Node"], fields: [describe_field("w", "String", false)] },
+        ],
+    })?
+    provide { Unrestricted, NoExecution } {
+        for q in ["{t{mut{a:w}}}", "{node{w}}", "{t{v mut{...F}}} fragment F on Mut{w}", "mutation{w}"] {
+            assert (try r.execute_query(q, .None, "{}")) is .Err(.MutationNotAllowed)
+        }
+    }
+    provide { Unrestricted, Rows(1) } { assert r.execute_query("{t{v}}", .None, "{}")?.starts_with(r#"{"data":{"t""#) }
+}
+
+test "spec 6.2.3.1 a field that may not be read never opens its source" {
+    let r = Registry.build(chat())?
+    provide { NoReads, Script([]) } {
+        match (try r.run_subscription("subscription {ticks}", .None, "{}")) {
+            .Ok(_) => assert false,
+            .Err(error) => assert refusal([error]) == r#"{"errors":[{"message":"Forbidden","locations":[{"line":1,"column":15}]}]}"#,
+        }
+        assert Log.text() == ""
+    }
+}
+
+@derive(Copy, std.Json)
+priv struct Sample { pub value: f64, pub note: Option<i32> }
+
+test "spec 3.5.2 typed results report non-finite floats" {
+    assert resolved(infinity()) is .Err(m) && m == NON_FINITE
+    assert resolved<Vec<f64>>([1.0, -infinity()]) is .Err(m) && m == NON_FINITE
+    assert resolved(Sample { value: infinity(), note: .None }) is .Err(m) && m == NON_FINITE
+    assert resolved(Sample { value: 0.5, note: .None }) is .Ok(row) && std.json.encode(row) == r#"{"value":0.5,"note":null}"#
+    assert resolved<Option<f64>>(.None) is .Ok(.Null)
+    assert failure(json_value<Vec<f64>>([infinity()])) == .Some(NON_FINITE.clone())
+    assert json_value("null") == string_value("null") && json_value<Option<i32>>(.None) == .Null
+}
+
+@derive(Query)
+priv service Tiny {
+    fn a() -> str
+    fn b() -> str
+}
+
+test "derived schemas take request limits" {
+    let r = Tiny.schema_with(QueryOptions { limits: Limits { results: 1 } })?
+    provide { Unrestricted, NoExecution } { assert (try r.execute("{a b}", "{}")) is .Err(.Limit) }
+    assert Tiny.schema()?.limits.results == Limits {}.results
+}
+
+// Every write either appears in the response or never ran.
+test "spec 6.4.4 no budget loses a finished write" {
+    let q = "mutation{a:v b:v c:v d:long e:long f:long g:v h:v}"
+    let bytes: u64 = 50
+    while bytes < 4000 {
+        let r = rows_schema(Limits { response_bytes: bytes })?
+        provide { Unrestricted, Rows(1) } {
+            let result = try r.execute(q, "{}")
+            let ran = count_of(Trace.calls(), " ")
+            match result {
+                .Ok(text) => {
+                    let shown = count_of(text, r#""é\n""#) + count_of(text, "\"xxx")
+                    // A write whose own value did not fit is the one that reports the limit.
+                    assert shown + 1 >= ran && text.len() <= bytes && !text.starts_with(r#"{"data":null"#)
+                },
+                .Err(error) => { assert error is .Limit && ran == 0 },
+            }
+        }
+        bytes += 25
+    }
+}
+
+test "surrogate checks tolerate malformed JSON" {
+    assert !lone_surrogate("\"\\ud83\"") && !lone_surrogate("\\u") && !lone_surrogate("\\uzzzz")
+    assert !lone_surrogate(r#""\\ud800""#) && lone_surrogate(r#""\ud800""#)
+}

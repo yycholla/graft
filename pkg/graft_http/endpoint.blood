@@ -22,7 +22,7 @@ pub fn respond(r: graft.Registry, req: http.Request) -> http.Response needs { gr
     } else {
         try r.execute_query(call.query, call.operation, call.variables)
     }
-    answer(call, result)
+    answer(r, call, result)
 }
 
 /// Like `respond`, but roll back a whole mutation when any field fails.
@@ -36,7 +36,7 @@ pub fn respond_atomic(r: graft.Registry, req: http.Request) -> http.Response nee
     } else {
         try r.execute_query(call.query, call.operation, call.variables)
     }
-    answer(call, result)
+    answer(r, call, result)
 }
 
 priv struct Call {
@@ -51,46 +51,73 @@ priv struct Refusal {
     priv status: u16,
     priv message: str,
     priv media: str = GRAPHQL,
+    // Tells the client what this endpoint does support.
+    priv header: Option<(str, str)> = .None,
 }
 
+// What `routes` registers. A 405 response must list it.
+priv const METHODS: str = "GET, HEAD, POST"
+
 priv fn refuse(refusal: Refusal) -> http.Response {
-    let body = "{\"errors\":[{\"message\":${std.json.encode(refusal.message)}}]}"
-    let response = send(refusal.status, refusal.media, body)
-    if refusal.status == 405 { return response.with_header("Allow", "POST") }
+    let response = send(refusal.status, refusal.media, "{\"errors\":[{\"message\":${std.json.encode(refusal.message)}}]}")
+    if refusal.header is .Some(pair) {
+        let (name, value) = pair
+        return response.with_header(name, value)
+    }
     response
 }
 
 // Responses depend on the caller's identity, so shared caches must not keep them.
 priv fn send(status: u16, media: str, move body: str) -> http.Response {
-    http.Response.text(status, move body)
+    let response = http.Response.text(status, move body)
         .with_content_type("$media; charset=utf-8")
         .with_header("Cache-Control", "no-store")
+    if status == 405 { return response.with_header("Allow", METHODS) }
+    response
 }
 
-priv fn answer(call: Call, result: Result<str, graft.QueryError>) -> http.Response {
+priv fn answer(r: graft.Registry, call: Call, result: Result<str, graft.QueryError>) -> http.Response {
     match result {
         .Ok(body) => {
             // Data is an object or null, so only an errors list ends in a bracket.
-            let partial = body.ends_with("]}")
+            let partial = body.ends_with("]}") || body.starts_with("{\"errors\"")
+            // The draft recommends 294 only beside the media type that defines it.
             let status: u16 = if partial && call.media == GRAPHQL { 294 } else { 200 }
             send(status, call.media, body.clone())
         },
-        .Err(error) => refuse(Refusal { status: error_status(error), message: error.message() }),
+        .Err(error) => explain(r, call, error),
     }
 }
 
-priv fn error_status(error: graft.QueryError) -> u16 {
-    match error {
-        .Syntax => 400,
+// Execution stops at the first request error. Check the request again, without
+// running anything, to report every error with its locations. A valid request
+// failed later, so its own error stands.
+priv fn explain(r: graft.Registry, call: Call, error: graft.QueryError) -> http.Response {
+    let problems = r.check_request(call.query, call.operation, call.variables)
+    if problems.is_empty() { problems = [graft.RequestError { error: error.clone() }] }
+    // `variables` is an encoded object, so Graft can only refuse its depth.
+    if problems[0].error is .Syntax && problems[0].locations.is_empty() && r.check(call.query).is_empty() {
+        return refuse(Refusal { status: 422, message: "variables is nested too deeply" })
+    }
+    send(error_status(problems[0]), GRAPHQL, graft.refusal(problems))
+}
+
+priv fn error_status(problem: graft.RequestError) -> u16 {
+    match problem.error {
+        // The parser always gives a location. Without one, the document parsed
+        // but has no operation.
+        .Syntax => if problem.locations.is_empty() { 422 } else { 400 },
         .Forbidden => 403,
         .MutationNotAllowed => 405,
         .TransactionFailed | .InvalidSchema | .Cardinality { .. } => 500,
+        // Failed validation, operation selection or variables, and
+        // subscriptions, which no method of this endpoint can run.
         _ => 422,
     }
 }
 
 priv fn read_call(req: http.Request) -> Result<Call, Refusal> {
-    let media = match req.header("Accept") {
+    let media = match list_header(req, "Accept") {
         .None => GRAPHQL,
         .Some(accept) => {
             let best = negotiate(accept)
@@ -107,21 +134,42 @@ priv fn read_call(req: http.Request) -> Result<Call, Refusal> {
     }
 }
 
+// A header may span several lines, which together form one list.
+priv fn list_header(req: http.Request, name: str) -> Option<str> {
+    let rx = req.rx.view_of()
+    let lines = req.head.headers
+    let end = lines.off.to_u64() + lines.len.to_u64()
+    let found: Vec<str> = []
+    loop {
+        let .Ok(value) = try http.header_in(rx, lines, name) else { break }
+        let from = value.off.to_u64()
+        let to = from + value.len.to_u64()
+        // A value that is not text names nothing this endpoint supports.
+        found.push(http.text(rx, from, to) ?? "")
+        let next = std.num.min<u64>(http.line_end_of(rx, to, end) + 2, end)
+        lines = std.bytes.Span { off: next.to_u32(), len: (end - next).to_u32() }
+    }
+    if found.is_empty() { .None } else { .Some(std.text.join(found, ",")) }
+}
+
 priv fn read_get(req: http.Request, media: str) -> Result<Call, Refusal> {
     let .Ok(raw) = try std.text.from_utf8_slice(req.query()) else { return bad_request("Invalid query string") }
     let .Ok(pairs) = try http.parse_query_pairs(raw) else { return bad_request("Invalid query string") }
     let fields = std.json.object()
-    let seen: Set<str> = Set.new()
     for pair in pairs {
         let (key, text) = pair
-        if key != "query" && key != "operationName" && key != "variables" && key != "extensions" { continue }
-        if !seen.insert(key.clone()) { return malformed("Duplicate parameter $key") }
-        if text == "" { continue }
-        if key == "query" || key == "operationName" {
+        if key == "query" {
             fields.push(key, .Str { value: text.clone() })
-        } else {
-            let .Ok(value) = try std.json.decode_value_bytes(text, 34) else { return bad_request("Invalid JSON in $key") }
-            fields.push(key, value)
+        } else if text == "" {
+            // An empty optional parameter counts as omitted.
+            continue
+        } else if key == "operationName" {
+            fields.push(key, .Str { value: text.clone() })
+        } else if key == "variables" || key == "extensions" {
+            fields.push(key, match decode(text, key) {
+                .Ok(value) => value.clone(),
+                .Err(refusal) => return .Err(refusal.clone()),
+            })
         }
     }
     parameters(fields.finish(), media, false)
@@ -130,18 +178,36 @@ priv fn read_get(req: http.Request, media: str) -> Result<Call, Refusal> {
 priv fn read_post(req: http.Request, media: str) -> Result<Call, Refusal> {
     // Browsers send JSON across origins only after a preflight, which keeps
     // cross-site forms from reaching a cookie-authenticated endpoint.
-    if !json_content(req.header("Content-Type") ?? "") {
-        return .Err(Refusal { status: 415, message: "Send $JSON encoded as UTF-8" })
+    if !json_content(list_header(req, "Content-Type") ?? "") {
+        return .Err(Refusal { status: 415, message: "Send $JSON encoded as UTF-8", header: .Some(("Accept", JSON)) })
     }
-    if req.header("Content-Encoding") is .Some(coding) {
-        if std.text.ascii_lower_str(coding) != "identity" {
-            return .Err(Refusal { status: 415, message: "Compressed requests are not supported" })
+    for coding in (list_header(req, "Content-Encoding") ?? "").split(",") {
+        let name = std.text.ascii_lower_str(coding.trim())
+        if name != "" && name != "identity" {
+            return .Err(Refusal { status: 415, message: "Compressed requests are not supported", header: .Some(("Accept-Encoding", "identity")) })
         }
     }
     let bytes = req.body_bytes()
     if (try std.text.from_utf8_slice(bytes)).is_err() { return bad_request("Request body is not UTF-8") }
-    let .Ok(body) = try std.json.decode_value_bytes(bytes, 34) else { return bad_request("Request body is not valid JSON") }
-    parameters(body, media, true)
+    match decode(bytes, "Request body") {
+        .Ok(body) => parameters(body, media, true),
+        .Err(refusal) => .Err(refusal.clone()),
+    }
+}
+
+// Unknown members and `extensions` may nest deeper than `variables`.
+priv fn decode(bytes: [u8], what: str) -> Result<std.json.Value, Refusal> {
+    match (try std.json.decode_value_bytes(bytes, std.json.MAX_DEPTH)) {
+        .Ok(value) => {
+            // Decoding would replace it and pass altered text to resolvers.
+            if graft.lone_surrogate(bytes) { return .Err(Refusal { status: 400, message: "$what is not valid Unicode" }) }
+            .Ok(value.clone())
+        },
+        .Err(bad) => {
+            let problem = if bad.expected.ends_with("levels of nesting") { "is nested too deeply" } else { "is not valid JSON" }
+            .Err(Refusal { status: 400, message: "$what $problem" })
+        },
+    }
 }
 
 priv fn bad_request(message: str) -> Result<Call, Refusal> {
@@ -155,9 +221,14 @@ priv fn malformed(message: str) -> Result<Call, Refusal> {
 // Ignore unknown members and treat null as omission, as the protocol requires.
 priv fn parameters(body: std.json.Value, media: str, write: bool) -> Result<Call, Refusal> {
     let .Object { keys, .. } = body else { return malformed("Expected a single request object") }
-    let seen: Set<str> = Set.new()
+    // Two values for one parameter are ambiguous, so another reader of the
+    // request might see a different one.
+    let seen: Vec<str> = []
     for i in 0..keys.len() {
-        if !seen.insert(keys.get(i).clone()) { return malformed("Duplicate request member") }
+        let key = keys.get(i)
+        if key != "query" && key != "operationName" && key != "variables" && key != "extensions" { continue }
+        if seen.contains(key) { return malformed("Duplicate parameter $key") }
+        seen.push(key.clone())
     }
     let .Str { value: query } = body.get("query") ?? .Null else { return malformed("query must be a string") }
     let call = Call { media: media.clone(), write, query: query.clone() }
@@ -179,48 +250,113 @@ priv fn parameters(body: std.json.Value, media: str, write: bool) -> Result<Call
     .Ok(call)
 }
 
-priv fn json_content(header: str) -> bool {
-    let parts = std.text.ascii_lower_str(header).split(";")
-    if parts.is_empty() || parts[0].trim() != JSON { return false }
+priv struct Media {
+    priv name: str,
+    priv params: Vec<(str, str)> = [],
+}
+
+// Names and character sets ignore case. `.None` means a malformed entry.
+priv fn parse_media(text: str) -> Option<Media> {
+    let parts = split_unquoted(text, ';')
+    let media = Media { name: std.text.ascii_lower_str(parts[0].trim()) }
     for i in 1..parts.len() {
         let part = parts[i].trim()
-        if part.starts_with("charset=") {
-            let charset = part.replace("\"", "").replace("charset=", "")
-            if charset != "utf-8" && charset != "utf8" { return false }
+        if part == "" { continue }
+        let at = part.find("=") ?? return .None
+        let value = part[at + 1..part.len()].trim()
+        if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") { value = value[1..value.len() - 1].clone() }
+        media.params.push((std.text.ascii_lower_str(part[0..at].trim()), std.text.ascii_lower_str(value)))
+    }
+    .Some(media)
+}
+
+// A quoted parameter value may contain separators.
+priv fn split_unquoted(text: str, separator: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let quoted = false
+    let escaped = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if escaped {
+            escaped = false
+        } else if quoted && c == '\\' {
+            escaped = true
+        } else if c == '"' {
+            quoted = !quoted
+        } else if c == separator && !quoted {
+            out.push(text[from..i].clone())
+            from = i + 1
         }
     }
-    true
+    out.push(text[from..text.len()].clone())
+    out
 }
 
-/// Choose the response type with the highest weight. Prefer the GraphQL type
-/// on a tie. An empty result means neither type is acceptable.
+priv fn is_utf8(charset: str) -> bool { charset == "utf-8" || charset == "utf8" }
+
+// JSON is UTF-8 when no charset is given.
+priv fn json_content(header: str) -> bool {
+    let .Some(media) = parse_media(header) else { return false }
+    for param in media.params {
+        let (key, value) = param
+        if key == "charset" && !is_utf8(value) { return false }
+    }
+    media.name == JSON
+}
+
+/// Choose the response type with the highest weight. On a tie prefer a type
+/// that is listed by name over one that only matches a wildcard, then the GraphQL
+/// type. An empty result means neither type is acceptable.
 priv fn negotiate(accept: str) -> str {
-    let graphql = weight(accept, GRAPHQL)
-    let json = weight(accept, JSON)
-    if graphql <= 0.0 && json <= 0.0 { return "" }
-    if graphql >= json { GRAPHQL } else { JSON }
+    let (graphql, named) = weight(accept, GRAPHQL)
+    let (json, json_named) = weight(accept, JSON)
+    if graphql == 0 && json == 0 { return "" }
+    if graphql > json || (graphql == json && (named || !json_named)) { GRAPHQL } else { JSON }
 }
 
-// The most specific matching range decides, so `application/json;q=0, */*`
-// still excludes application/json.
-priv fn weight(accept: str, media: str) -> f64 {
+// The weight in thousandths, and whether the type is listed by name. The most
+// specific matching range decides, so `application/json;q=0, */*` still excludes
+// application/json. Malformed entries are ignored.
+priv fn weight(accept: str, media: str) -> (u64, bool) {
     let best: u64 = 0
-    let result = 0.0
-    for range in std.text.ascii_lower_str(accept).split(",") {
-        let parts = range.split(";")
-        let name = parts[0].trim()
-        let rank: u64 = if name == media { 3 } else if name == "application/*" { 2 } else if name == "*/*" { 1 } else { 0 }
-        if rank <= best { continue }
-        let q = 1.0
-        for i in 1..parts.len() {
-            let part = parts[i].trim()
-            if part.starts_with("q=") {
-                let parsed = std.num.parse_f64(part[2..part.len()]) ?? 0.0
-                q = if parsed >= 0.0 && parsed <= 1.0 { parsed } else { 0.0 }
+    let result: u64 = 0
+    for entry in split_unquoted(accept, ',') {
+        let .Some(range) = parse_media(entry) else { continue }
+        let rank: u64 = if range.name == media { 3 } else if range.name == "application/*" { 2 } else if range.name == "*/*" { 1 } else { 0 }
+        let q: Option<u64> = .Some(1000)
+        for param in range.params {
+            let (key, value) = param
+            if key == "q" {
+                q = quality(value)
+            } else if key == "charset" && is_utf8(value) {
+                // Matches this endpoint's own parameter, which makes the range more specific.
+                if rank == 3 { rank = 4 }
+            } else {
+                rank = 0
+                break
             }
         }
+        let .Some(value) = q else { continue }
+        if rank == 0 || rank < best || (rank == best && value <= result) { continue }
         best = rank
-        result = q
+        result = value
     }
-    result
+    (result, best >= 3)
+}
+
+// `0.5` in thousandths. Some clients write `.5` or more than three decimals.
+priv fn quality(text: str) -> Option<u64> {
+    let dot = text.find(".") ?? text.len()
+    let whole = text[0..dot]
+    if text == "" || text == "." || (whole != "" && whole != "0" && whole != "1") { return .None }
+    let result: u64 = if whole == "1" { 1000 } else { 0 }
+    let unit: u64 = 100
+    for i in dot + 1..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return .None }
+        result += (c - '0').to_u64() * unit
+        unit /= 10
+    }
+    if result > 1000 { .None } else { .Some(result) }
 }

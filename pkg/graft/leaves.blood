@@ -7,6 +7,7 @@ pub struct ScalarCodec {
     pub parse: fn(std.json.Value) -> Option<std.json.Value>,
     pub serialize: fn(std.json.Value) -> Option<std.json.Value>,
     pub specified_by_url: Option<str> = .None,
+    pub description: Option<str> = .None,
 }
 
 priv fn codec_string(v: std.json.Value) -> Option<std.json.Value> from {} {
@@ -24,13 +25,37 @@ priv fn run_codec(c: ScalarCodec, v: std.json.Value, output: bool) -> Option<std
 }
 
 /// Case-sensitive external names in declaration order.
+@derive(Eq)
 pub struct EnumType {
     pub name: str,
     pub values: Vec<str>,
+    pub description: Option<str> = .None,
+    /// Documentation for some of the values. Entries must name a listed value.
+    pub notes: Vec<EnumNote> = [],
 }
 
-@deriver(graft.derive_enum, outputs: ["default", "impl graft.QueryOutput for {T}"], uses: [
+@derive(Eq)
+pub struct EnumNote {
+    pub value: str,
+    pub description: Option<str> = .None,
+    /// The deprecation reason. `.None` means the value is not deprecated.
+    pub deprecated: Option<str> = .None,
+}
+
+/// `description` belongs on the type and on variants, `deprecated` only on
+/// variants and `docs` only on the type.
+pub struct EnumAttrs {
+    pub description: str = "",
+    /// The deprecation reason.
+    pub deprecated: str = "",
+    /// Publish the `///` comments of the type and its variants. A `description`
+    /// wins over the comment, also when it is empty.
+    pub docs: bool = false,
+}
+
+@deriver(graft.derive_enum, attrs: graft.EnumAttrs, outputs: ["default", "impl graft.QueryOutput for {T}", "impl graft.ArgumentValue for {T}"], uses: [
     graft.describe_enum, graft.QueryOutput, graft.enum_output, graft.enum_result,
+    graft.documented_enum, graft.enum_note, graft.ArgumentValue, graft.enum_name, std.Option,
 ])
 pub trait Enum {
     fn enum_type() -> EnumType
@@ -40,28 +65,74 @@ pub fn describe_enum(name: str, move values: Vec<str>) -> EnumType {
     EnumType { name: name.clone(), values }
 }
 
+pub fn documented_enum(move def: EnumType, description: str, move notes: Vec<EnumNote>) -> EnumType {
+    def.description = given(description)
+    def.notes = move notes
+    def
+}
+
+/// The name in a coerced enum argument, or the empty string.
+pub fn enum_name(value: std.json.Value) -> str {
+    if value is .Str { value: name } { return name.clone() }
+    ""
+}
+
+pub fn enum_note(value: str, description: str, deprecated: str) -> EnumNote {
+    EnumNote { value: value.clone(), description: given(description), deprecated: given(deprecated) }
+}
+
 pub fn derive_enum(s: std.meta.Schema) -> std.meta.DerivePlan {
+    enum_plan(s) catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn enum_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let info = std.meta.def_info(s, s.target)
     let .Enum { linear: false, variants } = info.shape else {
         return .Refuse { field: "", reason: "expected a non-linear enum" }
     }
+    let header = std.meta.def_attrs(s, s.target)
+    if std.meta.has_attr(header, "deprecated")? { return .Refuse { field: "", reason: "deprecated belongs on a variant" } }
+    let docs = std.meta.attr_bool(header, "docs")?
+    let about = read_notes(header, info.doc, docs)?
     let b = std.meta.builder(s)
+    let documented: Vec<std.meta.Expr> = []
     let names: Vec<std.meta.Expr> = []
     let arms: Vec<std.meta.MatchArm> = []
+    let readers: Vec<std.meta.MatchArm> = []
+    let option = s.uses[8]
     for v in variants {
         if v.private || !v.fields.is_empty() {
             return .Refuse { field: v.name.clone(), reason: "expected public unit variants" }
         }
         names.push(std.meta.str_lit(mut b, v.name))
+        if std.meta.has_attr(v.attrs, "docs")? { return .Refuse { field: v.name.clone(), reason: "docs belongs on the type" } }
+        let notes = read_notes(v.attrs, v.doc, docs) catch {
+            std.meta.Refused { reason, .. } => fail std.meta.Refused { field: v.name.clone(), reason },
+        }
+        if notes.description != "" || notes.deprecated != "" {
+            documented.push(quote { $(s.uses[5])($(v.name), $(notes.description), $(notes.deprecated)) })
+        }
         let pat = std.meta.push_pat(mut b, .Variant { ty: s.target, variant: v.name.clone(), fields: [] })
         let result: std.meta.Expr = quote { $(s.uses[3])($(v.name)) }
         arms.push(std.meta.arm(mut b, pat, result))
+        let unit = std.meta.enum_unit(mut b, s.target, v.name)
+        let spelled = std.meta.str_pat(mut b, v.name)
+        let read: std.meta.Expr = quote { $option.Some($unit) }
+        readers.push(std.meta.arm(mut b, spelled, read))
     }
     let body: std.meta.Expr = quote { $(s.uses[0])($(info.name), [..$names]) }
+    if about.description != "" || !documented.is_empty() {
+        body = quote { $(s.uses[4])($body, $(about.description), [..$documented]) }
+    }
     let model = std.meta.named_ty(mut b, s.target)
     let output_type: std.meta.Expr = quote { $(s.uses[2])($body) }
     let value = std.meta.param(mut b, 0)
     let output = std.meta.push_expr(mut b, .Match { scrutinee: value, arms })
+    let other = std.meta.wild_pat(mut b)
+    let unknown = std.meta.enum_unit(mut b, option, "None")
+    readers.push(std.meta.arm(mut b, other, unknown))
+    let token: std.meta.Expr = quote { $(s.uses[7])($value) }
+    let read = std.meta.push_expr(mut b, .Match { scrutinee: token, arms: readers })
     std.meta.items(b, [
         .Impl { trait_def: s.trait_def, self_type: model, fns: [
             std.meta.ImplFn { name: "enum_type", overflow: .Default, body },
@@ -69,6 +140,9 @@ pub fn derive_enum(s: std.meta.Schema) -> std.meta.DerivePlan {
         .Impl { trait_def: s.uses[1], self_type: model, fns: [
             std.meta.ImplFn { name: "output_type", overflow: .Default, body: output_type },
             std.meta.ImplFn { name: "output", overflow: .Default, body: output },
+        ] },
+        .Impl { trait_def: s.uses[6], self_type: model, fns: [
+            std.meta.ImplFn { name: "read", overflow: .Default, body: read },
         ] },
     ])
 }
@@ -81,23 +155,53 @@ priv fn check_enum(def: EnumType) fails { SchemaError } {
         if name == "true" || name == "false" || name == "null" { fail .InvalidName { name: name.clone() } }
         if !seen.insert(name.clone()) { fail .DuplicateEnumValue { owner: def.name.clone(), name: name.clone() } }
     }
+    let noted: Set<str> = Set.new()
+    for note in def.notes {
+        if !seen.contains(note.value) { fail .UnknownEnumValue { owner: def.name.clone(), name: note.value.clone() } }
+        if !noted.insert(note.value.clone()) { fail .DuplicateEnumValue { owner: def.name.clone(), name: note.value.clone() } }
+    }
+}
+
+// Where each documented value has its note.
+priv fn enum_notes(def: EnumType) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for i in 0..def.notes.len() { out.insert(def.notes[i].value.clone(), i) }
+    out
 }
 
 @derive(Copy, Eq)
 priv enum LeafSource { Literal, Json, Result }
 
+// Number text must be a JSON number and member names must be unique. Codecs
+// build values by hand, and an invalid one would corrupt the response.
+priv fn valid_json(v: std.json.Value) -> bool {
+    match v {
+        .Number { value } => number_text(value.text),
+        .List { items } => {
+            for i in 0..items.len() { if !valid_json(items.get(i)) { return false } }
+            true
+        },
+        .Object { keys, values } => {
+            if keys.len() != values.len() { return false }
+            for i in 0..values.len() { if !valid_json(values.get(i)) { return false } }
+            true
+        },
+        _ => true,
+    }
+}
+
 // Document enum tokens use an impossible GraphQL field name. External JSON
-// never enters this branch, even if a client sends a lookalike object.
+// never enters this branch, even if a client sends a lookalike object. Custom
+// scalar literals reach their codec as plain JSON, so markers never do.
 priv fn leaf_value(r: Registry, name: str, v: std.json.Value, source: LeafSource) -> std.json.Value fails { QueryError } {
     if r.enums.get_view(name) is .Some(def) {
-        let token = if source == .Literal { v.get(r#"$enum"#) ?? .Null } else { v.clone() }
+        let token = if source == .Literal { v.get(ENUM) ?? .Null } else { v.clone() }
         if token is .Str { value } && def.values.contains(value) { return token }
         fail .InvalidInput { name: name.clone() }
     }
     if r.codecs.get_view(name) is .Some(codec) {
-        if v is .List { .. } || v is .Object { .. } { fail .InvalidInput { name: name.clone() } }
         if run_codec(codec, v, source == .Result) is .Some(result) {
-            if result is .Str { .. } || result is .Bool { .. } || result is .Number { .. } { return result }
+            if !(result is .Null) && valid_json(result) && repeated_member(result).is_none() { return result }
         }
         fail .InvalidInput { name: name.clone() }
     }

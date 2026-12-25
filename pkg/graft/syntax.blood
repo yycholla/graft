@@ -1,0 +1,563 @@
+// Parses executable documents (GraphQL §2 and Appendix C). It checks grammar
+// only. Rules that need the schema or the whole document belong to validation.
+namespace graft
+
+/// A position in the request document. Both numbers start at one, and columns
+/// count Unicode characters.
+@derive(Copy, Eq)
+pub struct Location {
+    pub line: u64,
+    pub column: u64,
+}
+
+/// One request error with the places in the document that caused it.
+pub struct RequestError {
+    pub error: QueryError,
+    pub locations: Vec<Location> = [],
+}
+
+/// Bounds on one request. They protect the server and are not part of the GraphQL grammar.
+@derive(Copy)
+pub struct Limits {
+    pub document_bytes: u64 = 65536,
+    pub variable_bytes: u64 = 1048576,
+    /// Fields, spreads and inline fragments written in the document.
+    pub selections: u64 = 1000,
+    /// Nesting of selection sets, input values and type references.
+    pub depth: u64 = 32,
+    /// Selected fields after fragments are expanded for the executed operation.
+    pub fields: u64 = 1000,
+    /// Input values after variables are substituted.
+    pub values: u64 = 100000,
+    /// Resolved fields and list items for one execution.
+    pub results: u64 = 100000,
+    /// Bytes of response text, including introspection. Keep it below the
+    /// server's own reply limit, so that a mutation that ran always gets an answer.
+    pub response_bytes: u64 = 8388608,
+}
+
+@derive(Copy, Eq)
+pub enum OperationKind { Query, Mutation, Subscription }
+
+priv struct Argument {
+    priv name: str,
+    priv value: std.json.Value,
+    priv at: u64,
+}
+
+priv struct DirectiveUse {
+    priv name: str,
+    priv args: Vec<Argument>,
+    priv at: u64,
+}
+
+priv struct VariableDef {
+    priv name: str,
+    priv ty: TypeRef,
+    priv fallback: Option<std.json.Value> = .None,
+    priv directives: Vec<DirectiveUse> = [],
+    priv at: u64,
+}
+
+priv enum NodeKind {
+    Field { key: str, name: str, args: Vec<Argument> },
+    // An empty target keeps the enclosing type.
+    Inline { target: str },
+    Spread { name: str },
+}
+
+priv struct Node {
+    priv kind: NodeKind,
+    priv directives: Vec<DirectiveUse>,
+    // Index into Document.bodies. Zero means there is no selection set.
+    priv body: u64 = 0,
+    priv at: u64,
+}
+
+priv struct Fragment {
+    priv name: str,
+    priv target: str,
+    priv directives: Vec<DirectiveUse>,
+    priv body: u64,
+    priv at: u64,
+}
+
+priv struct Operation {
+    priv kind: OperationKind,
+    // Empty for an anonymous operation.
+    priv name: str = "",
+    priv defs: Vec<VariableDef> = [],
+    priv directives: Vec<DirectiveUse> = [],
+    priv body: u64 = 0,
+    priv at: u64,
+}
+
+// Every `at` is a byte offset into `source`. Definitions keep duplicates so
+// that validation can report them.
+priv struct Document {
+    priv source: str = "",
+    priv operations: Vec<Operation> = [],
+    priv fragments: Vec<Fragment> = [],
+    priv nodes: Vec<Node> = [],
+    priv bodies: Vec<Vec<u64>> = [[]],
+}
+
+priv fn locate(source: str, at: u64) -> Location {
+    let line: u64 = 1
+    let column: u64 = 1
+    let i: u64 = 0
+    while i < at && i < source.len() {
+        let c = source.byte(i)
+        if c == '\n' || (c == '\r' && !(i + 1 < source.len() && source.byte(i + 1) == '\n')) {
+            line += 1
+            column = 1
+        } else if c != '\r' && (c < 0x80 || c >= 0xc0) { column += 1 }
+        i += 1
+    }
+    Location { line, column }
+}
+
+priv struct Parser {
+    priv source: str,
+    priv pos: u64 = 0,
+    // Start of the current token, for error locations.
+    priv at: u64 = 0,
+    priv limits: Limits = Limits {},
+}
+
+priv fn Parser.byte_at(p: Parser, ahead: u64) -> u8 {
+    if p.pos + ahead < p.source.len() { p.source.byte(p.pos + ahead) } else { 0 }
+}
+
+priv fn Parser.peek(p: Parser) -> u8 { p.byte_at(0) }
+
+priv fn Parser.done(p: Parser) -> bool { p.pos >= p.source.len() }
+
+priv fn Parser.skip(mut p: Parser) {
+    while !p.done() {
+        let c = p.peek()
+        // UnicodeBOM is ignored wherever a token may start.
+        if c == 0xef && p.byte_at(1) == 0xbb && p.byte_at(2) == 0xbf {
+            p.pos += 3
+        } else if c == '#' {
+            while !p.done() && p.peek() != '\n' && p.peek() != '\r' { p.pos += 1 }
+        } else if c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == ',' {
+            p.pos += 1
+        } else { break }
+    }
+    p.at = p.pos
+}
+
+priv fn Parser.next_is(mut p: Parser, token: u8) -> bool {
+    p.skip()
+    !p.done() && p.peek() == token
+}
+
+priv fn Parser.take(mut p: Parser, token: u8) -> bool {
+    if !p.next_is(token) { return false }
+    p.pos += 1
+    true
+}
+
+priv fn Parser.expect(mut p: Parser, token: u8) fails { QueryError } {
+    if !p.take(token) { fail .Syntax }
+}
+
+priv fn name_start(c: u8) -> bool { std.text.is_ascii_alpha(c) || c == '_' }
+
+priv fn Parser.name(mut p: Parser) -> str from {} fails { QueryError } {
+    p.skip()
+    let start = p.pos
+    if !name_start(p.peek()) { fail .Syntax }
+    while name_start(p.peek()) || std.text.is_ascii_digit(p.peek()) { p.pos += 1 }
+    p.source[start..p.pos].clone()
+}
+
+priv fn Parser.digits(mut p: Parser) fails { QueryError } {
+    if !std.text.is_ascii_digit(p.peek()) { fail .Syntax }
+    while std.text.is_ascii_digit(p.peek()) { p.pos += 1 }
+}
+
+priv fn Parser.number(mut p: Parser) -> std.json.Value fails { QueryError } {
+    let start = p.pos
+    if p.peek() == '-' { p.pos += 1 }
+    if p.peek() == '0' {
+        p.pos += 1
+        if std.text.is_ascii_digit(p.peek()) { fail .Syntax }
+    } else { p.digits()? }
+    if p.peek() == '.' {
+        p.pos += 1
+        p.digits()?
+    }
+    if p.peek() == 'e' || p.peek() == 'E' {
+        p.pos += 1
+        if p.peek() == '-' || p.peek() == '+' { p.pos += 1 }
+        p.digits()?
+    }
+    if name_start(p.peek()) || p.peek() == '.' { fail .Syntax }
+    let .Ok(value) = try std.json.decode<std.json.Value>(p.source[start..p.pos]) else { fail .Syntax }
+    value
+}
+
+// GraphQL and JSON share one number grammar.
+priv fn number_text(text: str) -> bool {
+    let p = Parser { source: text.clone() }
+    (try p.number()).is_ok() && p.done()
+}
+
+priv fn push_scalar(mut out: std.bytes.Bytes, code: u64) {
+    if code < 0x80 {
+        out.push_byte(code.to_u8())
+    } else if code < 0x800 {
+        out.push_byte((0xc0 | (code >> 6)).to_u8())
+        out.push_byte((0x80 | (code & 0x3f)).to_u8())
+    } else if code < 0x10000 {
+        out.push_byte((0xe0 | (code >> 12)).to_u8())
+        out.push_byte((0x80 | ((code >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (code & 0x3f)).to_u8())
+    } else {
+        out.push_byte((0xf0 | (code >> 18)).to_u8())
+        out.push_byte((0x80 | ((code >> 12) & 0x3f)).to_u8())
+        out.push_byte((0x80 | ((code >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (code & 0x3f)).to_u8())
+    }
+}
+
+priv fn Parser.hex(mut p: Parser) -> u64 fails { QueryError } {
+    let c = p.peek()
+    p.pos += 1
+    if c >= '0' && c <= '9' { return (c - '0').to_u64() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_u64() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_u64() + 10 }
+    fail .Syntax
+}
+
+priv fn Parser.hex4(mut p: Parser) -> u64 fails { QueryError } {
+    let code: u64 = 0
+    for _ in 0..4 { code = code * 16 + p.hex()? }
+    code
+}
+
+// Called after `\u`. Surrogates are legal only as an escaped pair of the fixed form.
+priv fn Parser.unicode(mut p: Parser) -> u64 fails { QueryError } {
+    if p.peek() == '{' {
+        p.pos += 1
+        let code = p.hex()?
+        while p.peek() != '}' {
+            code = code * 16 + p.hex()?
+            if code > 0x10ffff { fail .Syntax }
+        }
+        p.pos += 1
+        if code >= 0xd800 && code <= 0xdfff { fail .Syntax }
+        return code
+    }
+    let code = p.hex4()?
+    if code < 0xd800 || code > 0xdfff { return code }
+    if code > 0xdbff || p.peek() != '\\' || p.byte_at(1) != 'u' { fail .Syntax }
+    p.pos += 2
+    let low = p.hex4()?
+    if low < 0xdc00 || low > 0xdfff { fail .Syntax }
+    0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00)
+}
+
+priv fn Parser.block_quote(p: Parser) -> bool {
+    p.peek() == '"' && p.byte_at(1) == '"' && p.byte_at(2) == '"'
+}
+
+priv fn Parser.string(mut p: Parser) -> str fails { QueryError } {
+    if p.block_quote() { return p.block()? }
+    p.pos += 1
+    let out = std.bytes.Bytes.new()
+    loop {
+        if p.done() { fail .Syntax }
+        let c = p.peek()
+        if c == '\n' || c == '\r' { fail .Syntax }
+        p.pos += 1
+        if c == '"' { break }
+        if c != '\\' {
+            out.push_byte(c)
+            continue
+        }
+        let escaped = p.peek()
+        p.pos += 1
+        match escaped {
+            '"' | '\\' | '/' => out.push_byte(escaped),
+            'b' => out.push_byte(8),
+            'f' => out.push_byte(12),
+            'n' => out.push_byte('\n'),
+            'r' => out.push_byte('\r'),
+            't' => out.push_byte('\t'),
+            'u' => push_scalar(mut out, p.unicode()?),
+            _ => fail .Syntax,
+        }
+    }
+    let .Ok(text) = try out.to_str() else { fail .Syntax }
+    text
+}
+
+priv fn Parser.block(mut p: Parser) -> str fails { QueryError } {
+    p.pos += 3
+    let raw = std.bytes.Bytes.new()
+    loop {
+        if p.done() { fail .Syntax }
+        if p.block_quote() {
+            p.pos += 3
+            break
+        }
+        let c = p.peek()
+        if c == '\\' && p.byte_at(1) == '"' && p.byte_at(2) == '"' && p.byte_at(3) == '"' {
+            raw.push_str("\"\"\"")
+            p.pos += 4
+        } else if c == '\r' {
+            raw.push_byte('\n')
+            p.pos += if p.byte_at(1) == '\n' { 2 } else { 1 }
+        } else {
+            raw.push_byte(c)
+            p.pos += 1
+        }
+    }
+    let .Ok(text) = try raw.to_str() else { fail .Syntax }
+    block_value(text)
+}
+
+priv fn indentation(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && (line.byte(n) == ' ' || line.byte(n) == '\t') { n += 1 }
+    n
+}
+
+// BlockStringValue in §2.9.4. The first line never counts towards the indent.
+priv fn block_value(raw: str) -> str {
+    let lines = raw.split("\n")
+    let common: Option<u64> = .None
+    for i in 1..lines.len() {
+        let indent = indentation(lines[i])
+        if indent == lines[i].len() { continue }
+        if common is .Some(n) && n <= indent { continue }
+        common = .Some(indent)
+    }
+    let cut = common ?? 0
+    let first: u64 = 0
+    while first < lines.len() && indentation(lines[first]) == lines[first].len() { first += 1 }
+    let last = lines.len()
+    while last > first && indentation(lines[last - 1]) == lines[last - 1].len() { last -= 1 }
+    let out = ""
+    for i in first..last {
+        if i > first { out.push("\n") }
+        let line = lines[i]
+        let start = if i == 0 { 0 } else { std.num.min(cut, line.len()) }
+        out.push(line[start..line.len()])
+    }
+    out
+}
+
+priv fn parse_type_ref(mut p: Parser, depth: u64) -> TypeRef fails { QueryError } {
+    if depth > p.limits.depth { fail .Limit }
+    if p.take('[') {
+        let inner = parse_type_ref(mut p, depth + 1)?
+        p.expect(']')?
+        return inner.list(p.take('!'))
+    }
+    let name = p.name()?
+    TypeRef { name, required: p.take('!') }
+}
+
+// '$' never starts a GraphQL input field, so these one-member objects cannot
+// be confused with user data. Only document literals use them.
+priv const VARIABLE: str = "$$"
+priv const ENUM: str = "$$enum"
+
+priv fn marker(kind: str, name: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push(kind, .Str { value: name.clone() })
+    out.finish()
+}
+
+priv fn sorted_object(move members: Vec<Argument>) -> std.json.Value {
+    members.sort_by { a, b => a.name.cmp(b.name) }
+    let out = std.json.object()
+    for m in members { out.push(m.name, m.value) }
+    out.finish()
+}
+
+// Members keep duplicates, and sorting makes merge checks independent of order.
+priv fn parse_value(mut p: Parser, depth: u64, constant: bool) -> std.json.Value fails { QueryError } {
+    if depth > p.limits.depth { fail .Limit }
+    p.skip()
+    let c = p.peek()
+    if c == '$' && !constant {
+        p.pos += 1
+        return marker(VARIABLE, p.name()?)
+    }
+    if c == '{' {
+        p.pos += 1
+        let members: Vec<Argument> = []
+        while !p.take('}') {
+            let at = p.at
+            let name = p.name()?
+            p.expect(':')?
+            members.push(Argument { name, value: parse_value(mut p, depth + 1, constant)?, at })
+        }
+        return sorted_object(move members)
+    }
+    if c == '[' {
+        p.pos += 1
+        let items = std.buf.new<std.json.Value>()
+        while !p.take(']') { items.push(parse_value(mut p, depth + 1, constant)?) }
+        return .List { items }
+    }
+    if c == '"' { return .Str { value: p.string()? } }
+    if c == '-' || std.text.is_ascii_digit(c) { return p.number()? }
+    let token = p.name()?
+    match token {
+        "true" => .Bool { value: true },
+        "false" => .Bool { value: false },
+        "null" => .Null,
+        _ => marker(ENUM, token),
+    }
+}
+
+priv fn parse_arguments(mut p: Parser, constant: bool) -> Vec<Argument> fails { QueryError } {
+    let out: Vec<Argument> = []
+    if !p.take('(') { return out }
+    while !p.take(')') {
+        let at = p.at
+        let name = p.name()?
+        p.expect(':')?
+        out.push(Argument { name, value: parse_value(mut p, 0, constant)?, at })
+    }
+    if out.is_empty() { fail .Syntax }
+    out
+}
+
+priv fn parse_directives(mut p: Parser, constant: bool) -> Vec<DirectiveUse> fails { QueryError } {
+    let out: Vec<DirectiveUse> = []
+    while p.take('@') {
+        let at = p.at
+        let name = p.name()?
+        out.push(DirectiveUse { name, args: parse_arguments(mut p, constant)?, at })
+    }
+    out
+}
+
+// Descriptions are documentation and never affect execution.
+priv fn Parser.description(mut p: Parser) -> bool fails { QueryError } {
+    if !p.next_is('"') { return false }
+    let _ = p.string()?
+    true
+}
+
+priv fn parse_variables(mut p: Parser) -> Vec<VariableDef> fails { QueryError } {
+    let defs: Vec<VariableDef> = []
+    if !p.take('(') { return defs }
+    while !p.take(')') {
+        let _ = p.description()?
+        p.expect('$')?
+        let at = p.at
+        let name = p.name()?
+        p.expect(':')?
+        let def = VariableDef { name, ty: parse_type_ref(mut p, 0)?, at }
+        if p.take('=') { def.fallback = .Some(parse_value(mut p, 0, true)?) }
+        def.directives = parse_directives(mut p, true)?
+        defs.push(move def)
+    }
+    if defs.is_empty() { fail .Syntax }
+    defs
+}
+
+priv fn parse_selections(mut p: Parser, mut doc: Document, depth: u64) -> u64 fails { QueryError } {
+    p.expect('{')?
+    if depth >= p.limits.depth { fail .Limit }
+    let body = doc.bodies.len()
+    doc.bodies.push([])
+    let count: u64 = 0
+    while !p.take('}') {
+        if doc.nodes.len() >= p.limits.selections { fail .Limit }
+        let at = p.at
+        let kind = NodeKind.Inline { target: "" }
+        let body_required = false
+        if p.peek() == '.' {
+            if p.byte_at(1) != '.' || p.byte_at(2) != '.' { fail .Syntax }
+            p.pos += 3
+            body_required = true
+            if !p.next_is('@') && !p.next_is('{') {
+                let name = p.name()?
+                if name == "on" { kind = .Inline { target: p.name()? } } else {
+                    kind = .Spread { name }
+                    body_required = false
+                }
+            }
+        } else {
+            let key = p.name()?
+            let name = if p.take(':') { p.name()? } else { key.clone() }
+            kind = .Field { key, name, args: parse_arguments(mut p, false)? }
+        }
+        let directives = parse_directives(mut p, false)?
+        let nested = body_required || (kind is .Field { .. } && p.next_is('{'))
+        let index = doc.nodes.len()
+        doc.bodies[body].push(index)
+        doc.nodes.push(Node { kind, directives, at })
+        if nested {
+            let child = parse_selections(mut p, mut doc, depth + 1)?
+            doc.nodes[index].body = child
+        }
+        count += 1
+    }
+    if count == 0 { fail .Syntax }
+    body
+}
+
+priv fn parse_definition(mut p: Parser, mut doc: Document) fails { QueryError } {
+    if p.next_is('{') {
+        let at = p.at
+        let body = parse_selections(mut p, mut doc, 0)?
+        doc.operations.push(Operation { kind: .Query, body, at })
+        return
+    }
+    let _ = p.description()?
+    p.skip()
+    let at = p.at
+    let keyword = p.name()?
+    if keyword == "fragment" {
+        let name = p.name()?
+        if name == "on" || p.name()? != "on" { fail .Syntax }
+        let target = p.name()?
+        let directives = parse_directives(mut p, false)?
+        let body = parse_selections(mut p, mut doc, 0)?
+        doc.fragments.push(Fragment { name, target, directives, body, at })
+        return
+    }
+    let kind = match keyword {
+        "query" => OperationKind.Query,
+        "mutation" => OperationKind.Mutation,
+        "subscription" => OperationKind.Subscription,
+        "schema" | "scalar" | "type" | "interface" | "union" | "enum" | "input" | "directive" | "extend" => fail .NotExecutable,
+        _ => fail .Syntax,
+    }
+    p.skip()
+    let name = if name_start(p.peek()) { p.name()? } else { "" }
+    let defs = parse_variables(mut p)?
+    let directives = parse_directives(mut p, false)?
+    let body = parse_selections(mut p, mut doc, 0)?
+    doc.operations.push(Operation { kind, name, defs, directives, body, at })
+}
+
+priv fn parse_all(mut p: Parser, mut doc: Document) fails { QueryError } {
+    p.skip()
+    if p.done() { fail .Syntax }
+    while !p.done() {
+        parse_definition(mut p, mut doc)?
+        p.skip()
+    }
+}
+
+/// Parse a document without validating it. The error points at the failing token.
+priv fn parse_document(source: str, limits: Limits) -> Result<Document, RequestError> {
+    if source.len() > limits.document_bytes { return .Err(RequestError { error: .Limit }) }
+    let p = Parser { source: source.clone(), limits }
+    let doc = Document { source: source.clone() }
+    match (try parse_all(mut p, mut doc)) {
+        .Ok(_) => .Ok(move doc),
+        .Err(error) => .Err(RequestError { error: error.clone(), locations: [locate(source, p.at)] }),
+    }
+}

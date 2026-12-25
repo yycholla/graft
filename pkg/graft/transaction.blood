@@ -11,26 +11,27 @@ pub service Transaction {
 /// Queries use ordinary execution. Only an authorized, selected mutation with
 /// application fields enters the transaction.
 pub fn Registry.execute_atomic(r: Registry, source: str, operation_name: Option<str>, json: str) -> str needs { Access, Resolver, Transaction } fails { QueryError } {
-    let fields = resolve_fields(r, source, operation_name, json, true)?
-    atomic_fields(r, fields)?
+    let plan = executable(r, source, operation_name, json)?
+    atomic_plan(r, plan)?
 }
 
 pub fn Execution.execute_atomic(e: Execution) -> str needs { Access, Resolver, Transaction } fails { QueryError } {
-    atomic_fields(e.registry, e.fields)?
+    atomic_plan(e.registry, e.plan)?
 }
 
-priv fn atomic_fields(r: Registry, fields: Vec<Selection>) -> str needs { Access, Resolver, Transaction } fails { QueryError } {
-    authorize(fields)?
+priv fn atomic_plan(r: Registry, plan: Plan) -> str needs { Access, Resolver, Transaction } fails { QueryError } {
+    authorize(plan.fields)?
     let writes = false
-    if fields[0].owner != r.query_root {
-        for f in fields {
+    if plan.kind == .Mutation {
+        for f in plan.fields {
             if f.parent == 0 && f.name != "" && !f.name.starts_with("__") { writes = true }
         }
     }
-    let work = Work { atomic: writes }
-    if !writes { return complete_operation(r, fields, mut work)? }
+    let work = start_work(r, plan)
+    work.atomic = writes
+    if !writes { return complete_operation(r, plan, std.json.object().finish(), mut work)? }
     if !Transaction.start() { fail .TransactionFailed }
-    let result = try complete_operation(r, fields, mut work)
+    let result = try complete_operation(r, plan, std.json.object().finish(), mut work)
     if result.is_err() || !work.errors.is_empty() {
         if !Transaction.cancel() { fail .TransactionFailed }
     } else if !Transaction.finish() {

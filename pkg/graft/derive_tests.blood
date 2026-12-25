@@ -1,0 +1,337 @@
+namespace graft
+
+// Object needs std.Json to encode an enum. Inputs do not.
+@derive(Copy, Eq, Enum, std.Json)
+@Enum(docs: true, description: "How soon.")
+priv enum Urgency {
+    /// Right away.
+    NOW,
+    LATER,
+    @Enum(deprecated: "Use LATER") SOMEDAY,
+}
+
+// No std.Json here: the derive binds its own type.
+@derive(InputType)
+priv struct TicketFilter {
+    @InputType(id: true) pub id: Option<i64>,
+    @InputType(expose: true) pub urgency: Option<Urgency>,
+    @InputType(expose: true) pub levels: Option<Vec<Option<Urgency>>>,
+    @InputType(expose: true) pub done: Option<bool>,
+    @InputType(expose: true) pub any: Option<Vec<TicketFilter>>,
+    @InputType(expose: true) pub not: Option<Box<TicketFilter>>,
+}
+
+@derive(InputType)
+priv struct TicketAddress {
+    @InputType(id: true) pub city: i64,
+    @InputType(id: true) pub previous: Vec<i64>,
+    @InputType(expose: true) pub street: str,
+}
+
+@derive(InputType)
+priv struct NewTicket {
+    @InputType(id: true) pub owner: i64,
+    @InputType(expose: true) pub urgency: Urgency,
+    @InputType(expose: true) pub size: i32,
+    @InputType(expose: true) pub weights: Vec<Vec<f64>>,
+    @InputType(expose: true) pub from: TicketAddress,
+    @InputType(expose: true) pub stops: Option<Vec<TicketAddress>>,
+    @InputType(scalar: "Day") pub day: Option<str>,
+    @InputType(scalar: "Tiny") pub tiny: Option<u8>,
+    @InputType(expose: true) pub limit: Option<i32> = .Some(10),
+    pub admin: bool = false,
+    pub labels: Vec<str> = ["new"],
+    pub tenant: Option<str>,
+    @InputType(expose: false, description: "Internal.") pub audit: str = "none",
+}
+
+@derive(Arguments)
+priv struct TicketArgs {
+    pub filter: Option<TicketFilter>,
+    pub input: Option<NewTicket>,
+    pub urgency: Option<Urgency>,
+    pub many: Option<Vec<Urgency>>,
+}
+
+@derive(Object)
+@Object(description: "One ticket.")
+priv struct Ticket {
+    @Object(id: true) pub id: i64,
+    /// Internal remark on urgency.
+    @Object(expose: true) pub urgency: Option<Urgency>,
+    @Object(expose: false, description: "Not for clients.") pub price: str,
+    @Object(expose: false, scalar: "Day") pub day: str,
+    @Object(expose: false, id: true, deprecated: "Old") pub key: i64,
+}
+
+@derive(Query)
+priv service Desk {
+    fn show(input: TicketArgs) -> str
+    fn first() -> Ticket
+    fn next() -> Option<Vec<Urgency>>
+}
+
+priv fn show_filter(f: TicketFilter) -> str {
+    let out = "id=${f.id ?? -1} now=${f.urgency == .Some(.NOW)} levels=${(f.levels ?? []).len()} done=${f.done ?? false}"
+    if f.not is .Some(inner) { out.push(" !(${show_filter(inner.get())})") }
+    for inner in f.any ?? [] { out.push(" (${show_filter(inner)})") }
+    out
+}
+
+priv layer Desk.Fixed: Desk {
+    fn show(input: TicketArgs) -> str {
+        if input.filter is .Some(f) { return show_filter(f) }
+        if input.many is .Some(list) { return "${list == [.LATER, .NOW]} ${input.urgency == .Some(.SOMEDAY)}" }
+        let .Some(t) = input.input else { return "nothing" }
+        let stops = t.stops ?? []
+        "${t.owner} ${t.urgency == .LATER} ${t.size} ${t.weights[0][1]} ${t.from.city} ${t.from.previous.len()} ${t.from.street} ${stops.len()} ${t.day ?? "-"} ${t.tiny ?? 0} ${t.limit ?? -1} ${t.admin} ${t.labels[0]} ${t.tenant ?? "-"} ${t.audit}"
+    }
+    fn first() -> Ticket { Ticket { id: 1, urgency: .Some(.NOW), price: "secret", day: "d", key: 2 } }
+    fn next() -> Option<Vec<Urgency>> { .Some([.NOW]) }
+}
+
+priv fn desk_options() -> QueryOptions {
+    QueryOptions {
+        codecs: [ScalarCodec.string("Day"), ScalarCodec { name: "Tiny", parse: same_value, serialize: same_value }],
+        inputs: [TicketFilter.input_type(), NewTicket.input_type(), TicketAddress.input_type()],
+    }
+}
+
+priv fn same_value(v: std.json.Value) -> Option<std.json.Value> from {} { .Some(v.clone()) }
+
+priv fn desk(query: str, variables: str) -> str fails { SchemaError, QueryError } {
+    let r = Desk.schema_with(desk_options())?
+    provide { Desk.Fixed, Desk.Routes, Unrestricted } { r.execute(query, variables)? }
+}
+
+test "derived recursive inputs describe and bind themselves" {
+    assert TicketFilter.input_name() == "TicketFilter"
+    assert TicketFilter.input_type().fields[4].ty.sdl() == "[TicketFilter!]"
+    assert TicketFilter.input_type().fields[5].ty.sdl() == "TicketFilter"
+    assert desk("{ show(filter: {not: {id: 3}}) }", "{}")?.contains("!(id=3 ")
+    let q = "query($$f: TicketFilter) { show(filter: $$f) }"
+    let v = r#"{"f":{"id":7,"urgency":"NOW","levels":["LATER",null],"any":[{"done":true,"any":[{"id":"8"}]},{}]}}"#
+    let plain = "now=false levels=0"
+    assert desk(q, v)? == "{\"data\":{\"show\":\"id=7 now=true levels=2 done=false (id=-1 $plain done=true (id=8 $plain done=false)) (id=-1 $plain done=false)\"}}"
+}
+
+@derive(Copy)
+priv struct WideInput {}
+impl InputType for WideInput {
+    fn input_type() -> InputObject {
+        describe_input("WideFilter", [nested_input<WideInput>("left", false), nested_input<WideInput>("right", false)])
+    }
+    fn input_name() -> str { "WideFilter" }
+}
+@derive(Copy)
+priv struct PlainInput {}
+impl InputType for PlainInput {
+    fn input_type() -> InputObject { describe_input("PlainFilter", [describe_input_field("a", "Int", false)]) }
+}
+
+test "nested inputs use the published name of a hand-written type" {
+    assert WideInput.input_type().fields[1].ty.sdl() == "WideFilter"
+    assert nested_input<PlainInput>("p", true).ty.sdl() == "PlainFilter!"
+}
+
+test "derived inputs bind every kind of field without std.Json" {
+    let q = r#"{ show(input: {owner: 5, urgency: LATER, size: 3, weights: [[1, 2.5]], from: {city: "9", previous: [1, "2"], street: "x"}"#
+    assert desk("$q}) }", "{}")? == r#"{"data":{"show":"5 true 3 2.5 9 2 x 0 - 0 10 false new - none"}}"#
+    let more = r#", stops: [{city: 1, previous: [], street: ""}], day: "mon", tiny: 200, limit: null"#
+    assert desk("$q$more}) }", "{}")? == r#"{"data":{"show":"5 true 3 2.5 9 2 x 1 mon 200 -1 false new - none"}}"#
+    assert desk("$q, limit: 4}) }", "{}")?.contains(" 0 4 false")
+    // An unexposed member stays out of reach.
+    let refused: Option<str> = try desk("$q, admin: true}) }", "{}")
+    assert refused.is_none()
+    assert desk("{ show(many: [LATER, NOW], urgency: SOMEDAY) }", "{}")? == r#"{"data":{"show":"true true"}}"#
+    // An ID or a custom number that does not fit is refused, not altered.
+    assert desk(r#"{ show(filter: {id: "x"}) }"#, "{}")?.contains("Invalid resolver arguments")
+    assert desk("$q, tiny: 300}) }", "{}")?.contains("Invalid resolver arguments")
+}
+
+priv const URGENCY: str = """
+"How soon."
+enum Urgency {
+  "Right away."
+  NOW
+  LATER
+  SOMEDAY @deprecated(reason: "Use LATER")
+}
+"""
+
+@derive(Query)
+priv service ByResult { fn now() -> Option<Vec<Urgency>> }
+
+@derive(Arguments)
+priv struct UrgencyArgs { pub levels: Vec<Urgency> }
+@derive(Query)
+priv service ByArgument { fn count(input: UrgencyArgs) -> i32 }
+
+@derive(Query)
+priv service ByEvent {
+    fn ok() -> bool
+    @subscription
+    fn changes() -> Stream<Urgency>
+}
+
+test "inferred enums keep their documentation" {
+    assert Desk.schema_with(desk_options())?.sdl().contains(URGENCY)
+    let parts = Desk.schema_parts()?
+    let QueryOptions { codecs, inputs, .. } = desk_options()
+    parts.scalars = move codecs
+    parts.inputs = move inputs
+    assert Registry.build(move parts)?.sdl().contains(URGENCY)
+    // Each place alone is enough.
+    assert ByResult.schema()?.sdl().contains(URGENCY)
+    assert ByArgument.schema()?.sdl().contains(URGENCY)
+    assert ByEvent.schema()?.sdl().contains(URGENCY)
+    let bare = Schema { objects: [ObjectType { name: "Query", fields: [describe_field("ok", "Boolean", true)] }] }
+    let field = bare
+    field.objects.push(Ticket.description())
+    assert Registry.build(move field)?.sdl().contains(URGENCY)
+    let arg = Schema { objects: [ObjectType { name: "Query", fields: [describe_field("ok", "Boolean", true)] }] }
+    arg.objects[0].fields[0].args.push(enum_input<Urgency>(describe_input_field("u", "Urgency", false)))
+    assert Registry.build(move arg)?.sdl().contains(URGENCY)
+}
+
+// A schema with one plain and one documented use of the enum.
+priv fn urgencies(def: EnumType, declared: Vec<EnumType>) -> Result<Registry, SchemaError> {
+    let other = describe_field("other", "Urgency", false)
+    other.enum_type = .Some(def.clone())
+    other.variants = def.values.clone()
+    let plain = describe_field("plain", "Urgency", false)
+    plain.variants = ["NOW", "LATER", "SOMEDAY"]
+    let own = enum_field<Urgency>(describe_field("own", "Urgency", false))
+    try Registry.build(Schema { enums: declared.clone(), objects: [ObjectType { name: "Query", fields: [plain, own, other] }] })
+}
+
+test "uses of one enum agree and a declared enum wins" {
+    let full = Urgency.enum_type()
+    assert urgencies(full, [])?.sdl().contains(URGENCY)
+    let silent = describe_enum("Urgency", full.values.clone())
+    assert urgencies(silent, []) is .Err(.DuplicateType { name: "Urgency" })
+    let shorter = EnumType { name: "Urgency", values: ["NOW", "LATER"] }
+    assert urgencies(shorter, []) is .Err(.DuplicateType { .. })
+    assert urgencies(full, [shorter]) is .Err(.DuplicateType { .. })
+    assert urgencies(full, [silent.clone()])?.sdl().contains(URGENCY)
+    let own = EnumType { description: .Some("Mine."), notes: [enum_note("SOMEDAY", "", "Never"), enum_note("LATER", "Soon.", "")], ..silent }
+    assert urgencies(full, [own])?.sdl().contains("\"Mine.\"\nenum Urgency {\n  \"Right away.\"\n  NOW\n  \"Soon.\"\n  LATER\n  SOMEDAY @deprecated(reason: \"Never\")\n}")
+}
+
+test "expose: false keeps a field and its value out" {
+    assert Ticket.description().fields.len() == 2
+    let row = Ticket { id: 1, urgency: .None, price: "secret", day: "d", key: 2 }
+    assert std.json.encode(Ticket.project(row)) == r#"{"id":"1","urgency":null}"#
+    assert NewTicket.input_type().fields.len() == 9
+    let refused: Option<str> = try desk("{ first { price } }", "{}")
+    assert refused.is_none()
+}
+
+test "comments are published only with docs: true" {
+    assert Ticket.description().description == .Some("One ticket.")
+    assert Ticket.description().fields[1].description.is_none()
+    assert TicketArgs.arguments()[0].description.is_none()
+}
+
+priv fn attr_flag(key: str, value: bool) -> std.meta.AttrArg { std.meta.AttrArg { key: key.clone(), value: .Bool { value } } }
+priv fn attr_text(key: str, value: str) -> std.meta.AttrArg { std.meta.AttrArg { key: key.clone(), value: .Str { value: value.clone() } } }
+
+test "only id, scalar and expose expose a field" {
+    for shape in [Shape.Object, Shape.Input] {
+        let none: Vec<std.meta.AttrArg> = []
+        for case in [
+            (none, false), ([attr_flag("expose", true)], true), ([attr_flag("id", true)], true), ([attr_text("scalar", "Day")], true),
+            ([attr_flag("expose", false), attr_flag("id", true), attr_text("description", "x")], false),
+            ([attr_flag("expose", true), attr_text("description", "x")], true),
+        ] {
+            assert exposed(shape, case.0)? == case.1
+        }
+        for key in ["description", "deprecated"] {
+            let result = try exposed(shape, [attr_text(key, "x")])
+            assert result.is_err()
+        }
+    }
+    assert exposed(.Arguments, [attr_text("description", "x")])?
+}
+
+test "a type header accepts only its own attributes" {
+    for case in [
+        (Shape.Object, "description", true), (.Object, "docs", true), (.Object, "one_of", false), (.Object, "deprecated", false),
+        (.Input, "one_of", true), (.Input, "docs", true), (.Input, "expose", false), (.Input, "deprecated", false),
+        (.Arguments, "docs", true), (.Arguments, "description", false), (.Arguments, "id", false),
+    ] {
+        let result = try check_header(case.0, [attr_flag(case.1, true)])
+        assert result.is_ok() == case.2
+        if result is .Err(e) { assert !(case.0 is .Object) || !e.reason.contains("one_of") }
+    }
+}
+
+test "spec 2.9.4 strings escape every control character" {
+    assert quoted("a\u{7f}b\u{80}\u{9f}\u{a0}é\u{1}\n\"\\") == "\"a\\u007fb\\u0080\\u009f\u{a0}é\\u0001\\n\\\"\\\\\""
+    assert !block_safe("a\nb\u{7f}")
+    assert !block_safe("a\nb\u{85}c")
+    assert block_safe("a\n\u{a0}é\tb")
+    let s = Schema { description: .Some("x\u{7f}"), scalars: [ScalarCodec { specified_by_url: .Some("u\u{80}"), ..ScalarCodec.string("Day") }] }
+    let field = describe_field("ok", "Day", true)
+    field.deprecated = .Some("r\u{9f}")
+    let fallback: Option<std.json.Value> = .Some(string_value("d\u{7f}"))
+    field.args.push(Input { fallback, ..describe_input_field("a", "Day", false) })
+    s.objects.push(ObjectType { name: "Query", fields: [field] })
+    let r = Registry.build(move s)?
+    let sdl = r.sdl()
+    for part in ["\"x\\u007f\"", "(url: \"u\\u0080\")", "(reason: \"r\\u009f\")", " = \"d\\u007f\""] { assert sdl.contains(part) }
+    provide { Desk.Fixed, Desk.Routes, Unrestricted } {
+        let out = r.execute(r#"{ __type(name: "Query") { fields(includeDeprecated: true) { args { defaultValue } } } }"#, "{}")?
+        assert out.contains(r#""defaultValue":"\"d\\u007f\"""#)
+    }
+}
+
+test "spec 3.5.1 whole numbers print as Int literals" {
+    let r = Registry.build(Schema { objects: [ObjectType { name: "Query", fields: [describe_field("ok", "Boolean", true)] }] })?
+    for case in [("Int", "1.0", "1"), ("Int", "1e2", "100"), ("Int", "-20.0", "-20"), ("ID", "1e1", "10"), ("ID", "\"1.0\"", "\"1.0\""), ("Float", "1.0", "1.0"), ("Float", "1e2", "1e2"), ("Int", "null", "null")] {
+        let value = std.json.decode<std.json.Value>(case.1)?
+        assert constant_sdl(r, TypeRef { name: case.0.clone() }, value) == case.2
+    }
+}
+
+test "spec 3.2 built-in definitions have descriptions but no SDL" {
+    let r = Desk.schema_with(desk_options())?
+    provide { Desk.Fixed, Desk.Routes, Unrestricted } {
+        let out = r.execute("{ __schema { types { name description fields { name description args { name description } } enumValues { name description } } directives { name description args { name description } } } }", "{}")?
+        let schema = std.json.decode<std.json.Value>(out)?.get("data")?.get("__schema")?
+        let count = missing_docs(schema.get("directives")?, true)
+        assert count == 0
+        assert missing_docs(schema.get("types")?, false) == 0
+    }
+    let sdl = r.sdl()
+    for name in ["scalar String", "scalar ID", "__Type", "__DirectiveLocation", "directive @skip", "Unicode text"] { assert !sdl.contains(name) }
+}
+
+// Counts the undocumented entries of built-in definitions.
+priv fn missing_docs(list: std.json.Value, inside: bool) -> u64 {
+    let .List { items } = list else { return 0 }
+    let count: u64 = 0
+    for i in 0..items.len() {
+        let item = items.get(i)
+        let name = handle_text(item, "name")
+        if !inside && !name.starts_with("__") && !builtin(name) { continue }
+        if handle_text(item, "description").is_empty() { count += 1 }
+        for key in ["fields", "args", "enumValues"] { count += missing_docs(item.get(key) ?? .Null, true) }
+    }
+    count
+}
+
+@derive(Copy, Arguments)
+priv struct Paging {
+    pub first: Option<i32> = .Some(9),
+    pub after: Option<i32>,
+}
+
+test "argument records keep their defaults only when the client omits them" {
+    let row = std.json.decode<std.json.Value>(r#"{"first":3,"after":1}"#)?
+    assert Paging.bind(row)?.first == .Some(3)
+    let omitted = std.json.decode<std.json.Value>("{}")?
+    assert Paging.bind(omitted)?.first == .Some(9) && Paging.bind(omitted)?.after == .None
+    let cleared = std.json.decode<std.json.Value>(r#"{"first":null}"#)?
+    assert Paging.bind(cleared)?.first == .None
+}

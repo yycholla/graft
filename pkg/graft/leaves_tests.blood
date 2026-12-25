@@ -13,7 +13,7 @@ test "derived enum and string codec" {
 @derive(Copy, Object, InputType)
 priv struct Forecast {
     @Object(expose: true) @InputType(expose: true) pub season: Option<Season>,
-    @Object(scalar: "Celsius") pub temperature: i32,
+    @Object(scalar: "Celsius") pub temperature: i32 = 0,
 }
 
 test "derived fields use enum names and custom numeric mappings" {

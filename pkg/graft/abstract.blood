@@ -3,6 +3,7 @@ namespace graft
 pub struct UnionType {
     pub name: str,
     pub members: Vec<str>,
+    pub description: Option<str> = .None,
 }
 
 /// The same field and argument descriptors define interfaces and objects.
@@ -60,7 +61,10 @@ priv fn register_abstract(mut r: Registry, types: Vec<ObjectType>, interfaces: V
         r.possible_types.insert(union.name.clone(), union.members.clone())
     }
     for obj in types {
+        if obj.interfaces.is_empty() { continue }
         let seen: Set<str> = Set.new()
+        let slots: Map<str, u64> = Map.new()
+        for i in 0..obj.fields.len() { slots.insert(obj.fields[i].name.clone(), i) }
         for name in obj.interfaces {
             if !r.possible_types.contains(name) || r.unions.contains(name) || name == obj.name || !seen.insert(name.clone()) {
                 fail .InvalidInterface { owner: obj.name.clone(), name: name.clone() }
@@ -71,63 +75,34 @@ priv fn register_abstract(mut r: Registry, types: Vec<ObjectType>, interfaces: V
                 if !obj.interfaces.contains(ancestor) { fail .InvalidInterface { owner: obj.name.clone(), name: name.clone() } }
             }
             for f in contract.fields {
-                let found = false
-                for actual in obj.fields {
-                    if actual.name == f.name && implements_field(r, actual, f) { found = true }
+                let .Some(i) = slots.lookup(f.name) else { fail .InvalidInterface { owner: obj.name.clone(), name: name.clone() } }
+                if !implements_field(r, obj.fields[i], f) { fail .InvalidInterface { owner: obj.name.clone(), name: name.clone() } }
+                if obj.fields[i].deprecated.is_some() && f.deprecated.is_none() {
+                    fail .InvalidDeprecation { owner: obj.name.clone(), name: f.name.clone() }
                 }
-                if !found { fail .InvalidInterface { owner: obj.name.clone(), name: name.clone() } }
             }
-            if !r.possible_types.contains(obj.name) {
-                let members = r.possible_types.remove(name) ?? []
-                members.push(obj.name.clone())
-                r.possible_types.insert(name.clone(), move members)
-            }
+            if !r.possible_types.contains(obj.name) { r.possible_types.push_entry(name.clone(), obj.name.clone()) }
         }
     }
 }
 
-priv fn narrow(r: Registry, owner: str, target: str, scope: Vec<str>) -> Vec<str> fails { QueryError } {
-    if target == owner { return scope.clone() }
-    if !r.objects.contains(target) { fail .Fragment { name: target.clone() } }
-    let choices = possible(r, target)
-    let overlap = false
-    for name in possible(r, owner) {
-        if choices.contains(name) { overlap = true }
+// DoesFragmentTypeApply in §6.3.2.
+priv fn applies(r: Registry, target: str, object: str) -> bool {
+    if target == object { return true }
+    if r.unions.contains(target) {
+        let .Some(members) = r.possible_types.get_view(target) else { return false }
+        return members.contains(object)
     }
-    if !overlap { fail .Fragment { name: target.clone() } }
-    let result: Vec<str> = []
-    for name in scope {
-        if choices.contains(name) { result.push(name.clone()) }
-    }
-    result
+    let .Some(def) = r.objects.get_view(object) else { return false }
+    def.interfaces.contains(target)
 }
 
-// Different object branches may use the same alias for different fields.
-// The response shape, including list and non-null wrappers, must still match.
-priv fn check_shapes(r: Registry, fields: Vec<Selection>) fails { QueryError } {
-    for i in 1..fields.len() {
-        let a = fields[i]
-        for j in 1..i {
-            let b = fields[j]
-            if a.key != b.key { continue }
-            let left = i
-            let right = j
-            let exclusive = false
-            while left != right && left != 0 && right != 0 {
-                let x = fields[left]
-                let y = fields[right]
-                if x.key != y.key { break }
-                if x.owner != y.owner && !r.possible_types.contains(x.owner) && !r.possible_types.contains(y.owner) { exclusive = true }
-                left = x.parent
-                right = y.parent
-            }
-            if left != right { continue }
-            if !exclusive && (a.name != b.name || a.args != b.args) { fail .Conflict { key: a.key.clone() } }
-            let .Some(x) = r.field(a.owner, a.name) else { continue }
-            let .Some(y) = r.field(b.owner, b.name) else { continue }
-            if x.required != y.required || x.lists != y.lists || (x.name != y.name && (!r.objects.contains(x.name) || !r.objects.contains(y.name))) {
-                fail .Conflict { key: a.key.clone() }
-            }
-        }
+// Whether a fragment on `target` may be spread inside `parent` (§5.5.2.3).
+priv fn overlaps(r: Registry, parent: str, target: str) -> bool {
+    if !r.objects.contains(target) { return false }
+    for name in possible(r, parent) {
+        if applies(r, target, name) { return true }
     }
+    // An interface may be spread into one it implements, even before any object does.
+    r.possible_types.contains(target) && !r.unions.contains(target) && applies(r, parent, target)
 }

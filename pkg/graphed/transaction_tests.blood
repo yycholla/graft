@@ -40,7 +40,7 @@ test "atomic generated mutations share SQL state and roll back nullable errors" 
             assert (try r.execute_atomic(swallowed, .None, "{}")) is .Err(.TransactionFailed)
             assert Names.size() == 2
             let bad = r#"mutation {a:append(name:"Eve") b:append(name:"Eve")}"#
-            assert r.execute_atomic(bad, .None, "{}")? == r#"{"data":null,"errors":[{"message":"Duplicate","path":["b"]}]}"#
+            assert r.execute_atomic(bad, .None, "{}")? == r#"{"data":null,"errors":[{"message":"Duplicate","locations":[{"line":1,"column":32}],"path":["b"]}]}"#
             assert r.execute_atomic("{size}", .None, "{}")? == r#"{"data":{"size":2}}"#
         }
         assert sql"SELECT COUNT(*) FROM names".scalar<i64>()? == 2
@@ -82,7 +82,7 @@ test "nested payload completion reads pending SQL and can abort the operation" {
         sql.exec_script("CREATE TABLE names(name TEXT UNIQUE)")?
         provide { SqlTransaction, Receipts.Database, Receipts.Routes } {
             let q = r#"mutation {a:save(name:"A"){count} b:save(name:"B"){nested:count}}"#
-            assert r.execute_atomic(q, .None, "{}")? == r#"{"data":null,"errors":[{"message":"Second receipt rejected","path":["b","nested"]}]}"#
+            assert r.execute_atomic(q, .None, "{}")? == r#"{"data":null,"errors":[{"message":"Second receipt rejected","locations":[{"line":1,"column":52}],"path":["b","nested"]}]}"#
         }
         assert sql"SELECT COUNT(*) FROM names".scalar<i64>()? == 0
     }

@@ -26,13 +26,48 @@ pub fn TypeRef.sdl(t: TypeRef) -> str {
 
 pub struct Field {
     pub variants: Vec<str> = [],
+    /// The enum behind `variants`, with its documentation.
+    pub enum_type: Option<EnumType> = .None,
     pub string_backed: bool = false,
     pub args: Vec<Input> = [],
     pub name: str,
     pub ty: TypeRef,
+    pub description: Option<str> = .None,
+    /// The deprecation reason. `.None` means the field is not deprecated.
+    pub deprecated: Option<str> = .None,
+}
+
+/// A directive that clients may use in documents. Locations use the names
+/// from `__DirectiveLocation`, such as `FIELD`.
+pub struct DirectiveDef {
+    pub name: str,
+    pub args: Vec<Input> = [],
+    pub locations: Vec<str>,
+    pub repeatable: bool = false,
+    pub description: Option<str> = .None,
+}
+
+/// Everything a schema can declare. `Registry.build` checks it.
+pub struct Schema {
+    pub query: str = "Query",
+    pub mutation: Option<str> = .None,
+    pub subscription: Option<str> = .None,
+    pub description: Option<str> = .None,
+    pub objects: Vec<ObjectType> = [],
+    pub interfaces: Vec<ObjectType> = [],
+    pub unions: Vec<UnionType> = [],
+    pub inputs: Vec<InputObject> = [],
+    pub enums: Vec<EnumType> = [],
+    pub scalars: Vec<ScalarCodec> = [],
+    pub directives: Vec<DirectiveDef> = [],
+    pub limits: Limits = Limits {},
+    /// Let ordinary types refer to the mutation and subscription roots. The
+    /// specification allows it, but then a query can reach a write field.
+    pub allow_root_references: bool = false,
 }
 
 pub struct ObjectType {
+    pub description: Option<str> = .None,
     pub interfaces: Vec<str> = [],
     pub name: str,
     pub fields: Vec<Field>,
@@ -54,6 +89,20 @@ pub enum SchemaError {
     InvalidRoute { owner: str, field: str },
     InvalidDefault { name: str },
     InputCycle { name: str },
+    // Also raised when another type refers to the root. See `allow_root_references`.
+    InvalidSubscriptionRoot,
+    // Two directives share a name, or one has the name of a built-in directive.
+    DuplicateDirective { name: str },
+    // A location is missing, unknown or listed twice.
+    InvalidDirectiveLocation { directive: str, location: str },
+    // A required input is deprecated, or a deprecated field implements one that is not.
+    InvalidDeprecation { owner: str, name: str },
+    // A oneOf member is non-null or has a default.
+    InvalidOneOf { owner: str, name: str },
+    // An enum note names a value the enum does not have.
+    UnknownEnumValue { owner: str, name: str },
+    // Applying the default never ends, because it leads back to the same field.
+    DefaultCycle { owner: str, name: str },
 }
 
 /// Immutable after construction. Resolve references only after indexing all names.
@@ -67,7 +116,15 @@ pub struct Registry {
     priv enums: Map<str, EnumType>,
     priv query_root: str,
     priv mutation_root: Option<str>,
+    priv subscription_root: Option<str> = .None,
+    priv description: Option<str> = .None,
+    priv union_types: Map<str, UnionType> = Map.new(),
+    // Custom directives only. `all_directives` also has the built-in ones.
+    priv directives: Vec<DirectiveDef> = [],
+    priv all_directives: Vec<DirectiveDef> = [],
+    priv limits: Limits = Limits {},
     priv type_names: Vec<str> = [],
+    priv known_types: Set<str> = Set.new(),
 }
 
 pub fn builtin(name: str) -> bool {
@@ -75,13 +132,15 @@ pub fn builtin(name: str) -> bool {
 }
 
 priv fn check_name(name: str) fails { SchemaError } {
-    if name.is_empty() || name.starts_with("__") { fail .InvalidName { name: name.clone() } }
+    if !name_like(name) || name.starts_with("__") { fail .InvalidName { name: name.clone() } }
+}
+
+priv fn name_like(name: str) -> bool {
     for i in 0..name.len() {
         let c = name.byte(i)
-        if c != '_' && !std.text.is_ascii_alpha(c) && !(i > 0 && std.text.is_ascii_digit(c)) {
-            fail .InvalidName { name: name.clone() }
-        }
+        if c != '_' && !std.text.is_ascii_alpha(c) && !(i > 0 && std.text.is_ascii_digit(c)) { return false }
     }
+    !name.is_empty()
 }
 
 pub fn Registry.new(types: Vec<ObjectType>, scalars: Vec<str>) -> Registry fails { SchemaError } {
@@ -103,14 +162,46 @@ pub fn Registry.with_leaves(query_root: str, types: Vec<ObjectType>, move scalar
     Registry.with_types(query_root, types, move scalars, enum_types, definitions, [], [])?
 }
 
-priv fn infer_enum(mut defs: Vec<EnumType>, name: str, values: Vec<str>) fails { SchemaError } {
-    if values.is_empty() { return }
-    for def in defs {
-        if def.name != name { continue }
-        if def.values != values { fail .DuplicateType { name: name.clone() } }
+// Every enum of a schema, declared or found on a field or argument.
+priv struct EnumSet {
+    priv defs: Vec<EnumType> = [],
+    // Where each name is in `defs`.
+    priv at: Map<str, u64> = Map.new(),
+    // The documentation found on fields and arguments.
+    priv found: Map<str, EnumType> = Map.new(),
+}
+
+// All uses of one enum must agree. Plain `variants` say nothing about documentation.
+priv fn infer_enum(mut set: EnumSet, name: str, variants: Vec<str>, def: Option<EnumType>) fails { SchemaError } {
+    let conflict = SchemaError.DuplicateType { name: name.clone() }
+    let values = variants.clone()
+    if def is .Some(full) {
+        if !variants.is_empty() && variants != full.values { fail conflict }
+        values = full.values.clone()
+        if set.found.get_view(name) is .Some(known) {
+            if known.description != full.description || known.notes != full.notes { fail conflict }
+        } else { set.found.insert(name.clone(), full.clone()) }
+    } else if variants.is_empty() { return }
+    if set.at.lookup(name) is .Some(i) {
+        if set.defs[i].values != values { fail conflict }
         return
     }
-    defs.push(describe_enum(name, values.clone()))
+    set.at.insert(name.clone(), set.defs.len())
+    set.defs.push(describe_enum(name, values))
+}
+
+// A declared enum keeps its own documentation and takes over the rest.
+priv fn document_enum(mut def: EnumType, found: EnumType) {
+    if def.description.is_none() { def.description = found.description.clone() }
+    let own = enum_notes(def)
+    for note in found.notes {
+        let .Some(i) = own.lookup(note.value) else {
+            def.notes.push(note.clone())
+            continue
+        }
+        if def.notes[i].description.is_none() { def.notes[i].description = note.description.clone() }
+        if def.notes[i].deprecated.is_none() { def.notes[i].deprecated = note.deprecated.clone() }
+    }
 }
 
 pub fn Registry.with_types(query_root: str, concrete: Vec<ObjectType>, move scalars: Vec<ScalarCodec>, enum_types: Vec<EnumType>, definitions: Vec<InputObject>, interfaces: Vec<ObjectType>, unions: Vec<UnionType>) -> Registry fails { SchemaError } {
@@ -118,114 +209,201 @@ pub fn Registry.with_types(query_root: str, concrete: Vec<ObjectType>, move scal
 }
 
 pub fn Registry.with_roots(query_root: str, mutation_root: Option<str>, concrete: Vec<ObjectType>, move scalars: Vec<ScalarCodec>, enum_types: Vec<EnumType>, definitions: Vec<InputObject>, interfaces: Vec<ObjectType>, unions: Vec<UnionType>) -> Registry fails { SchemaError } {
-    // A write root must never be reachable through an ordinary result.
-    if mutation_root is .Some(name) {
-        if name == query_root { fail .InvalidMutationRoot }
-        let found = false
-        for obj in concrete {
-            if obj.name == name {
-                if !obj.interfaces.is_empty() { fail .InvalidMutationRoot }
-                found = true
-            }
-            for field in obj.fields {
-                if field.ty.name == name { fail .InvalidMutationRoot }
-            }
-        }
-        if !found { fail .InvalidMutationRoot }
-        for union in unions {
-            if union.members.contains(name) { fail .InvalidMutationRoot }
+    Registry.build(Schema {
+        query: query_root.clone(), mutation: mutation_root.clone(), objects: concrete.clone(), scalars: move scalars,
+        enums: enum_types.clone(), inputs: definitions.clone(), interfaces: interfaces.clone(), unions: unions.clone(),
+    })?
+}
+
+@derive(Copy, Eq)
+priv enum TypeClass { Leaf, Output, Input }
+
+// All kinds of types share one namespace.
+priv fn claim(mut names: Map<str, TypeClass>, name: str, class: TypeClass) fails { SchemaError } {
+    check_name(name)?
+    if builtin(name) || names.contains(name) { fail .DuplicateType { name: name.clone() } }
+    names.insert(name.clone(), class)
+}
+
+// A write root must not be reachable through an ordinary result.
+priv fn root_referenced(root: Option<str>, types: Vec<ObjectType>, unions: Vec<UnionType>) -> bool {
+    let .Some(name) = root else { return false }
+    for obj in types {
+        if obj.name == name && !obj.interfaces.is_empty() { return true }
+        for field in obj.fields {
+            if field.ty.name == name { return true }
         }
     }
-    let types = concrete.clone()
-    let union_names: Set<str> = Set.new()
+    for union in unions {
+        if union.members.contains(name) { return true }
+    }
+    false
+}
+
+/// Check a complete schema and index it for execution.
+pub fn Registry.build(move schema: Schema) -> Registry fails { SchemaError } {
+    let Schema {
+        query: query_root, mutation: mutation_root, subscription, description, objects: concrete, interfaces, unions,
+        inputs: definitions, enums: enum_types, scalars, directives, limits, allow_root_references,
+    } = move schema
+    let concrete_names: Set<str> = Set.new()
+    for obj in concrete { let _ = concrete_names.insert(obj.name.clone()) }
+    let types = move concrete
     for item in interfaces { types.push(item.clone()) }
-    for item in unions {
-        let _ = union_names.insert(item.name.clone())
-        types.push(ObjectType { name: item.name.clone(), fields: [] })
+    if mutation_root is .Some(name) {
+        if !concrete_names.contains(name) || name == query_root { fail .InvalidMutationRoot }
     }
-    let objects: Map<str, ObjectType> = Map.new()
+    if subscription is .Some(name) {
+        if !concrete_names.contains(name) || name == query_root || subscription == mutation_root { fail .InvalidSubscriptionRoot }
+    }
+    if !allow_root_references {
+        if root_referenced(mutation_root, types, unions) { fail .InvalidMutationRoot }
+        if root_referenced(subscription, types, unions) { fail .InvalidSubscriptionRoot }
+    }
+    let names: Map<str, TypeClass> = Map.new()
     let custom: Vec<str> = []
     let codecs: Map<str, ScalarCodec> = Map.new()
-    let enums: Map<str, EnumType> = Map.new()
     for codec in move scalars {
         let name = codec.name
-        check_name(name)?
-        if builtin(name) || custom.contains(name) { fail .DuplicateType { name: name.clone() } }
+        claim(mut names, name, .Leaf)?
         custom.push(name.clone())
         codecs.insert(name.clone(), move codec)
     }
-    let leaves = enum_types.clone()
+    let leaves = EnumSet {}
+    for def in enum_types {
+        claim(mut names, def.name, .Leaf)?
+        leaves.at.insert(def.name.clone(), leaves.defs.len())
+        leaves.defs.push(def.clone())
+    }
+    let declared = leaves.defs.len()
     for obj in types {
         for field in obj.fields {
-            infer_enum(mut leaves, field.ty.name, field.variants)?
-            for arg in field.args { infer_enum(mut leaves, arg.ty.name, arg.variants)? }
+            infer_enum(mut leaves, field.ty.name, field.variants, field.enum_type)?
+            for arg in field.args { infer_enum(mut leaves, arg.ty.name, arg.variants, arg.enum_type)? }
         }
     }
     for obj in definitions {
-        for field in obj.fields { infer_enum(mut leaves, field.ty.name, field.variants)? }
+        for field in obj.fields { infer_enum(mut leaves, field.ty.name, field.variants, field.enum_type)? }
     }
-    for def in leaves {
-        check_name(def.name)?
-        if builtin(def.name) || custom.contains(def.name) { fail .DuplicateType { name: def.name.clone() } }
+    for def in directives {
+        for arg in def.args { infer_enum(mut leaves, arg.ty.name, arg.variants, arg.enum_type)? }
+    }
+    let enums: Map<str, EnumType> = Map.new()
+    for i in 0..leaves.defs.len() {
+        let def = leaves.defs[i].clone()
+        if leaves.found.get_view(def.name) is .Some(found) { document_enum(mut def, found) }
+        if i >= declared { claim(mut names, def.name, .Leaf)? }
         check_enum(def)?
         custom.push(def.name.clone())
-        enums.insert(def.name.clone(), def.clone())
+        enums.insert(def.name.clone(), move def)
     }
+    let objects: Map<str, ObjectType> = Map.new()
     for t in types {
-        check_name(t.name)?
-        if builtin(t.name) || custom.contains(t.name) || objects.contains(t.name) {
-            fail .DuplicateType { name: t.name.clone() }
-        }
+        claim(mut names, t.name, .Output)?
         objects.insert(t.name.clone(), t.clone())
     }
-    let root_found = false
-    for obj in concrete {
-        if obj.name == query_root { root_found = true }
+    let union_names: Set<str> = Set.new()
+    let union_types: Map<str, UnionType> = Map.new()
+    for item in unions {
+        claim(mut names, item.name, .Output)?
+        let _ = union_names.insert(item.name.clone())
+        objects.insert(item.name.clone(), ObjectType { name: item.name.clone(), description: item.description.clone(), fields: [] })
+        union_types.insert(item.name.clone(), item.clone())
     }
-    if !root_found { fail .MissingQuery }
+    if !concrete_names.contains(query_root) { fail .MissingQuery }
     for t in types {
-        if t.fields.is_empty() && !union_names.contains(t.name) { fail .EmptyObject { name: t.name.clone() } }
+        if t.fields.is_empty() { fail .EmptyObject { name: t.name.clone() } }
         let seen: Set<str> = Set.new()
         for f in t.fields {
             check_name(f.name)?
             if !seen.insert(f.name.clone()) {
                 fail .DuplicateField { owner: t.name.clone(), name: f.name.clone() }
             }
-            if !builtin(f.ty.name) && !custom.contains(f.ty.name) && !objects.contains(f.ty.name) {
+            if !builtin(f.ty.name) && (names.lookup(f.ty.name) ?? .Input) == .Input {
                 fail .UnknownType { name: f.ty.name.clone() }
             }
         }
     }
     let inputs: Map<str, InputObject> = Map.new()
     for obj in definitions {
-        check_name(obj.name)?
-        if builtin(obj.name) || custom.contains(obj.name) || objects.contains(obj.name) || inputs.contains(obj.name) {
-            fail .DuplicateType { name: obj.name.clone() }
-        }
+        claim(mut names, obj.name, .Input)?
         if obj.fields.is_empty() { fail .EmptyObject { name: obj.name.clone() } }
         inputs.insert(obj.name.clone(), obj.clone())
     }
-    let r = Registry { unions: union_names, objects, custom, inputs, codecs, enums, query_root: query_root.clone(), mutation_root: mutation_root.clone() }
-    for obj in definitions { check_inputs(r, obj.name, obj.fields)? }
+    let r = Registry {
+        unions: union_names, objects, custom, inputs, codecs, enums, query_root, mutation_root,
+        subscription_root: subscription, description, limits, union_types,
+    }
+    for obj in definitions {
+        check_inputs(r, obj.name, obj.fields)?
+        if obj.one_of { check_one_of(obj)? }
+    }
     for obj in types {
         for field in obj.fields { check_inputs(r, field.name, field.args)? }
     }
-    // Required singular edges must terminate. Nullable edges and lists can stop.
-    let done: Set<str> = Set.new()
-    for _ in 0..definitions.len() {
-        for obj in definitions {
-            let ready = true
-            for d in obj.fields {
-                if d.ty.required && d.ty.lists.is_empty() && r.inputs.contains(d.ty.name) && !done.contains(d.ty.name) { ready = false }
-            }
-            if ready { let _ = done.insert(obj.name.clone()) }
-        }
-    }
-    for obj in definitions {
-        if !done.contains(obj.name) { fail .InputCycle { name: obj.name.clone() } }
-    }
+    check_input_cycles(definitions)?
+    check_directives(r, directives)?
+    for def in builtin_directives() { r.all_directives.push(def.clone()) }
+    for def in directives { r.all_directives.push(def.clone()) }
+    r.directives = move directives
     register_abstract(mut r, types, interfaces, unions)?
-    register_meta(mut r, types, definitions)
+    register_meta(mut r, definitions)
+    r
+}
+
+// Built-in directives cannot be redefined. Custom directives cannot be applied
+// to schema elements here, so a definition has no way to refer to itself.
+priv fn check_directives(r: Registry, directives: Vec<DirectiveDef>) fails { SchemaError } {
+    let names: Set<str> = Set.new()
+    for def in builtin_directives() { let _ = names.insert(def.name.clone()) }
+    let places = meta_enum_values("__DirectiveLocation")
+    for def in directives {
+        check_name(def.name)?
+        if !names.insert(def.name.clone()) { fail .DuplicateDirective { name: def.name.clone() } }
+        if def.locations.is_empty() { fail .InvalidDirectiveLocation { directive: def.name.clone(), location: "" } }
+        let seen: Set<str> = Set.new()
+        for place in def.locations {
+            if !places.contains(place) || !seen.insert(place.clone()) {
+                fail .InvalidDirectiveLocation { directive: def.name.clone(), location: place.clone() }
+            }
+        }
+        check_inputs(r, def.name, def.args)?
+    }
+}
+
+/// The directives of the specification, which every schema has.
+pub fn builtin_directives() -> Vec<DirectiveDef> {
+    let text = TypeRef { name: "String", required: true }
+    let condition = documented_input(condition_argument(), "The condition to test.", "")
+    let conditional: Vec<str> = ["FIELD", "FRAGMENT_SPREAD", "INLINE_FRAGMENT"]
+    [
+        DirectiveDef {
+            name: "include", args: [condition.clone()], locations: conditional.clone(),
+            description: .Some("Includes the field or fragment only when `if` is true."),
+        },
+        DirectiveDef {
+            name: "skip", args: [condition.clone()], locations: conditional.clone(),
+            description: .Some("Skips the field or fragment when `if` is true."),
+        },
+        DirectiveDef {
+            name: "deprecated", locations: ["FIELD_DEFINITION", "ARGUMENT_DEFINITION", "INPUT_FIELD_DEFINITION", "ENUM_VALUE"],
+            args: [Input { name: "reason", ty: text.clone(), fallback: .Some(.Str { value: DEFAULT_REASON }), description: .Some("Why it is deprecated and what to use instead.") }],
+            description: .Some("Marks an element that clients should stop using."),
+        },
+        DirectiveDef {
+            name: "specifiedBy", args: [Input { name: "url", ty: text, description: .Some("Where to read the specification.") }], locations: ["SCALAR"],
+            description: .Some("Gives the URL that specifies the behavior of a custom scalar."),
+        },
+        DirectiveDef {
+            name: "oneOf", locations: ["INPUT_OBJECT"],
+            description: .Some("Requires exactly one non-null member in the input object."),
+        },
+    ]
+}
+
+/// The same schema with other request limits.
+pub fn Registry.with_limits(move r: Registry, limits: Limits) -> Registry {
+    r.limits = limits
     r
 }
 
@@ -237,31 +415,150 @@ pub fn Registry.field(r: Registry, owner: str, name: str) -> Option<TypeRef> {
     .None
 }
 
-pub fn Registry.sdl(r: Registry) -> str {
+priv const DEFAULT_REASON: str = "No longer supported"
+
+// Whether a control character starts at `i`: U+0000 to U+001F, or U+007F to U+009F.
+priv fn control_at(text: str, i: u64) -> bool {
+    let c = text.byte(i)
+    c < ' ' || c == 0x7f || (c == 0xc2 && text.byte(i + 1) < 0xa0)
+}
+
+// A GraphQL string literal. §2.9.4 wants every control character escaped, and
+// JSON, whose escapes GraphQL shares, leaves U+007F to U+009F as they are.
+priv fn quoted(text: str) -> str {
+    let json = std.json.encode(text)
     let out = ""
+    let done: u64 = 0
+    for i in 0..json.len() {
+        if !control_at(json, i) { continue }
+        let wide = json.byte(i) == 0xc2
+        let code = if wide { json.byte(i + 1) } else { json.byte(i) }
+        out.push(json[done..i])
+        out.push("\\u00${hex_digit(code / 16)}${hex_digit(code % 16)}")
+        done = if wide { i + 2 } else { i + 1 }
+    }
+    out.push(json[done..json.len()])
+    out
+}
+
+priv fn hex_digit(n: u8) -> str {
+    let at = n.to_u64()
+    "0123456789abcdef"[at..at + 1].clone()
+}
+
+// A block string keeps `text` exactly only if stripping blank edges and the
+// common indentation changes nothing. Otherwise fall back to a quoted string.
+priv fn block_safe(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c != '\n' && c != '\t' && control_at(text, i) { return false }
+    }
+    let lines = text.split("\n")
+    if lines.len() < 2 || lines[0].trim().is_empty() || lines[lines.len() - 1].trim().is_empty() { return false }
+    for line in lines {
+        if !line.trim().is_empty() && !line.starts_with(" ") && !line.starts_with("\t") { return true }
+    }
+    false
+}
+
+// A description goes on its own lines above the element it documents.
+priv fn description_sdl(text: Option<str>, indent: str) -> str {
+    let .Some(value) = text else { return "" }
+    if !block_safe(value) { return "$indent${quoted(value)}\n" }
+    let out = "$indent\"\"\"\n"
+    for line in value.replace("\"\"\"", "\\\"\"\"").split("\n") {
+        if !line.is_empty() { out.push("$indent$line") }
+        out.push("\n")
+    }
+    out.push("$indent\"\"\"\n")
+    out
+}
+
+priv fn deprecated_sdl(reason: Option<str>) -> str {
+    let .Some(text) = reason else { return "" }
+    if text == DEFAULT_REASON { return " @deprecated" }
+    " @deprecated(reason: ${quoted(text)})"
+}
+
+priv fn arguments_sdl(r: Registry, args: Vec<Input>, indent: str) -> str {
+    if args.is_empty() { return "" }
+    let parts: Vec<str> = []
+    let documented = false
+    for d in args {
+        parts.push(input_sdl(r, d))
+        if d.description.is_some() { documented = true }
+    }
+    if !documented { return "(${std.text.join(parts, ", ")})" }
+    let out = "(\n"
+    let inner = "$indent  "
+    for i in 0..args.len() {
+        out.push(description_sdl(args[i].description, inner))
+        out.push("$inner${parts[i]}\n")
+    }
+    out.push("$indent)")
+    out
+}
+
+// §3.3.1: omit the definition when the default names already say the same.
+priv fn schema_sdl(r: Registry) -> str {
+    let out = description_sdl(r.description, "")
+    let needed = r.description.is_some() || r.query_root != "Query"
+    out.push("schema { query: ${r.query_root}")
     if r.mutation_root is .Some(name) {
-        out.push("schema { query: ${r.query_root} mutation: $name }\n")
-    } else if r.query_root != "Query" { out.push("schema { query: ${r.query_root} }\n") }
+        out.push(" mutation: $name")
+        if name != "Mutation" { needed = true }
+    } else if r.known_types.contains("Mutation") { needed = true }
+    if r.subscription_root is .Some(name) {
+        out.push(" subscription: $name")
+        if name != "Subscription" { needed = true }
+    } else if r.known_types.contains("Subscription") { needed = true }
+    if !needed { return "" }
+    out.push(" }\n")
+    out
+}
+
+/// The schema in the type system definition language, without built-in definitions.
+pub fn Registry.sdl(r: Registry) -> str {
+    let out = schema_sdl(r)
+    for def in r.directives {
+        out.push(description_sdl(def.description, ""))
+        out.push("directive @${def.name}${arguments_sdl(r, def.args, "")}")
+        if def.repeatable { out.push(" repeatable") }
+        out.push(" on ${std.text.join(def.locations, " | ")}\n")
+    }
     for name in r.custom {
         if r.enums.get_view(name) is .Some(def) {
+            let notes = enum_notes(def)
+            out.push(description_sdl(def.description, ""))
             out.push("enum $name {\n")
-            for token in def.values { out.push("  $token\n") }
+            for token in def.values {
+                if notes.lookup(token) is .Some(i) {
+                    out.push(description_sdl(def.notes[i].description, "  "))
+                    out.push("  $token${deprecated_sdl(def.notes[i].deprecated)}\n")
+                } else { out.push("  $token\n") }
+            }
             out.push("}\n")
         } else if r.codecs.get_view(name) is .Some(codec) {
+            out.push(description_sdl(codec.description, ""))
             out.push("scalar $name")
-            if codec.specified_by_url is .Some(url) { out.push(" @specifiedBy(url: ${std.json.encode(url)})") }
+            if codec.specified_by_url is .Some(url) { out.push(" @specifiedBy(url: ${quoted(url)})") }
             out.push("\n")
         }
     }
     for name in r.inputs.keys_view() {
         let .Some(obj) = r.inputs.get_view(name) else { continue }
-        out.push("input $name {\n")
-        for d in obj.fields { out.push("  ${input_sdl(r, d)}\n") }
+        out.push(description_sdl(obj.description, ""))
+        out.push("input $name${if obj.one_of { " @oneOf" } else { "" }} {\n")
+        for d in obj.fields {
+            out.push(description_sdl(d.description, "  "))
+            out.push("  ${input_sdl(r, d)}\n")
+        }
         out.push("}\n")
     }
     for name in r.objects.keys_view() {
         if name.starts_with("__") { continue }
         let .Some(t) = r.objects.get_view(name) else { continue }
+        out.push(description_sdl(t.description, ""))
         if r.unions.contains(name) {
             out.push("union $name = ${std.text.join(possible(r, name), " | ")}\n")
             continue
@@ -272,13 +569,8 @@ pub fn Registry.sdl(r: Registry) -> str {
         out.push(" {\n")
         for f in t.fields {
             if f.name.starts_with("__") { continue }
-            out.push("  ${f.name}")
-            if !f.args.is_empty() {
-                let args: Vec<str> = []
-                for d in f.args { args.push(input_sdl(r, d)) }
-                out.push("(${std.text.join(args, ", ")})")
-            }
-            out.push(": ${f.ty.sdl()}\n")
+            out.push(description_sdl(f.description, "  "))
+            out.push("  ${f.name}${arguments_sdl(r, f.args, "  ")}: ${f.ty.sdl()}${deprecated_sdl(f.deprecated)}\n")
         }
         out.push("}\n")
     }

@@ -23,7 +23,7 @@ CREATE TABLE notes (
     tenant_id integer NOT NULL,
     author_id uuid NOT NULL,
     title text NOT NULL CHECK (length(title) BETWEEN 1 AND 200),
-    body text,
+    body text CHECK (length(body) <= 20000),
     created_at timestamptz NOT NULL DEFAULT now(),
     deleted_at timestamptz,
     UNIQUE (tenant_id, title),

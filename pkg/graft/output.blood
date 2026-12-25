@@ -10,6 +10,8 @@ pub struct OutputType {
     pub ty: TypeRef,
     pub model: Option<ObjectType> = .None,
     pub variants: Vec<str> = [],
+    /// The enum behind `variants`, with its documentation.
+    pub enum_type: Option<EnumType> = .None,
     pub origin: str = "",
 }
 
@@ -43,7 +45,10 @@ impl QueryOutput for i32 {
 
 impl QueryOutput for f64 {
     fn output_type() -> OutputType { scalar_output("Float") }
-    fn output(value: f64) -> Result<std.json.Value, str> { resolved(value) }
+    fn output(value: f64) -> Result<std.json.Value, str> {
+        if !std.f64.is_finite(value) { return .Err(NON_FINITE) }
+        resolved(value)
+    }
 }
 
 impl<T: QueryOutput> QueryOutput for Option<T> {
@@ -61,6 +66,8 @@ impl<T: QueryOutput> QueryOutput for Option<T> {
     }
 }
 
+/// An item that fails keeps its own position: the engine reports the error there
+/// and applies the item's nullability.
 impl<T: QueryOutput> QueryOutput for Vec<T> {
     fn output_type() -> OutputType {
         let out = T.output_type()
@@ -72,7 +79,7 @@ impl<T: QueryOutput> QueryOutput for Vec<T> {
         for row in value {
             match T.output(row) {
                 .Ok(item) => items.push(move item),
-                .Err(message) => return .Err(message.clone()),
+                .Err(message) => items.push(failed(message)),
             }
         }
         .Ok(.List { items })
@@ -92,6 +99,7 @@ impl<T: QueryOutput> QueryOutput for Result<T, str> {
 pub fn enum_output(def: EnumType) -> OutputType {
     let out = scalar_output(def.name)
     out.variants = def.values.clone()
+    out.enum_type = .Some(def.clone())
     out
 }
 

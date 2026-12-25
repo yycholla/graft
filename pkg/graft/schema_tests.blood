@@ -1,0 +1,359 @@
+namespace graft
+
+priv fn sref(name: str) -> TypeRef { TypeRef { name: name.clone() } }
+priv fn sreq(name: str) -> TypeRef { TypeRef { name: name.clone(), required: true } }
+priv fn sjson(text: str) -> Option<std.json.Value> { try std.json.decode<std.json.Value>(text) }
+priv fn sobject(name: str, move fields: Vec<Field>) -> ObjectType { ObjectType { name: name.clone(), fields } }
+priv fn sinput(name: str, ty: TypeRef, fallback: str) -> Input {
+    Input { name: name.clone(), ty: ty.clone(), fallback: if fallback == "" { .None } else { sjson(fallback) } }
+}
+
+// A minimal valid schema that each test extends.
+priv fn small() -> Schema {
+    Schema { objects: [sobject("Query", [describe_field("ok", "Boolean", false)])] }
+}
+
+test "spec 3.3 schema omits its definition when default names say the same" {
+    let s = small()
+    assert Registry.build(small())?.sdl() == "type Query {\n  ok: Boolean\n}\n"
+    s.objects.push(sobject("Mutation", [describe_field("a", "Int", false)]))
+    s.objects.push(sobject("Subscription", [describe_field("b", "Int", false)]))
+    // Ordinary types with a root name would be taken for the root.
+    assert Registry.build(move s)?.sdl().starts_with("schema { query: Query }\n")
+    let roots = small()
+    roots.objects.push(sobject("Mutation", [describe_field("a", "Int", false)]))
+    roots.objects.push(sobject("Subscription", [describe_field("b", "Int", false)]))
+    roots.mutation = .Some("Mutation")
+    roots.subscription = .Some("Subscription")
+    assert Registry.build(move roots)?.sdl().starts_with("type Query")
+    // Any kind of type can take the name.
+    let leaf = small()
+    leaf.scalars.push(ScalarCodec.string("Subscription"))
+    assert Registry.build(move leaf)?.sdl().starts_with("schema { query: Query }\n")
+    let described = small()
+    described.description = .Some("Hi")
+    assert Registry.build(move described)?.sdl().starts_with("\"Hi\"\nschema { query: Query }\n")
+}
+
+test "spec 3.3.1 root types are distinct object types" {
+    for name in ["Query", "Missing", "Node", "Leaf"] {
+        for writes in [true, false] {
+            let s = small()
+            s.interfaces.push(sobject("Node", [describe_field("ok", "Boolean", false)]))
+            s.scalars.push(ScalarCodec.string("Leaf"))
+            if writes { s.mutation = .Some(name.clone()) } else { s.subscription = .Some(name.clone()) }
+            let result = try Registry.build(move s)
+            if writes { assert result is .Err(.InvalidMutationRoot) } else { assert result is .Err(.InvalidSubscriptionRoot) }
+        }
+    }
+    let s = small()
+    s.objects.push(sobject("Change", [describe_field("a", "Int", false)]))
+    s.mutation = .Some("Change")
+    s.subscription = .Some("Change")
+    assert (try Registry.build(move s)) is .Err(.InvalidSubscriptionRoot)
+    let missing = Schema { query: "Other", objects: small().objects }
+    assert (try Registry.build(move missing)) is .Err(.MissingQuery)
+}
+
+// `way` picks how something else refers to the root type `Change`.
+priv fn referring(way: str, writes: bool, allowed: bool) -> Schema {
+    let s = small()
+    let change = sobject("Change", [describe_field("ok", "Boolean", false)])
+    let node = sobject("Node", [describe_field("ok", "Boolean", false)])
+    if way == "field" { s.objects[0].fields.push(describe_field("leak", "Change", false)) }
+    if way == "interface field" { node.fields.push(describe_field("leak", "Change", false)) }
+    if way == "implements" { change.interfaces.push("Node") }
+    if way == "union" { s.unions.push(UnionType { name: "Any", members: ["Change"] }) }
+    if writes { s.mutation = .Some("Change") } else { s.subscription = .Some("Change") }
+    s.objects.push(move change)
+    s.interfaces.push(move node)
+    s.allow_root_references = allowed
+    s
+}
+
+test "spec 3.3.1 other types refer to write roots only when the schema allows it" {
+    for way in ["field", "interface field", "implements", "union"] {
+        assert (try Registry.build(referring(way, true, false))) is .Err(.InvalidMutationRoot)
+        assert (try Registry.build(referring(way, false, false))) is .Err(.InvalidSubscriptionRoot)
+        let _ = Registry.build(referring(way, true, true))?
+        let _ = Registry.build(referring(way, false, true))?
+    }
+    let _ = Registry.build(referring("", true, false))?
+}
+
+test "spec 3.2 descriptions survive as block or quoted strings" {
+    // Plain lines use a block string and escape its delimiter.
+    assert description_sdl(.Some("a\n  b \"\"\" c"), "  ") == "  \"\"\"\n  a\n    b \\\"\"\" c\n  \"\"\"\n"
+    // A block string would lose blank edges, common indentation or a return.
+    for text in ["", "one", "\na", "a\n", "a\n  ", "  a\n  b", "a\r\nb", "a\nb\u{1}"] {
+        assert description_sdl(.Some(text.clone()), "") == "${std.json.encode(text)}\n"
+    }
+    assert description_sdl(.None, "") == ""
+}
+
+test "spec 3.6 deprecated arguments and input fields must be optional" {
+    for required in [true, false] {
+        for fallback in ["", "1"] {
+            let d = Input { deprecated: .Some("old"), ..sinput("n", TypeRef { name: "Int", required }, fallback) }
+            let valid = !required || fallback != ""
+            let field = small()
+            field.objects[0].fields[0].args.push(d.clone())
+            let member = small()
+            member.inputs.push(InputObject { name: "In", fields: [d.clone()] })
+            let directive = small()
+            directive.directives.push(DirectiveDef { name: "d", locations: ["FIELD"], args: [d] })
+            for result in [(try Registry.build(move field)).is_ok(), (try Registry.build(move member)).is_ok(), (try Registry.build(move directive)).is_ok()] {
+                assert result == valid
+            }
+        }
+    }
+    let list = small()
+    list.objects[0].fields[0].args.push(Input { name: "n", ty: sref("Int").list(true), deprecated: .Some("old") })
+    assert (try Registry.build(move list)) is .Err(.InvalidDeprecation { name: "n", .. })
+}
+
+priv fn implementing(actual: Field, expected: Field) -> Schema {
+    let s = small()
+    s.interfaces.push(sobject("Node", [expected.clone()]))
+    s.objects.push(ObjectType { name: "Item", interfaces: ["Node"], fields: [actual.clone()] })
+    s
+}
+
+test "spec 3.6 implementations keep arguments, types and deprecation" {
+    let plain = Field { name: "f", ty: sref("Int"), args: [sinput("a", sref("Int"), "")] }
+    let _ = Registry.build(implementing(plain, plain))?
+    let old = Field { name: "f", ty: sref("Int"), args: [sinput("a", sref("Int"), "")], deprecated: .Some("old") }
+    let _ = Registry.build(implementing(plain, old))?
+    let _ = Registry.build(implementing(old, old))?
+    assert (try Registry.build(implementing(old, plain))) is .Err(.InvalidDeprecation { name: "f", .. })
+    let extra = plain.clone()
+    extra.args.push(sinput("b", sreq("Int"), "1"))
+    let _ = Registry.build(implementing(extra, plain))?
+    extra.args[1].fallback = .None
+    assert (try Registry.build(implementing(extra, plain))) is .Err(.InvalidInterface { .. })
+    // Argument types are invariant, results are covariant.
+    let strict = Field { name: "f", ty: sreq("Int"), args: [sinput("a", sref("Int"), "")] }
+    let _ = Registry.build(implementing(strict, plain))?
+    assert (try Registry.build(implementing(plain, strict))) is .Err(.InvalidInterface { .. })
+    let narrow_arg = Field { name: "f", ty: sref("Int"), args: [sinput("a", sreq("Int"), "")] }
+    assert (try Registry.build(implementing(narrow_arg, plain))) is .Err(.InvalidInterface { .. })
+}
+
+test "spec 3.7 interfaces need fields and cannot implement themselves" {
+    let empty = small()
+    empty.interfaces.push(sobject("Node", []))
+    assert (try Registry.build(move empty)) is .Err(.EmptyObject { name: "Node" })
+    let cycle = small()
+    for name in ["A", "B"] {
+        let other = if name == "A" { "B" } else { "A" }
+        cycle.interfaces.push(ObjectType { name: name.clone(), interfaces: [other.clone()], fields: [describe_field("x", "Int", false)] })
+    }
+    assert (try Registry.build(move cycle)) is .Err(.InvalidInterface { .. })
+}
+
+priv fn noted(values: Vec<str>) -> Result<Registry, SchemaError> {
+    let s = small()
+    let notes: Vec<EnumNote> = []
+    for value in values { notes.push(EnumNote { value: value.clone(), description: .Some("x") }) }
+    s.enums.push(EnumType { name: "Color", values: ["RED", "BLUE"], notes })
+    try Registry.build(move s)
+}
+
+test "spec 3.9 enum notes name each listed value at most once" {
+    assert noted(["RED"]).is_ok()
+    assert noted(["GREEN"]) is .Err(.UnknownEnumValue { owner: "Color", name: "GREEN" })
+    assert noted(["RED", "RED"]) is .Err(.DuplicateEnumValue { .. })
+}
+
+test "spec 3.10 oneOf members are nullable and have no default" {
+    let s = small()
+    s.inputs.push(InputObject { name: "Key", one_of: true, fields: [sinput("id", sref("ID"), ""), sinput("ids", sreq("ID").list(false), "")] })
+    assert Registry.build(move s)?.sdl().contains("input Key @oneOf {\n  id: ID\n  ids: [ID!]\n}")
+    for bad in [sinput("n", sreq("Int"), ""), sinput("n", sref("Int"), "1"), sinput("n", sref("Int").list(true), "")] {
+        let t = small()
+        t.inputs.push(InputObject { name: "Key", one_of: true, fields: [sinput("id", sref("ID"), ""), bad.clone()] })
+        assert (try Registry.build(move t)) is .Err(.InvalidOneOf { owner: "Key", name: "n" })
+    }
+    for case in ["{\"id\":\"1\"}", "{}", "{\"id\":null}", "{\"id\":\"1\",\"n\":2}"] {
+        let t = small()
+        t.inputs.push(InputObject { name: "Key", one_of: true, fields: [sinput("id", sref("ID"), ""), sinput("n", sref("Int"), "")] })
+        t.objects[0].fields[0].args.push(sinput("by", sref("Key"), case))
+        assert (try Registry.build(move t)).is_ok() == (case == "{\"id\":\"1\"}")
+    }
+}
+
+priv fn inputs_ok(defs: Vec<InputObject>) -> Result<Registry, SchemaError> {
+    let s = small()
+    s.inputs = defs.clone()
+    try Registry.build(move s)
+}
+
+test "spec 3.10 default values must not form a cycle" {
+    // The examples of the rule: a self reference, and one through two types.
+    let own = InputObject { name: "A", fields: [sinput("x", sref("A"), "{}")] }
+    assert inputs_ok([own]) is .Err(.DefaultCycle { owner: "A", name: "x" })
+    let first = InputObject { name: "A", fields: [sinput("b", sref("B"), "{}")] }
+    let second = InputObject { name: "B", fields: [sinput("a", sref("A"), "{}")] }
+    assert inputs_ok([first, second]) is .Err(.DefaultCycle { .. })
+    // An explicit member stops its default from applying, at any depth.
+    let stop = InputObject { name: "A", fields: [sinput("x", sref("A"), "{\"x\":null}")] }
+    assert inputs_ok([stop]).is_ok()
+    let deep = InputObject { name: "A", fields: [sinput("x", sref("A"), "{\"x\":{\"x\":{}}}")] }
+    assert inputs_ok([deep]) is .Err(.DefaultCycle { .. })
+    let list = InputObject { name: "A", fields: [sinput("x", sref("A").list(false), "[]"), sinput("y", sref("A").list(false), "[{\"x\":[]}]")] }
+    assert inputs_ok([list]) is .Err(.DefaultCycle { owner: "A", name: "y" })
+    // A required loop has no finite value, a list or nullable step has one.
+    let need = InputObject { name: "A", fields: [sinput("x", sreq("A"), "")] }
+    assert inputs_ok([need]) is .Err(.InputCycle { name: "A" })
+    let open = InputObject { name: "A", fields: [sinput("x", sreq("A").list(true), ""), sinput("y", sref("A"), "")] }
+    assert inputs_ok([open]).is_ok()
+}
+
+test "spec 3.10 long default chains and large schemas build in linear time" {
+    let s = small()
+    let count: u64 = 2000
+    for i in 0..count {
+        let fields: Vec<Input> = [sinput("n", sref("Int"), "")]
+        // Two defaults per type would mean 2^2000 visits if each path were walked.
+        if i + 1 < count {
+            fields.push(sinput("a", sreq("I${i + 1}"), "{}"))
+            fields.push(sinput("b", sref("I${i + 1}"), "{}"))
+        }
+        s.inputs.push(InputObject { name: "I$i", fields })
+        s.enums.push(EnumType { name: "E$i", values: ["A"] })
+        let field = Field { name: "e", ty: sref("E$i"), args: [sinput("in", sref("I$i"), "{}")] }
+        s.objects.push(sobject("T$i", [field, describe_field("next", "T${(i + 1) % count}", false)]))
+    }
+    let r = Registry.build(move s)?
+    assert r.type_names.len() > 3 * count
+    assert r.sdl().contains("input I1999 {\n  n: Int\n}")
+}
+
+test "spec 3.10 defaults are checked against their own type" {
+    let inner = InputObject { name: "In", fields: [sinput("need", sreq("Int"), ""), sinput("color", sref("Int"), "1")] }
+    for case in [("{\"need\":1}", true), ("{}", false), ("{\"need\":null}", false), ("{\"need\":1,\"x\":1}", false), ("{\"need\":1,\"color\":\"a\"}", false), ("[]", false), ("null", true)] {
+        let s = small()
+        s.inputs.push(inner.clone())
+        s.objects[0].fields[0].args.push(sinput("in", sref("In"), case.0))
+        assert (try Registry.build(move s)).is_ok() == case.1
+    }
+}
+
+priv fn directive_ok(def: DirectiveDef) -> Result<Registry, SchemaError> {
+    let s = small()
+    s.directives.push(def.clone())
+    try Registry.build(move s)
+}
+
+test "spec 3.13 directive definitions are unique, located and typed" {
+    let tag = DirectiveDef { name: "tag", locations: ["FIELD"] }
+    assert directive_ok(tag).is_ok()
+    for name in ["skip", "include", "deprecated", "specifiedBy", "oneOf"] {
+        assert directive_ok(DirectiveDef { name: name.clone(), locations: ["FIELD"] }) is .Err(.DuplicateDirective { .. })
+    }
+    assert directive_ok(DirectiveDef { name: "__tag", locations: ["FIELD"] }) is .Err(.InvalidName { .. })
+    let places: Vec<Vec<str>> = [[], ["FIELDS"], ["FIELD", "FIELD"]]
+    for locations in places {
+        assert directive_ok(DirectiveDef { name: "tag", locations: locations.clone() }) is .Err(.InvalidDirectiveLocation { .. })
+    }
+    assert directive_ok(DirectiveDef { name: "tag", locations: meta_enum_values("__DirectiveLocation") }).is_ok()
+    let object = DirectiveDef { name: "tag", locations: ["FIELD"], args: [sinput("a", sref("Query"), "")] }
+    assert directive_ok(object) is .Err(.UnknownType { .. })
+    let twice = DirectiveDef { name: "tag", locations: ["FIELD"], args: [sinput("a", sref("Int"), ""), sinput("a", sref("Int"), "")] }
+    assert directive_ok(twice) is .Err(.DuplicateField { .. })
+    let hidden = DirectiveDef { name: "tag", locations: ["FIELD"], args: [sinput("__a", sref("Int"), "")] }
+    assert directive_ok(hidden) is .Err(.InvalidName { .. })
+    let s = small()
+    s.directives.push(tag.clone())
+    s.directives.push(tag)
+    assert (try Registry.build(move s)) is .Err(.DuplicateDirective { name: "tag" })
+}
+
+test "spec 3.13 directive definitions and deprecations print in SDL" {
+    let s = small()
+    let first = Input { deprecated: .Some("No longer supported"), ..sinput("a", sref("Int"), "1") }
+    let second = Input { deprecated: .Some("Say \"b\""), ..sinput("b", sref("Int"), "") }
+    s.directives.push(DirectiveDef { name: "tag", locations: ["FIELD", "QUERY"], repeatable: true, args: [first, second] })
+    s.objects[0].fields[0].deprecated = .Some("")
+    let sdl = Registry.build(move s)?.sdl()
+    assert sdl.contains(r#"directive @tag(a: Int = 1 @deprecated, b: Int @deprecated(reason: "Say \"b\"")) repeatable on FIELD | QUERY"#)
+    assert sdl.contains(r#"ok: Boolean @deprecated(reason: "")"#)
+}
+
+test "spec 3.5 custom scalar constants print unquoted member names" {
+    let s = small()
+    s.scalars.push(ScalarCodec.string("Any"))
+    let r = Registry.build(move s)?
+    let value = sjson(r#"{"a":[1,{"b_2":"x\"y"}],"true":null}"#) ?? .Null
+    assert constant_sdl(r, sref("Any"), value) == r#"{a: [1, {b_2: "x\"y"}], true: null}"#
+    assert printable(value)
+    // GraphQL has no syntax for such a member, so the default is refused.
+    assert !printable(sjson(r#"[{"a-b":1}]"#) ?? .Null)
+}
+
+/// How warm it is.
+@derive(Copy, Enum, std.Json)
+@Enum(docs: true)
+priv enum Warmth {
+    /// Below zero.
+    COLD,
+    @Enum(description: "Above zero.") WARM,
+    @Enum(deprecated: "Use WARM") HOT,
+}
+
+/// Internal wording.
+@derive(Object)
+@Object(description: "A reading.", docs: true)
+priv struct Gauge {
+    /// Celsius.
+    @Object(expose: true) pub degrees: i32,
+    @Object(expose: true, description: "Kelvin.", deprecated: "Use degrees") pub kelvin: Option<i32>,
+    /// Not for clients.
+    @Object(expose: true, description: "") pub note: str,
+    /// Never exposed.
+    pub secret: str,
+}
+
+/// Picks one reading.
+@derive(InputType, std.Json)
+@InputType(one_of: true, docs: true)
+priv struct ReadingKey {
+    /// By number.
+    @InputType(expose: true) pub number: Option<i32>,
+    @InputType(expose: true, deprecated: "Use number") pub label: Option<str>,
+}
+
+test "spec 3.2 derived types publish comments, descriptions and deprecations" {
+    let s = small()
+    s.objects.push(Gauge.description())
+    s.inputs.push(ReadingKey.input_type())
+    s.enums.push(Warmth.enum_type())
+    let sdl = Registry.build(move s)?.sdl()
+    assert sdl.contains("\"How warm it is.\"\nenum Warmth {\n  \"Below zero.\"\n  COLD\n  \"Above zero.\"\n  WARM\n  HOT @deprecated(reason: \"Use WARM\")\n}")
+    assert sdl.contains("\"A reading.\"\ntype Gauge {\n  \"Celsius.\"\n  degrees: Int!\n  \"Kelvin.\"\n  kelvin: Int @deprecated(reason: \"Use degrees\")\n  note: String!\n}")
+    assert sdl.contains("\"Picks one reading.\"\ninput ReadingKey @oneOf {\n  \"By number.\"\n  number: Int\n  label: String @deprecated(reason: \"Use number\")\n}")
+}
+
+@derive(Arguments)
+@Arguments(docs: true)
+priv struct PickArgs {
+    /// Which one.
+    pub key: ReadingKey,
+    pub others: Option<Vec<ReadingKey>>,
+    @Arguments(deprecated: "Unused") pub limit: Option<i32>,
+}
+
+@derive(Query)
+priv service Station { fn pick(input: PickArgs) -> str }
+priv layer Station.Fixed: Station {
+    fn pick(input: PickArgs) -> str { "${input.key.number ?? 0} ${input.key.label ?? "-"} ${(input.others ?? []).len()}" }
+}
+
+test "spec 3.10 derived oneOf inputs decode into the resolver argument" {
+    provide { Station.Fixed, Station.Routes, Unrestricted } {
+        let r = Station.schema_with(QueryOptions { inputs: [ReadingKey.input_type()] })?
+        assert r.sdl().contains("pick(\n    \"Which one.\"\n    key: ReadingKey!\n    others: [ReadingKey!]\n    limit: Int @deprecated(reason: \"Unused\")\n  ): String!")
+        assert r.execute("{ pick(key: {number: 3}) }", "{}")? == r#"{"data":{"pick":"3 - 0"}}"#
+        assert r.execute(r#"{ pick(key: {label: "x"}, others: [{number: 1}, {label: "y"}]) }"#, "{}")? == r#"{"data":{"pick":"0 x 2"}}"#
+    }
+}

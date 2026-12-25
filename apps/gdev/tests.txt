@@ -1,39 +1,84 @@
 gdev.ratchet rejects replacements even with an unchanged count
+graft.a document that repeats shared fragments validates in bounded time
+graft.a read-only request cannot reach the mutation root through other types
+graft.a shared fragment reports its error once
+graft.a type header accepts only its own attributes
 graft.abstract fields check concrete policies and compact mixed list error paths
 graft.access policy can reject schema discovery through aliases and fragments
+graft.argument records keep their defaults only when the client omits them
 graft.coercion rejects malformed and incompatible inputs
+graft.comments are published only with docs: true
+graft.custom scalar literals count towards the values limit
 graft.derive typed fields
 graft.derived enum and string codec
 graft.derived fields use enum names and custom numeric mappings
 graft.derived input and output enums register once and reject conflicting definitions
 graft.derived input objects and field arguments agree on nested list wrappers
+graft.derived inputs bind every kind of field without std.Json
 graft.derived projection preserves nullable fields and string IDs
 graft.derived query batches typed object fields and preserves error paths
 graft.derived query custom root and renamed list
 graft.derived query routes
+graft.derived recursive inputs describe and bind themselves
+graft.derived schemas take request limits
+graft.expose: false keeps a field and its value out
 graft.field errors include alias and list path and preserve siblings
 graft.field policy partitions batches and compacts list paths per request
 graft.fragment work is bounded across distinct response parents
 graft.generated registration rejects unknown owners and projected field collisions
 graft.generated resolver respects field authorization and directive exclusion
 graft.generated schemas accept explicit custom codecs and refuse missing ones
+graft.http.Body MUST: Accept picks the supported type with the highest priority
+graft.http.Body MUST: Content-Type, charset and length are sent, and HEAD has no body
+graft.http.Body MUST: repeated Accept lines form one list
+graft.http.Body SHOULD: 406 when no supported type is acceptable
+graft.http.Body SHOULD: a legacy client gets application/json only for 2xx
+graft.http.Execution: a mutation runs once even when it fails
+graft.http.GET MUST: a mutation is refused with 405 and Allow before anything runs
+graft.http.GET MUST: parameters are form-encoded in the query string
+graft.http.GET MUST: variables and extensions are JSON objects
 graft.http.GET decodes form encoding and never runs a mutation
+graft.http.GET: empty optional parameters count as omitted, and null is an operation name
+graft.http.JSON Encoding MUST: unknown members are ignored
+graft.http.JSON Encoding: null optional parameters count as omitted
+graft.http.Media Types MUST: a missing charset means UTF-8, and other charsets are refused
+graft.http.POST SHOULD: a missing or unsupported Content-Type is refused with 415
 graft.http.POST executes with variables and an operation name
+graft.http.Request MUST: POST with application/json is supported
+graft.http.Request MUST: text with a lone surrogate is refused, not altered
+graft.http.Request: an extreme number is an error, not a crash
+graft.http.Status Codes MUST and SHOULD: data without errors is 200, and data with errors is 294
+graft.http.Status Codes SHOULD: a body that is not JSON is 400
+graft.http.Status Codes SHOULD: a document that does not parse is 400 with a location
+graft.http.Status Codes SHOULD: a refused request is 403, and server faults are 500
+graft.http.Status Codes SHOULD: an undetermined operation is 422
+graft.http.Status Codes SHOULD: an unsupported method is 405 with Allow
+graft.http.Status Codes SHOULD: oversized requests are 413, 414 and 431
+graft.http.Status Codes SHOULD: parameters of the wrong shape are 422
+graft.http.Status Codes SHOULD: variables that cannot be coerced are 422
+graft.http.Validation SHOULD: an invalid document is 422 with every error
 graft.http.access denial maps to 403 without resolver calls
 graft.http.atomic endpoint rolls back and hides commit failures
 graft.http.damaged requests always get a response
 graft.http.media types are negotiated in both directions
 graft.http.request errors use the recommended status codes before any resolver
 graft.http.slow requests leave the server responsive and overload is refused
+graft.http.subscriptions are refused with 422 before anything runs
+graft.inferred enums keep their documentation
 graft.input object defaults and required cycles
 graft.invalid enum definitions and leaf type collisions fail registration
 graft.invalid schema inputs fail at registration
+graft.limits follow the registry
+graft.locations count characters and all line endings
+graft.metadata fields have an allowance of their own
 graft.multi root batching aliases context and argument isolation
 graft.mutation aliases execute serially and merged keys write once
 graft.mutation introspection operation selection and query isolation
 graft.mutation root cannot be returned by a query or used as both roots
+graft.nested inputs use the published name of a hand-written type
 graft.non-null violation bubbles to the operation root
 graft.omission and explicit null have different semantics
+graft.only id, scalar and expose expose a field
 graft.parse input values
 graft.prepare variables
 graft.prepared execution isolates loader edits and rechecks the active policy
@@ -47,52 +92,178 @@ graft.spec 2.1 ignored tokens include BOM between tokens
 graft.spec 2.1 names are case sensitive and may contain digits after the first character
 graft.spec 2.10 numeric tokens reject malformed numbers and allow adjacent negative values
 graft.spec 2.9 named fragments merge across definitions and distinct parents
+graft.spec 2.9.4 no surrogate code point has an escape
+graft.spec 2.9.4 only later lines set the block string indent
+graft.spec 2.9.4 strings escape every control character
+graft.spec 3.10 default values must not form a cycle
+graft.spec 3.10 defaults are checked against their own type
+graft.spec 3.10 derived oneOf inputs decode into the resolver argument
+graft.spec 3.10 long default chains and large schemas build in linear time
+graft.spec 3.10 oneOf members are nullable and have no default
 graft.spec 3.10 required singular input cycles versus list recursion
+graft.spec 3.10.1 oneOf variables hold exactly one non-null member
 graft.spec 3.11 list coercion wraps each singleton at the required depth
+graft.spec 3.13 derived operations carry descriptions and deprecations into an editable schema
+graft.spec 3.13 directive definitions and deprecations print in SDL
+graft.spec 3.13 directive definitions are unique, located and typed
+graft.spec 3.2 built-in definitions have descriptions but no SDL
+graft.spec 3.2 derived types publish comments, descriptions and deprecations
+graft.spec 3.2 descriptions survive as block or quoted strings
+graft.spec 3.3 schema omits its definition when default names say the same
+graft.spec 3.3.1 other types refer to write roots only when the schema allows it
+graft.spec 3.3.1 root types are distinct object types
 graft.spec 3.5 Int input boundaries and ID coercion
+graft.spec 3.5 custom scalar constants print unquoted member names
 graft.spec 3.5 custom scalar input and result coercion are distinct
+graft.spec 3.5 custom scalar results must be valid JSON
+graft.spec 3.5.1 JSON integers may use a fraction or exponent form
+graft.spec 3.5.1 extreme exponents are refused without overflow
+graft.spec 3.5.1 whole numbers print as Int literals
+graft.spec 3.5.2 Float input must be finite
+graft.spec 3.5.2 non-finite floats raise errors at every depth
+graft.spec 3.5.2 typed results report non-finite floats
+graft.spec 3.5.3 variables refuse lone surrogates
+graft.spec 3.5.6 JSON that looks like an internal marker stays plain data
+graft.spec 3.5.6 custom scalar literals take lists objects enums and variables
+graft.spec 3.6 deprecated arguments and input fields must be optional
+graft.spec 3.6 implementations keep arguments, types and deprecation
+graft.spec 3.6.1 whole number defaults are valid for Int
 graft.spec 3.7 interface contracts require invariant arguments and covariant results
+graft.spec 3.7 interfaces need fields and cannot implement themselves
 graft.spec 3.8 unions require distinct concrete object members
 graft.spec 3.9 and 6.4 invalid resolver values cause located errors without exposing values
 graft.spec 3.9 enum literals and JSON variables have distinct syntax
+graft.spec 3.9 enum notes name each listed value at most once
+graft.spec 4 introspection does not spend the results of the request
+graft.spec 4 nested introspection stays bounded
+graft.spec 4 row visibility does not apply to introspection
 graft.spec 4.1 typename uses the concrete owner and honors aliases
 graft.spec 4.2 abstract types expose interfaces and concrete possible types
+graft.spec 4.2 deprecated elements appear only on request
 graft.spec 4.2 enum metadata scalar URLs and typed defaults agree with SDL
 graft.spec 4.2 fields exclude implicit meta-fields and introspection describes itself
+graft.spec 4.2 introspection types match the specification
 graft.spec 4.2 schema and type lookup require no application resolver
 graft.spec 4.2 schema discovery with reusable field input and type reference fragments
+graft.spec 4.2 schema lists its roots and description
+graft.spec 4.2 the deepest GraphiQL introspection query fits the default limits
+graft.spec 4.2.1 directives list the built-in and the custom ones
+graft.spec 4.2.2 every kind of type has its own fields and null for the rest
 graft.spec 4.2.2 input defaults and type wrappers preserve each nullability level
+graft.spec 5.1.1 executable definitions only
 graft.spec 5.2 operation names are unique and anonymous operations stand alone
+graft.spec 5.2.1.1 operation type existence
+graft.spec 5.2.2.1 operation name uniqueness
+graft.spec 5.2.3.1 lone anonymous operation
+graft.spec 5.2.4.1 a subscription must select a field
+graft.spec 5.2.4.1 subscription root refuses skip and include
+graft.spec 5.2.4.1 subscription single root field
 graft.spec 5.3 and 5.5 abstract selections validate against static types and possible overlaps
 graft.spec 5.3 field selection requires appropriate subselections
+graft.spec 5.3.1 field selections
 graft.spec 5.3.2 and 5.7 skipped selections still participate in validation
 graft.spec 5.3.2 conflicts include nested aliases and distinct variables with equal values
 graft.spec 5.3.2 equivalent arguments merge regardless of object or argument order
+graft.spec 5.3.2 field selection merging
+graft.spec 5.3.2 merging compares nested selections of merged fields
+graft.spec 5.3.3 leaf field selections
 graft.spec 5.4 arguments must be known unique and supplied when required
+graft.spec 5.4.1 argument names
+graft.spec 5.4.2 argument uniqueness
+graft.spec 5.4.3 required arguments
 graft.spec 5.5 and 5.8 fragment usage spans operations but variable scope does not
 graft.spec 5.5 unknown unused duplicate and impossible fragments
+graft.spec 5.5.1.1 fragment name uniqueness
+graft.spec 5.5.1.2 fragment spread type existence
+graft.spec 5.5.1.3 fragments on object interface or union types
+graft.spec 5.5.1.4 fragments must be used
+graft.spec 5.5.2.1 fragment spread target defined
+graft.spec 5.5.2.2 fragment spreads must not form cycles
+graft.spec 5.5.2.3.1 object spreads in object scope
+graft.spec 5.5.2.3.2 abstract spreads in object scope
+graft.spec 5.5.2.3.3 object spreads in abstract scope
+graft.spec 5.5.2.3.4 abstract spreads in abstract scope
 graft.spec 5.6 input object fields reject duplicates unknowns and missing required values
+graft.spec 5.6.1 oneOf literals hold exactly one non-null member
+graft.spec 5.6.1 values of correct type
+graft.spec 5.6.2 input object field names
+graft.spec 5.6.3 input object field uniqueness
+graft.spec 5.6.4 input object required fields
 graft.spec 5.7 directives are known non-repeatable and require a Boolean condition
+graft.spec 5.7.1 directives are defined
+graft.spec 5.7.2 directives are in valid locations
+graft.spec 5.7.3 directives are unique per location
 graft.spec 5.8 variable definitions and usages
 graft.spec 5.8 variables in nested fragments belong to the operation
+graft.spec 5.8.1 variable uniqueness
+graft.spec 5.8.2 variables are input types
+graft.spec 5.8.3 all variable uses defined
+graft.spec 5.8.4 all variables used
+graft.spec 5.8.5 a default relaxes only the outer list
+graft.spec 5.8.5 all variable usages are allowed
 graft.spec 6.1 and 7.1.3 request errors prevent execution of even valid siblings
 graft.spec 6.1 operation selection requires an exact name only for multiple queries
 graft.spec 6.1 validation covers unselected queries before any execution
 graft.spec 6.1 variable default precedes input field default and explicit null overrides both
+graft.spec 6.1.2 deeply nested unknown members are named
+graft.spec 6.1.2 every variable error is reported at its definition
 graft.spec 6.1.2 only selected operation coerces request variables and evaluates directives
+graft.spec 6.2.2 atomic mode rolls back when a limit is reached and reports where
+graft.spec 6.2.2 only the root fields of a mutation operation run serially
 graft.spec 6.2.2 query only schema rejects mutation operations
+graft.spec 6.2.2 the byte budget keeps earlier writes and stops later ones
+graft.spec 6.2.3 derived services declare typed subscription fields
+graft.spec 6.2.3 ordinary execution refuses subscriptions before any resolver
+graft.spec 6.2.3.1 a field that may not be read never opens its source
+graft.spec 6.2.3.1 a source that fails to open is a request error with no data
+graft.spec 6.2.3.1 invalid requests and denied fields never open the source
+graft.spec 6.2.3.2 a source error completes the response stream with that error
+graft.spec 6.2.3.2 an internal failure such as revoked access cancels the source
+graft.spec 6.2.3.2 each event runs the whole selection in order and execution errors do not end the stream
+graft.spec 6.2.3.2 every event has its own result budget
+graft.spec 6.2.3.3 unsubscribe closes the source once
 graft.spec 6.3 and 6.4 mixed union results batch by concrete owner and retain response order
 graft.spec 6.3 and 7.2 merged selections preserve first occurrence order and serialize ID as string
 graft.spec 6.3 field collection uses both directives and first included occurrence
 graft.spec 6.3 skipped spread does not suppress later inclusion or leak merged fields
+graft.spec 6.3.2 a null condition is not true
+graft.spec 6.3.2 merged fragments keep document order for each type
+graft.spec 6.3.2 one fragment under different types keeps every type's fields
+graft.spec 6.3.2 response keys follow the first occurrence for each concrete type
 graft.spec 6.3.4 serial mutation completes children before the next root field
 graft.spec 6.4 invalid and missing runtime types yield located errors with null propagation
 graft.spec 6.4.1 concrete defaults agree across fragments and access checks
 graft.spec 6.4.1 explicit null at a defaulted required argument preserves siblings
+graft.spec 6.4.3 backend JSON cannot imitate a failed item
 graft.spec 6.4.3 runtime resolver can map a provider discriminator to an object
+graft.spec 6.4.4 a finished write is kept when a later one fills the budget
+graft.spec 6.4.4 a limit reached after a write keeps its data and stops later fields
+graft.spec 6.4.4 a non-null chain reports one error at its source
+graft.spec 6.4.4 a null counts too
+graft.spec 6.4.4 a value repeated through aliases counts every time
 graft.spec 6.4.4 and 7.1.4 nullable elements preserve siblings and original aliased error path
+graft.spec 6.4.4 list items fail at their own index
+graft.spec 6.4.4 no budget loses a finished write
+graft.spec 6.4.4 no response is longer than its byte budget
 graft.spec 6.4.4 non-null element failure nulls the list once
+graft.spec 6.4.4 nothing runs after a limit, even when it would fit
+graft.spec 6.4.4 one limit gives one error and keeps the fields that finished
+graft.spec 6.4.4 row visibility never hides a failed item
+graft.spec 6.4.4 rows beyond the limit make their list null with one error
+graft.spec 7 the byte budget counts exactly the response text
+graft.spec 7.1 a limit reached before any resolver is a request error
+graft.spec 7.1 a long alias is refused before it is repeated for every row
+graft.spec 7.1 a response that can never fit is a request error
+graft.spec 7.1 errors list every merged occurrence of the field across fragment types
 graft.spec 7.1 execution error at non-null root returns null data and one located error
+graft.spec 7.1 repeated locations are bounded per error
+graft.spec 7.1 the byte budget bounds the number of errors
+graft.spec 7.1.3 a refusal never has an empty errors list
+graft.spec 7.2 a scalar cannot write text that is not a JSON number
+graft.strict execution refuses denied reads, and writes before they run
+graft.surrogate checks tolerate malformed JSON
+graft.the fields limit counts only the executed operation
+graft.the values limit counts variables at every use
 graft.transaction failures never return successful mutation data
 graft.transaction starts only after operation selection validation and authorization
 graft.typed arguments bind IDs and optional fields without struct JSON
@@ -101,9 +272,12 @@ graft.typed field schemas register enums and bind coerced defaults and variables
 graft.typed projections of object lists omit unmarked fields
 graft.typed relationships compact parent keys and preserve per-row errors
 graft.typed resolver helpers round trip coerced arguments and results
+graft.uses of one enum agree and a declared enum wins
 graft.validate against an independent schema with multiple root fields
+graft.validation reports independent errors together up to a cap
 graft.variable types preserve nullability at each list level
 graphed.SQL scope filters before pagination and applies to child batches
+graphed.a generated graph publishes enum documentation
 graphed.aliases and merged selections share reads and escape text
 graphed.assigned columns stay out of inputs and reach the policy check
 graphed.atomic generated mutations share SQL state and roll back nullable errors
@@ -148,6 +322,7 @@ graphed.update keeps omitted columns and rejects null for required ones
 graphed.write policy denies before SQL and scopes both row versions
 graphed.write registration requires keys, allowlists and a separate root
 notes.members cannot delete and cannot read another email
+notes.one request cannot run an unbounded number of statements
 notes.session tokens are hashed before they reach SQL
 server.server authenticates before running GraphQL
 viewer.standalone viewer

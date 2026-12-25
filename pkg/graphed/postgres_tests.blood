@@ -24,7 +24,7 @@ priv layer PgFailure: PgRoutes {
 test "postgres resolver keeps driver failures private" {
     let r = graft.Registry.new([graft.ObjectType { name: "Query", fields: [graft.describe_field("viewer", "String", false)] }], [])?
     provide { Unrestricted, PgFailure, PgResolver } {
-        assert r.execute("{ me:viewer }", "{}")? == r#"{"data":{"me":null},"errors":[{"message":"Database read failed","path":["me"]}]}"#
+        assert r.execute("{ me:viewer }", "{}")? == r#"{"data":{"me":null},"errors":[{"message":"Database read failed","locations":[{"line":1,"column":3}],"path":["me"]}]}"#
     }
 }
 

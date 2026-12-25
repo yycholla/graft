@@ -48,6 +48,15 @@ def send(query, variables=None, token="ada-token", get=False):
         return error.code, json.load(error)
 
 
+def send_raw(body):
+    request = Request(URL, body.encode(), {"Authorization": "Bearer ada-token", "Content-Type": "application/json"})
+    try:
+        with urlopen(request, timeout=20) as response:
+            return response.status
+    except HTTPError as error:
+        return error.code
+
+
 def check(name, actual, expected):
     if actual != expected:
         raise SystemExit(f"FAIL {name}\n  expected {expected}\n  actual   {actual}")
@@ -85,8 +94,10 @@ def missing_path():
         return error.code
 
 
-def failure(field, message):
-    return 294, {"data": None, "errors": [{"message": message, "path": [field]}]}
+def failure(query, field, message, start=None):
+    """Every query here is one line, so the column is the field's offset."""
+    place = {"line": 1, "column": query.index(start or field) + 1}
+    return 294, {"data": None, "errors": [{"message": message, "locations": [place], "path": [field]}]}
 
 
 BLOCKED = f"SELECT count(*) FROM pg_stat_activity WHERE usename = '{ROLE}' AND wait_event_type = 'Lock'"
@@ -104,12 +115,14 @@ def scenarios(server):
           (200, {"data": {"createNote": {"title": "First", "author": {"name": "Ada"}}}}))
     check("session assigns ownership", psql("SELECT tenant_id, author_id FROM notes WHERE title = 'First'", DB), f"1|{ADA}")
     for name, value in (("tenantId", 2), ("authorId", f'"{EVE}"')):
-        check(f"client {name} refused", send(f'mutation{{createNote(input:{{title:"Forged",{name}:{value}}}){{id}}}}'),
-              (422, {"errors": [{"message": f"Invalid input {name}"}]}))
+        forged = f'mutation{{createNote(input:{{title:"Forged",{name}:{value}}}){{id}}}}'
+        check(f"client {name} refused", send(forged),
+              (422, {"errors": [{"message": f"Invalid input {name}",
+                                 "locations": [{"line": 1, "column": forged.index("input") + 1}]}]}))
     check("same title in another tenant", send(ADD, {"t": "First"}, "eve-token"),
           (200, {"data": {"createNote": {"title": "First", "author": {"name": "Eve"}}}}))
     psql(f"DELETE FROM notes WHERE author_id = '{EVE}'", DB)
-    check("duplicate title", send(ADD, {"t": "First"}), failure("createNote", "Constraint violation"))
+    check("duplicate title", send(ADD, {"t": "First"}), failure(ADD, "createNote", "Constraint violation"))
     check("nested read", send("{notes{totalCount items{title author{name notes{title}}}}}", get=True),
           (200, {"data": {"notes": {"totalCount": 1, "items": [
               {"title": "First", "author": {"name": "Ada", "notes": [{"title": "First"}]}}]}}}))
@@ -118,16 +131,22 @@ def scenarios(server):
     batch = 'mutation{%s}' % " ".join(
         f'{key}:createNote(input:{{title:"{title}"}}){{title}}'
         for key, title in (("a", "Temp"), ("b", "First")))
-    check("atomic rollback response", send(batch), failure("b", "Constraint violation"))
+    check("atomic rollback response", send(batch), failure(batch, "b", "Constraint violation", "b:createNote"))
     check("atomic rollback state", count("title = 'Temp'"), 0)
 
     first = psql("SELECT id FROM notes WHERE title = 'First'", DB)
     edit = 'mutation($id:UUID!){updateNote(id:$id, input:{body:"x"}){body}}'
     drop = "mutation($id:UUID!){deleteNote(id:$id){title}}"
-    check("edit another author's note", send(edit, {"id": first}, "lin-token"), failure("updateNote", "Not found"))
-    check("edit across tenants", send(edit, {"id": first}, "eve-token"), failure("updateNote", "Not found"))
-    check("member delete", send(drop, {"id": first}), failure("deleteNote", "Forbidden"))
+    check("edit another author's note", send(edit, {"id": first}, "lin-token"), failure(edit, "updateNote", "Not found"))
+    check("edit across tenants", send(edit, {"id": first}, "eve-token"), failure(edit, "updateNote", "Not found"))
+    check("member delete", send(drop, {"id": first}), failure(drop, "deleteNote", "Forbidden"))
     check("admin edit", send(edit, {"id": first}, "root-token"), (200, {"data": {"updateNote": {"body": "x"}}}))
+
+    # This number once overflowed while the server read it, which stopped the process.
+    check("extreme number", send_raw('{"query":"query($n:Int){members(limit:$n){id}}","variables":{"n":10e9223372036854775807}}'), 422)
+    many = "{%s}" % " ".join(f"a{n}:members(offset:{n}){{id}}" for n in range(100))
+    code, answer = send(many)
+    check("statement budget", (code, sum(v is not None for v in (answer["data"] or {}).values()), len(answer["errors"])), (294, 0, 50))
 
     # Interleave writes for one tenant with reads for another.
     def burst(n):
@@ -156,7 +175,7 @@ def scenarios(server):
             waits.append(time.monotonic() - sent)
         check("requests beside blocked queries stay fast", (max(waits) < 1, any(q.done() for q in slow)), (True, False))
         print(f"note: slowest of 20 requests beside 7 blocked queries took {max(waits) * 1000:.0f} ms")
-        check("blocked queries time out", [q.result() for q in slow], [failure("notes", "Database read failed")] * 7)
+        check("blocked queries time out", [q.result() for q in slow], [failure("{notes{totalCount}}", "notes", "Database read failed")] * 7)
         check("timeout bound", 4 < time.monotonic() - began < 6.5, True)
         lock.result()
 
@@ -165,7 +184,7 @@ def scenarios(server):
 
     check("admin delete", send(drop, {"id": first}, "root-token"), (200, {"data": {"deleteNote": {"title": "First"}}}))
     check("soft delete", (count("title = 'First' AND deleted_at IS NOT NULL"), send(drop, {"id": first}, "root-token")),
-          (1, failure("deleteNote", "Not found")))
+          (1, failure(drop, "deleteNote", "Not found")))
     psql("DELETE FROM sessions WHERE member_id = '%s'" % LIN, DB)
     check("revoked session", send("{members{name}}", token="lin-token")[0], 401)
 

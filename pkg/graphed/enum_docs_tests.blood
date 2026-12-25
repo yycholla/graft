@@ -1,0 +1,34 @@
+namespace graphed
+
+@derive(Copy, graft.Enum, std.Json)
+@graft.Enum(description: "Shelf state.")
+pub enum ShelfState {
+    @graft.Enum(description: "In use.") OPEN,
+    @graft.Enum(deprecated: "Use OPEN") LEGACY,
+}
+
+impl sql.FromVal for ShelfState {
+    fn from_val(v: sql.Val) -> ShelfState fails { sql.Error } {
+        let .Text(name) = v else { fail .Usage }
+        graft.ArgumentValue.read<ShelfState>(graft.string_value(name)) ?? (fail .Usage)
+    }
+}
+
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(table: "shelves")
+pub struct Shelf {
+    @graft.Object(scalar: "UUID") @PgModel(key: true, format: "text") pub id: str,
+    @graft.Object(expose: true) @PgModel(create: true) pub state: ShelfState,
+}
+
+@derive(PgGraph)
+priv struct ShelfGraph {
+    @PgGraph(name: "shelves") pub shelves: Shelf,
+    @PgGraph(write: "create") pub createShelf: Shelf,
+}
+
+test "a generated graph publishes enum documentation" {
+    let docs = "\"Shelf state.\"\nenum ShelfState {\n  \"In use.\"\n  OPEN\n  LEGACY @deprecated(reason: \"Use OPEN\")\n}"
+    assert ShelfGraph.pg_schema()?.sdl().contains(docs)
+    assert ShelfGraph.pg_schema_with([], [ShelfState.enum_type()])?.sdl().contains(docs)
+}

@@ -1,0 +1,305 @@
+namespace graft
+
+priv fn parse_json(text: str) -> std.json.Value { std.json.decode<std.json.Value>(text) ?? .Null }
+
+priv fn joined(parts: Vec<str>) -> str { std.text.join(parts, "") }
+
+priv fn nested(name: str, target: str, required: bool) -> Field { describe_field(name, target, required) }
+
+// One JSON document feeds every field. A member named "error" fails its field.
+priv service Trace {
+    fn calls() -> str
+}
+
+priv layer Fixture(root: str): Resolver, Trace {
+    let log: std.sync.Mutex<str> = std.sync.Mutex.new<str>("")
+    fn calls() -> str { log.with { s => s.clone() } }
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+        log.with { mut s => s.push("$field ") }
+        let out: Vec<Result<std.json.Value, str>> = []
+        for parent in parents {
+            let row = if parent == std.json.object().finish() { parse_json(root) } else { parent.clone() }
+            let value = row.get(field) ?? .Null
+            if (try value.get("error")) is .Ok(.Str { value: message }) { out.push(.Err(message.clone())) } else { out.push(.Ok(value)) }
+        }
+        out
+    }
+}
+
+priv fn pets() -> Schema {
+    let pet = ObjectType { name: "Pet", fields: [describe_field("name", "String", true), nested("friend", "Pet", false)] }
+    let dog = ObjectType { name: "Dog", interfaces: ["Pet"], fields: [
+        describe_field("name", "String", true), nested("friend", "Pet", false), describe_field("bark", "Int", false),
+    ] }
+    let cat = ObjectType { name: "Cat", interfaces: ["Pet"], fields: [
+        describe_field("name", "String", true), nested("friend", "Pet", false), nested("home", "Dog", true),
+    ] }
+    let query = ObjectType { name: "Query", fields: [
+        nested("pet", "Pet", false), nested("cat", "Cat", false),
+        Field { name: "pets", ty: TypeRef { name: "Pet" }.list(false) },
+        Field { name: "grid", ty: TypeRef { name: "Int", required: true }.list(false).list(true) },
+        describe_field("ok", "String", false),
+    ] }
+    Schema { objects: [query, dog, cat], interfaces: [pet] }
+}
+
+test "spec 7.1 errors list every merged occurrence of the field across fragment types" {
+    let r = Registry.build(pets())?
+    let q = """
+    { pet { name
+      ... on Dog { b: bark }
+      ... on Pet { ... on Dog { b: bark } ...F } } }
+    fragment F on Dog { b: bark }
+    """
+    provide { Unrestricted, Fixture(r#"{"pet":{"__typename":"Dog","name":"Rex","bark":"loud"}}"#) } {
+        assert r.execute(q, "{}")? == r#"{"data":{"pet":{"name":"Rex","b":null}},"errors":[{"message":"Invalid result for Int","locations":[{"line":2,"column":16},{"line":3,"column":29},{"line":4,"column":21}],"path":["pet","b"]}]}"#
+    }
+}
+
+test "spec 7.1 repeated locations are bounded per error" {
+    let r = Registry.build(pets())?
+    let q = "{"
+    for _ in 0..40 { q.push("ok ") }
+    q.push("}")
+    provide { Unrestricted, Fixture(r#"{"ok":{"error":"down"}}"#) } {
+        let result = r.execute(q, "{}")?
+        assert result.starts_with(r#"{"data":{"ok":null},"errors":[{"message":"down","locations":[{"line":1,"column":2},{"line":1,"column":5},"#)
+        assert result.split(r#""line""#).len() == MAX_LOCATIONS + 1
+    }
+}
+
+test "spec 6.3.2 response keys follow the first occurrence for each concrete type" {
+    let r = Registry.build(pets())?
+    let data = r#"{"ok":"yes","pets":[{"__typename":"Dog","name":"Rex","bark":1},{"__typename":"Cat","name":"Tom","home":{"name":"Rex"}}]}"#
+    provide { Unrestricted, Fixture(data) } {
+        let q = "{pets{...on Cat{home{name}} ...P ...on Dog{bark name}} ...on Query{ok pets{__typename}}} fragment P on Pet{name ...on Dog{b:bark}}"
+        assert r.execute(q, "{}")? == r#"{"data":{"pets":[{"name":"Rex","b":1,"bark":1,"__typename":"Dog"},{"home":{"name":"Rex"},"name":"Tom","__typename":"Cat"}],"ok":"yes"}}"#
+    }
+}
+
+test "spec 6.4.4 a non-null chain reports one error at its source" {
+    let r = Registry.build(pets())?
+    provide { Unrestricted, Fixture(r#"{"cat":{"name":"Tom","home":{"name":{"error":"lost"}}},"ok":"yes"}"#) } {
+        assert r.execute("{cat{name home{name}} ok}", "{}")? == r#"{"data":{"cat":null,"ok":"yes"},"errors":[{"message":"lost","locations":[{"line":1,"column":16}],"path":["cat","home","name"]}]}"#
+    }
+    provide { Unrestricted, Fixture(r#"{"grid":[[1],[2,null],null]}"#) } {
+        assert r.execute("{grid}", "{}")? == r#"{"data":{"grid":[[1],null,null]},"errors":[{"message":"Required field returned null","locations":[{"line":1,"column":2}],"path":["grid",1,1]}]}"#
+    }
+}
+
+priv fn limited(results: u64) -> Schema {
+    let text = TypeRef { name: "String" }
+    let item = ObjectType { name: "Item", fields: [describe_field("a", "String", false), describe_field("b", "String", false)] }
+    let fields: Vec<Field> = [
+        describe_field("write", "String", false), describe_field("next", "String", false),
+        Field { name: "many", ty: text.list(false) }, Field { name: "items", ty: TypeRef { name: "Item" }.list(false) },
+    ]
+    Schema {
+        mutation: .Some("Mutation"), limits: Limits { results },
+        objects: [ObjectType { name: "Query", fields: fields.clone() }, ObjectType { name: "Mutation", fields: fields.clone() }, item],
+    }
+}
+
+priv const LIMITED: str = r#"{"write":"done","next":"done","many":["1","2","3"],"items":[{"a":"A","b":"B"},{"a":"C","b":"D"}]}"#
+priv const OVER: str = r#"{"message":"Request exceeds an execution limit","locations":"#
+
+test "spec 6.4.4 a limit reached after a write keeps its data and stops later fields" {
+    let r = Registry.build(limited(5))?
+    provide { Unrestricted, Fixture(LIMITED) } {
+        let result = r.execute("mutation{write many next}", "{}")?
+        assert result == joined([r#"{"data":{"write":"done","many":null,"next":null},"errors":["#, OVER, r#"[{"line":1,"column":16}],"path":["many"]},"#, OVER, r#"[{"line":1,"column":21}],"path":["next"]}]}"#])
+        assert Trace.calls() == "write many "
+    }
+}
+
+test "spec 6.4.4 rows beyond the limit make their list null with one error" {
+    let r = Registry.build(limited(6))?
+    provide { Unrestricted, Fixture(LIMITED) } {
+        let result = r.execute("{items{a b} write}", "{}")?
+        assert result == joined([r#"{"data":{"items":null,"write":null},"errors":["#, OVER, r#"[{"line":1,"column":2}],"path":["items"]},"#, OVER, r#"[{"line":1,"column":13}],"path":["write"]}]}"#])
+        assert Trace.calls() == "items "
+    }
+    let enough = Registry.build(limited(8))?
+    provide { Unrestricted, Fixture(LIMITED) } {
+        assert enough.execute("{items{a b} write}", "{}")? == r#"{"data":{"items":[{"a":"A","b":"B"},{"a":"C","b":"D"}],"write":"done"}}"#
+    }
+}
+
+test "spec 7.1 a limit reached before any resolver is a request error" {
+    let r = Registry.build(limited(1))?
+    provide { Unrestricted, Fixture(LIMITED) } {
+        assert (try r.execute("mutation{write next}", "{}")) is .Err(.Limit)
+        assert Trace.calls() == ""
+        assert r.execute("mutation{write}", "{}")? == r#"{"data":{"write":"done"}}"#
+    }
+}
+
+test "spec 6.2.2 atomic mode rolls back when a limit is reached and reports where" {
+    let r = Registry.build(limited(4))?
+    provide { Unrestricted, Fixture(LIMITED), RecordingTx("") } {
+        let result = r.execute_atomic("mutation{write many next}", .None, "{}")?
+        assert result == joined([r#"{"data":null,"errors":["#, OVER, r#"[{"line":1,"column":16}],"path":["many"]}]}"#])
+        assert TxEvents.events() == 101 && Trace.calls() == "write many "
+    }
+}
+
+@derive(Copy, Object)
+priv struct Reading {
+    @Object(expose: true) pub level: f64,
+    @Object(expose: true) pub drift: Option<f64>,
+}
+
+@derive(Query)
+priv service Sensors {
+    fn labels() -> Vec<Result<Option<str>, str>>
+    fn strict() -> Option<Vec<Result<str, str>>>
+    fn grid() -> Vec<Option<Vec<Result<i32, str>>>>
+    fn readings() -> Vec<Option<Reading>>
+    fn rows() -> Vec<Result<Option<Reading>, str>>
+    fn one() -> Option<f64>
+    fn all() -> Vec<Option<f64>>
+    fn finite() -> Vec<f64>
+}
+
+priv fn infinity() -> f64 {
+    let zero = 0.0
+    1.0 / zero
+}
+
+priv layer Sensors.Broken: Sensors {
+    fn labels() -> Vec<Result<Option<str>, str>> { [.Ok(.Some("a")), .Err("offline"), .Ok(.None)] }
+    fn strict() -> Option<Vec<Result<str, str>>> { .Some([.Ok("a"), .Err("offline")]) }
+    fn grid() -> Vec<Option<Vec<Result<i32, str>>>> { [.Some([.Ok(1)]), .Some([.Ok(2), .Err("bad cell")]), .None] }
+    fn readings() -> Vec<Option<Reading>> {
+        [.Some(Reading { level: 1.5, drift: .Some(infinity()) }), .Some(Reading { level: infinity(), drift: .None })]
+    }
+    fn rows() -> Vec<Result<Option<Reading>, str>> { [.Err("no row"), .Ok(.Some(Reading { level: 2.0, drift: .None }))] }
+    fn one() -> Option<f64> { .Some(infinity() - infinity()) }
+    fn all() -> Vec<Option<f64>> { [.Some(-infinity()), .None, .Some(0.5)] }
+    fn finite() -> Vec<f64> { [0.5, 1.0e100] }
+}
+
+test "spec 6.4.4 list items fail at their own index" {
+    let r = Sensors.schema()?
+    provide { Unrestricted, Sensors.Broken, Sensors.Routes } {
+        assert r.execute("{labels}", "{}")? == r#"{"data":{"labels":["a",null,null]},"errors":[{"message":"offline","locations":[{"line":1,"column":2}],"path":["labels",1]}]}"#
+        assert r.execute("{strict}", "{}")? == r#"{"data":{"strict":null},"errors":[{"message":"offline","locations":[{"line":1,"column":2}],"path":["strict",1]}]}"#
+        assert r.execute("{grid}", "{}")? == r#"{"data":{"grid":[[1],null,null]},"errors":[{"message":"bad cell","locations":[{"line":1,"column":2}],"path":["grid",1,1]}]}"#
+        assert r.execute("{rows{level}}", "{}")? == r#"{"data":{"rows":[null,{"level":2.0}]},"errors":[{"message":"no row","locations":[{"line":1,"column":2}],"path":["rows",0]}]}"#
+    }
+}
+
+test "spec 3.5.2 non-finite floats raise errors at every depth" {
+    let r = Sensors.schema()?
+    let failure = r#"{"message":"Float cannot represent a non-finite number","locations":[{"line":1,"column":"#
+    provide { Unrestricted, Sensors.Broken, Sensors.Routes } {
+        assert r.execute("{one}", "{}")? == joined([r#"{"data":{"one":null},"errors":["#, failure.clone(), r#"2}],"path":["one"]}]}"#])
+        assert r.execute("{all}", "{}")? == joined([r#"{"data":{"all":[null,null,0.5]},"errors":["#, failure.clone(), r#"2}],"path":["all",0]}]}"#])
+        assert r.execute("{readings{drift}}", "{}")? == joined([r#"{"data":{"readings":[{"drift":null},{"drift":null}]},"errors":["#, failure.clone(), r#"11}],"path":["readings",0,"drift"]}]}"#])
+        assert r.execute("{readings{level}}", "{}")? == joined([r#"{"data":{"readings":[{"level":1.5},null]},"errors":["#, failure.clone(), r#"11}],"path":["readings",1,"level"]}]}"#])
+        assert !r.execute("{finite}", "{}")?.contains("errors")
+    }
+}
+
+test "spec 6.4.3 backend JSON cannot imitate a failed item" {
+    assert failure(failed("x")) == .Some("x") && std.json.encode(failed("x")) == "{}"
+    for text in ["{}", r#"{"":"x"}"#, r#"{"error":"x"}"#, r#"["x"]"#, "null", r#""x""#] {
+        assert failure(parse_json(text)).is_none()
+    }
+    let r = Registry.build(pets())?
+    provide { Unrestricted, Fixture(r#"{"pet":{"__typename":"Dog","name":{"":"x"}},"ok":{}}"#) } {
+        let result = r.execute("{pet{name} ok}", "{}")?
+        assert result.contains("Invalid result for String!") && result.contains("Invalid result for String\"") && !result.contains(":\"x\"")
+    }
+}
+
+priv fn raw_number(v: std.json.Value) -> Option<std.json.Value> from {} {
+    if v is .Str { value } { return .Some(.Number { value: std.json.Number { text: value.clone() } }) }
+    .None
+}
+
+test "spec 7.2 a scalar cannot write text that is not a JSON number" {
+    let schema = Schema {
+        objects: [ObjectType { name: "Query", fields: [describe_field("n", "Big", false)] }],
+        scalars: [ScalarCodec { name: "Big", parse: raw_number, serialize: raw_number }],
+    }
+    let r = Registry.build(move schema)?
+    for text in ["NaN", "1,", "null", ""] {
+        provide { Unrestricted, Fixture("{\"n\":\"$text\"}") } {
+            assert r.execute("{n}", "{}")?.starts_with(r#"{"data":{"n":null},"errors":[{"message":"Invalid result for Big""#)
+        }
+    }
+    provide { Unrestricted, Fixture(r#"{"n":"12e3"}"#) } { assert r.execute("{n}", "{}")? == r#"{"data":{"n":12e3}}"# }
+}
+
+priv layer Calls: Resolver, Trace {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn calls() -> str { "${count.load(.Relaxed)}" }
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+        if field == "root" { return [.Ok(parse_json(r#"{"id":1}"#))] }
+        [.Ok(.Str { value: "${count.fetch_add(1, .Relaxed)}" })]
+    }
+}
+
+test "spec 6.2.2 only the root fields of a mutation operation run serially" {
+    let r = Registry.build(Schema { objects: [
+        ObjectType { name: "Query", fields: [nested("root", "Write", true), nested("again", "String", false)] },
+        ObjectType { name: "Write", fields: [describe_field("save", "String", false), nested("root", "Write", true)] },
+    ] })?
+    // Reach the same type from a query and as the mutation root.
+    r.mutation_root = .Some("Write")
+    provide { Unrestricted, Calls } {
+        // Reads are free of side effects, so equal reads share one call.
+        assert r.execute("{root{a:save b:save}}", "{}")? == r#"{"data":{"root":{"a":"0","b":"0"}}}"#
+        assert r.execute("mutation{a:save b:save root{c:save d:save}}", "{}")? == r#"{"data":{"a":"1","b":"2","root":{"c":"3","d":"3"}}}"#
+        assert (try r.execute_query("mutation{save}", .None, "{}")) is .Err(.MutationNotAllowed)
+        assert Trace.calls() == "4"
+    }
+}
+
+priv layer HideRows: Access {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool {
+        assert !model.starts_with("__")
+        false
+    }
+}
+
+test "spec 4 row visibility does not apply to introspection" {
+    let r = Registry.build(pets())?
+    provide { HideRows, Fixture(r#"{"pet":{"__typename":"Dog","name":"Rex"}}"#) } {
+        assert r.execute(r#"{pet{name} __type(name:"Query"){name fields{type{kind}}}}"#, "{}")?.starts_with(r#"{"data":{"pet":null,"__type":{"name":"Query","fields":[{"type":{"#)
+    }
+}
+
+@derive(Query)
+priv service Documented {
+    @field(description: "Says \"hi\"", deprecated: "Use greet")
+    fn hello() -> str
+    @mutation(name: "add", description: "Adds one")
+    fn increment() -> str
+    fn plain() -> str
+}
+
+test "spec 3.13 derived operations carry descriptions and deprecations into an editable schema" {
+    let schema = Documented.schema_parts()?
+    assert schema.query == "Query" && schema.mutation == .Some("Mutation") && schema.subscription.is_none()
+    let hello = schema.objects[0].fields[0]
+    assert hello.description == .Some("Says \"hi\"") && hello.deprecated == .Some("Use greet")
+    assert schema.objects[1].fields[0].name == "add" && schema.objects[1].fields[0].description == .Some("Adds one")
+    assert schema.objects[0].fields[1].description.is_none() && schema.objects[0].fields[1].deprecated.is_none()
+    schema.description = .Some("Demo")
+    schema.limits.results = 1
+    let r = Registry.build(move schema)?
+    provide { Unrestricted, NoExecution } {
+        assert (try r.execute("{hello plain}", "{}")) is .Err(.Limit)
+    }
+}
+
+test "spec 6.4.4 row visibility never hides a failed item" {
+    let r = Sensors.schema()?
+    provide { HideRows, Sensors.Broken, Sensors.Routes } {
+        assert r.execute("{rows{level}}", "{}")? == r#"{"data":{"rows":[null]},"errors":[{"message":"no row","locations":[{"line":1,"column":2}],"path":["rows",0]}]}"#
+    }
+}

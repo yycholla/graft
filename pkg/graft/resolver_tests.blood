@@ -86,9 +86,9 @@ test "field errors include alias and list path and preserve siblings" {
     let r = demo_registry()?
     provide { Unrestricted, Directory("Ada") } {
         let result = r.execute("{ people:users { name secret:private } }", "{}")?
-        assert result == r#"{"data":{"people":[{"name":"A","secret":null},{"name":"B","secret":null}]},"errors":[{"message":"Denied","path":["people",0,"secret"]},{"message":"Denied","path":["people",1,"secret"]}]}"#
+        assert result == r#"{"data":{"people":[{"name":"A","secret":null},{"name":"B","secret":null}]},"errors":[{"message":"Denied","locations":[{"line":1,"column":23}],"path":["people",0,"secret"]},{"message":"Denied","locations":[{"line":1,"column":23}],"path":["people",1,"secret"]}]}"#
         let grid = r.execute("{ grid { name } }", "{}")?
-        assert grid == r#"{"data":{"grid":[[{"name":"A"},null],[null],[]]},"errors":[{"message":"Required field returned null","path":["grid",1,0,"name"]}]}"#
+        assert grid == r#"{"data":{"grid":[[{"name":"A"},null],[null],[]]},"errors":[{"message":"Required field returned null","locations":[{"line":1,"column":10}],"path":["grid",1,0,"name"]}]}"#
         let bad = r.execute("{ bad broken viewer }", "{}")?
         assert bad.contains(r#""data":{"bad":null,"broken":null,"viewer":"Ada"}"#)
         assert bad.contains("wrong batch size")
@@ -101,7 +101,7 @@ test "non-null violation bubbles to the operation root" {
         describe_field("bad", "Int", true), describe_field("viewer", "String", true),
     ] }], [])?
     provide { Unrestricted, Directory("Ada") } {
-        assert r.execute("{ bad viewer }", "{}")? == r#"{"data":null,"errors":[{"message":"Invalid result for Int!","path":["bad"]}]}"#
+        assert r.execute("{ bad viewer }", "{}")? == r#"{"data":null,"errors":[{"message":"Invalid result for Int!","locations":[{"line":1,"column":3}],"path":["bad"]}]}"#
     }
 }
 

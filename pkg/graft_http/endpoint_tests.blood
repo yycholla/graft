@@ -69,7 +69,7 @@ test "GET decodes form encoding and never runs a mutation" {
     provide { graft.Unrestricted, Shop.Untouched, Endpoint(Shop.schema()?) } {
         let denied = http.call(.Get, "/graphql?query=mutation%7Badd(name%3A%22x%22)%7D")
         assert denied.status == 405
-        assert denied.header("Allow") == .Some("POST")
+        assert denied.header("Allow") == .Some("GET, HEAD, POST")
         assert text(denied) == r#"{"errors":[{"message":"Mutations are not allowed here"}]}"#
     }
 }
@@ -90,14 +90,14 @@ test "request errors use the recommended status codes before any resolver" {
             assert r.status == 422
             assert text(r).starts_with(r#"{"errors":[{"message":"#)
         }
-        assert text(post(r#"{"query":"{missing}"}"#)) == r#"{"errors":[{"message":"Unknown field missing"}]}"#
+        assert text(post(r#"{"query":"{missing}"}"#)) == r#"{"errors":[{"message":"Unknown field missing","locations":[{"line":1,"column":2}]}]}"#
     }
 }
 
 test "media types are negotiated in both directions" {
     provide { graft.Unrestricted, Shop.Fixed, Endpoint(Shop.schema()?) } {
         let body = r#"{"query":"{broken}"}"#
-        let partial = r#"{"data":{"broken":null},"errors":[{"message":"Out of stock","path":["broken"]}]}"#
+        let partial = r#"{"data":{"broken":null},"errors":[{"message":"Out of stock","locations":[{"line":1,"column":2}],"path":["broken"]}]}"#
         let modern = post(body)
         assert modern.status == 294
         assert text(modern) == partial
@@ -154,7 +154,7 @@ test "atomic endpoint rolls back and hides commit failures" {
     provide { graft.Unrestricted, Shop.Fixed, Counted(log, true), Atomic(first) } {
         let r = post(r#"{"query":"mutation{a:add(name:\"x\") b:add(name:\"bad\")}"}"#)
         assert r.status == 294
-        assert text(r) == r#"{"data":null,"errors":[{"message":"Rejected","path":["b"]}]}"#
+        assert text(r) == r#"{"data":null,"errors":[{"message":"Rejected","locations":[{"line":1,"column":26}],"path":["b"]}]}"#
         assert std.sync.Shared.with_mutex(log, { s => s.clone() }) == "start cancel "
     }
     provide { graft.Unrestricted, Shop.Fixed, Counted(log, false), Atomic(second) } {

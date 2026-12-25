@@ -2,16 +2,16 @@ namespace graft
 
 test "parse input values" {
     let p = Parser { source: r#"($n: [Int!]! = [1 2]) {active:true ids: $n}"# }
-    let defs = parse_defs(mut p)?
+    let defs = parse_variables(mut p)?
     assert defs[0].ty.sdl() == "[Int!]!"
-    let v = parse_literal(mut p, 0, false)?
+    let v = parse_value(mut p, 0, false)?
     assert v.get("active")? == .Bool { value: true }
 }
 
 @derive(InputType, Object)
 priv struct UserFilter {
     @InputType(expose: true) pub isActive: bool,
-    @Object(expose: true) pub output_only: str,
+    @Object(expose: true) pub output_only: str = "",
 }
 
 priv fn search_registry() -> Registry fails { SchemaError } {

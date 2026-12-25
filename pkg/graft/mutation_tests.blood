@@ -46,8 +46,8 @@ test "mutation introspection operation selection and query isolation" {
 test "serial mutation continues after nullable errors and stops on root null" {
     let r = Counter.schema()?
     provide { Unrestricted, Counter.Memory, Counter.Routes } {
-        assert r.execute("mutation {reject add}", "{}")? == r#"{"data":{"reject":null,"add":"0"},"errors":[{"message":"Rejected","path":["reject"]}]}"#
-        assert r.execute("mutation {stop add}", "{}")? == r#"{"data":null,"errors":[{"message":"Stopped","path":["stop"]}]}"#
+        assert r.execute("mutation {reject add}", "{}")? == r#"{"data":{"reject":null,"add":"0"},"errors":[{"message":"Rejected","locations":[{"line":1,"column":11}],"path":["reject"]}]}"#
+        assert r.execute("mutation {stop add}", "{}")? == r#"{"data":null,"errors":[{"message":"Stopped","locations":[{"line":1,"column":11}],"path":["stop"]}]}"#
         assert Counter.current() == "1"
     }
 }

@@ -3,23 +3,32 @@ namespace graft
 pub struct QueryAttrs {
     pub root: str = "Query",
     pub mutation_root: str = "Mutation",
+    pub subscription_root: str = "Subscription",
 }
 
 /// Mark a renamed root or a batch field on an object returned by the service.
+/// Every marker also takes `description` and `deprecated`, a deprecation reason.
 pub trait field {}
 
 /// Explicitly expose an operation only on the mutation root.
 pub trait mutation {}
 
-@deriver(graft.derive_query, attrs: graft.QueryAttrs, outputs: ["fn {T}.schema", "fn {T}.schema_with", "layer {T}.Routes"], uses: [
+/// Expose an operation on the subscription root. It opens a stream and returns
+/// its id as `Stream<T>` or `Result<Stream<T>, str>`.
+pub trait subscription {}
+
+@deriver(graft.derive_query, attrs: graft.QueryAttrs, outputs: ["fn {T}.schema", "fn {T}.schema_with", "fn {T}.schema_parts", "layer {T}.Routes", "layer {T}.Streams"], uses: [
     graft.Registry, graft.Resolver, graft.properties, graft.build_query, graft.query_route,
     graft.query_result, graft.query_args, graft.query_bind, graft.batch_error, graft.field, std.Option,
     graft.query_parents, graft.query_results, graft.QueryOptions, graft.build_query_with, graft.mutation, graft.mutation_route,
+    graft.subscription, graft.subscription_route, graft.EventSource, graft.EventFeed, graft.open_stream, graft.stream_error,
+    graft.Schema, graft.query_schema, graft.described_route, graft.deprecated_route,
 ])
 pub trait Query {}
 
 pub struct QueryRoute {
     pub write: bool = false,
+    pub events: bool = false,
     pub owner: str,
     pub field: Field,
     pub output: OutputType,
@@ -27,12 +36,27 @@ pub struct QueryRoute {
 
 pub fn query_route<T: QueryOutput>(owner: str, name: str, move args: Vec<Input>) -> QueryRoute {
     let output = T.output_type()
-    QueryRoute { owner: owner.clone(), field: Field { name: name.clone(), ty: output.ty.clone(), variants: output.variants.clone(), args }, output }
+    QueryRoute { owner: owner.clone(), field: Field { name: name.clone(), ty: output.ty.clone(), variants: output.variants.clone(), enum_type: output.enum_type.clone(), args }, output }
 }
 
 pub fn mutation_route<T: QueryOutput>(owner: str, name: str, move args: Vec<Input>) -> QueryRoute {
     let route = query_route<T>(owner, name, move args)
     route.write = true
+    route
+}
+
+pub fn subscription_route<T: StreamOutput>(owner: str, name: str, move args: Vec<Input>) -> QueryRoute {
+    let output = T.event_type()
+    QueryRoute { events: true, owner: owner.clone(), field: Field { name: name.clone(), ty: output.ty.clone(), variants: output.variants.clone(), enum_type: output.enum_type.clone(), args }, output }
+}
+
+pub fn described_route(move route: QueryRoute, text: str) -> QueryRoute {
+    route.field.description = .Some(text.clone())
+    route
+}
+
+pub fn deprecated_route(move route: QueryRoute, reason: str) -> QueryRoute {
+    route.field.deprecated = .Some(reason.clone())
     route
 }
 
@@ -56,29 +80,52 @@ pub struct QueryOptions {
     pub codecs: Vec<ScalarCodec> = [],
     pub enums: Vec<EnumType> = [],
     pub inputs: Vec<InputObject> = [],
+    /// Bounds on each request, such as `Api.schema_with(QueryOptions { limits: Limits { results: 5000 } })`.
+    pub limits: Limits = Limits {},
 }
 
 pub fn build_query(root: str, routes: Vec<QueryRoute>) -> Registry fails { SchemaError } {
     build_query_with(root, routes, QueryOptions {})?
 }
 
-/// Index all object results first so declaration order and cycles are harmless.
 pub fn build_query_with(root: str, routes: Vec<QueryRoute>, move options: QueryOptions) -> Registry fails { SchemaError } {
+    let schema = query_schema(root, routes)?
+    let QueryOptions { codecs, enums, inputs, limits } = move options
+    schema.scalars = move codecs
+    schema.enums = move enums
+    schema.inputs = move inputs
+    schema.limits = limits
+    Registry.build(move schema)?
+}
+
+// Every operation of one kind must name the same root, which only it uses.
+priv fn route_root(root: str, routes: Vec<QueryRoute>, events: bool) -> Option<str> fails { SchemaError } {
+    let found: Option<str> = .None
+    for route in routes {
+        if route.events != events || !(route.write || route.events) { continue }
+        if route.owner == root || (found.is_some() && found != .Some(route.owner.clone())) {
+            if events { fail .InvalidRoute { owner: route.owner.clone(), field: route.field.name.clone() } }
+            fail .InvalidMutationRoot
+        }
+        found = .Some(route.owner.clone())
+    }
+    found
+}
+
+/// Collect the operations into a schema that can still be edited. Index all
+/// object results first so declaration order and cycles are harmless.
+pub fn query_schema(root: str, routes: Vec<QueryRoute>) -> Schema fails { SchemaError } {
     let types: Vec<ObjectType> = [ObjectType { name: root.clone(), fields: [] }]
     let index: Map<str, u64> = Map.new()
     let origins: Map<str, str> = Map.new()
     index.insert(root.clone(), 0)
-    let mutation_root: Option<str> = .None
-    for route in routes {
-        if !route.write { continue }
-        if route.owner == root { fail .InvalidMutationRoot }
-        if mutation_root is .Some(name) {
-            if name != route.owner { fail .InvalidMutationRoot }
-        } else {
-            mutation_root = .Some(route.owner.clone())
-            index.insert(route.owner.clone(), types.len())
-            types.push(ObjectType { name: route.owner.clone(), fields: [] })
-        }
+    let mutation = route_root(root, routes, false)?
+    let subscription = route_root(root, routes, true)?
+    if mutation.is_some() && mutation == subscription { fail .InvalidMutationRoot }
+    for name in [mutation.clone(), subscription.clone()] {
+        let .Some(owner) = name else { continue }
+        index.insert(owner.clone(), types.len())
+        types.push(ObjectType { name: owner.clone(), fields: [] })
     }
     for route in routes {
         let .Some(model) = route.output.model else { continue }
@@ -93,14 +140,13 @@ pub fn build_query_with(root: str, routes: Vec<QueryRoute>, move options: QueryO
         types.push(model.clone())
     }
     for route in routes {
-        if !route.write && mutation_root == .Some(route.owner.clone()) { fail .InvalidMutationRoot }
-        let .Some(i) = index.lookup(route.owner) else {
-            fail .InvalidRoute { owner: route.owner.clone(), field: route.field.name.clone() }
-        }
+        let invalid = SchemaError.InvalidRoute { owner: route.owner.clone(), field: route.field.name.clone() }
+        if !route.write && mutation == .Some(route.owner.clone()) { fail .InvalidMutationRoot }
+        if !route.events && subscription == .Some(route.owner.clone()) { fail invalid }
+        let .Some(i) = index.lookup(route.owner) else { fail invalid }
         types[i].fields.push(route.field.clone())
     }
-    let QueryOptions { codecs, enums, inputs } = move options
-    Registry.with_roots(root, mutation_root, types, move codecs, enums, inputs, [], [])?
+    Schema { query: root.clone(), mutation, subscription, objects: types }
 }
 
 @budget(max_steps: 1000000)
@@ -123,10 +169,12 @@ priv fn query_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     if !mounts.is_empty() { return .Refuse { field: "", reason: "query services cannot mount other services" } }
     let root = "Query"
     let writes = "Mutation"
+    let events = "Subscription"
     for attr in attrs {
         if attr.by.id == s.trait_def.id {
             root = std.meta.attr_str(attr.args, "root", root)?
             writes = std.meta.attr_str(attr.args, "mutation_root", writes)?
+            events = std.meta.attr_str(attr.args, "subscription_root", events)?
         }
     }
     let b = std.meta.builder(s)
@@ -136,26 +184,34 @@ priv fn query_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let parents = std.meta.param(mut b, 3)
     let routes: Vec<std.meta.Expr> = []
     let body: std.meta.Expr = quote { $(s.uses[2])($field, $parents) }
+    let open: std.meta.Expr = quote { $(s.uses[22])("Unknown subscription field") }
     for op in ops {
         let sig = op.sig
         let name = sig.name.clone()
         let source = root.clone()
         let marked = false
         let write = false
+        let stream = false
+        let description: Option<std.meta.AttrValue> = .None
+        let deprecated: Option<std.meta.AttrValue> = .None
         for attr in op.attrs {
-            if attr.by.id != s.uses[9].id && attr.by.id != s.uses[15].id { continue }
+            if attr.by.id != s.uses[9].id && attr.by.id != s.uses[15].id && attr.by.id != s.uses[17].id { continue }
             write = attr.by.id == s.uses[15].id
+            stream = attr.by.id == s.uses[17].id
             if marked { return .Refuse { field: sig.name.clone(), reason: "duplicate field annotation" } }
             marked = true
             for arg in attr.args {
-                if (write || arg.key != "owner") && arg.key != "name" {
-                    return .Refuse { field: sig.name.clone(), reason: "expected owner or name on field" }
+                if arg.key == "name" || arg.key == "description" || arg.key == "deprecated" { continue }
+                if write || stream || arg.key != "owner" {
+                    return .Refuse { field: sig.name.clone(), reason: "expected name, description, deprecated or, on field, owner" }
                 }
             }
+            description = std.meta.attr(attr.args, "description")?
+            deprecated = std.meta.attr(attr.args, "deprecated")?
             name = std.meta.attr_str(attr.args, "name", name)?
-            source = if write { writes.clone() } else { std.meta.attr_str(attr.args, "owner", root)? }
+            source = if write { writes.clone() } else if stream { events.clone() } else { std.meta.attr_str(attr.args, "owner", root)? }
         }
-        let nested = !write && source != root
+        let nested = !write && !stream && source != root
         let first = if nested { 1u64 } else { 0u64 }
         if !sig.fails.is_empty() || sig.params.len() < first || sig.params.len() > first + 1 {
             return .Refuse { field: sig.name.clone(), reason: "use optional Arguments after any parent batch and return Result<T, str> for public errors" }
@@ -179,9 +235,30 @@ priv fn query_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
             specs = quote { $(s.uses[6])::<$ty>() }
             params.push(std.meta.CallArg { convention: .Read, value: std.meta.local(mut b, "input") })
         }
-        let route = if write { s.uses[16] } else { s.uses[4] }
-        routes.push(quote { $route::<$output>($source, $name, $specs) })
+        let route = if write { s.uses[16] } else if stream { s.uses[18] } else { s.uses[4] }
+        let entry: std.meta.Expr = quote { $route::<$output>($source, $name, $specs) }
+        if description is .Some(value) {
+            let .Str { value: text } = value else { return .Refuse { field: sig.name.clone(), reason: "description must be a string" } }
+            entry = quote { $(s.uses[25])($entry, $text) }
+        }
+        if deprecated is .Some(value) {
+            let .Str { value: text } = value else { return .Refuse { field: sig.name.clone(), reason: "deprecated must be a reason" } }
+            entry = quote { $(s.uses[26])($entry, $text) }
+        }
+        routes.push(entry)
         let call = std.meta.trait_call_typed(mut b, s.target, sig.name, [], params)
+        if stream {
+            // The layer's `open` takes the field name and the arguments.
+            let opened: std.meta.Expr = quote { $(s.uses[21])($call) }
+            if sig.params.len() > 0 {
+                let ty = sig.params[0].ty
+                let bound: std.meta.Expr = quote { $(s.uses[7])::<$ty>($field) }
+                let bad: std.meta.Expr = quote { $(s.uses[22])("Invalid resolver arguments") }
+                opened = bind_match(mut b, s.uses[10], bound, "input", opened, bad)
+            }
+            open = quote { if $owner == $name { $opened } else { $open } }
+            continue
+        }
         let result: std.meta.Expr = quote { $(s.uses[5])($call) }
         if nested {
             let .Some(key) = std.meta.instance_item(s, sig.params[0].ty, "std.Vec") else {
@@ -206,13 +283,24 @@ priv fn query_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let option_param = std.meta.ParamSig {
         name: "options", ty: std.meta.named_ty(mut b, s.uses[13]), convention: .Move, attrs: [], refined: .None,
     }
+    let parts: std.meta.Expr = quote { $(s.uses[24])($root, [..$routes])? }
+    let parts_ty = std.meta.named_ty(mut b, s.uses[23])
+    let feed = std.meta.named_ty(mut b, s.uses[20])
+    let next = std.meta.trait_call_typed(mut b, s.uses[20], "next", [], [std.meta.CallArg { convention: .Read, value: owner }])
+    let close = std.meta.trait_call_typed(mut b, s.uses[20], "close", [], [std.meta.CallArg { convention: .Read, value: owner }])
     let reg = std.meta.named_ty(mut b, s.uses[0])
     let api = std.meta.named_ty(mut b, s.target)
     std.meta.items(b, [
         .Fn { name: "${info.name}.schema", params: [], return_type: reg, needs: [], overflow: .Default, body: schema },
         .Fn { name: "${info.name}.schema_with", params: [option_param], return_type: reg, needs: [], overflow: .Default, body: configured },
+        .Fn { name: "${info.name}.schema_parts", params: [], return_type: parts_ty, needs: [], overflow: .Default, body: parts },
         .Layer { name: "${info.name}.Routes", params: [], needs: [api], target: .Some(s.uses[1]), ops: [
             std.meta.ImplFn { name: "batch", overflow: .Default, body },
+        ] },
+        .Layer { name: "${info.name}.Streams", params: [], needs: [api, feed], target: .Some(s.uses[19]), ops: [
+            std.meta.ImplFn { name: "open", overflow: .Default, body: open },
+            std.meta.ImplFn { name: "next", overflow: .Default, body: next },
+            std.meta.ImplFn { name: "close", overflow: .Default, body: close },
         ] },
     ])
 }

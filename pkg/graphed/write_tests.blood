@@ -55,7 +55,7 @@ priv fn last_write() -> (str, Vec<sql.Val>) needs { sql.RecorderCtrl } {
 
 test "generated writes publish only allowlisted inputs" {
     let sdl = note_schema()?.sdl()
-    assert sdl.contains("schema { query: Query mutation: Mutation }")
+    assert !sdl.contains("schema {")
     assert sdl.contains("input NoteRowCreateInput {\n  title: String!\n  level: NoteLevel\n  body: String\n  tenantId: Int!\n}")
     assert sdl.contains("input NoteRowUpdateInput {\n  title: String\n  level: NoteLevel\n  body: String\n  tenantId: Int\n}")
     assert sdl.contains("createNote(input: NoteRowCreateInput!): NoteRow\n")
@@ -90,7 +90,7 @@ test "create binds one payload and omits defaulted columns" {
 test "update keeps omitted columns and rejects null for required ones" {
     let r = note_schema()?
     provide { Unrestricted, UnrestrictedWrites, sql.Recorder(.Postgres), NoteGraph.Routes, PgResolver } {
-        assert r.execute(r#"mutation {updateNote(id:"n1",input:{title:null}){id}}"#, "{}")? == r#"{"data":{"updateNote":null},"errors":[{"message":"title cannot be null","path":["updateNote"]}]}"#
+        assert r.execute(r#"mutation {updateNote(id:"n1",input:{title:null}){id}}"#, "{}")? == r#"{"data":{"updateNote":null},"errors":[{"message":"title cannot be null","locations":[{"line":1,"column":11}],"path":["updateNote"]}]}"#
         assert r.execute(r#"mutation {updateNote(id:"n1",input:{}){id}}"#, "{}")?.contains("No fields to write")
         assert sql.RecorderCtrl.call_count() == 0
         sql.RecorderCtrl.push_rows(note_result("B"))
@@ -110,14 +110,14 @@ test "delete honors the soft-delete column" {
         assert r.execute(r#"mutation {removeNote(id:"n1"){title}}"#, "{}")? == r#"{"data":{"removeNote":{"title":"Gone"}}}"#
         let (text, _params) = last_write()
         assert text.starts_with(r#"UPDATE "public"."notes" AS t SET "deleted_at" = now() FROM"#)
-        assert r.execute(r#"mutation {removeNote(id:"n2"){title}}"#, "{}")? == r#"{"data":{"removeNote":null},"errors":[{"message":"Not found","path":["removeNote"]}]}"#
+        assert r.execute(r#"mutation {removeNote(id:"n2"){title}}"#, "{}")? == r#"{"data":{"removeNote":null},"errors":[{"message":"Not found","locations":[{"line":1,"column":11}],"path":["removeNote"]}]}"#
     }
 }
 
 test "write policy denies before SQL and scopes both row versions" {
     let r = note_schema()?
     provide { Unrestricted, TenantWrites, sql.Recorder(.Postgres), NoteGraph.Routes, PgResolver } {
-        assert r.execute(r#"mutation {removeNote(id:"n1"){id}}"#, "{}")? == r#"{"data":{"removeNote":null},"errors":[{"message":"Forbidden","path":["removeNote"]}]}"#
+        assert r.execute(r#"mutation {removeNote(id:"n1"){id}}"#, "{}")? == r#"{"data":{"removeNote":null},"errors":[{"message":"Forbidden","locations":[{"line":1,"column":11}],"path":["removeNote"]}]}"#
         assert sql.RecorderCtrl.call_count() == 0
         let _ = r.execute(r#"mutation {createNote(input:{title:"A",tenantId:2}){id}}"#, "{}")?
         let (created, _args) = last_write()
@@ -151,7 +151,7 @@ test "atomic generated writes roll back after a missing row" {
         provide { SqlTransaction, NoteGraph.Routes, PgResolver } {
             sql.RecorderCtrl.push_rows(note_result("A"))
             let q = r#"mutation {a:createNote(input:{title:"A",tenantId:1}){id} b:removeNote(id:"missing"){id}}"#
-            assert r.execute_atomic(q, .None, "{}")? == r#"{"data":null,"errors":[{"message":"Not found","path":["b"]}]}"#
+            assert r.execute_atomic(q, .None, "{}")? == r#"{"data":null,"errors":[{"message":"Not found","locations":[{"line":1,"column":58}],"path":["b"]}]}"#
         }
         let commits: u64 = 0
         let rollbacks: u64 = 0
@@ -259,7 +259,7 @@ priv layer NullOwner: SqlWrite {
 test "missing or null assigned values cancel the write without naming the column" {
     let r = EntryGraph.pg_schema()?
     let q = r#"mutation {createEntry(input:{label:"A"}){id}}"#
-    let failed = r#"{"data":{"createEntry":null},"errors":[{"message":"Database write failed","path":["createEntry"]}]}"#
+    let failed = r#"{"data":{"createEntry":null},"errors":[{"message":"Database write failed","locations":[{"line":1,"column":11}],"path":["createEntry"]}]}"#
     provide { Unrestricted, sql.Recorder(.Postgres) } {
         provide { UnrestrictedWrites, EntryGraph.Routes, PgResolver } { assert r.execute(q, "{}")? == failed }
         provide { NullOwner, EntryGraph.Routes, PgResolver } { assert r.execute(q, "{}")? == failed }

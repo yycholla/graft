@@ -82,8 +82,8 @@ test "spec 3.11 list coercion wraps each singleton at the required depth" {
 
 test "spec 5.3 field selection requires appropriate subselections" {
     let r = archive()?
-    assert (try r.validate("{ book(id:1) }")) is .Err(.Syntax)
-    assert (try r.validate("{ status { id } }")) is .Err(.Syntax)
+    assert (try r.validate("{ book(id:1) }")) is .Err(.Subselection { .. })
+    assert (try r.validate("{ status { id } }")) is .Err(.Subselection { .. })
     assert (try r.validate("{ book(id:1){unknown} }")) is .Err(.UnknownField { .. })
 }
 
@@ -191,7 +191,7 @@ test "spec 7.1 execution error at non-null root returns null data and one locate
     let r = archive()?
     provide { Unrestricted, ArchiveData } {
         let result = r.execute("{ status broken:fatal }", "{}")?
-        assert result == r#"{"data":null,"errors":[{"message":"unavailable","path":["broken"]}]}"#
+        assert result == r#"{"data":null,"errors":[{"message":"unavailable","locations":[{"line":1,"column":10}],"path":["broken"]}]}"#
     }
 }
 
@@ -273,7 +273,8 @@ test "spec 5.8 variables in nested fragments belong to the operation" {
     provide { Unrestricted, ArchiveData } {
         assert r.execute(q, r#"{"id":5}"#)? == r#"{"data":{"book":{"title":"Ocean"}}}"#
         assert r.execute(q, r#"{"id":5,"show":false}"#)? == r#"{"data":{"book":{}}}"#
-        assert (try r.execute(q, r#"{"id":5,"show":null}"#)).is_err()
+        // CollectFields includes a selection only when the condition is true.
+        assert r.execute(q, r#"{"id":5,"show":null}"#)? == r#"{"data":{"book":{}}}"#
     }
 }
 
@@ -732,7 +733,7 @@ test "spec 6.4.1 explicit null at a defaulted required argument preserves siblin
     let doc = "query($$s:String){a:label(style:$$s) other}"
     provide { Unrestricted, ArgumentResolver } {
         assert r.execute(doc, "{}")? == r#"{"data":{"a":"base","other":"ok"}}"#
-        assert r.execute(doc, r#"{"s":null}"#)? == r#"{"data":{"a":null,"other":"ok"},"errors":[{"message":"Invalid field arguments","path":["a"]}]}"#
+        assert r.execute(doc, r#"{"s":null}"#)? == r#"{"data":{"a":null,"other":"ok"},"errors":[{"message":"Invalid field arguments","locations":[{"line":1,"column":18}],"path":["a"]}]}"#
         assert (try r.execute(doc, r#"{"s":1}"#)).is_err()
     }
 }

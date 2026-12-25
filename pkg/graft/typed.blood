@@ -3,12 +3,19 @@ namespace graft
 pub struct ArgumentAttrs {
     pub id: bool = false,
     pub scalar: str = "",
+    pub description: str = "",
+    /// The deprecation reason. The field must be an `Option`.
+    pub deprecated: str = "",
+    /// On the type: publish the `///` comments of its fields. A `description`
+    /// wins over the comment, also when it is empty.
+    pub docs: bool = false,
 }
 
 /// Every field of a dedicated argument record belongs to the GraphQL field.
 /// Use InputType for separately registered input objects with opt-in exposure.
 @deriver(graft.derive_arguments, attrs: graft.ArgumentAttrs, uses: [
     graft.derived_input, graft.list_argument, graft.read_argument, graft.read_json_argument,
+    graft.documented_input, graft.nested_input, graft.has_member, graft.enum_input,
 ])
 pub trait Arguments {
     fn arguments() -> Vec<Input>
@@ -19,6 +26,8 @@ pub fn derive_arguments(s: std.meta.Schema) -> std.meta.DerivePlan {
     derive_shape(s, .Arguments)
 }
 
+/// Reads a coerced argument. `.None` means the value does not fit the type.
+/// `Enum` and `InputType` derive it.
 pub trait ArgumentValue {
     fn read(value: std.json.Value) -> Option<Self>
 }
@@ -70,6 +79,13 @@ impl<T: ArgumentValue> ArgumentValue for Option<T> {
         if value == .Null { return .Some(.None) }
         let .Some(item) = T.read(value) else { return .None }
         .Some(.Some(item))
+    }
+}
+
+impl<T: ArgumentValue> ArgumentValue for Box<T> {
+    fn read(value: std.json.Value) -> Option<Box<T>> {
+        let .Some(item) = T.read(value) else { return .None }
+        .Some(Box.new(move item))
     }
 }
 
@@ -132,8 +148,28 @@ pub fn optional_value<T>(value: Option<T>, convert: fn(T) -> std.json.Value) -> 
     .Null
 }
 
+/// Like `resolved`, for one member of a row: a value that cannot be written as
+/// JSON becomes an execution error at that member. See `resolved` for its limits.
 pub fn json_value<T: std.Json>(value: T) -> std.json.Value {
-    std.json.decode<std.json.Value>(std.json.encode(value)) ?? .Null
+    match resolved(value) {
+        .Ok(data) => data.clone(),
+        .Err(message) => failed(message),
+    }
+}
+
+priv const NON_FINITE: str = "Float cannot represent a non-finite number"
+
+/// Convert a floating-point value. JSON has no NaN or infinity, and encoding
+/// writes them as null, so they become an execution error instead.
+pub fn float_value<T: std.Json>(value: T) -> std.json.Value {
+    let out = json_value(value)
+    if out is .Null { return failed(NON_FINITE) }
+    out
+}
+
+pub fn optional_float<T: std.Json>(value: Option<T>) -> std.json.Value {
+    if value is .Some(item) { return float_value(item) }
+    .Null
 }
 
 /// Bind once per authorized batch. Preserve per-parent errors and let the

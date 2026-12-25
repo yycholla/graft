@@ -1,0 +1,42 @@
+namespace graft.explorer
+
+priv fn drawn(b: Book, s: Desk) -> str {
+    let out = ""
+    for r in rows(b, s) {
+        for _ in 0..r.depth { out.push("  ") }
+        out.push(if r.on { "x " } else { "- " })
+        out.push(r.name)
+        if r.argument is .Some(_) { out.push(if r.required { "*:" } else { ":" }) }
+        if r.deprecated { out.push(" old") }
+        out.push("\n")
+    }
+    out
+}
+
+test "rows follow the open fields, the query and its arguments" {
+    let b = Book.new(sample_schema())
+    let s = Desk.new("shop")
+    assert drawn(b, s) == "- notes\n- members\n- find\n"
+    s.update(.Pasted { pane: .Query, text: "{ notes(limit: 2) { items { title } } find { ... on Note { id } } }" })
+    s.update(.Expand { path: "notes" })
+    s.update(.Expand { path: "notes.items" })
+    assert drawn(b, s) == "x notes\n  x limit:\n  - offset:\n  - totalCount\n  x items\n    - id\n    x title\n    - body old\n    - state\n    - author\n- members\nx find\n"
+    // A union has no fields of its own, so its members are the rows.
+    s.update(.Expand { path: "find" })
+    assert drawn(b, s).ends_with("x find\n  x on Note\n  - on Member\n")
+    s.update(.Root { keyword: "mutation" })
+    s.update(.Expand { path: "deleteNote" })
+    assert drawn(b, s).starts_with("- updateNote\n- deleteNote\n  - id*:\n")
+}
+
+test "a recursive schema stays within the row limit" {
+    let b = Book.new(sample_schema())
+    let s = Desk.new("shop")
+    let path = "members"
+    for i in 0..300 {
+        s.update(.Expand { path: path.clone() })
+        path.push(if i % 2 == 0 { ".notes" } else { ".author" })
+    }
+    let n = rows(b, s).len()
+    assert n > 500 && n < 640
+}

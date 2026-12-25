@@ -1,0 +1,183 @@
+// Runs a desk in a window.
+namespace graft.explorer.window
+
+pub struct Options {
+    pub title: str = "Graft explorer",
+    pub width: f32 = 1440.0,
+    pub height: f32 = 900.0,
+    /// The folder that holds `openmono-kinky-400.ttf`. Without the font, text
+    /// uses the system's monospaced face.
+    pub fonts: str = "",
+    /// Draw into this PNG file and stop, with no window on screen.
+    pub picture: Option<str> = .None,
+    /// Done in order once the schema is in.
+    pub script: Vec<graft.explorer.Act> = [],
+}
+
+// Tells the desk how large its panes are, and grows the trees to match.
+priv fn fit(mut s: Stage, size: ui.Size, now: u64, still: bool) {
+    let f = frame(s.desk, size)
+    let cell = 8.4f32
+    s.desk.fit(.Query, (f.middle - GUTTER - 10.0) / cell, f.query)
+    s.desk.fit(.Variables, (f.middle - 24.0) / cell, f.lower)
+    s.desk.fit(.Headers, (f.middle - 24.0) / cell, f.lower)
+    s.desk.fit(.Reply, (f.right - GUTTER - 10.0) / cell, f.reply)
+    s.desk.fit(.Sdl, (f.left - GUTTER - 10.0) / cell, f.body - BAR - 2.0)
+    if s.desk.mode is .Overview && s.desk.book is .Some(b) {
+        let w = std.f32.floor(f.left)
+        let h = std.f32.floor(f.body - BAR - 2.0)
+        let key = "${s.desk.keyword} ${s.desk.perch} $w $h ${s.desk.query.text}"
+        if key != s.crown.key {
+            let reach = std.num.max(40.0, std.num.min(w * 0.3, w / 2.0 - 230.0))
+            turn(mut s.crown, key, graft.explorer.schema_grove(b, s.desk.draft(), s.desk.keyword, s.desk.perch, w, h, reach), w, h, now, still)
+            s.hover = .None
+        }
+    }
+    if s.desk.mode is .Workbench && s.desk.reply_tab is .Tree && s.desk.answer is .Some(a) {
+        let w = std.f32.floor(f.right)
+        let h = std.f32.floor(f.reply)
+        let key = "${a.id} $w $h"
+        if key != s.answer.key {
+            let reach = std.num.max(40.0, std.num.min(w * 0.26, w / 2.0 - 150.0))
+            turn(mut s.answer, key, graft.explorer.response_grove(s.desk.data, w, h, reach), w, h, now, still)
+        }
+    }
+}
+
+// The query's pane, by its place in `draw`.
+priv fn editor() -> ui.Id { ui.key("root").child("body").child("request").child("editor").child("query") }
+
+// Applies one message, and the effects that it asks for.
+priv fn handle(mut s: Stage, window: ui.Window, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { graft.explorer.Endpoint, ui.WindowHost } {
+    match msg {
+        .Do { act } => {
+            if act is .Place { pane, .. } { s.held = .Some(pane); s.focus = .Some(pane) }
+            s.desk.update(act.clone())
+            // These leave the caret where the person will want to type next.
+            if act is .Accept { .. } | .Repair { .. } | .Visit { .. } | .Restore { .. } { cmds.focus(editor()) }
+        },
+        .Focus { pane } => {
+            s.focus = pane
+            if pane is .None { s.held = .None }
+        },
+        .Release => { s.held = .None },
+        .Hover { at, tree } => { s.hover = at; s.hover_tree = tree },
+        .Poll => {
+            s.polling = false
+            loop {
+                let .Some(answer) = graft.explorer.Endpoint.take() else { break }
+                s.desk.update(.Ready { answer })
+            }
+        },
+        .Grow => { s.growing = false },
+    }
+    settle(mut s, window)
+    if s.desk.waiting() && !s.polling {
+        s.polling = true
+        cmds.after(std.time.millis(25), .Poll)
+    }
+}
+
+priv fn settle(mut s: Stage, window: ui.Window) needs { graft.explorer.Endpoint, ui.WindowHost } {
+    loop {
+        let .Some(effect) = s.desk.next_effect() else { return }
+        match effect {
+            .Send { call } => if graft.explorer.Endpoint.send(call) is .Some(answer) { s.desk.update(.Ready { answer }) },
+            .Copy { text } => { let _ = window.clipboard_write(text) },
+            .Paste { pane } => if window.clipboard_read() is .Some(text) { s.desk.update(.Pasted { pane, text: text.replace("\r\n", "\n") }) },
+        }
+    }
+}
+
+// Commands run after a message, so a drawing turn sets its timers here.
+priv fn soon(mut w: ui.Scene<Msg>, ms: u64, move msg: Msg) {
+    w.later.push(ui.engine.Later<Msg> { due_ns: w.now_ns + ms * 1000000, msg: move msg })
+}
+
+/// Opens the explorer on whatever `Endpoint` is provided, and returns when its
+/// window closes. False means that no window could open.
+pub fn run(options: Options) -> bool needs { graft.explorer.Endpoint, ui.WindowHost, std.sys.Clock } {
+    let small = ui.SurfaceMode.Standard { min_w_pt: 980.0, min_h_pt: 560.0 }
+    let mode = if options.picture is .Some(_) { ui.SurfaceMode.Headless { scale: .Scale1x } } else { small }
+    let window = ui.Window.open(options.width, options.height, options.title, .Dark, mode)
+    if !window.is_open() { return false }
+    // Without a font of its own, this face draws as the system's.
+    let _ = window.font(ui.FACE_USER, "${options.fonts}/openmono-kinky-400.ttf", 0)
+    let s = Stage { desk: graft.explorer.Desk.new(graft.explorer.Endpoint.label()), focus: .Some(.Query) }
+    s.kit = kit(mut window)
+    let w = ui.Scene.open<Msg>(8192, options.width, options.height)
+    if options.picture is .Some(path) {
+        let ok = picture(mut s, mut window, mut w, options, path)
+        window.close()
+        return ok
+    }
+    s.polling = true
+    settle(mut s, window)
+    let (drv, pump) = ui.engine.RunDriver.begin(mut window, mut w, 16)
+    let first = true
+    let greeted = false
+    let script = options.script.clone()
+    loop {
+        match move pump {
+            .Done => break,
+            .Draw => {
+                let now = std.sys.Clock.now()
+                fit(mut s, w.vp(), now, false)
+                print(mut s.crown, mut window, now)
+                print(mut s.answer, mut window, now)
+                let grow = (s.crown.moving || s.answer.moving) && !s.growing
+                if grow { s.growing = true; soon(mut w, 16, .Grow) }
+                if first { first = false; soon(mut w, 10, .Poll) }
+                draw(s, mut w.draft)
+                let (next, step) = ui.engine.RunDriver.after_draw(move drv, mut window, mut w, 16)
+                drv = move next
+                pump = move step
+            },
+            .On { msg } => {
+                // The query can take the keyboard only once a frame has shown it.
+                let shown = w.control(editor()) is .Some(_)
+                let cmds = ui.dispatch_prepare(mut w)
+                handle(mut s, window, msg, mut cmds)
+                if !greeted {
+                    if shown { greeted = true; cmds.focus(editor()) } else { cmds.after(std.time.millis(16), .Grow) }
+                }
+                if s.desk.link is .Open && !script.is_empty() {
+                    for a in script { s.desk.update(a.clone()); settle(mut s, window) }
+                    script = []
+                }
+                ui.dispatch_commit(mut w, move cmds)
+                pump = .Draw
+            },
+        }
+    }
+    true
+}
+
+// Answers come from another thread, so wait for them, but not for ever.
+priv fn waited(mut s: Stage, window: ui.Window) needs { graft.explorer.Endpoint, ui.WindowHost, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    settle(mut s, window)
+    while s.desk.waiting() && std.sys.Clock.now() - start < 15000000000 {
+        if graft.explorer.Endpoint.take() is .Some(answer) { s.desk.update(.Ready { answer }); settle(mut s, window) }
+        else { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+}
+
+priv fn picture(mut s: Stage, mut window: ui.Window, mut w: ui.Scene<Msg>, options: Options, path: str) -> bool needs { graft.explorer.Endpoint, ui.WindowHost, std.sys.Clock } {
+    waited(mut s, window)
+    fit(mut s, w.vp(), 0, true)
+    for a in options.script {
+        s.desk.update(a.clone())
+        waited(mut s, window)
+        fit(mut s, w.vp(), 0, true)
+    }
+    let now = std.sys.Clock.now()
+    print(mut s.crown, mut window, now)
+    print(mut s.answer, mut window, now)
+    for _ in 0..3 {
+        let kind = w.step_host_with(s, mut window, draw)
+        let _ = window.present_offscreen(mut w, kind, false)
+        w.invalidate()
+    }
+    window.screenshot(path)
+}

@@ -1,0 +1,285 @@
+// What a document means at one place, and what is wrong with it.
+namespace graft.explorer
+
+/// One thing that could go at the caret.
+pub struct Offer {
+    pub label: str,
+    /// Its type, or what it is.
+    pub detail: str,
+    pub text: str,
+    pub deprecated: bool = false,
+}
+
+/// What the caret is on or in.
+pub struct Sight {
+    /// `Owner.field(args): Type`, or blank.
+    pub signature: str = "",
+    pub description: str = "",
+    /// The type that encloses the caret.
+    pub owner: str = "",
+    /// The builder path of the field at the caret.
+    pub path: str = "",
+    pub keyword: str = "query",
+    /// The word at the caret, which an offer replaces.
+    pub word: Span,
+    pub offers: Vec<Offer> = [],
+}
+
+pub fn signature(owner: str, f: graft.Field) -> str {
+    let args = if f.args.is_empty() { "" } else { "(${std.text.join(f.args.map({ a => input_line(a) }), ", ")})" }
+    "$owner.${f.name}$args: ${f.ty.sdl()}"
+}
+
+pub fn input_line(a: graft.Input) -> str {
+    let tail = if a.fallback is .Some(v) { " = ${literal(v, a.ty)}" } else { "" }
+    "${a.name}: ${a.ty.sdl()}$tail"
+}
+
+/// JSON as GraphQL writes it. An enum default is a string in JSON.
+pub fn literal(v: std.json.Value, ty: graft.TypeRef) -> str {
+    match v {
+        .Object { keys, values } => {
+            let parts: Vec<str> = []
+            for i in 0..keys.len() { parts.push("${keys[i]}: ${literal(values[i], graft.TypeRef { name: "" })}") }
+            "{${std.text.join(parts, ", ")}}"
+        },
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { parts.push(literal(items[i], ty)) }
+            "[${std.text.join(parts, ", ")}]"
+        },
+        _ => std.json.encode(v),
+    }
+}
+
+priv fn begins(label: str, typed: str) -> bool {
+    std.text.ascii_lower_str(label).starts_with(std.text.ascii_lower_str(typed))
+}
+
+priv fn block_type(b: Book, block: Block) -> Option<str> {
+    if block.keyword == "fragment" { return .Some(block.target.clone()) }
+    b.root_type(block.keyword)
+}
+
+// The type that a field of a fragment or an operation belongs to.
+priv fn pick_type(b: Book, o: Outline, index: u64) -> Option<str> {
+    let steps: Vec<str> = []
+    let at: Option<u64> = .Some(index)
+    loop {
+        let .Some(i) = at else { break }
+        steps.push(o.picks[i].name.clone())
+        at = o.picks[i].parent
+    }
+    let .Some(name) = block_type(b, o.blocks[o.picks[index].operation]) else { return .None }
+    for i in 0..steps.len() {
+        let step = steps[steps.len() - 1 - i].clone()
+        if step.starts_with("<") {
+            if step.len() > 2 { name = step[1..step.len() - 1].clone() }
+            continue
+        }
+        let .Some(f) = b.field(name, step) else { return .None }
+        name = f.ty.name.clone()
+    }
+    .Some(name)
+}
+
+priv fn offer_fields(b: Book, owner: str, typed: str, mut out: Vec<Offer>) {
+    for f in b.fields(owner) {
+        if !begins(f.name, typed) { continue }
+        out.push(Offer { label: f.name.clone(), detail: f.ty.sdl(), text: f.name.clone(), deprecated: f.deprecated is .Some(_) })
+    }
+    for m in b.members(owner) {
+        if typed.is_empty() || begins(m, typed) { out.push(Offer { label: "... on $m", detail: "fragment", text: "... on $m" }) }
+    }
+    if begins("__typename", typed) && b.composite(owner) { out.push(Offer { label: "__typename", detail: "String!", text: "__typename" }) }
+}
+
+pub fn sight(b: Book, source: str, caret: u64) -> Sight {
+    let word = Span { at: caret, end: caret }
+    let quiet = false
+    for t in tokens(source) {
+        if t.at < caret && caret <= t.end {
+            if t.kind is .Word || t.kind is .Variable { word = Span { at: t.at, end: t.end } }
+            if t.kind is .Comment || (t.kind is .Text && caret < t.end) { quiet = true }
+        }
+        if t.at == caret && t.kind is .Word { word = Span { at: t.at, end: t.end } }
+    }
+    let out = Sight { word }
+    let o = outline(source)
+    let .Some(at) = o.block_at(caret) else { return out }
+    let block = o.blocks[at].clone()
+    out.keyword = block.keyword.clone()
+    if quiet { return out }
+    let typed = source[word.at..caret].clone()
+    let named = o.pick_at(caret)
+    if named is .Some(i) {
+        // The enclosing type: that of the parent, or of the root.
+        let p = o.picks[i].clone()
+        let owner = if p.parent is .Some(up) { pick_type(b, o, up) } else { block_type(b, block) }
+        out.path = p.path.clone()
+        if owner is .Some(name) {
+            out.owner = name.clone()
+            if b.field(name, p.name) is .Some(f) {
+                out.signature = signature(name, f)
+                out.description = f.description.clone() ?? ""
+                if p.arguments is .Some(list) && list.at <= caret && caret <= list.end {
+                    let inside: Option<ArgumentSpan> = .None
+                    for a in p.args { if a.span.at <= caret && caret <= a.span.end { inside = .Some(a.clone()) } }
+                    if inside is .Some(a) && caret > a.span.at + a.name.len() {
+                        for def in f.args { if def.name == a.name {
+                            out.signature = input_line(def)
+                            out.description = def.description.clone() ?? ""
+                            for v in block.defs { if begins("$$${v.name}", typed) { out.offers.push(Offer { label: "$$${v.name}", detail: "variable", text: "$$${v.name}" }) } }
+                            for c in b.choices(def.ty.name) { if begins(c, typed) { out.offers.push(Offer { label: c.clone(), detail: def.ty.name.clone(), text: c.clone() }) } }
+                        } }
+                    } else {
+                        for def in f.args {
+                            let used = p.args.any({ a => a.name == def.name && a.span.at != word.at })
+                            if !used && begins(def.name, typed) { out.offers.push(Offer { label: def.name.clone(), detail: def.ty.sdl(), text: "${def.name}: " }) }
+                        }
+                    }
+                    return out
+                }
+            }
+            if p.name_span.at <= caret && caret <= p.name_span.end && !p.name.starts_with("<") {
+                offer_fields(b, name, typed, mut out.offers)
+                return out
+            }
+        }
+        if p.body is .Some(body) && body.at <= caret && caret <= body.end {
+            if pick_type(b, o, i) is .Some(name) {
+                out.owner = name.clone()
+                offer_fields(b, name, typed, mut out.offers)
+            }
+        }
+        return out
+    }
+    if block.body is .Some(body) && body.at <= caret && caret <= body.end {
+        if block_type(b, block) is .Some(name) {
+            out.owner = name.clone()
+            offer_fields(b, name, typed, mut out.offers)
+        }
+    }
+    out
+}
+
+/// Puts an offer in place of the word at the caret.
+pub fn Draft.accept(d: Draft, word: Span, offer: Offer) -> Draft {
+    let next = d.clone()
+    next.query = spliced(d.query, [Splice { at: word.at, end: word.end, text: offer.text.clone() }])
+    next.caret = word.at + offer.text.len()
+    next
+}
+
+/// Something wrong with the request, and a likely repair.
+pub struct Problem {
+    pub message: str,
+    /// `.None` when the problem is in the variables.
+    pub span: Option<Span> = .None,
+    pub line: u64 = 0,
+    pub column: u64 = 0,
+    /// The text that would replace the span.
+    pub repair: Option<str> = .None,
+}
+
+/// The byte offset of a location, whose column counts characters.
+pub fn offset_of(source: str, line: u64, column: u64) -> u64 {
+    let i: u64 = 0
+    let row: u64 = 1
+    while i < source.len() && row < line { if source.byte(i) == '\n' { row += 1 }; i += 1 }
+    let n: u64 = 1
+    while i < source.len() && n < column && source.byte(i) != '\n' {
+        i += 1
+        while i < source.len() && source.byte(i) >= 0x80 && source.byte(i) < 0xc0 { i += 1 }
+        n += 1
+    }
+    i
+}
+
+/// The line and character column of a byte offset, both from one.
+pub fn place_of(source: str, at: u64) -> (u64, u64) {
+    let line: u64 = 1
+    let column: u64 = 1
+    for i in 0..std.num.min(at, source.len()) {
+        let c = source.byte(i)
+        if c == '\n' { line += 1; column = 1 }
+        else if c < 0x80 || c >= 0xc0 { column += 1 }
+    }
+    (line, column)
+}
+
+// Edits between two short names, counting a swap of neighbours as one.
+priv fn distance(a: str, b: str) -> u64 {
+    let w = b.len() + 1
+    let grid = Vec.filled<u64>((a.len() + 1) * w, 0)
+    for i in 0..=a.len() { for j in 0..w {
+        if i == 0 || j == 0 { grid[i * w + j] = i + j; continue }
+        let same = a.byte(i - 1) == b.byte(j - 1)
+        let best = std.num.min(grid[(i - 1) * w + j], grid[i * w + j - 1]) + 1
+        best = std.num.min(best, grid[(i - 1) * w + j - 1] + (if same { 0 } else { 1 }))
+        if i > 1 && j > 1 && a.byte(i - 1) == b.byte(j - 2) && a.byte(i - 2) == b.byte(j - 1) { best = std.num.min(best, grid[(i - 2) * w + j - 2] + 1) }
+        grid[i * w + j] = best
+    } }
+    grid[a.len() * w + b.len()]
+}
+
+/// The closest name, if one is close enough to have been meant.
+pub fn nearest(typed: str, names: Vec<str>) -> Option<str> {
+    let best: Option<str> = .None
+    let least = typed.len() / 3 + 1
+    let small = std.text.ascii_lower_str(typed)
+    if small.len() > 64 { return .None }
+    for n in names {
+        if n.len() > 64 { continue }
+        let d = distance(small, std.text.ascii_lower_str(n))
+        if d <= least && (best is .None || d < least) { best = .Some(n.clone()); least = d }
+    }
+    best
+}
+
+priv fn repair(b: Book, o: Outline, span: Span, source: str) -> Option<str> {
+    let typed = source[span.at..span.end].clone()
+    let .Some(i) = o.pick_at(span.end) else { return .None }
+    let p = o.picks[i].clone()
+    let owner = if p.parent is .Some(up) { pick_type(b, o, up) } else { block_type(b, o.blocks[p.operation]) }
+    let .Some(name) = owner else { return .None }
+    if p.name_span == span { return nearest(typed, b.fields(name).map({ f => f.name.clone() })) }
+    if b.field(name, p.name) is .Some(f) {
+        for a in p.args { if a.span.at == span.at { return nearest(typed, f.args.map({ x => x.name.clone() })) } }
+    }
+    .None
+}
+
+/// Checks the document and its variables as the server would.
+pub fn problems(b: Book, d: Draft, operation: Option<str>) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    if members_of(d.variables) is .None { out.push(Problem { message: "Variables must be a JSON object" }) }
+    let .Some(registry) = b.registry else { return out }
+    if d.query.trim().is_empty() { return out }
+    let found = registry.check(d.query)
+    if found.is_empty() && out.is_empty() {
+        found = registry.check_request(d.query, operation, if d.variables.trim().is_empty() { "{}" } else { d.variables })
+    }
+    let o = outline(d.query)
+    let all = tokens(d.query)
+    for e in found {
+        let p = Problem { message: e.error.message() }
+        if !e.locations.is_empty() {
+            let at = offset_of(d.query, e.locations[0].line, e.locations[0].column)
+            let span = Span { at, end: at }
+            for t in all { if t.at <= at && at < t.end { span.end = t.end } }
+            // An alias comes before the name that is wrong.
+            if e.error is .UnknownField { name } {
+                for q in o.picks { if q.span.at == at && q.name == name { span = q.name_span } }
+            }
+            let (line, column) = place_of(d.query, span.at)
+            p.line = line
+            p.column = column
+            p.repair = repair(b, o, span, d.query)
+            if p.repair is .Some(r) && r == d.query[span.at..span.end] { p.repair = .None }
+            p.span = .Some(span)
+        }
+        out.push(p)
+    }
+    out
+}

@@ -1,0 +1,87 @@
+// Sends requests to a GraphQL server from a thread of its own, so that a slow
+// answer never stops the window.
+namespace graft.explorer.remote
+
+pub struct Server {
+    pub url: str,
+    /// Sent as a bearer token. It goes to the server and nowhere else. Blank for none.
+    pub token: str,
+}
+
+/// Hands requests to the thread that runs `serve`, and never waits.
+pub layer Queued(url: str, calls: std.sync.Channel<graft.explorer.Call>, answers: std.sync.Channel<graft.explorer.Answer>): graft.explorer.Endpoint {
+    fn label() -> str { url.clone() }
+    fn send(call: graft.explorer.Call) -> Option<graft.explorer.Answer> {
+        if calls.try_send(call.clone()) is .Ok(_) { return .None }
+        .Some(graft.explorer.Answer { id: call.id, problem: "Too many requests are waiting" })
+    }
+    fn take() -> Option<graft.explorer.Answer> {
+        if answers.try_recv() is .Ok(found) { return .Some(found) }
+        .None
+    }
+}
+
+/// Answers requests until a channel closes.
+pub fn serve(server: Server, calls: std.sync.Channel<graft.explorer.Call>, answers: std.sync.Channel<graft.explorer.Answer>) needs { http.Client, std.sys.Clock } {
+    loop {
+        let .Ok(call) = try calls.recv() else { return }
+        let start = std.time.Timer.start()
+        let answer = ask(server, call)
+        answer.id = call.id
+        answer.micros = start.elapsed_ns() / 1000
+        if !(answers.send(move answer) is .Ok(_)) { return }
+    }
+}
+
+// Whether a request to this address stays on this machine.
+priv fn local(url: str) -> bool {
+    let .Ok(parts) = try http.parse_url(url) else { return false }
+    let host = std.text.ascii_lower_str(parts.host)
+    if host == "localhost" || host == "::1" || host == "[::1]" { return true }
+    // A name such as 127.example.com is not an address.
+    host.starts_with("127.") && host.split(".").len() == 4 && host.split(".").all({ p => numeric(p) })
+}
+
+priv fn numeric(text: str) -> bool {
+    for i in 0..text.len() { if !std.text.is_ascii_digit(text.byte(i)) { return false } }
+    !text.is_empty()
+}
+
+// Why the token must not go to this address, or blank if it may.
+priv fn token_risk(server: Server, call: graft.explorer.Call) -> str {
+    let secret = !server.token.is_empty()
+    for (name, _) in call.headers { if std.text.ascii_lower_str(name) == "authorization" { secret = true } }
+    if secret && !std.text.ascii_lower_str(server.url).starts_with("https://") && !local(server.url) {
+        return "This address is not encrypted, so the token was not sent. Use https, or unset GRAFT_TOKEN."
+    }
+    ""
+}
+
+priv fn payload(call: graft.explorer.Call) -> str {
+    let out = "{\"query\":${std.json.encode(call.query)},\"variables\":${call.variables}"
+    if call.operation is .Some(name) { out.push(",\"operationName\":${std.json.encode(name)}") }
+    out.push("}")
+    out
+}
+
+priv fn request(server: Server, call: graft.explorer.Call) -> http.ClientRequest fails { http.InvalidHeader } {
+    let r = http.ClientRequest.post(server.url).with_json_body(payload(call)).with_max_response_bytes(33554432)
+    r = r.with_header("Accept", "application/graphql-response+json, application/json;q=0.9")?
+    if !server.token.is_empty() { r = r.with_bearer(server.token)? }
+    // A header that is typed in wins over the token.
+    for (name, value) in call.headers { r = r.with_header(name, value)? }
+    r
+}
+
+priv fn ask(server: Server, call: graft.explorer.Call) -> graft.explorer.Answer needs { http.Client } {
+    let risk = token_risk(server, call)
+    if !risk.is_empty() { return graft.explorer.Answer { id: call.id, problem: risk } }
+    let .Ok(r) = try request(server, call) else { return graft.explorer.Answer { id: call.id, problem: "A header has a name or value that HTTP does not allow" } }
+    match try http.Client.execute(r) {
+        .Ok(found) => {
+            let body = std.text.from_utf8(found.body.clone()) catch { std.Malformed { .. } => return graft.explorer.Answer { id: call.id, status: found.status.to_u64(), problem: "The answer is not UTF-8 text" } }
+            graft.explorer.Answer { id: call.id, status: found.status.to_u64(), body }
+        },
+        .Err(e) => graft.explorer.Answer { id: call.id, problem: e.describe() },
+    }
+}

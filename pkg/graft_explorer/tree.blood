@@ -1,0 +1,238 @@
+// Arranges a type or a response as a tree. Composite members are boughs,
+// leaves are fruit, and red marks what the query selects. The arrangement is
+// the one from Graft's website.
+namespace graft.explorer
+
+priv const MAX_LEAVES: u64 = 44
+
+@derive(Copy, Eq)
+pub enum Growth {
+    Limb,
+    Fruit,
+    /// A sawn end: null in a response, and a type to climb into in a schema.
+    Cut,
+    Trunk,
+    Root,
+}
+
+/// A tapering curve. Radii are half widths, all in points.
+@derive(Copy, Eq)
+pub struct Shape {
+    pub x0: f32 = 0.0, pub y0: f32 = 0.0, pub r0: f32 = 0.0,
+    pub cx: f32 = 0.0, pub cy: f32 = 0.0,
+    pub x1: f32 = 0.0, pub y1: f32 = 0.0, pub r1: f32 = 0.0,
+}
+
+pub struct Branch {
+    /// Stable between arrangements, so a branch can move to its new place.
+    pub path: str,
+    pub label: str,
+    /// A field's type, or a value.
+    pub detail: str = "",
+    pub kind: Growth = .Limb,
+    pub red: bool = false,
+    /// Whether it has members of its own to climb into.
+    pub deep: bool = false,
+    pub deprecated: bool = false,
+    pub depth: u64 = 0,
+    pub shape: Shape = Shape {},
+    priv from: Option<u64> = .None,
+    priv leaves: u64 = 0,
+}
+
+pub struct Grove {
+    pub branches: Vec<Branch> = [],
+    /// Members left out for want of room.
+    pub hidden: u64 = 0,
+}
+
+priv fn sprout(v: std.json.Value, path: str, label: str, from: Option<u64>, depth: u64, mut out: Grove, mut leaves: u64) {
+    let at = out.branches.len()
+    out.branches.push(Branch { path: path.clone(), label: label.clone(), from, depth })
+    let before = leaves
+    match v {
+        .Object { keys, values } => for i in 0..keys.len() {
+            if leaves >= MAX_LEAVES { out.hidden += 1; continue }
+            sprout(values[i], "$path.${keys[i]}", keys[i], .Some(at), depth + 1, mut out, mut leaves)
+        },
+        .List { items } => for i in 0..items.len() {
+            if leaves >= MAX_LEAVES { out.hidden += 1; continue }
+            sprout(items[i], "$path.$i", "$i", .Some(at), depth + 1, mut out, mut leaves)
+        },
+        _ => {},
+    }
+    if leaves == before {
+        leaves += 1
+        out.branches[at].kind = if v is .Null { .Cut } else { .Fruit }
+        out.branches[at].detail = match v { .Str { value } => value.clone(), _ => std.json.encode(v) }
+    }
+    out.branches[at].leaves = leaves - before
+}
+
+/// A response's data. `red` holds the paths to mark, which start at `data`.
+pub fn response_grove(v: std.json.Value, w: f32, h: f32, reach: f32) -> Grove {
+    let out = Grove {}
+    let total: u64 = 0
+    sprout(v, "data", "data", .None, 0, mut out, mut total)
+    arrange(mut out, total, w, h, reach)
+    out
+}
+
+priv struct Shoot { priv step: str, priv label: str, priv detail: str, priv deep: bool, priv deprecated: bool }
+
+priv fn shoots(b: Book, owner: str) -> Vec<Shoot> {
+    let out: Vec<Shoot> = []
+    for f in b.fields(owner) {
+        out.push(Shoot { step: f.name.clone(), label: f.name.clone(), detail: f.ty.sdl(), deep: b.composite(f.ty.name), deprecated: f.deprecated is .Some(_) })
+    }
+    for m in b.members(owner) { out.push(Shoot { step: "<$m>", label: "on $m", detail: m.clone(), deep: true, deprecated: false }) }
+    out
+}
+
+/// The type at `perch`, its fields, and their fields where there is room.
+pub fn schema_grove(b: Book, d: Draft, keyword: str, perch: str, w: f32, h: f32, reach: f32) -> Grove {
+    let out = Grove {}
+    let owner = b.type_at(keyword, perch) ?? ""
+    let o = outline(d.query)
+    let block = d.block(o, keyword)
+    let first = shoots(b, owner)
+    let room = std.num.min(MAX_LEAVES, std.num.max(4, (h / 19.0).to_u64() * 2))
+    // Show the second level only if every field of every bough fits.
+    let whole: u64 = 0
+    for s in first { whole += if s.deep { std.num.max(1, shoots(b, b.type_at(keyword, joined(perch, s.step)) ?? "").len()) } else { 1 } }
+    let two = whole <= room
+    out.branches.push(Branch { path: "$keyword:$perch", label: owner.clone(), kind: .Trunk })
+    let total: u64 = 0
+    for s in first {
+        if total >= room { out.hidden += 1; continue }
+        let path = joined(perch, s.step)
+        let at = out.branches.len()
+        let red = if block is .Some(i) { o.find(i, path) is .Some(_) } else { false }
+        out.branches.push(Branch { path: "$keyword:$path", label: s.label.clone(), detail: s.detail.clone(), red, deep: s.deep, deprecated: s.deprecated, from: .Some(0), depth: 1, kind: if s.deep { .Cut } else { .Fruit }, leaves: 1 })
+        let below = if two && s.deep { shoots(b, b.type_at(keyword, path) ?? "") } else { [] }
+        if below.is_empty() { total += 1; continue }
+        out.branches[at].kind = .Limb
+        out.branches[at].leaves = below.len()
+        for t in below {
+            let deeper = joined(path, t.step)
+            let picked = if block is .Some(i) { o.find(i, deeper) is .Some(_) } else { false }
+            out.branches.push(Branch { path: "$keyword:$deeper", label: t.label.clone(), detail: t.detail.clone(), red: picked, deep: t.deep, deprecated: t.deprecated, from: .Some(at), depth: 2, kind: if t.deep { .Cut } else { .Fruit }, leaves: 1 })
+        }
+        total += below.len()
+    }
+    out.branches[0].leaves = total
+    arrange(mut out, total, w, h, reach)
+    out
+}
+
+/// The builder path in a branch of a `schema_grove`.
+pub fn Branch.steps(b: Branch) -> str {
+    let at = b.path.find(":") catch { NotFound {} => return b.path.clone() }
+    b.path[at + 1..b.path.len()].clone()
+}
+
+priv fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+priv fn girth(leaves: u64) -> f32 { 1.4 + 2.6 * std.f32.sqrt(leaves.to_f32()) }
+
+// The crown is an ellipse with every leaf on its edge, in order from the lower
+// left over the top to the lower right. Each side spaces its leaves evenly in
+// y, so labels beside them never collide.
+priv fn arrange(mut plan: Grove, total: u64, w: f32, h: f32, reach: f32) {
+    let mid = w * 0.5
+    let ground = h - 64.0
+    let top = 16.0f32
+    let foot = ground - h * 0.17
+    let fork = ground - h * 0.2
+    let deepest: u64 = 1
+    for b in plan.branches { if b.depth > deepest { deepest = b.depth } }
+
+    // Leaves first. A limb then leans toward the middle of its own leaves.
+    let left = (total + 1) / 2
+    let n: u64 = 0
+    let sx = Vec.filled<f32>(plan.branches.len(), 0.0)
+    let sy = Vec.filled<f32>(plan.branches.len(), 0.0)
+    for i in 0..plan.branches.len() {
+        if plan.branches[i].kind is .Limb | .Trunk { continue }
+        let west = n < left
+        let rank = if west { n } else { total - 1 - n }
+        let count = if west { left } else { total - left }
+        let y = foot - (rank.to_f32() + 0.5) / count.to_f32() * (foot - top)
+        let u = std.num.clamp((y - mix(top, foot, 0.55)) / ((foot - top) * 0.6), -1.0, 1.0)
+        let x = reach * std.num.max(0.16, std.f32.sqrt(1.0 - u * u))
+        sx[i] = if west { mid - x } else { mid + x }
+        sy[i] = y
+        n += 1
+        let up = plan.branches[i].from
+        loop {
+            let .Some(j) = up else { break }
+            sx[j] += sx[i]
+            sy[j] += sy[i]
+            up = plan.branches[j].from
+        }
+    }
+    for i in 0..plan.branches.len() {
+        let b = plan.branches[i].clone()
+        let share = std.num.max(1, b.leaves).to_f32()
+        let .Some(parent) = b.from else {
+            // Nothing came back, so leave a stump.
+            if b.kind is .Cut { plan.branches[i].shape = Shape { x0: mid, y0: ground, r0: 17.0, cx: mid + 2.0, cy: ground - 24.0, x1: mid, y1: ground - 52.0, r1: 14.0 }; continue }
+            plan.branches[i].shape = Shape { x0: mid, y0: ground, r0: girth(total) * 1.45, cx: mid + 5.0, cy: mix(ground, fork, 0.5), x1: mid, y1: fork, r1: girth(total) }
+            if b.kind is .Limb { plan.branches[i].kind = .Trunk }
+            continue
+        }
+        let p = plan.branches[parent].shape
+        let inner = b.kind is .Limb
+        let t = if inner { 0.86 * std.f32.sqrt(b.depth.to_f32() / deepest.to_f32()) } else { 1.0f32 }
+        let x = mix(mid, sx[i] / share, t)
+        // A limb never grows down, or it would fold back on its parent.
+        let lean = mix(fork, sy[i] / share, t)
+        let y = if inner { std.num.min(lean, p.y1 - 10.0) } else { lean }
+        // Leave the parent the way it was growing, then turn.
+        let dx = p.x1 - p.cx
+        let dy = p.y1 - p.cy
+        let d = std.num.max(0.01, std.f32.hypot(dx, dy))
+        let run = std.f32.hypot(x - p.x1, y - p.y1) * 0.42
+        let near = std.num.min(p.r1, girth(b.leaves))
+        plan.branches[i].shape = Shape { x0: p.x1, y0: p.y1, r0: near, cx: p.x1 + dx / d * run, cy: p.y1 + dy / d * run, x1: x, y1: y, r1: near * (if inner { 0.82 } else { 0.5 }) }
+    }
+    let stem = if plan.branches[0].kind is .Cut { 11.0f32 } else { girth(total) }
+    for i in 0..7 {
+        let side = (i.to_f32() - 3.0) / 3.0
+        let depth = 60.0 - 26.0 * side * side - (i % 2).to_f32() * 14.0
+        plan.branches.push(Branch { path: "root$i", label: "", kind: .Root, shape: Shape {
+            x0: mid + side * stem, y0: ground - 4.0, r0: stem * 0.62, cx: mid + side * reach * 0.2, cy: ground + 10.0,
+            x1: mid + side * reach * 0.62, y1: ground + depth, r1: 0.8,
+        } })
+    }
+}
+
+priv fn bud(s: Shape) -> Shape { Shape { x0: s.x0, y0: s.y0, r0: 0.0, cx: s.x0, cy: s.y0, x1: s.x0, y1: s.y0, r1: 0.0 } }
+
+/// Branches part way from one arrangement to the next. New ones grow out of
+/// their buds and old ones shrink into theirs. `t` runs from 0 to 1.
+pub fn between(old: Vec<Branch>, new: Vec<Branch>, t: f32) -> Vec<Branch> {
+    if t >= 1.0 { return new.clone() }
+    let left = 1.0 - std.num.max(0.0, t)
+    let ease = 1.0 - left * left * left
+    let known: Map<str, u64> = Map.new()
+    for i in 0..old.len() { known.insert(old[i].path.clone(), i) }
+    let out: Vec<Branch> = []
+    for b in new {
+        let from = if known.remove(b.path) is .Some(i) { old[i].shape } else { bud(b.shape) }
+        let next = b.clone()
+        next.shape = moved(from, b.shape, ease)
+        out.push(next)
+    }
+    for b in old {
+        if !known.contains(b.path) { continue }
+        let next = b.clone()
+        next.shape = moved(b.shape, bud(b.shape), ease)
+        out.push(next)
+    }
+    out
+}
+
+priv fn moved(a: Shape, b: Shape, t: f32) -> Shape {
+    Shape { x0: mix(a.x0, b.x0, t), y0: mix(a.y0, b.y0, t), r0: mix(a.r0, b.r0, t), cx: mix(a.cx, b.cx, t), cy: mix(a.cy, b.cy, t), x1: mix(a.x1, b.x1, t), y1: mix(a.y1, b.y1, t), r1: mix(a.r1, b.r1, t) }
+}

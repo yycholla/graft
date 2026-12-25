@@ -1,0 +1,210 @@
+// Reads a server's introspection response back into a `Schema`, so that a
+// client can check documents and print SDL with the same code as a server.
+namespace graft
+
+/// Asks for everything that `Schema.from_introspection` reads. It covers the
+/// September 2025 specification, so older servers may refuse it.
+pub const INTROSPECTION: str = r"query Introspection {
+  __schema {
+    description
+    queryType { name }
+    mutationType { name }
+    subscriptionType { name }
+    types {
+      kind name description specifiedByURL isOneOf
+      fields(includeDeprecated: true) {
+        name description isDeprecated deprecationReason
+        args(includeDeprecated: true) { ...Input }
+        type { ...Ref }
+      }
+      inputFields(includeDeprecated: true) { ...Input }
+      interfaces { name }
+      possibleTypes { name }
+      enumValues(includeDeprecated: true) { name description isDeprecated deprecationReason }
+    }
+    directives { name description locations isRepeatable args(includeDeprecated: true) { ...Input } }
+  }
+}
+fragment Input on __InputValue { name description defaultValue isDeprecated deprecationReason type { ...Ref } }
+fragment Ref on __Type { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name } } } } } } } }"
+
+/// The same question with only the fields that servers have had since 2018.
+pub const INTROSPECTION_2018: str = r"query Introspection {
+  __schema {
+    queryType { name }
+    mutationType { name }
+    subscriptionType { name }
+    types {
+      kind name description
+      fields(includeDeprecated: true) {
+        name description isDeprecated deprecationReason
+        args { ...Input }
+        type { ...Ref }
+      }
+      inputFields { ...Input }
+      interfaces { name }
+      possibleTypes { name }
+      enumValues(includeDeprecated: true) { name description isDeprecated deprecationReason }
+    }
+    directives { name description locations args { ...Input } }
+  }
+}
+fragment Input on __InputValue { name description defaultValue type { ...Ref } }
+fragment Ref on __Type { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name } } } } } } } }"
+
+/// The response is not an introspection result. `at` names the part that is wrong.
+pub struct NotIntrospection { pub at: str }
+
+priv fn read_member(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Ok(found) = try v.get(key) else { return .None }
+    .Some(found)
+}
+
+priv fn read_text(v: std.json.Value, key: str) -> Option<str> {
+    if read_member(v, key) is .Some(.Str { value }) { return .Some(value) }
+    .None
+}
+
+priv fn need_text(v: std.json.Value, key: str, at: str) -> str fails { NotIntrospection } {
+    let .Some(text) = read_text(v, key) else { fail NotIntrospection { at: "$at.$key" } }
+    text
+}
+
+priv fn read_items(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if read_member(v, key) is .Some(found) {
+        if found is .List { items } { for i in 0..items.len() { out.push(items[i].clone()) } }
+    }
+    out
+}
+
+priv fn read_flag(v: std.json.Value, key: str) -> bool {
+    read_member(v, key) is .Some(.Bool { value: true })
+}
+
+priv fn read_reason(v: std.json.Value) -> Option<str> {
+    if !read_flag(v, "isDeprecated") { return .None }
+    .Some(read_text(v, "deprecationReason") ?? "No longer supported")
+}
+
+priv fn read_ref(v: std.json.Value, at: str) -> TypeRef fails { NotIntrospection } {
+    let kind = need_text(v, "kind", at)?
+    if kind != "NON_NULL" && kind != "LIST" { return TypeRef { name: need_text(v, "name", at)? } }
+    let .Some(inner) = read_member(v, "ofType") else { fail NotIntrospection { at: "$at.ofType" } }
+    let out = read_ref(inner, at)?
+    if kind == "LIST" { return out.list(false) }
+    if out.lists.is_empty() { out.required = true } else { out.lists[out.lists.len() - 1] = true }
+    out
+}
+
+// Schemas hold defaults as JSON, where an enum value is a string.
+priv fn without_markers(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            if keys.len() == 1 && keys[0] == ENUM { return values[0].clone() }
+            let out = std.json.object()
+            for i in 0..keys.len() { out.push(keys[i], without_markers(values[i])) }
+            out.finish()
+        },
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(without_markers(items[i])) }
+            .List { items: out }
+        },
+        _ => v.clone(),
+    }
+}
+
+priv fn read_default(text: str, at: str) -> std.json.Value fails { NotIntrospection } {
+    let value = parse_literal(text) catch { _ => fail NotIntrospection { at: at.clone() } }
+    without_markers(value)
+}
+
+priv fn read_inputs(v: std.json.Value, key: str, owner: str) -> Vec<Input> fails { NotIntrospection } {
+    let out: Vec<Input> = []
+    for item in read_items(v, key) {
+        let name = need_text(item, "name", owner)?
+        let at = "$owner.$name"
+        let .Some(ty) = read_member(item, "type") else { fail NotIntrospection { at: "$at.type" } }
+        let fallback: Option<std.json.Value> = .None
+        if read_text(item, "defaultValue") is .Some(text) { fallback = .Some(read_default(text, "$at.defaultValue")?) }
+        out.push(Input { name, ty: read_ref(ty, at)?, fallback, description: read_text(item, "description"), deprecated: read_reason(item) })
+    }
+    out
+}
+
+priv fn read_fields(v: std.json.Value, owner: str) -> Vec<Field> fails { NotIntrospection } {
+    let out: Vec<Field> = []
+    for item in read_items(v, "fields") {
+        let name = need_text(item, "name", owner)?
+        let at = "$owner.$name"
+        let .Some(ty) = read_member(item, "type") else { fail NotIntrospection { at: "$at.type" } }
+        out.push(Field { name, ty: read_ref(ty, at)?, args: read_inputs(item, "args", at)?, description: read_text(item, "description"), deprecated: read_reason(item) })
+    }
+    out
+}
+
+priv fn read_names(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in read_items(v, key) { if read_text(item, "name") is .Some(name) { out.push(name) } }
+    out
+}
+
+priv fn any_value(v: std.json.Value) -> Option<std.json.Value> from {} { .Some(v.clone()) }
+
+priv fn read_type(v: std.json.Value, mut out: Schema) fails { NotIntrospection } {
+    let name = need_text(v, "name", "types")?
+    let kind = need_text(v, "kind", name)?
+    if name.starts_with("__") || builtin(name) { return }
+    let description = read_text(v, "description")
+    match kind {
+        "OBJECT" | "INTERFACE" => {
+            let object = ObjectType { name: name.clone(), description, interfaces: read_names(v, "interfaces"), fields: read_fields(v, name)? }
+            if kind == "OBJECT" { out.objects.push(object) } else { out.interfaces.push(object) }
+        },
+        "UNION" => out.unions.push(UnionType { name, description, members: read_names(v, "possibleTypes") }),
+        "INPUT_OBJECT" => {
+            let fields = read_inputs(v, "inputFields", name)?
+            out.inputs.push(InputObject { name, description, one_of: read_flag(v, "isOneOf"), fields })
+        },
+        "ENUM" => {
+            let values: Vec<str> = []
+            let notes: Vec<EnumNote> = []
+            for item in read_items(v, "enumValues") {
+                let value = need_text(item, "name", name)?
+                values.push(value.clone())
+                let note = EnumNote { value, description: read_text(item, "description"), deprecated: read_reason(item) }
+                if note.description is .Some(_) || note.deprecated is .Some(_) { notes.push(note) }
+            }
+            out.enums.push(EnumType { name, description, values, notes })
+        },
+        "SCALAR" => out.scalars.push(ScalarCodec { name, description, parse: any_value, serialize: any_value, specified_by_url: read_text(v, "specifiedByURL") }),
+        _ => fail NotIntrospection { at: "$name.kind" },
+    }
+}
+
+/// Read the answer to `INTROSPECTION`, with or without the enclosing `data`.
+///
+/// `Registry.build` on the result validates documents as the server would,
+/// except that custom scalars accept any value: only the server knows their
+/// rules.
+pub fn Schema.from_introspection(response: str) -> Schema fails { NotIntrospection } {
+    let whole = std.json.decode<std.json.Value>(response) catch { _ => fail NotIntrospection { at: "response" } }
+    let data = if read_member(whole, "data") is .Some(found) { found.clone() } else { whole.clone() }
+    let .Some(source) = read_member(data, "__schema") else { fail NotIntrospection { at: "__schema" } }
+    let .Some(root) = read_member(source, "queryType") else { fail NotIntrospection { at: "queryType" } }
+    let out = Schema { query: need_text(root, "name", "queryType")?, description: read_text(source, "description"), allow_root_references: true }
+    if read_member(source, "mutationType") is .Some(found) { out.mutation = read_text(found, "name") }
+    if read_member(source, "subscriptionType") is .Some(found) { out.subscription = read_text(found, "name") }
+    for item in read_items(source, "types") { read_type(item, mut out)? }
+    let known: Set<str> = Set.new()
+    for def in builtin_directives() { let _ = known.insert(def.name.clone()) }
+    for item in read_items(source, "directives") {
+        let name = need_text(item, "name", "directives")?
+        if known.contains(name) { continue }
+        let locations: Vec<str> = []
+        for place in read_items(item, "locations") { if place is .Str { value } { locations.push(value.clone()) } }
+        out.directives.push(DirectiveDef { args: read_inputs(item, "args", "@$name")?, name, locations, repeatable: read_flag(item, "isRepeatable"), description: read_text(item, "description") })
+    }
+    out
+}

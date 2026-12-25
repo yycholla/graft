@@ -1,0 +1,13 @@
+Package {
+    name: "explorer"
+    version: "0.1.0"
+    entry: "explorer.main"
+    deps: [
+        Dep { name: "graft" },
+        Dep { name: "graft.explorer" },
+        Dep { name: "graft.explorer.remote", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "graft.explorer.window" },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+}

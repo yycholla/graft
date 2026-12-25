@@ -1,0 +1,153 @@
+// Keeps a tree on screen: its arrangement, the way there, and its texture.
+namespace graft.explorer.window
+
+priv const TURN_NS: u64 = 620000000
+
+priv struct Canopy {
+    priv image: ui.ImageId = ui.ImageId.none(),
+    priv key: str = "",
+    priv old: Vec<graft.explorer.Branch> = [],
+    priv grove: graft.explorer.Grove = graft.explorer.Grove {},
+    priv start: u64 = 0,
+    priv moving: bool = false,
+    priv w: f32 = 0.0,
+    priv h: f32 = 0.0,
+}
+
+// Starts toward a new arrangement from wherever the branches are now.
+priv fn turn(mut c: Canopy, key: str, grove: graft.explorer.Grove, w: f32, h: f32, now: u64, still: bool) {
+    c.old = if w == c.w && h == c.h { graft.explorer.between(c.old, c.grove.branches, c.progress(now)) } else { [] }
+    if (w != c.w || h != c.h) && !c.key.is_empty() { c.old = grove.branches.clone() }
+    c.key = key.clone()
+    c.grove = grove.clone()
+    c.w = w
+    c.h = h
+    c.start = if still { 0 } else { now }
+    c.moving = true
+}
+
+priv fn Canopy.progress(c: Canopy, now: u64) -> f32 {
+    if now <= c.start { return 0.0 }
+    std.num.min(1.0, ((now - c.start) / 1000).to_f32() / (TURN_NS / 1000).to_f32())
+}
+
+priv fn print(mut c: Canopy, mut window: ui.Window, now: u64) needs { ui.WindowHost } {
+    if !c.moving || c.w < 40.0 || c.h < 40.0 { return }
+    let t = c.progress(now)
+    let w = c.w.to_u64()
+    let h = c.h.to_u64()
+    let pixels = graft.explorer.printed(graft.explorer.between(c.old, c.grove.branches, t), w, h)
+    c.image = if c.image.is_none() { window.upload_image(pixels, w, h) } else { window.replace_image(c.image, pixels, w, h) }
+    if t >= 1.0 { c.moving = false }
+}
+
+/// A label on the tree. Coordinates are in the tree's own points.
+priv struct Tip {
+    priv x: f32, priv y: f32, priv w: f32,
+    priv label: str,
+    priv detail: str,
+    priv path: str,
+    priv red: bool,
+    priv deep: bool,
+    priv deprecated: bool,
+    /// Which end the tick is on.
+    priv west: bool,
+    /// On the tree itself, so it needs paper behind it.
+    priv inner: bool,
+}
+
+priv const TIP: f32 = 13.0
+priv const TICK: f32 = 18.0
+
+// Labels stand clear of the crown, on the side of their own branch.
+priv fn tips(c: Canopy, cell: f32, ticks: bool) -> Vec<Tip> {
+    let out: Vec<Tip> = []
+    let mid = c.w / 2.0
+    let lead: f32 = if ticks { TICK } else { 0.0 }
+    for i in 1..std.num.max(1, c.grove.branches.len()) {
+        let b = c.grove.branches[i].clone()
+        if b.kind is .Root { continue }
+        let label = b.label.clone()
+        if b.kind is .Limb {
+            // Lists number their limbs, and the numbers only add clutter.
+            if !ticks { continue }
+            let w = lead + columns(label, 0, label.len()).to_f32() * cell + 12.0
+            out.push(Tip { x: std.num.clamp(b.shape.x1 - w / 2.0, 0.0, std.num.max(0.0, c.w - w)), y: b.shape.y1, w, label, detail: b.detail, path: b.steps(), red: b.red, deep: true, deprecated: b.deprecated, west: false, inner: true })
+            continue
+        }
+        let west = b.shape.x1 < mid
+        let room = (if west { b.shape.x1 - 14.0 } else { c.w - b.shape.x1 - 14.0 }) - lead
+        let cells = std.num.max(0.0, room / cell).to_u64()
+        label = shortened(label, cells)
+        let used = columns(label, 0, label.len())
+        let detail = if cells > used + 4 { shortened(b.detail, cells - used - 1) } else { "" }
+        let n = used + (if detail.is_empty() { 0 } else { columns(detail, 0, detail.len()) + 1 })
+        let w = lead + n.to_f32() * cell
+        out.push(Tip { x: if west { b.shape.x1 - 14.0 - w } else { b.shape.x1 + 14.0 }, y: b.shape.y1, w, label, detail, path: b.steps(), red: b.red, deep: b.deep, deprecated: b.deprecated, west, inner: false })
+    }
+    out
+}
+
+priv fn tip_at(all: Vec<Tip>, x: f32, y: f32) -> Option<u64> {
+    // Labels on the tree are drawn last, so they win.
+    let found: Option<u64> = .None
+    for i in 0..all.len() {
+        let t = all[i]
+        if x >= t.x - 4.0 && x <= t.x + t.w + 4.0 && std.f32.abs(y - t.y) <= 9.0 && (found is .None || t.inner) { found = .Some(i) }
+    }
+    found
+}
+
+priv fn on_tick(t: Tip, x: f32) -> bool { if t.west { x > t.x + t.w - TICK } else { x < t.x + TICK } }
+
+priv fn paint_tips(mut v: ui.View<Msg>, all: Vec<Tip>, cell: f32, hover: Option<u64>, ticks: bool) {
+    for pass in 0..2 { for i in 0..all.len() {
+        let t = all[i].clone()
+        if t.inner != (pass == 1) { continue }
+        let hot = hover == .Some(i)
+        if t.inner {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: t.x - 2.0, y: t.y - 10.0, w: t.w + 4.0, h: 20.0 }, fill: grey(9), border_w: 1.0, border_color: grey(if hot { 120 } else { 46 }) })
+        }
+        let pad: f32 = if t.inner { 5.0 } else { 0.0 }
+        let x = t.x + pad
+        if ticks {
+            let at = if t.west { t.x + t.w - 11.0 } else { x + 1.0 }
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: at, y: t.y - 5.0, w: 10.0, h: 10.0 }, fill: if t.red { blood() } else { grey(9) }, border_w: 1.0, border_color: if t.red { blood() } else { grey(if hot { 210 } else { 92 }) } })
+            if !t.west { x += TICK }
+        }
+        let bright: u8 = if hot { 255 } else if t.red { 240 } else if t.deprecated { 120 } else { 196 }
+        let _ = v.paint_text(t.label, ui.PaintText { at: ui.Rect { x, y: t.y - 9.0, w: 900.0, h: 18.0 }, color: grey(bright), font: font(TIP) })
+        if !t.detail.is_empty() && !t.inner {
+            let _ = v.paint_text(t.detail, ui.PaintText { at: ui.Rect { x: x + (columns(t.label, 0, t.label.len()) + 1).to_f32() * cell, y: t.y - 9.0, w: 900.0, h: 18.0 }, color: if t.deep { ui.Color.srgb(193, 190, 235, 1.0) } else { grey(SOFT) }, font: font(TIP) })
+        }
+    } }
+}
+
+priv fn tree_view(mut v: ui.View<Msg>, s: Stage, c: Canopy, key: str, w: f32, h: f32, ticks: bool) {
+    let cell = std.num.max(1.0, v.measure_text("0000000000", font(TIP)) / 10.0)
+    let all = tips(c, cell, ticks)
+    let hover: Option<u64> = if s.hover_tree == ticks { s.hover } else { .None }
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        if !c.image.is_none() { v.image("ink", ui.Size { w: c.w, h: c.h }, c.image) }
+        v.stack("tips", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+            paint_tips(mut v, all, cell, hover, ticks)
+            if ticks && !c.grove.branches.is_empty() {
+                let _ = v.paint_text(c.grove.branches[0].label, ui.PaintText { at: ui.Rect { x: c.w / 2.0 + 34.0, y: c.h - 96.0, w: 600.0, h: 24.0 }, color: grey(244), font: font(17.0) })
+            }
+            if c.grove.hidden > 0 {
+                let _ = v.paint_text("${c.grove.hidden} more not drawn", ui.PaintText { at: ui.Rect { x: 14.0, y: c.h - 26.0, w: 600.0, h: 18.0 }, color: grey(SOFT), font: font(12.0) })
+            }
+        }
+        v.on_input { move ev => match ev.kind {
+            .Move => { let at = tip_at(all, ev.x, ev.y); if at == hover { .Pass } else { .Send(.Hover { at, tree: ticks }) } },
+            .Leave => .Send(.Hover { at: .None, tree: ticks }),
+            .Down { button, .. } => {
+                if !ticks || !(button is .Left) { return .Pass }
+                let .Some(i) = tip_at(all, ev.x, ev.y) else { return .Pass }
+                let t = all[i].clone()
+                if t.deep && !on_tick(t, ev.x) { does(.Climb { path: t.path }) } else { does(.ToggleField { path: t.path }) }
+            },
+            _ => .Pass,
+        } }
+    }
+}

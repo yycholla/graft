@@ -1,0 +1,205 @@
+// Draws an editor pane and turns its input into acts.
+namespace graft.explorer.window
+
+priv const GUTTER: f32 = 44.0
+priv const TOP: f32 = 8.0
+priv const CODE: f32 = 14.0
+
+@derive(Copy)
+priv enum Tongue { Query, Json, Plain }
+
+priv fn token_color(kind: graft.explorer.TokenKind, text: str, tongue: Tongue, before: str) -> ui.Color {
+    match kind {
+        .Comment => grey(137),
+        .Text => ui.Color.srgb(239, 214, 164, 1.0),
+        .Number => ui.Color.srgb(255, 174, 128, 1.0),
+        .Variable => ui.Color.srgb(255, 147, 126, 1.0),
+        .Directive => ui.Color.srgb(193, 190, 235, 1.0),
+        .Mark | .Spread => grey(150),
+        .Word => match text {
+            "query" | "mutation" | "subscription" | "fragment" | "on" | "type" | "input" | "enum" | "union" | "interface" | "scalar" | "schema" | "directive" | "implements" | "extend" | "true" | "false" | "null" => ui.Color.srgb(255, 90, 112, 1.0),
+            _ if before == ":" && !(tongue is .Json) => ui.Color.srgb(193, 190, 235, 1.0),
+            _ => grey(237),
+        },
+    }
+}
+
+priv fn pane_style(mut v: ui.View<Msg>) -> ui.StyleId { v.style(ui.Style { bg: .Some(grey(12)), clip_children: true }) }
+
+// `w` is the pane's width. Rows outside the visible height are not drawn.
+priv fn commas(mut v: ui.View<Msg>, text: str, start: u64, at: u64, end: u64, left: f32, y: f32, cell: f32, f: ui.Font) {
+    let i = at
+    while i < end {
+        if text.byte(i) == ',' {
+            let _ = v.paint_text(",", ui.PaintText { at: ui.Rect { x: left + columns(text, start, i).to_f32() * cell, y, w: 20.0, h: graft.explorer.LINE }, color: grey(140), font: f })
+        }
+        i += 1
+    }
+}
+
+priv fn code_pane(mut v: ui.View<Msg>, s: Stage, which: graft.explorer.Box, key: str, tongue: Tongue, w: f32, h: f32, hint: str) {
+    let p = s.desk.pane(which)
+    let f = font(CODE)
+    let cell = std.num.max(1.0, v.measure_text("0000000000", f) / 10.0)
+    let line = graft.explorer.LINE
+    let gutter = if which is .Query | .Reply | .Sdl { GUTTER } else { 14.0f32 }
+    let left = gutter - p.left * cell
+    let focused = s.focus == .Some(which)
+    v.stack(key, ui.Box { h: .Fixed(h), style: pane_style(mut v) }) { mut v =>
+        let first = (std.num.max(0.0, p.top - TOP) / line).to_u64()
+        let last = ((p.top + h) / line).to_u64() + 1
+        let chosen = p.selection()
+        let (caret_row, caret_column) = p.spot(p.caret)
+        if focused && !p.read_only && chosen.at == chosen.end {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: TOP + caret_row.to_f32() * line - p.top, w, h: line }, fill: grey(18) })
+        }
+        // Lines, then the selection under the text of each.
+        let all = graft.explorer.tokens(p.text)
+        let next: u64 = 0
+        let row: u64 = 0
+        let start: u64 = 0
+        let before = ""
+        loop {
+            let end = start
+            while end < p.text.len() && p.text.byte(end) != '\n' { end += 1 }
+            let y = TOP + row.to_f32() * line - p.top
+            if row >= first && row <= last {
+                if chosen.at < chosen.end && chosen.at <= end && chosen.end > start {
+                    let a = columns(p.text, start, std.num.max(start, chosen.at))
+                    let b = columns(p.text, start, std.num.min(end, chosen.end)) + (if chosen.end > end { 1 } else { 0 })
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: left + a.to_f32() * cell, y, w: (b - a).to_f32() * cell, h: line }, fill: if focused { ui.Color.srgb(96, 20, 36, 1.0) } else { grey(44) } })
+                }
+            }
+            // Commas are not tokens in GraphQL, so they are drawn on their own.
+            let bare = start
+            // Block strings cross lines, so a token may start on an earlier one.
+            while next < all.len() && all[next].at <= end {
+                let t = all[next]
+                let from = std.num.max(t.at, start)
+                let to = std.num.min(t.end, end)
+                if row >= first && row <= last { commas(mut v, p.text, start, bare, from, left, y, cell, f) }
+                bare = std.num.max(bare, to)
+                if row >= first && row <= last && from < to {
+                    let color = token_color(t.kind, p.text[t.at..t.end], tongue, before)
+                    // A name before a colon is a key in JSON.
+                    if tongue is .Json && t.kind is .Text && t.end < p.text.len() && p.text.byte(t.end) == ':' { color = grey(214) }
+                    let x = left + columns(p.text, start, from).to_f32() * cell
+                    if x < w { let _ = v.paint_text(p.text[from..to], ui.PaintText { at: ui.Rect { x, y, w: std.num.max(4000.0, w), h: line }, color, font: f }) }
+                }
+                if t.end > end { break }
+                before = p.text[t.at..t.end].clone()
+                if before == "[" { before = ":" }
+                next += 1
+            }
+            if row >= first && row <= last { commas(mut v, p.text, start, bare, end, left, y, cell, f) }
+            if row >= last || end >= p.text.len() { break }
+            start = end + 1
+            row += 1
+        }
+        if which is .Query {
+            for problem in s.desk.problems {
+                let .Some(span) = problem.span else { continue }
+                let (r, c) = p.spot(span.at)
+                let n = std.num.max(1, columns(p.text, span.at, std.num.max(span.at, std.num.min(span.end, p.text.len()))))
+                let y = TOP + r.to_f32() * line - p.top + line - 3.0
+                // A dotted line, like the printed screen.
+                for i in 0..std.num.min(200, (n.to_f32() * cell / 4.0).to_u64()) {
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: left + c.to_f32() * cell + i.to_f32() * 4.0, y, w: 2.0, h: 2.0 }, fill: blood() })
+                }
+            }
+        }
+        if focused && !p.read_only {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: left + caret_column.to_f32() * cell - 1.0, y: TOP + caret_row.to_f32() * line - p.top + 1.0, w: 2.0, h: line - 2.0 }, fill: blood() })
+        }
+        if gutter == GUTTER {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: GUTTER - 6.0, h }, fill: grey(12) })
+            for r in first..std.num.min(last + 1, p.rows()) {
+                let n = "${r + 1}"
+                let bad = which is .Query && s.desk.problems.any({ x => x.line == r + 1 })
+                let _ = v.paint_text(n, ui.PaintText { at: ui.Rect { x: 32.0 - n.len().to_f32() * 6.6, y: TOP + r.to_f32() * line - p.top, w: 60.0, h: line }, color: if bad { blood() } else { grey(if focused && r == caret_row { 150 } else { 84 }) }, font: font(11.0) })
+            }
+        }
+        if p.text.is_empty() && !hint.is_empty() {
+            let _ = v.paint_text(hint, ui.PaintText { at: ui.Rect { x: gutter, y: TOP, w: 4000.0, h: line }, color: grey(112), font: f })
+        }
+        // A thumb for texts that are taller than the pane.
+        let tall = p.rows().to_f32() * line + 16.0
+        if tall > h {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: w - 5.0, y: p.top / tall * h, w: 3.0, h: std.num.max(18.0, h / tall * h) }, fill: grey(58) })
+        }
+    }
+    v.on_input { move ev => reply(p, which, ev, cell, gutter, s.held == .Some(which)) }
+}
+
+priv fn columns(s: str, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for i in from..to { if s.byte(i) < 0x80 || s.byte(i) >= 0xc0 { n += 1 } }
+    n
+}
+
+priv fn point(p: graft.explorer.Pane, x: f32, y: f32, cell: f32, gutter: f32) -> u64 {
+    let row = std.num.max(0.0, (y - TOP + p.top) / graft.explorer.LINE).to_u64()
+    let column = std.num.max(0.0, (x - gutter) / cell + p.left + 0.5).to_u64()
+    if row >= p.rows() { return p.text.len() }
+    p.offset(row, column)
+}
+
+priv fn does(act: graft.explorer.Act) -> ui.Reply<Msg> { .Send(.Do { act: act.clone() }) }
+
+priv fn reply(p: graft.explorer.Pane, pane: graft.explorer.Box, ev: ui.InputEvent, cell: f32, gutter: f32, held: bool) -> ui.Reply<Msg> {
+    let shift = ev.mods.shift
+    match ev.kind {
+        .Down { button, clicks } => {
+            if !(button is .Left) { return .Pass }
+            does(.Place { pane, at: point(p, ev.x, ev.y, cell, gutter), extend: shift, clicks: if clicks == 0 { 1 } else { (clicks - 1) % 3 + 1 } })
+        },
+        .Move => if held { does(.Pull { pane, at: point(p, ev.x, ev.y, cell, gutter) }) } else { .Pass },
+        .Up { .. } | .Cancel => .Send(.Release),
+        .Wheel { dx, dy, precise } => {
+            let by: f32 = if precise { 1.0 } else { graft.explorer.LINE }
+            if shift { does(.Wheel { pane, columns: dy * by / cell, points: 0.0 }) } else { does(.Wheel { pane, columns: dx * by / cell, points: dy * by }) }
+        },
+        .Text { text } => if p.read_only { .Pass } else { does(.Type { pane, text: text.clone() }) },
+        .Focus => .Send(.Focus { pane: .Some(pane) }),
+        .Blur => .Send(.Focus { pane: .None }),
+        .Key { key, .. } => key_reply(pane, key, ev.mods, p.read_only),
+        _ => .Pass,
+    }
+}
+
+priv fn key_reply(pane: graft.explorer.Box, key: ui.KeyIn, mods: ui.Mods, read_only: bool) -> ui.Reply<Msg> {
+    let word = mods.cmd || mods.ctrl
+    let extend = mods.shift
+    let stroke: Option<graft.explorer.Stroke> = match key {
+        .Left => .Some(if word { .WordLeft } else { .Left }),
+        .Right => .Some(if word { .WordRight } else { .Right }),
+        .Up => .Some(.Up),
+        .Down => .Some(.Down),
+        .Home => .Some(if word { .Top } else { .Home }),
+        .End => .Some(if word { .Bottom } else { .End }),
+        .PageUp => .Some(.PageUp),
+        .PageDown => .Some(.PageDown),
+        _ => .None,
+    }
+    if stroke is .Some(s) { return does(.Press { pane, stroke: s, extend }) }
+    if key is .Char { ch } && word {
+        match ch {
+            'a' => return does(.Press { pane, stroke: .All, extend: false }),
+            'c' => return does(.Copy { pane, cut: false }),
+            'x' => return does(.Copy { pane, cut: true }),
+            'v' => return if read_only { .Pass } else { does(.Paste { pane }) },
+            '/' => return does(.Press { pane, stroke: .Comment, extend: false }),
+            _ => return .Pass,
+        }
+    }
+    if read_only { return .Pass }
+    match key {
+        .Enter if !word => does(.Press { pane, stroke: .Enter, extend: false }),
+        .Backspace => does(.Press { pane, stroke: if word { .WordBackspace } else { .Backspace }, extend: false }),
+        .Delete => does(.Press { pane, stroke: if word { .WordDelete } else { .Delete }, extend: false }),
+        .Tab => does(.Press { pane, stroke: if extend { .Outdent } else { .Indent }, extend: false }),
+        .Space => if word { does(.Suggest) } else { does(.Type { pane, text: " " }) },
+        .Escape => does(.Dismiss),
+        _ => .Pass,
+    }
+}

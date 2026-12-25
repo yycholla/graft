@@ -2,7 +2,7 @@
 import {notes} from "./demos"
 import type {Body, Report, Search} from "./engine"
 import {escape, highlight} from "./highlight"
-import {stamp} from "./limb"
+import {cluster, stamp} from "./limb"
 
 export const pretty = (body: Body) => {
   // Short objects stay on one line, so a list of trees reads as rows.
@@ -28,7 +28,7 @@ const count = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`
 
 export function calls(report: Report) {
   const naive = report.calls.reduce((n, c) => n + c.parents, 0)
-  const rows = report.calls.map(c => `<li><code>${c.field}</code><span class="call">${"<i></i>".repeat(c.parents)}</span><span class="n">${
+  const rows = report.calls.map(c => `<li><code>${c.field}</code>${cluster(c.parents, c.field)}<span class="n">${
     c.field.startsWith("Query") ? "the root" : count(c.parents, "tree")}</span></li>`).join("")
   return `<ol class="calls">${rows}</ol><p class="tally">${stamp(count(report.calls.length, "call"))} with Graft. One call per tree would take ${naive}.</p>`
 }

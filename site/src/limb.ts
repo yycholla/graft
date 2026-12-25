@@ -7,7 +7,7 @@ import {escape} from "./highlight"
 const CH = 9, EM = 15, GAP = 24
 type Random = () => number
 type Spot = readonly [x: number, y: number]
-type Node = {x: number; y: number; r: number; from: Node | undefined; shoots: number; bud?: boolean}
+type Node = {x: number; y: number; r: number; from: Node | undefined; shoots: number; bud?: number}
 
 /** The same seed always grows the same branch. */
 function seeded(seed: string): Random {
@@ -69,7 +69,7 @@ function colonize(random: Random, stem: Node[], light: Spot[], buds: boolean, sw
   for (const n of wood.slice(stem.length).reverse()) {
     const carried = load.get(n) ?? 0
     n.r = Math.min(1.5, Math.max(.5, .2 * Math.sqrt(carried)))
-    n.bud = buds && !n.shoots
+    if (buds && !n.shoots) n.bud = 1.5
     load.set(n.from!, (load.get(n.from!) ?? 0) + carried + 1)
   }
   return wood
@@ -115,13 +115,13 @@ function print(woods: Node[][], width: number): Print {
         const z = Math.sqrt(1 - d)
         if (z * r + lift <= depth[at]!) continue
         depth[at] = z * r + lift
-        light[at] = r < 1.6 || lift ? 1.3 : .2 + 1.15 * Math.max(0, sun(ex, ey, z) + .16)
+        light[at] = r < 1.6 ? 1.3 : .2 + 1.15 * Math.max(0, sun(ex, ey, z) + .16)
       }
     }
   }
   for (const wood of woods) for (const n of wood) {
     if (n.from) dab(n.from.x + SIDE, n.from.y, n.x + SIDE, n.y, Math.max(.6, n.r) + .1, 0)
-    if (n.bud) dab(n.x + SIDE, n.y, n.x + SIDE, n.y, 1.5, 9)
+    if (n.bud) dab(n.x + SIDE, n.y, n.x + SIDE, n.y, n.bud, 9)
   }
   return {width, dots: light.map((l, i) => l && halftone(i % width, Math.floor(i / width), l))}
 }
@@ -139,8 +139,9 @@ function ink({width, dots}: Print, from = 0, to = width) {
   return paths.map((d, i) => d && `<path${i < 2 ? ` opacity="${[.35, .7][i]}"` : ""} d="${d}"/>`).join("")
 }
 
-const svg = (name: string, width: number, body: string) =>
-  `<svg class="${name}" aria-hidden="true" viewBox="0 0 ${width} ${HEIGHT}" style="width:${+(width / EM).toFixed(3)}em">${body}</svg>`
+/** Branches beside text scale with it. The others keep to whole pixels. */
+const svg = (name: string, width: number, body: string, size = `${+(width / EM).toFixed(3)}em`) =>
+  `<svg class="${name}" aria-hidden="true" viewBox="0 0 ${width} ${HEIGHT}" style="width:${size}">${body}</svg>`
 
 /** Where stems run, just under the letters. */
 const UNDER = 22.5
@@ -196,6 +197,49 @@ export function bough(name: string, labels: string[]) {
     x += wide + GAP
     return svg("bough", to - from, `<g class="wood">${ink(dead, from, to)}</g><g class="live">${ink(live, from, to)}</g>`).replace("style=\"", `style="left:${left}em;`)
   })
+}
+
+/** A shoot that leaves the stem forward and then bends up or down to its end. */
+function stalk(from: Node, dx: number, dy: number, bud?: number) {
+  const nodes: Node[] = [{...from, from: undefined}]
+  for (let i = 1; i <= 6; i++) {
+    const t = i / 6
+    nodes.push({x: from.x + dx * t ** .8, y: from.y + dy * t ** 1.3, r: 1.1 - .5 * t, from: nodes.at(-1), shoots: 0})
+  }
+  nodes[6]!.bud = bud
+  return nodes
+}
+
+/** Pixels between two steps of the slider, and from its edge to the first one. style.css sizes the thumb to match. */
+const STEP = 23, EDGE = 11
+
+/** The track of a slider with `steps` values: dead wood, a living branch to lay over it, and the fruit to drag along it. */
+export function vine(steps: number) {
+  const long = (steps - 1) * STEP + 2 * EDGE, width = long + 2 * SIDE
+  const grown = (alive: boolean) => {
+    const random = seeded("vine"), wood = stem(random, -2, long + 4, 20, 3.2, 1.2, 1.6), woods = [wood]
+    // One shoot between every two steps, so each step brings one more to life.
+    for (let i = 0; i < steps - 1; i++) {
+      const from = wood.find(n => n.x >= EDGE + i * STEP + 4 + random() * 3)!, side = i % 2 ? 1 : -1
+      const tall = 7 + random() * 5, shoot = stalk(from, 10 + random() * 4, side * tall, alive ? 1.5 : undefined)
+      woods.push(shoot, stalk(shoot[3]!, 5 + random() * 3, side * (random() * 2 - .5), alive ? 1.5 : undefined))
+    }
+    return ink(print(woods, width))
+  }
+  const fruit = print([[{x: EDGE, y: 20, r: 0, from: undefined, shoots: 0, bud: 8.5}]], 2 * (SIDE + EDGE))
+  return svg("vine wood", width, grown(false), `${width}px`) + svg("vine alive", width, grown(true), `${width}px`) + svg("vine fruit", fruit.width, ink(fruit), `${fruit.width}px`)
+}
+
+/** One branch that carries `count` fruits, on alternate sides. A longer one starts out like a shorter one. */
+export function cluster(count: number, seed: string) {
+  const pitch = 21, random = seeded(seed), long = count * pitch, width = long + 2 * SIDE
+  const wood = stem(random, -10, long - 8, 20, 3, 1.3, 1.1)
+  const stalks = Array.from({length: count}, (_, i) => {
+    const own = seeded(seed + i), from = wood.find(n => n.x >= i * pitch - 6 + own() * 4) ?? wood.at(-1)!
+    return stalk(from, 9 + own() * 3, (i % 2 ? 1 : -1) * (9 + own() * 2.5), 6)
+  })
+  const fruits = stalks.map(s => [{...s.at(-1)!, from: undefined}])
+  return svg("cluster", width, `<g class="live">${ink(print([wood, ...stalks.map(s => s.slice(0, -2))], width))}</g><g class="fruit">${ink(print(fruits, width))}</g>`, `${width}px`)
 }
 
 /** Adds the branches to a page that only names them. */

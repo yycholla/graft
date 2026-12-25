@@ -3,7 +3,7 @@ import {readers, record} from "../records"
 import {access, batching, examples, mutation, snoop} from "./demos"
 import {Engine} from "./engine"
 import {highlight} from "./highlight"
-import {bough, grow, limb, stamp} from "./limb"
+import {bough, cluster, grow, limb, stamp, vine} from "./limb"
 import {stalk, stalker, WAIT} from "./stalker"
 import {lines, snooping} from "./parts"
 import {fields, graft, prune} from "./query"
@@ -87,6 +87,7 @@ test("branches keep their shape, and every highlight and tab gets one", () => {
     const text = n.toString(36).repeat(1 + n % 14)
     for (const cut of [false, true]) expect(limb(text, cut)).toMatch(/^<svg [^>]+>(<path[^>]* d="(M\d+ \d+h\d+v1h-\d+z)+"\/>)+<\/svg>$/)
   }
+  for (let n = 1; n <= 12; n++) expect(cluster(n, "Tree.harvests") + vine(n + 1)).not.toMatch(/NaN|Infinity|undefined/)
   expect(bough("modes", ["one", "two"]).join("")).not.toContain("NaN")
   const page = grow('<a class="stamp" href="#x">roots</a> <div class="tabs" role="tablist" id="t"><button>a</button><button>b</button></div>')
   expect(page).toContain(`roots${limb("roots")}</a>`)

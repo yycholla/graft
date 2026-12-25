@@ -120,11 +120,21 @@ h2 { font: 700 20px/1.3 OpenMono, monospace; color: var(--bone); text-wrap: bala
 
 .slider { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1ch }
 .slider output { min-width: 2ch; text-align: right }
-.slider input { flex: 1; max-width: 26rem; min-width: 12rem; margin-left: 2ch; cursor: pointer }
+/* A real range input lies unseen over its branch. Its steps are 23px apart, as in limb.ts. */
+.reach { position: relative; width: 275px; height: 40px; margin-left: 1ch }
+.reach input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; appearance: none; opacity: 0; cursor: pointer }
+.reach:has(:focus-visible) { outline: 1px solid var(--bone); outline-offset: 4px }
+.vine, .cluster { height: 40px; pointer-events: none; shape-rendering: crispEdges }
+.vine { position: absolute; top: 0; left: -16px }
+.alive { fill: var(--blood); clip-path: polygon(0 0, calc(27px + var(--at) * 23px) 0, calc(27px + var(--at) * 23px) 100%, 0 100%) }
+.fruit { fill: var(--bone) }
+.vine.fruit { transform: translateX(calc(var(--at) * 23px)) }
+.reach input::-webkit-slider-thumb { appearance: none; width: 22px; height: 40px }
+.reach input::-moz-range-thumb { width: 22px; height: 40px; border: 0 }
 .calls { display: grid; gap: .9rem }
 .calls li { display: grid; grid-template-columns: 16ch minmax(0, 1fr) 9ch; align-items: center; gap: 2ch }
-.call { justify-self: start; display: flex; flex-wrap: wrap; gap: 5px; padding: 6px; border: 1px solid var(--blood); min-height: 32px }
-.call i { width: 18px; height: 18px; background: radial-gradient(circle at 1px 1px, var(--bone) 1.05px, transparent 1.3px) 0 0 / 3px 3px }
+.cluster { justify-self: start; margin: -4px 0 -4px -6px }
+.cluster .live { visibility: visible; fill: var(--blood) }
 .calls .n { color: var(--ash); text-align: right; white-space: nowrap }
 #calls { display: grid; gap: 1.4rem }
 
@@ -171,7 +181,11 @@ footer p { max-width: 56ch }
   .tip { font-size: 12px }
   .tip span { display: none }
   .calls li { grid-template-columns: minmax(0, 1fr) auto; gap: .4rem 1ch }
-  .calls .call { grid-row: 2; grid-column: 1 / 3 }
+  .reach { margin-left: 0 }
+  th, td { padding-right: 1ch }
+  th:last-child, td:last-child { padding-right: 0 }
+  td .stamp.cut { margin-right: 0 }
+  .calls .cluster { grid-row: 2; grid-column: 1 / 3 }
   .packages { grid-template-columns: minmax(0, 1fr); gap: .3rem }
   .packages dd { margin-bottom: 1.2rem }
   .command button { position: static; margin-top: .8rem }
@@ -180,6 +194,8 @@ footer p { max-width: 56ch }
 }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto } }
 @media (prefers-reduced-motion: no-preference) {
+  .alive { transition: clip-path .12s }
+  .vine.fruit { transition: transform .12s }
   .lockup span + span { animation: join .7s cubic-bezier(.2, .8, .2, 1) backwards }
   @keyframes join { from { transform: translate(.22em, -.2em); opacity: 0 } }
 }

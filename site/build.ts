@@ -4,7 +4,7 @@ import {cp, mkdir, rm, watch} from "node:fs/promises"
 import {access, batching, chips, examples, mutation, snoop} from "./src/demos.ts"
 import {Engine} from "./src/engine.ts"
 import {escape, highlight, type Lang} from "./src/highlight.ts"
-import {grow} from "./src/limb.ts"
+import {grow, vine} from "./src/limb.ts"
 import {calls, orchard, response, snooping} from "./src/parts.ts"
 import {record} from "./records.ts"
 
@@ -66,7 +66,7 @@ async function page() {
     chips: chips.map(([name]) => `<button type="button" data-field="${name}" aria-pressed="${examples.fields.includes(name)}">${name}</button>`).join(""),
     model: code(excerpt(source, "model"), "blood"), service: code(excerpt(source, "service"), "blood"),
     sdl: code(trimSdl(live.sdl()), "graphql"),
-    calls: calls(live.run(batching(6))),
+    vine: vine(12), calls: calls(live.run(batching(6))),
     orchard: orchard(live.run(access, {viewer: "head gardener"}), live.run(access, {viewer: "Ada"})),
     access: code(excerpt(source, "access"), "blood"),
     snoop: code(snoop, "graphql"), "snoop-table": asAda.table, "snoop-sql": asAda.sql,

@@ -13,6 +13,7 @@ Graft is a GraphQL library for Blood 0.0.22. It implements queries, mutations an
 | [examples/notes](examples/notes/main.blood) | A multi-tenant PostgreSQL server with sessions, per-user policies and transactions |
 | [examples/viewer](examples/viewer/main.blood) | A runnable consumer with only `graft` as a dependency |
 | [apps/gdev](apps/gdev/main.blood) | Local and CI verification |
+| [site](site/README.md) | The website, which runs Graft in the browser as WebAssembly |
 | [tools](tools/) | Optional MoncuraHR comparison harness and live PostgreSQL checks |
 
 ## Getting started

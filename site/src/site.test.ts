@@ -1,0 +1,61 @@
+import {expect, test} from "bun:test"
+import {access, batching, examples, mutation} from "./demos"
+import {Engine} from "./engine"
+import {highlight} from "./highlight"
+import {fields, graft, prune} from "./query"
+
+const engine = await Engine.load(await Bun.file(`${import.meta.dir}/../node_modules/.cache/orchard.wasm`).arrayBuffer())
+
+test("every example answers as its tab promises", () => {
+  for (const [name, query] of Object.entries(examples)) {
+    const {body, calls} = engine.run(query)
+    if (name === "mistake") {
+      expect(body.data).toBeUndefined()
+      expect(body.errors!.length).toBe(2)
+      expect(calls).toEqual([])
+    } else expect(body.errors).toBeUndefined()
+  }
+})
+
+test("batching makes three calls for any number of trees", () => {
+  for (let n = 1; n <= 12; n++) expect(engine.run(batching(n)).calls.map(c => c.parents)).toEqual([1, n, n])
+})
+
+test("policies and transactions behave as the page says", () => {
+  expect(engine.run(access, {viewer: "visitor"}).calls).toEqual([])
+  expect(engine.run(access, {viewer: "Ada"}).body.errors!.length).toBeGreaterThan(0)
+  expect(engine.run(mutation).unions.length).toBe(1)
+  expect(engine.run(mutation, {atomic: true}).unions).toEqual([])
+})
+
+test("cutting any field leaves a query that Graft accepts", () => {
+  for (const [name, query] of Object.entries(examples)) {
+    if (name === "mistake" || name === "introspect") continue
+    for (const f of fields(query)) {
+      const next = prune(query, f.path)!
+      expect(next.length).toBeLessThan(query.length)
+      if (fields(next).some(x => !x.path.startsWith("?"))) expect(engine.run(next).body.errors).toBeUndefined()
+    }
+  }
+})
+
+test("a cut field can be grafted back", () => {
+  const cut = prune(examples.fields, "trees.harvests")!
+  expect(cut).not.toContain("harvests")
+  expect(engine.run(graft(cut, "trees", "harvests { kilos }")!).body.errors).toBeUndefined()
+  expect(graft("{ tree(id: 1) { variety } }", "trees", "species")).toBeNull()
+})
+
+test("cutting a branch that a fragment grew edits the fragment", () => {
+  expect(prune(examples.fragment, "dwarf.rootstock.name")).toContain("rootstock { vigour }")
+})
+
+test("parentheses, strings and comments do not confuse the field finder", () => {
+  const q = `query A($x: Int = 1) { # trees { fake }\n  a: trees(limit: $x) @include(if: true) { variety }\n  ... on Query { tree(id: "}") { id } }\n}`
+  expect(fields(q).map(f => f.path)).toEqual(["a", "a.variety", "tree", "tree.id"])
+})
+
+test("highlighting keeps the text", () => {
+  const text = `@derive(a.B) fn x() -> str { "<&>" } // done`
+  expect(highlight(text, "blood").replace(/<\/?i[^>]*>/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&")).toBe(text)
+})

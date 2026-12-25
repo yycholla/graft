@@ -1,0 +1,37 @@
+namespace orchard
+
+// Copies a reply to the caller's buffer. Zero means that it did not fit.
+priv fn reply(text: str, mut out: [u8]) -> u32 {
+    let bytes = std.bytes.of_str(text)
+    if bytes.len() > out.len() { return 0 }
+    for i in 0..bytes.len() { out[i] = bytes[i] }
+    bytes.len().to_u32()
+}
+
+@export("orchard_run")
+pub fn run(query: [u8], variables: [u8], viewer: [u8], atomic: u32, mut out: [u8]) -> u32 {
+    let .Ok(q) = try std.text.from_utf8_slice(query) else { return 0 }
+    let .Ok(v) = try std.text.from_utf8_slice(variables) else { return 0 }
+    let .Ok(who) = try std.text.from_utf8_slice(viewer) else { return 0 }
+    reply(report(q, v, who, atomic != 0), mut out)
+}
+
+@export("orchard_sdl")
+pub fn sdl(mut out: [u8]) -> u32 {
+    reply(schema_text(), mut out)
+}
+
+/// Lays out the `data` of a response as a tree. See `layout`.
+@export("orchard_grow")
+pub fn grow(data: [u8], width: f32, height: f32, reach: f32, mut out: [u8]) -> u32 {
+    let .Ok(source) = try std.text.from_utf8_slice(data) else { return 0 }
+    let .Ok(value) = try std.json.decode<std.json.Value>(source) else { return 0 }
+    reply(std.json.encode(layout(value, width, height, reach)), mut out)
+}
+
+/// Prints branches as halftone. `pixels` is RGBA, and `depth` and `light` are
+/// scratch space with one entry per pixel.
+@export("orchard_print")
+pub fn print(branches: [f32], width: u32, mut pixels: [u8], mut depth: [f32], mut light: [f32]) {
+    ink(branches, width.to_u64(), mut pixels, mut depth, mut light)
+}

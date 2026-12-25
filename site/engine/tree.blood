@@ -1,0 +1,138 @@
+// Turns a JSON value into a tree. Members are branches and scalars are fruit.
+namespace orchard
+
+priv const MAX_LEAVES: u64 = 44
+
+@derive(std.Json)
+priv struct Branch {
+    /// Response path, stable between requests, so the page can move a branch.
+    priv path: str,
+    priv label: str,
+    priv value: str = "",
+    /// limb, fruit, cut (null), trunk or root.
+    priv kind: str = "limb",
+    priv from: i64 = -1,
+    priv depth: u64 = 0,
+    priv leaves: u64 = 0,
+    priv x0: f32 = 0.0, priv y0: f32 = 0.0, priv r0: f32 = 0.0,
+    priv cx: f32 = 0.0, priv cy: f32 = 0.0,
+    priv x1: f32 = 0.0, priv y1: f32 = 0.0, priv r1: f32 = 0.0,
+}
+
+@derive(std.Json)
+priv struct Plan { priv branches: Vec<Branch> = [], priv hidden: u64 = 0 }
+
+priv fn sprout(v: std.json.Value, path: str, label: str, from: i64, depth: u64, mut out: Plan, mut leaves: u64) -> u64 {
+    let at = out.branches.len()
+    out.branches.push(Branch { path: path.clone(), label: label.clone(), from, depth })
+    let before = leaves
+    match v {
+        .Object { keys, values } => for i in 0..keys.len() {
+            if leaves >= MAX_LEAVES { out.hidden += 1; continue }
+            let _ = sprout(values[i], "$path.${keys[i]}", keys[i], at.to_i64(), depth + 1, mut out, mut leaves)
+        },
+        .List { items } => for i in 0..items.len() {
+            if leaves >= MAX_LEAVES { out.hidden += 1; continue }
+            let _ = sprout(items[i], "$path.$i", "$i", at.to_i64(), depth + 1, mut out, mut leaves)
+        },
+        _ => {},
+    }
+    if leaves == before {
+        leaves += 1
+        out.branches[at].kind = if v is .Null { "cut" } else { "fruit" }
+        out.branches[at].value = match v { .Str { value } => value.clone(), _ => std.json.encode(v) }
+    }
+    out.branches[at].leaves = leaves - before
+    at
+}
+
+priv fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+priv fn girth(leaves: u64) -> f32 { 1.4 + 2.6 * std.f32.sqrt(leaves.to_f32()) }
+
+/// The crown is an ellipse with every leaf on its edge, in document order from
+/// the lower left over the top to the lower right. Each side spaces its leaves
+/// evenly in y, so labels beside them never collide.
+priv fn layout(v: std.json.Value, w: f32, h: f32, reach: f32) -> Plan {
+    let plan = Plan {}
+    let total: u64 = 0
+    let _ = sprout(v, "data", "data", -1, 0, mut plan, mut total)
+    let mid = w * 0.5
+    let ground = h - 64.0
+    let top = 16.0f32
+    let foot = ground - h * 0.17
+    let fork = ground - h * 0.2
+    let deepest: u64 = 1
+    for b in plan.branches { if b.depth > deepest { deepest = b.depth } }
+
+    // Leaves first. A limb then leans toward the middle of its own leaves.
+    let left = (total + 1) / 2
+    let n: u64 = 0
+    let sx = Vec.filled<f32>(plan.branches.len(), 0.0)
+    let sy = Vec.filled<f32>(plan.branches.len(), 0.0)
+    for i in 0..plan.branches.len() {
+        if plan.branches[i].kind == "limb" { continue }
+        let west = n < left
+        let rank = if west { n } else { total - 1 - n }
+        let count = if west { left } else { total - left }
+        let y = foot - (rank.to_f32() + 0.5) / count.to_f32() * (foot - top)
+        let u = std.num.clamp((y - mix(top, foot, 0.55)) / ((foot - top) * 0.6), -1.0, 1.0)
+        let x = reach * std.num.max(0.16, std.f32.sqrt(1.0 - u * u))
+        sx[i] = if west { mid - x } else { mid + x }
+        sy[i] = y
+        n += 1
+        let j = plan.branches[i].from
+        while j >= 0 {
+            sx[j.to_u64()] += sx[i]
+            sy[j.to_u64()] += sy[i]
+            j = plan.branches[j.to_u64()].from
+        }
+    }
+    for i in 0..plan.branches.len() {
+        let b = plan.branches[i].clone()
+        let share = b.leaves.to_f32()
+        if b.from < 0 {
+            place(mut plan.branches[i], mid, ground, girth(total) * 1.45, mid + 5.0, mix(ground, fork, 0.5), mid, fork, girth(total))
+            if b.kind == "cut" {
+                // Nothing came back. Leave a stump.
+                place(mut plan.branches[i], mid, ground, 17.0, mid + 2.0, ground - 24.0, mid, ground - 52.0, 14.0)
+            }
+            if total > 1 || b.kind == "limb" { plan.branches[i].kind = "trunk" }
+            continue
+        }
+        let p = plan.branches[b.from.to_u64()].clone()
+        let t = if b.kind == "limb" { 0.86 * std.f32.sqrt(b.depth.to_f32() / deepest.to_f32()) } else { 1.0 }
+        let x = mix(mid, sx[i] / share, t)
+        // A limb never grows down, or it would fold back on its parent.
+        let lean = mix(fork, sy[i] / share, t)
+        let y = if b.kind == "limb" { std.num.min(lean, p.y1 - 10.0) } else { lean }
+        // Leave the parent the way it was growing, then turn.
+        let dx = p.x1 - p.cx
+        let dy = p.y1 - p.cy
+        let d = std.num.max(0.01, std.f32.hypot(dx, dy))
+        let run = std.f32.hypot(x - p.x1, y - p.y1) * 0.42
+        let near = std.num.min(p.r1, girth(b.leaves))
+        place(mut plan.branches[i], p.x1, p.y1, near, p.x1 + dx / d * run, p.y1 + dy / d * run, x, y, near * (if b.kind == "limb" { 0.82 } else { 0.5 }))
+    }
+    for i in 0..7 {
+        let side = (i.to_f32() - 3.0) / 3.0
+        let x = mid + side * reach * 0.62
+        let depth = 60.0 - 26.0 * side * side - (i % 2).to_f32() * 14.0
+        let stem = if plan.branches[0].kind == "cut" { 11.0f32 } else { girth(total) }
+        let root = Branch { path: "root$i", label: "", kind: "root" }
+        place(mut root, mid + side * stem, ground - 4.0, stem * 0.62, mid + side * reach * 0.2, ground + 10.0, x, ground + depth, 0.8)
+        plan.branches.push(move root)
+    }
+    move plan
+}
+
+priv fn place(mut b: Branch, x0: f32, y0: f32, r0: f32, cx: f32, cy: f32, x1: f32, y1: f32, r1: f32) {
+    b.x0 = x0
+    b.y0 = y0
+    b.r0 = r0
+    b.cx = cx
+    b.cy = cy
+    b.x1 = x1
+    b.y1 = y1
+    b.r1 = r1
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "orchard"
+    deps: [Dep { name: "graft" }]
+    ffi: Ffi { symbols: ["orchard_*"] }
+}

@@ -324,6 +324,14 @@ graphed.write registration requires keys, allowlists and a separate root
 notes.members cannot delete and cannot read another email
 notes.one request cannot run an unbounded number of statements
 notes.session tokens are hashed before they reach SQL
+orchard.a list of trees asks for each related field once
+orchard.a mistake is refused before any resolver runs
+orchard.a refused request leaves a stump
+orchard.a response lays out as one trunk with a fruit for every scalar
+orchard.a wide response stops at the leaf limit and counts the rest
+orchard.an atomic mutation rolls back the graft that took
+orchard.ink prints red and bone, and leaves the rest clear
+orchard.the policy refuses a field, hides a value or drops an object
 server.server authenticates before running GraphQL
 viewer.standalone viewer
 viewer.typed ID binding rejects opaque keys on numeric resolvers with an alias path

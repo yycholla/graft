@@ -1,0 +1,78 @@
+# PostgreSQL reads
+
+This page explains the SQL behind a [generated graph](../how-to/generate-a-postgresql-api.md), and how to keep it fast.
+
+## Statements per query
+
+| Selection | Statements |
+|---|---|
+| A root list | 1 |
+| A relationship, for all parents together | 1 |
+| `totalCount` on a page | 1 more |
+| A filter on related rows | None more, it is part of the statement |
+| An [aggregate](postgresql-aggregates.md), also for all parents | 1 |
+
+So `{ notes { totalCount items { title author { name } } } }` runs three statements, whether the page has 1 note or 1,000. Relationships whose keys are all null skip SQL.
+
+The statements of one request see different snapshots if other clients write in between. Use a transaction with a suitable isolation level if that matters.
+
+## Filters
+
+- One filter may have 100 conditions.
+- `not` also matches rows for which the condition is unknown because of a null.
+- A null comparison is an error, so that a missing variable cannot return every row. Use `isNull`. `filter: null` means no filter.
+- Hidden columns can opt in too, and use their Blood type. Joined columns cannot, and `upper` formatted ones can only be sorted.
+- Values are bound and cast to the column's type. One that does not fit, such as a malformed UUID, reports `Database read failed`.
+- Nulls come last in ascending and first in descending order, as in PostgreSQL.
+- Filters on a relationship apply to every parent.
+
+### Filters on related rows
+
+- Conditions see only rows that a read would return, so `SqlAccess.rows` and soft deletes of the related model apply. A hidden row counts as missing.
+- **`SqlAccess.queryable` is asked for the relationship and for every column inside.** It receives the owner's model and the GraphQL field name, then the related model and its column. `select_field` is not asked.
+- Filters can follow several relationships in a row, including ones through a bridge table. One filter may use 10 relationships, because each can cost a scan of the related table. They count towards the 100 conditions too.
+- The key columns need types that PostgreSQL can compare without a cast, such as `uuid` with `uuid`.
+
+A filter that follows a relationship [asks `queryable`](access-control.md#ways-around-read_field) at every step.
+
+## Pages
+
+| Field | Without a size | Most |
+|---|---|---|
+| Root list or page | 100 rows | 1,000 rows |
+| Relationship with `page` | 100 rows for each parent | 1,000 rows for each parent |
+| Relationship without `page` | **Every row** | 1,000 rows for each parent if `limit` is given |
+
+A paged field, including a list given `limit` or `offset`, reads at most 100,000 rows for all parents together. Beyond that it reports `Too many rows. Ask for smaller pages`.
+
+### Cursors
+
+- The model needs a `key: true` column. Generated orders end with the key, so pages neither repeat nor skip rows that stay unchanged.
+- A cursor belongs to one `orderBy`, and any other refuses it. It encodes the order values of its row, and clients can decode them. Do not sort by a secret column.
+- `totalCount` runs its own query only if it is selected.
+- `hasPreviousPage` with `first`, and `hasNextPage` with `last`, only tell whether a cursor was given.
+
+A cursor page starts at a value in an index, while `offset` makes PostgreSQL read and discard every row before the page.
+
+## Indexes
+
+| For | Create an index on |
+|---|---|
+| A root with cursors | The columns of `rows` that are equal for all results, then the order, then the key: `(tenant_id, created_at DESC, id)` |
+| A page within a relationship | The related key, then the order, then the key: `(author_id, created_at DESC, id)` |
+| A plain relationship, or a filter that follows it | The related key |
+
+[`pg_check`](../how-to/check-the-database-at-startup.md) warns if no index starts with a relationship key.
+
+These times were measured on one computer. Compare them with each other, not with yours.
+
+| Read | With the index | Otherwise |
+|---|---|---|
+| A page 250,000 rows deep | 0.1 ms by cursor | 21 ms with `offset` |
+| Five notes for each of 100 members with 3,000 notes | 1.5 ms | 213 ms for the full lists |
+| Notes of a named author, among 300,000 | 0.6 ms | |
+| Members without notes, among 1,000 | 2.8 ms | |
+
+- **`totalCount` visits every matching row**, whatever the page size. It took 340 ms for the 300,000 notes above. It runs only if it is selected.
+- Inside `or`, a relationship cannot narrow the rows to read. Counting such notes took 146 ms.
+- In ascending order, a fast cursor needs a first column that the model has as a non-`Option` field.

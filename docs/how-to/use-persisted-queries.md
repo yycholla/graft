@@ -1,0 +1,63 @@
+# Use persisted queries
+
+A client can send the SHA-256 of a document instead of its text. Choose a mode:
+
+| Mode | Purpose |
+|---|---|
+| Automatic, the default | Saves bandwidth. Restricts nobody. |
+| Allowlist, `strict: true` | Runs only the queries that you list. |
+
+## 1. Look up the hash
+
+[`graft.http.expand`](../../pkg/graft_http/persisted.blood) returns an ordinary request for `start` and `respond`. Call it after signing in, and use only the request that it returns:
+
+```blood
+fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+    let .Some(user) = sign_in(req, token) else { return .Reply(unauthorized()) }
+    let .Ok(registry) = try Board.schema() else { return .Reply(http.Response.status(500)) }
+    let ready = match graft.http.expand(registry, req, user) {
+        .Ok(value) => value,
+        .Err(refusal) => return .Reply(refusal),
+    }
+    if graft.http.start(registry, meta, ready) is .Some(outcome) { return outcome }
+    provide { graft.Unrestricted, Board.Session(user), Board.Routes } { .Reply(graft.http.respond(registry, ready)) }
+}
+```
+
+`StreamHandler.stream` receives the expanded request and needs no change. Add `graft.http.Documents` to the `needs` of the layer.
+
+## 2a. Store what clients send
+
+Provide this once, before the handler:
+
+```blood
+graft.http.Documents.Memory(graft.http.DocumentConfig {}, graft.http.TrustedDocuments.none())
+```
+
+This works with Apollo Client's `createPersistedQueryLink`. A client sends `"extensions":{"persistedQuery":{"version":1,"sha256Hash":"..."}}` by POST or GET. An unknown hash gets `PersistedQueryNotFound`, and the client repeats the request with the text, which is then stored.
+
+## 2b. Allow only listed queries
+
+Load the documents at startup from a JSON object of the form `{"<sha256>": "<document>"}`. Every hash and document is checked, and `problems` lists everything that is wrong:
+
+```blood
+let trusted = graft.http.load_documents(registry, manifest) catch {
+    graft.http.ManifestError { problems } => {
+        for problem in problems { std.sys.Stdio.eprintln(problem) }
+        return 1
+    },
+}
+```
+
+Then provide `graft.http.Documents.Memory(graft.http.DocumentConfig { strict: true }, trusted)`. Clients may send the hash or exactly the same text. Any other text gets 403, and introspection does too unless it is listed.
+
+`jq '.operations | map({(.id): .body}) | add'` converts the manifest of Apollo's `generate-persisted-query-manifest`.
+
+## Set the size of the store
+
+| `DocumentConfig` | Default | Limits |
+|---|---|---|
+| `entries` | 1,000 | Documents stored for clients. 0 stores none. |
+| `bytes` | 8 MiB | Their text, plus 512 bytes for each |
+
+[Server capacity](../deep-dives/server-capacity.md#stored-queries) explains which documents are dropped when the store is full.

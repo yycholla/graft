@@ -41,8 +41,8 @@ export function orchard(all: Report, seen: Report) {
   const denied = new Set((seen.body.errors ?? []).map(e => rows(seen)[Number(e.path?.[1])]?.variety))
   const lines = rows(all).map(t => {
     const own = mine.get(t.variety)
-    const notes = refused ? "" : !own ? stamp("not listed", true)
-      : denied.has(t.variety) ? stamp("null", true) : escape(own.notes ?? "")
+    const notes = refused ? "" : !own ? stamp("not listed", true, t.variety)
+      : denied.has(t.variety) ? stamp("null", true, t.variety) : escape(own.notes ?? "")
     return `<tr${own ? "" : ' class="gone"'}><td>${escape(t.variety)}</td><td>${t.sponsor}</td><td>${notes}</td></tr>`
   }).join("")
   const summary = refused
@@ -70,7 +70,7 @@ export function snooping({body, sql}: Search) {
   const rows = notes.filter(n => n.text.includes("Canker")).map(n => {
     const found = listed?.includes(VARIETY[n.tree]!)
     return `<tr${found ? "" : ' class="gone"'}><td>${escape(VARIETY[n.tree]!)}</td><td>${escape(n.text)}</td><td>${n.author}</td><td>${
-      found ? "found" : stamp(listed ? "not found" : "refused", true)}</td></tr>`
+      found ? "found" : stamp(listed ? "not found" : "refused", true, n.text)}</td></tr>`
   }).join("")
   const tally = listed ? `${count(listed.length, "tree")} found. The database applied the policy, not the page.`
     : `${stamp(body.errors?.[0]?.message ?? "refused", true)} This reader may not filter by notes. ${count(sql.length, "SQL statement")}.`

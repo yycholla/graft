@@ -1,18 +1,18 @@
-// Draws the branches behind highlights and under tabs, as inline SVG. The page
-// font is monospaced, so a label's length gives its width and nothing is measured.
+// Grows the branches under highlights and tabs, and prints them as inline SVG in
+// the same halftone as the trees. The page font is monospaced, so a label's length
+// gives its width and nothing is measured.
 import {escape} from "./highlight"
 
-/** Units per character and per line. Both match pixels at the body's 15px. */
-const CH = 9, LINE = 24
-/** The space between two tabs, in characters. style.css sets the same gap. */
-const GAP = 2.6
-type Point = [x: number, y: number, r: number]
+/** Pixels per character, and between two tabs, at the body's 15px. style.css sets the same gap. */
+const CH = 9, EM = 15, GAP = 24
 type Random = () => number
+type Spot = readonly [x: number, y: number]
+type Node = {x: number; y: number; r: number; from: Node | undefined; shoots: number; bud?: boolean}
 
-/** The same words always grow the same branch. */
-function seeded(text: string): Random {
+/** The same seed always grows the same branch. */
+function seeded(seed: string): Random {
   let h = 2166136261
-  for (const c of text) h = Math.imul(h ^ c.charCodeAt(0), 16777619)
+  for (const c of seed) h = Math.imul(h ^ c.charCodeAt(0), 16777619)
   return () => {
     h = Math.imul(h ^ h >>> 15, 2246822507)
     h = Math.imul(h ^ h >>> 13, 3266489909)
@@ -20,154 +20,187 @@ function seeded(text: string): Random {
   }
 }
 
-const at = (x: number, y: number) => `${x.toFixed(1)} ${y.toFixed(1)}`
-const path = (d: string, name = "") => `<path${name && ` class="${name}"`} d="${d}"/>`
-const smooth = (n: number) => { const k = Math.max(0, Math.min(1, n)); return k * k * (3 - 2 * k) }
-
-function wander(random: Random, size: number) {
-  const [a, b, c] = [random() * 9, random() * 9, random() * 9] as const
-  return (x: number) => size * (Math.sin(x / 31 + a) * .6 + Math.sin(x / 13 + b) * .28 + Math.sin(x / 5 + c) * .12)
-}
-
-/** The outline of a stroke that is `r` thick to each side of every point. */
-function outline(points: Point[]) {
-  const left: string[] = [], right: string[] = []
-  points.forEach(([x, y, r], i) => {
-    const [ax, ay] = points[Math.max(0, i - 1)]!, [bx, by] = points[Math.min(points.length - 1, i + 1)]!
-    const span = Math.hypot(bx - ax, by - ay) || 1, dx = (bx - ax) / span * r, dy = (by - ay) / span * r
-    left.push(at(x - dy, y + dx))
-    right.push(at(x + dy, y - dx))
-  })
-  return `M${left.join("L")}L${right.reverse().join("L")}Z`
-}
-
-function sample(from: number, to: number, point: (x: number) => Point) {
-  const steps = Math.max(2, Math.ceil((to - from) / 3))
-  return Array.from({length: steps + 1}, (_, i) => point(from + (to - from) * i / steps))
-}
-
-function twig(x: number, y: number, angle: number, length: number, r: number, bend: number) {
-  const points: Point[] = []
-  for (let i = 0; i <= 8; i++) {
-    points.push([x, y, r * (1 - .08 * i)])
-    x += Math.cos(angle + bend * i / 8) * length / 8
-    y += Math.sin(angle + bend * i / 8) * length / 8
+/** A bare stem from left to right that wanders as it goes. */
+function stem(random: Random, x0: number, x1: number, y: number, r0: number, r1: number, drift = 1.2) {
+  const a = random() * 9, b = random() * 9, nodes: Node[] = []
+  for (let x = x0; x <= x1; x += 2) {
+    const t = (x - x0) / Math.max(1, x1 - x0)
+    nodes.push({x, y: y + drift * (Math.sin(x / 27 + a) + .5 * Math.sin(x / 11 + b)), r: r0 + (r1 - r0) * t, from: nodes.at(-1), shoots: 1})
   }
-  return points
+  return nodes
 }
-
-function bud(x: number, y: number, angle: number, length: number) {
-  const c = Math.cos(angle), s = Math.sin(angle)
-  const p = (u: number, v: number) => at(x + u * c - v * s, y + u * s + v * c)
-  return path(`M${p(-1, 0)}Q${p(length * .45, -length * .42)} ${p(length, 0)}Q${p(length * .45, length * .42)} ${p(-1, 0)}Z`, "bud")
-}
-
-/** A cut end: pale wood with its rings showing. */
-const sawn = ([x, y, r]: Point) =>
-  `<ellipse class="cut" cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" rx="${(r * .42).toFixed(1)}" ry="${r.toFixed(1)}"/>`
-  + `<ellipse class="ring" cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" rx="${(r * .23).toFixed(1)}" ry="${(r * .58).toFixed(1)}"/>`
-
-const svg = (name: string, width: number, height: number, body: string) =>
-  `<svg class="${name}" aria-hidden="true" viewBox="0 0 ${+width.toFixed(1)} ${height}" preserveAspectRatio="none" style="width:${+(width / CH).toFixed(2)}ch">${body}</svg>`
-
-/** Letters that stand above the others, and letters that hang below. */
-const TALL = /[A-Z0-9bdfhklt()$]/, LOW = /[gjpqy()$]/
 
 /**
- * The branch behind `text`, and the shape of its wood. It is as long as the words
- * and as thick as their small letters. Twigs sprout where a letter leaves the wood.
- * It ends in a fork, unless it was cut there too.
+ * Space colonization, after Runions et al. Every spot of light pulls on the wood
+ * nearest to it, and is used up when a shoot arrives. Shoots fork where the pulls
+ * part, and thicken toward the stem by how much they carry. They go at least
+ * `sweep` pixels forward for each pixel up or down, so they do not drip.
  */
-export function limb(text: string, cut = false) {
-  const random = seeded(text), width = (text.length + 1) * CH
-  const drift = wander(random, 1.3), swell = wander(random, 1)
-  const spine = sample(-1, width + (cut ? 1 : 3), x => {
-    const neck = cut ? 0 : smooth((x - width + 6) / 9)
-    return [x, LINE / 2 + .6 + drift(x), (6.7 + swell(x * 1.7)) * (1 - .62 * neck)]
-  })
-  const near = (x: number) => spine.find(p => p[0] >= x) ?? spine.at(-1)!
-  let wood = path(outline(spine)), furrows = ""
-  const sprout = (x: number, side: number, long: number) => {
-    const [, y, r] = near(x), edge = y + side * (r - 1.5), thick = 1.3 + long * .06
-    // Long shoots lean over and run along the limb. Short ones stand up.
-    const shoot = twig(x, edge, side * (1.15 - long * .03 + random() * .2), long, thick, -side * (.35 + long * .022)), end = shoot[8]!
-    // A knuckle, then the shoot and its forks, on alternate sides.
-    wood += path(outline(sample(x - 7, x + 6, k => [k, edge, .4 + thick * smooth(1 - Math.abs(k - x) / 7)]))) + path(outline(shoot))
-    if (!cut) wood += bud(end[0], end[1], side * .2, 4.5)
-    for (const [joint, out] of long > 13 ? [[3, 1.25], [5, -.35]] as const : long > 7 ? [[4, 1.3]] as const : []) {
-      const fork = twig(shoot[joint]![0], shoot[joint]![1], side * out, long * .3 + 1.5, thick * .6, -side * .4), tip = fork[8]!
-      wood += path(outline(fork))
-      if (!cut) wood += bud(tip[0], tip[1], side * out * .7, 3.5)
+function colonize(random: Random, stem: Node[], light: Spot[], buds: boolean, sweep = 1.4) {
+  const wood = [...stem]
+  let left = light
+  for (let age = 0; age < 60 && left.length; age++) {
+    const pulls = new Map<Node, [number, number]>()
+    for (const [x, y] of left) {
+      let best: Node | undefined, near = 48
+      for (const n of wood) {
+        // The stem is slow to sprout again, so most new shoots fork from old ones.
+        const d = Math.hypot(x - n.x, y - n.y) * (n.r ? 2 : 1)
+        if (d < near && x - n.x > sweep * Math.abs(y - n.y)) { near = d; best = n }
+      }
+      if (!best) continue
+      const pull = pulls.get(best) ?? [0, 0]
+      const d = Math.hypot(x - best.x, y - best.y)
+      pull[0] += (x - best.x) / d
+      pull[1] += (y - best.y) / d
+      pulls.set(best, pull)
     }
-  }
-  for (const [side, letters, bare] of [[-1, TALL, 3.5], [1, LOW, 5]] as const) {
-    let last = -CH * random() * 2, long = random() < .5
-    for (let i = 0; i < text.length; i++) {
-      const x = (i + 1) * CH, gap = (x - last) / CH
-      // Far from any such letter, one grows anyway.
-      if (gap < (long ? 2 : 3) || x > width - CH || !(letters.test(text[i]!) || gap > bare)) continue
-      sprout(x + random() * 4 - 2, side, long ? 15 + random() * 5 : 5 + random() * 5)
-      last = x
-      long = !long
+    if (!pulls.size) break
+    for (const [from, [px, py]] of pulls) {
+      const long = Math.hypot(px, py) || 1, dx = px / long + (random() - .5) * .3, dy = py / long + (random() - .5) * .5
+      const step = 1.6 / (Math.hypot(dx, dy) || 1)
+      wood.push({x: from.x + dx * step, y: from.y + dy * step, r: 0, from, shoots: 0})
+      from.shoots++
     }
+    left = left.filter(([x, y]) => !wood.some(n => Math.hypot(x - n.x, y - n.y) < 2.6))
   }
-  if (!cut) {
-    const [x, y] = spine.at(-1)!
-    for (const [angle, long, bend] of [[-.7, 9, .4], [.35, 10, -.6]] as const) {
-      const tip = twig(x - 2, y, angle, long, 2, bend), end = tip[8]!
-      wood += path(outline(tip)) + bud(end[0], end[1], angle + bend, 4.5)
-    }
+  // Children come after their parents, so one pass from the end carries the load down.
+  const load = new Map<Node, number>()
+  for (const n of wood.slice(stem.length).reverse()) {
+    const carried = load.get(n) ?? 0
+    n.r = Math.min(1.5, Math.max(.5, .2 * Math.sqrt(carried)))
+    n.bud = buds && !n.shoots
+    load.set(n.from!, (load.get(n.from!) ?? 0) + carried + 1)
   }
-  for (const half of [-1, 1]) {
-    for (let x = 6 + random() * 12; x < width - 14; x += 18 + random() * 22) {
-      const [, y, r] = near(x), long = 7 + random() * 13, [, y2, r2] = near(x + long)
-      furrows += `M${at(x, y + half * (r - 1.6))}L${at(x + long, y2 + half * (r2 - 1.6))}`
-    }
-  }
-  const ends = sawn(spine[0]!) + (cut ? sawn(spine.at(-1)!) : "")
-  return {wood, drawing: svg("limb", width, LINE, wood + (furrows && path(furrows, "bark")) + ends)}
+  return wood
 }
 
-/** Letters are dark where they are carved into the wood, and pale where they stand over its edge. */
-function carve(text: string, cut: boolean) {
-  const {wood, drawing} = limb(text, cut)
-  const ink = `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 ${(text.length + 1) * CH} ${LINE}' preserveAspectRatio='none' fill='#090909'>${wood.replace(/ class="\w+"/g, "").replace(/"/g, "'")}</svg>`
-  return `<span style="background-image:url(&quot;data:image/svg+xml,${ink.replace(/[<>#]/g, encodeURIComponent)}&quot;)">${escape(text)}</span>${drawing}`
+/** Spots of light in a box, in drifts that sink as they go. Each drift grows one bough, with bare wood between them. */
+function scatter(random: Random, x0: number, x1: number, y0: number, y1: number, apart: number) {
+  const spots: Spot[] = []
+  for (let x = x0 + random() * apart * .4; x < x1 - 6; x += apart * (.7 + random() * .7)) {
+    const long = Math.min(x1 - x, 16 + random() * 18), deep = (y1 - y0) * (.55 + random() * .45)
+    for (let n = 3 + Math.floor(random() * 3); n > 0; n--) {
+      const along = random()
+      spots.push([x + long * (.3 + .7 * along), y0 + deep * Math.min(1, along * .6 + random() * .5)])
+    }
+  }
+  return spots
+}
+
+/** The light and the dots of engine/ink.blood, from anomalyco/blood, MIT. See licenses/Blood-LICENSE. */
+const sun = (x: number, y: number, z: number) => -.8 * x - .42 * y + .24 * z
+function halftone(x: number, y: number, light: number) {
+  const sy = y * 11 + x * 3, sx = (x + 512) * 11 - y * 3
+  const row = Math.floor((sy + 9) / 18), odd = row % 2, col = Math.floor((sx + 9 + odd * 9) / 18)
+  const dy = Math.abs(sy - row * 18) / 11.4, dx = Math.abs(sx - col * 18 + odd * 9) / 11.4
+  const grain = (col * 7919 + row * 3137 + row * col * 149) % 127 / 400
+  const radius = .74 * Math.sqrt(Math.max(0, Math.min(1.3, light * (.85 + grain))))
+  return Math.max(0, Math.min(1, (radius - Math.max(dx, dy)) * 2 + .5))
+}
+
+/** Room around the words, in pixels. */
+const SIDE = 16, HEIGHT = 40
+type Print = {width: number; dots: Float32Array}
+
+function print(woods: Node[][], width: number): Print {
+  const depth = new Float32Array(width * HEIGHT).fill(-1), light = new Float32Array(width * HEIGHT)
+  const dab = (x0: number, y0: number, x1: number, y1: number, r: number, lift: number) => {
+    const dx = x1 - x0, dy = y1 - y0, long = dx * dx + dy * dy || 1
+    for (let y = Math.max(0, Math.floor(Math.min(y0, y1) - r)); y <= Math.min(HEIGHT - 1, Math.max(y0, y1) + r); y++) {
+      for (let x = Math.max(0, Math.floor(Math.min(x0, x1) - r)); x <= Math.min(width - 1, Math.max(x0, x1) + r); x++) {
+        const k = Math.max(0, Math.min(1, ((x - x0) * dx + (y - y0) * dy) / long))
+        const ex = (x - x0 - k * dx) / r, ey = (y - y0 - k * dy) / r, d = ex * ex + ey * ey, at = y * width + x
+        if (d > 1) continue
+        const z = Math.sqrt(1 - d)
+        if (z * r + lift <= depth[at]!) continue
+        depth[at] = z * r + lift
+        light[at] = r < 1.6 || lift ? 1.3 : .2 + 1.15 * Math.max(0, sun(ex, ey, z) + .16)
+      }
+    }
+  }
+  for (const wood of woods) for (const n of wood) {
+    if (n.from) dab(n.from.x + SIDE, n.from.y, n.x + SIDE, n.y, Math.max(.6, n.r) + .1, 0)
+    if (n.bud) dab(n.x + SIDE, n.y, n.x + SIDE, n.y, 1.5, 9)
+  }
+  return {width, dots: light.map((l, i) => l && halftone(i % width, Math.floor(i / width), l))}
+}
+
+/** The dots between two columns, as one path for each of three strengths of ink. */
+function ink({width, dots}: Print, from = 0, to = width) {
+  const paths = ["", "", ""]
+  for (let y = 0; y < HEIGHT; y++) {
+    for (let x = from; x < to;) {
+      const tone = (n: number) => Math.min(3, Math.floor(dots[y * width + n]! * 3.6)), t = tone(x), start = x
+      while (++x < to && tone(x) === t);
+      if (t) paths[t - 1] += `M${start - from} ${y}h${x - start}v1h${start - x}z`
+    }
+  }
+  return paths.map((d, i) => d && `<path${i < 2 ? ` opacity="${[.35, .7][i]}"` : ""} d="${d}"/>`).join("")
+}
+
+const svg = (name: string, width: number, body: string) =>
+  `<svg class="${name}" aria-hidden="true" viewBox="0 0 ${width} ${HEIGHT}" style="width:${+(width / EM).toFixed(3)}em">${body}</svg>`
+
+/** Where stems run, just under the letters. */
+const UNDER = 22.5
+
+/**
+ * The branch under `text`. A living one climbs past the last letter. A cut one has
+ * snapped, and its end hangs with nothing growing on it. `seed` tells twins apart.
+ */
+export function limb(text: string, cut = false, seed = "") {
+  const random = seeded(text + seed), width = text.length * CH, woods: Node[][] = []
+  if (cut) {
+    const snap = width * (.42 + random() * .22)
+    const held = stem(random, -4, snap - 2, UNDER, 3, 2.4, .8), end = held.at(-1)!
+    const hung = stem(random, snap + 3, width + 4, UNDER + 1.5, 2.3, .9, .6)
+    const fall = .1 + 1.5 / width + random() * .04
+    for (const n of hung) n.y += Math.min(9, (n.x - snap) * fall)
+    // Splinters reach across the break from both sides.
+    const splinter = (n: Node, dx: number, dy: number): Node[] => [n, {x: n.x + dx, y: n.y + dy, r: .4, from: n, shoots: 0}]
+    woods.push(colonize(random, held, scatter(random, 4, snap - 8, UNDER + 4, UNDER + 11, 34), false), hung,
+      splinter({...end, y: end.y - 1.4, from: undefined}, 5 + random() * 2, -1.6), splinter({...end, y: end.y + 1.2, from: undefined}, 3, 1.4))
+    if (hung[0]) woods.push(splinter({...hung[0], from: undefined}, -4, 1.8))
+  } else {
+    const wood = stem(random, -4, width, UNDER, 3.1, 1.7)
+    const crown = Array.from({length: 6}, (): Spot => [width + 7 + random() * 9, 5 + random() * 22])
+    woods.push(colonize(random, wood, scatter(random, 2, width, UNDER + 5, UNDER + 14, 40), true), colonize(random, wood.slice(-2), crown, true, .3))
+  }
+  return svg("limb", width + 2 * SIDE, ink(print(woods, width + 2 * SIDE)))
 }
 
 /** Highlighted words. Cut ones are refused, missing or undone. */
-export const stamp = (text: string, cut = false) => `<b class="stamp${cut ? " cut" : ""}">${carve(text, cut)}</b>`
+export const stamp = (text: string, cut = false, seed = "") =>
+  `<b class="stamp${cut ? " cut" : ""}">${escape(text)}${limb(text, cut, seed)}</b>`
 
-/** One branch under a row of tabs, in a piece for each tab. Pieces overlap a little halfway between tabs, and each can come alive. */
+/** One branch under a row of tabs, in a piece for each tab. Under the chosen tab it is alive. */
 export function bough(name: string, labels: string[]) {
-  const random = seeded(name), drift = wander(random, 2.4), swell = wander(random, .5)
-  const height = 12, half = GAP * CH / 2
-  const total = labels.reduce((n, label) => n + label.length * CH + 2 * half, -2 * half)
-  let start = 0
+  const total = labels.reduce((n, label) => n + label.length * CH + GAP, -GAP), width = total + 2 * SIDE
+  // The dead branch and the living one share a stem, so that their pieces meet.
+  const grown = (alive: boolean) => {
+    const random = seeded(name), wood = stem(random, -8, total + 6, 8, 3, 1.1, 1.3)
+    let x = 0
+    return print([wood, ...labels.map(label => {
+      // Each tab grows only from its own wood, so nothing crosses into the next piece.
+      const start = x, end = x + label.length * CH, own = seeded(name + label)
+      x = end + GAP
+      return colonize(own, wood.filter(n => n.x > start - 6 && n.x < end), scatter(own, start, end + 6, 13, alive ? 24 : 17, alive ? 36 : 60), alive)
+    })], width)
+  }
+  const dead = grown(false), live = grown(true)
+  let x = SIDE
   return labels.map((label, i) => {
-    const width = label.length * CH, last = i === labels.length - 1, from = start
-    // `x` runs along the whole row, so that neighbours agree where they meet.
-    const point = (x: number): Point => [x - from, 4 + drift(x), 3 - 2 * Math.max(0, x / total) + swell(x * 1.7)]
-    const piece = sample(from - (i ? half : 8), from + width + (last ? 8 : half + 1), point)
-    const under = (part: number, down: number) => { const [x, y, r] = point(from + width * part); return [x, y + down * r] as const }
-    const own = seeded(label), [tx, ty] = under(.35 + own() * .3, 0)
-    let wood = path(outline(piece)) + path(outline(twig(tx, ty, .6, 6 + own() * 3, 1.1, -.4)))
-    if (last) { const [x, y] = piece.at(-1)!; wood += bud(x, y, -.4, 6) }
-    const red = sample(from - 3, from + width + 3, x => {
-      const [px, py, r] = point(x), along = (x - from + 3) / (width + 6)
-      return [px, py, r * .7 + 1.6 * Math.sin(Math.PI * Math.min(1, along * 1.1 + .14)) + .3]
-    })
-    const [sx, sy] = under(.4 + own() * .15, .3), shoot = twig(sx, sy, .85, 15, 1.7, -.45), end = shoot[8]!
-    const side = twig(shoot[4]![0], shoot[4]![1], 1.6, 7, 1.2, -.3), low = side[8]!
-    const live = path(outline(red)) + path(outline(shoot)) + path(outline(side)) + bud(end[0], end[1], .4, 6) + bud(low[0], low[1], 1.3, 5)
-    start += width + 2 * half
-    return svg("bough", width, height, `<g class="wood">${wood}</g><g class="live">${live}</g>`)
+    const from = i ? x - GAP / 2 : 0, wide = label.length * CH, to = i === labels.length - 1 ? width : x + wide + GAP / 2
+    const left = +((from - x) / EM).toFixed(3)
+    x += wide + GAP
+    return svg("bough", to - from, `<g class="wood">${ink(dead, from, to)}</g><g class="live">${ink(live, from, to)}</g>`).replace("style=\"", `style="left:${left}em;`)
   })
 }
 
 /** Adds the branches to a page that only names them. */
 export const grow = (html: string) => html
-  .replace(/(<(a|b) class="stamp( cut)?"[^>]*>)([^<]+)(?=<\/\2>)/g, (_, open, _tag, cut, text) => open + carve(text, !!cut))
+  .replace(/(<(a|b) class="stamp( cut)?"[^>]*>)([^<]+)(?=<\/\2>)/g, (_, open, _tag, cut, text) => open + text + limb(text, !!cut))
   .replace(/<div class="tabs"[^>]* id="(\w+)"[^]*?<\/div>/g, (row, name) => {
     const pieces = bough(name, [...row.matchAll(/>([^<>]+)<\/button>/g)].map(m => m[1]!))
     return row.replace(/<\/button>/g, () => pieces.shift() + "</button>")

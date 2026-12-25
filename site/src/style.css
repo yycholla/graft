@@ -24,32 +24,23 @@ button { color: inherit; background: none; border: 0; padding: 0; cursor: pointe
 .skip { position: absolute; left: -999px }
 .skip:focus { left: var(--edge); top: 12px; z-index: 5; background: var(--ground) }
 
-/* Words carved into a limb. The margins leave room for its ends. The text is
-   filled with the shape of the wood, over the color it has beside the wood. */
-.stamp { position: relative; z-index: 0; display: inline-block; margin: 0 1.3ch 0 .5ch; line-height: 1.6; font-weight: 700; color: var(--bone); text-decoration: none; white-space: nowrap }
-.stamp span { display: block; padding: 0 .5ch; background: var(--bone) 0 0 / 100% 100% no-repeat; background-clip: text; -webkit-background-clip: text; -webkit-text-fill-color: transparent; filter: drop-shadow(0 .8px 0 #ffd9d966) }
-.stamp ::selection { -webkit-text-fill-color: var(--bone) }
-@media (forced-colors: active) { .stamp span { background: none; -webkit-text-fill-color: currentColor } .limb { display: none } }
-.stamp.cut { margin-right: .5ch }
-.sql .stamp { margin-right: 2.1ch }
-.limb, .bough { position: absolute; z-index: -1; left: 0; overflow: visible; pointer-events: none; fill: var(--blood) }
-.limb { top: 0; height: 1.6em }
-.limb .cut { fill: #e9b9a6 }
-.limb .ring, .limb .bark { fill: none; stroke: var(--clot) }
-.limb .bark { opacity: .45 }
-.bud { transform-box: fill-box; transform-origin: 0 50% }
+/* Highlights and tabs sit on branches that limb.ts grows and prints. The margin leaves room for a crown. */
+.stamp { position: relative; z-index: 0; display: inline-block; margin-right: 1.4ch; line-height: 1.6; font-weight: 700; color: var(--bone); text-decoration: none; white-space: nowrap }
+.stamp.cut { margin-right: .4ch }
+.sql .stamp { margin: 0 2.2ch .8em 0 }
+.limb, .bough { position: absolute; z-index: -1; height: 2.667em; overflow: visible; pointer-events: none; fill: var(--blood); shape-rendering: crispEdges }
+.limb { top: 0; left: -1.067em }
 a.stamp:hover .limb { fill: #ff5268 }
-a.stamp:hover .bud { transform: scale(1.5) }
 
 /* Tabs share one branch. limb.ts knows the gap. */
-.tabs { display: flex; flex-wrap: wrap; gap: .5em 2.6ch }
-.tabs button { position: relative; z-index: 0; padding: 0 0 1em; color: var(--ash) }
+.tabs { display: flex; flex-wrap: wrap; gap: .5em 1.6em }
+.tabs button { position: relative; z-index: 0; padding: 0 0 1.4em; color: var(--ash) }
 .tabs button:hover, .tabs [aria-selected=true] { color: var(--bone) }
-.bough { bottom: 0; height: .8em }
-.wood { fill: #6b665e }
-.tabs button:hover .wood { fill: #8f8a81 }
-.live { clip-path: inset(-9px 100% -9px 0) }
-.tabs [aria-selected=true] .live { clip-path: inset(-9px -9px -9px -9px) }
+.bough { top: 1.6em }
+.wood { fill: #857f76 }
+.tabs button:hover .wood { fill: #b0aaa0 }
+.live, .tabs [aria-selected=true] .wood { visibility: hidden }
+.tabs [aria-selected=true] .live { visibility: visible }
 
 /* The forest stays put while the page scrolls over it. Without WebGL only the moon is left. */
 .night { position: fixed; z-index: -1; inset: 0; width: 100%; height: 100%; image-rendering: pixelated }
@@ -71,7 +62,7 @@ main { position: relative; background: linear-gradient(#09090900, #090909de 9rem
 .lockup { position: relative; font: 400 clamp(120px, min(21vw, 38vh), 340px)/1 Anton, Impact, sans-serif; letter-spacing: .005em; margin: 0 0 -.02em -.03em; user-select: none }
 .lockup span { display: block; clip-path: polygon(-2% 78%, 49.5% 60%, 47.5% 69%, 102% 50%, 102% 110%, -2% 110%) }
 .lockup span + span { position: absolute; inset: 0; color: var(--blood); clip-path: polygon(-2% -10%, 110% -10%, 110% 43.7%, 46.5% 65.8%, 48.5% 56.8%, -2% 74.5%); transform: translate(.05em, -.02em) }
-.lead { max-width: 56ch; line-height: 2; text-wrap: pretty }
+.lead { max-width: 56ch; line-height: 2.2; text-wrap: pretty }
 .warning { color: var(--ash); max-width: 56ch }
 .warning strong { color: #ff5268; font-weight: 400 }
 .links { display: flex; flex-wrap: wrap; gap: .4rem 3ch }
@@ -189,8 +180,6 @@ footer p { max-width: 56ch }
 }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto } }
 @media (prefers-reduced-motion: no-preference) {
-  .bud { transition: transform .35s cubic-bezier(.2, .8, .2, 1) }
-  .tabs [aria-selected=true] .live { transition: clip-path .45s cubic-bezier(.2, .8, .2, 1) }
   .lockup span + span { animation: join .7s cubic-bezier(.2, .8, .2, 1) backwards }
   @keyframes join { from { transform: translate(.22em, -.2em); opacity: 0 } }
 }

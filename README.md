@@ -1034,6 +1034,23 @@ pub memberNotes: NoteRow,
 }
 ```
 
+`periods` lets a timestamp column be grouped by `day`, `week`, `month` or `year`. The column must have the `utc` format, and does not need `group` or `aggregate`:
+
+```blood
+@graft.Object(scalar: "DateTime") @PgModel(column: "created_at", format: "utc", periods: "day,month") pub createdAt: str,
+```
+
+```graphql
+{
+  noteStats(groupBy: [createdAtMonth], timeZone: "Europe/Berlin") { key { createdAtMonth } count }
+}
+```
+
+- Each key is the first day of its period as text, such as `2026-03-01`. Weeks begin on Monday.
+- `timeZone` decides where a day begins, and is `UTC` by default. It takes names such as `Europe/Berlin` and follows daylight saving time. Abbreviations are refused, and a name that PostgreSQL does not know fails with `Database read failed`.
+- Periods without rows are left out.
+- For a `date` column, or a period that is not listed here, add a generated column to the table and group by that.
+
 Without `groupBy` the list has one row for everything that matches, also if nothing does. Columns opt in one by one, and a model without any can still be counted.
 
 | Value | Type |
@@ -1053,7 +1070,6 @@ Without `groupBy` the list has one row for everything that matches, also if noth
 - Each field runs one statement, also for all parents of a relationship. Resolvers do not learn what a query selects, so **the statement computes every opted-in column that the caller may use**, not only the selected ones. Opt in what you need.
 - NaN and infinity are field errors. A float sum beyond the range of `Float` fails the whole field with `Database read failed`. So does a column type without `min` in PostgreSQL, such as `uuid` in version 17. Use `group` alone for those.
 - Every matching row is read. Index the filter and relationship keys, and set a statement timeout.
-- Timestamps group by their exact value. For days or months, add a generated column to the table and group by that.
 - `Access` sees the generated types by name: `NoteRowAggregate`, and `NoteRowKey`, `NoteRowSum`, `NoteRowAvg`, `NoteRowMin` and `NoteRowMax`.
 
 [Offline tests](pkg/graphed/aggregate_tests.blood) check the SQL, types and refusals. The [live tests](tools/queries.blood.in) compare the results with plain SQL.
@@ -1282,7 +1298,7 @@ DATABASE_URL='postgres://notes_app:choose-one@127.0.0.1/app?sslmode=disable' blo
 - At startup the server [compares its graph with the database](#checking-the-database-at-startup), and stops if a column or privilege is missing. Apply migrations first.
 - `TRUSTED_QUERIES` names a JSON file with the [only queries](#persisted-queries) that may run. Without it, any query may run, and clients can send hashes to save bandwidth.
 - Operations that take 500 ms or longer are [logged with their slowest fields](#finding-slow-and-failing-operations). Set `SLOW_MS` to change that. With `METRICS_TOKEN` set, `/metrics` answers requests that send it as a bearer token. Without it there is no such page.
-- `noteStats` [counts notes](#aggregates), optionally by author, inside the caller's tenant.
+- `noteStats` [counts notes](#aggregates), optionally by author, day or month, inside the caller's tenant.
 - The pool probes idle connections before reuse, so requests recover after PostgreSQL restarts.
 - Notes use [cursor pages](#filters-sorting-and-cursors) and can be filtered and sorted. Notes can be filtered by their author, and members by their notes. Members can be found by email only by administrators.
 - `subscription { noteChanged { action id row { title } } }` sends [live updates](#live-postgresql-updates) of the tenant's notes, from every server process. Up to 64 streams share four more connections, so they cannot take those of requests. One more connection listens.

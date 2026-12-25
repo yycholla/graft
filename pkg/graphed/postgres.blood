@@ -17,6 +17,7 @@ pub struct PgAttrs {
     pub sort: bool = false,
     pub aggregate: bool = false,
     pub group: bool = false,
+    pub periods: str = "",
 }
 
 @deriver(graphed.derive_pg, attrs: graphed.PgAttrs, uses: [graphed.PgColumn, graphed.PgShape])
@@ -158,6 +159,7 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
         let sort = false
         let aggregate = false
         let group = false
+        let periods = ""
         keys.push(std.meta.str_lit(mut b, pg_key_type(s, ty)))
         let column = f.name.clone()
         let format = ""
@@ -185,6 +187,8 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
                 aggregate = value
             } else if a.key == "group" && a.value is .Bool { value } {
                 group = value
+            } else if a.key == "periods" && a.value is .Str { value } {
+                periods = value.clone()
             } else if a.key == "assign" && a.value is .Str { value } {
                 assign_create = value == "create" || value == "both"
                 assign_update = value == "update" || value == "both"
@@ -192,7 +196,7 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
                     return .Refuse { field: f.name.clone(), reason: "expected assign: create, update or both" }
                 }
             } else {
-                return .Refuse { field: f.name.clone(), reason: "expected column, joined, format, key, create, update, optional, assign, filter, sort, aggregate or group" }
+                return .Refuse { field: f.name.clone(), reason: "expected column, joined, format, key, create, update, optional, assign, filter, sort, aggregate, group or periods" }
             }
         }
         if !pg_ident(column) || !pg_ident(f.name) {
@@ -217,6 +221,14 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
         }
         if aggregate && pg_input_scalar(s, ty) == "Boolean" {
             return .Refuse { field: f.name.clone(), reason: "a Boolean has no sum or minimum, but can be grouped" }
+        }
+        if periods != "" {
+            if !valid_periods(periods) {
+                return .Refuse { field: f.name.clone(), reason: "expected periods: day, week, month or year, separated by commas and each once" }
+            }
+            if format != "utc" || alias == "j" || pg_input_scalar(s, ty) != "String" {
+                return .Refuse { field: f.name.clone(), reason: "periods need a str column of the model's own table with the utc format" }
+            }
         }
         if optional && !create {
             return .Refuse { field: f.name.clone(), reason: "optional applies to create columns" }
@@ -245,7 +257,7 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
             name: $(f.name), column: $column, scalar: $scalar, required: $required,
             key: $is_key, create: $create, update: $update, optional: $optional,
             assign_create: $assign_create, assign_update: $assign_update,
-            filter: $filter, sort: $sort, aggregate: $aggregate, group: $group, format: $format,
+            filter: $filter, sort: $sort, aggregate: $aggregate, group: $group, format: $format, periods: $periods,
         } })
         let shape = pg_shape_type(s, ty)
         let bridged = alias == "j"

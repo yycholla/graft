@@ -19,6 +19,8 @@ pub struct PgColumn {
     pub group: bool = false,
     /// The output format of PgAttrs.
     pub format: str = "",
+    /// Lengths of time that aggregates can group by, such as `day,month`.
+    pub periods: str = "",
 }
 
 @derive(Copy, Eq)

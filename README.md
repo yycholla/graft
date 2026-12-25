@@ -35,6 +35,14 @@ The [workspace](workspace.blood) pins Blood 0.0.22. Run commands from the reposi
 
 The regression ratchet checks the [workspace test baseline](apps/gdev/tests.txt) during `verify`. After adding tests, run `blood run gdev.main -- ratchet` to record new passing cases. Both commands reject missing test names.
 
+From another project, add the tagged version from this repository. Every package has its own path:
+
+```sh
+blood pkg add github:yycholla/graft@v0.0.1 --path pkg/graft
+```
+
+For a package with a dot in its name, add the name, such as `--path pkg/graft_http --name graft.http`. If a package needs capabilities, the command prints the `Grant` lines to add to your manifest. Versions before 1.0 can change the API at any time.
+
 ## GraphQL conformance
 
 Graft implements the required parts of the [September 2025 GraphQL specification](https://spec.graphql.org/September2025/) for language, type system, introspection, validation, execution and responses. [CONFORMANCE.md](CONFORMANCE.md) lists each area, how it was checked, and every known deviation. The main ones:
@@ -92,7 +100,7 @@ This is a library milestone inspired by [Seaography](https://github.com/SeaQL/se
 
 ```blood
 priv layer Session(viewer: str): graft.Resolver {
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, graft.Fault>> {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, graft.Fault>> {
         if owner == "Query" && field == "viewer" {
             return [.Ok(.Str { value: viewer.clone() })]
         }
@@ -111,6 +119,7 @@ test "session" {
 ```
 
 - Supply authenticated context through the layer. The engine calls `batch` with the owner type, schema field name, coerced arguments and all parent objects for that selection. Query roots receive one empty object. Return one result per parent in the original order. A provider may use SQL, another service or in-memory data. The [SQL example](pkg/graphed/resolver_tests.blood) groups posts with `sql.load_many`.
+- `selected` names what the query reads of the result: the fields below this one, such as `author`, and the fields below those, such as `author.name`. Use it to skip expensive values, or ignore it. A layer that wraps another resolver passes it on, and one that caches results across requests needs it in the cache key.
 - The engine flattens nested lists before resolving child fields and restores list boundaries afterwards. Sibling aliases with the same field and arguments share their raw batch. Each alias projects its own subselection. Separate branches and requests have separate caches. Providers are responsible for batching backend reads and sorting results.
 - Use `properties` only for trusted JSON-backed fields. It looks up the requested property on each parent. Hidden join keys can stay on the parent object. Only registered selections appear in responses.
 - A provider's `.Err(graft.fault(code, message))` becomes a public error with an alias-aware response path including array indices. Return safe messages, and see [Error codes](#error-codes). Invalid batch sizes, scalar mismatches and unexpected nulls produce field errors. A failed non-null field nulls its enclosing object or list until it reaches a nullable boundary. Requests that fail before execution raise `QueryError` instead.
@@ -1034,7 +1043,7 @@ pub memberNotes: NoteRow,
 }
 ```
 
-`periods` lets a timestamp column be grouped by `day`, `week`, `month` or `year`. The column must have the `utc` format, and does not need `group` or `aggregate`:
+`periods` lets a column be grouped by `hour`, `day`, `week`, `month`, `quarter` or `year`. The column does not need `group` or `aggregate`. A `timestamptz` column must have the `utc` format, and a `date` column the `text` format. A date has no hours.
 
 ```blood
 @graft.Object(scalar: "DateTime") @PgModel(column: "created_at", format: "utc", periods: "day,month") pub createdAt: str,
@@ -1042,14 +1051,22 @@ pub memberNotes: NoteRow,
 
 ```graphql
 {
-  noteStats(groupBy: [createdAtMonth], timeZone: "Europe/Berlin") { key { createdAtMonth } count }
+  noteStats(groupBy: [createdAtMonth], timeZone: "Europe/Berlin", emptyPeriods: { from: "2026-01-01", to: "2026-12-31" }) {
+    key { createdAtMonth }
+    count
+  }
 }
 ```
 
 - Each key is the first day of its period as text, such as `2026-03-01`. Weeks begin on Monday.
-- `timeZone` decides where a day begins, and is `UTC` by default. It takes names such as `Europe/Berlin` and follows daylight saving time. Abbreviations are refused, and a name that PostgreSQL does not know fails with `Database read failed`.
-- Periods without rows are left out.
-- For a `date` column, or a period that is not listed here, add a generated column to the table and group by that.
+- An hour is the time at which it begins, with the type and format of the column. When daylight saving time ends, the clock shows one hour twice, and these are two groups.
+- `timeZone` decides where a period begins, and is `UTC` by default. It takes names such as `Europe/Berlin` and follows daylight saving time. Abbreviations are refused. A name that PostgreSQL does not know is reported as `Unknown time zone`, except inside a transaction, where the failure stays `Database read failed`. `date` columns ignore it.
+- **Periods without rows are left out, unless `emptyPeriods` asks for them.** They have a `count` of 0, and their other values are null. Sorting, `limit` and `offset` treat them like any group.
+  - `from` and `to` are days, and the periods that contain them are included. Without them, the range begins or ends with the first or last period that has rows, so `emptyPeriods: {}` closes the gaps.
+  - The range adds periods and never removes any. Use `filter` to leave out rows.
+  - `groupBy` must be that one period. The range can have 10,000 periods for each parent, and more report `LIMIT_EXCEEDED`. A single row in the year 9999 is enough for that, so set `to` if a table has such dates.
+  - In a relationship, a parent whose key is null has no groups at all.
+- For a period that is not listed here, add a generated column to the table and group by that.
 
 Without `groupBy` the list has one row for everything that matches, also if nothing does. Columns opt in one by one, and a model without any can still be counted.
 
@@ -1063,12 +1080,12 @@ Without `groupBy` the list has one row for everything that matches, also if noth
 - `sum` and `avg` exist for integer and float columns, and `min` and `max` also for text. `Boolean` columns can only be grouped. A `numeric` column that the model reads as text has no `sum`.
 - Nulls do not count towards a column's values. `sum`, `avg`, `min` and `max` of nothing are null, and `count` is 0. Rows with a null key form a group of their own.
 - **Aggregates reveal values.** `min`, `max` and a group of one row show a stored value as it is, and comparing totals under different filters can do the same. `SqlAccess.rows` and soft deletes apply as for reads. `SqlAccess.queryable` is asked for every column that is filtered, grouped, sorted or aggregated. It allows opted-in columns by default, and `read_field` is not asked for the model's columns.
-- A refused column in an argument fails the field before any SQL. A refused column among the values is left out of the statement, and reports `Forbidden` only where a query selects it.
+- A refused column in an argument fails the field before any SQL. A refused column among the values reports `Forbidden` where a query selects it, and the other values stay.
 - A group shows only the keys in `groupBy`. Selecting another one is an error, so that it cannot be mistaken for null.
 - Sort by `count`, `key` or any aggregate. Groups sort by their keys last, so the order is total. Nulls sort as in [filters and sorting](#filters-sorting-and-cursors).
 - `limit` is 100 groups by default and at most 1,000, for each parent. Continue with `offset`. All parents of a field together get at most 100,000 groups, and more report `LIMIT_EXCEEDED`.
-- Each field runs one statement, also for all parents of a relationship. Resolvers do not learn what a query selects, so **the statement computes every opted-in column that the caller may use**, not only the selected ones. Opt in what you need.
-- NaN and infinity are field errors. A float sum beyond the range of `Float` fails the whole field with `Database read failed`. So does a column type without `min` in PostgreSQL, such as `uuid` in version 17. Use `group` alone for those.
+- Each field runs one statement, also for all parents of a relationship and for aliases with equal arguments. The statement computes only the values that the query selects. An unknown time zone takes a second statement to report.
+- NaN and infinity are field errors. A float sum beyond the range of `Float` fails the whole field with `Database read failed`. So does selecting the `min` of a type that has none in PostgreSQL, such as `uuid` in version 17. Use `group` alone for those.
 - Every matching row is read. Index the filter and relationship keys, and set a statement timeout.
 - `Access` sees the generated types by name: `NoteRowAggregate`, and `NoteRowKey`, `NoteRowSum`, `NoteRowAvg`, `NoteRowMin` and `NoteRowMax`.
 
@@ -1343,3 +1360,9 @@ python3 tools/check-server.py
 python3 tools/check-live.py
 docker compose -f tools/compose.yml down
 ```
+
+## License
+
+Graft is available under the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), at your option. The [website's fonts and adapted styles](site/licenses/) keep their own licenses.
+
+Unless you state otherwise, a contribution that you submit for inclusion in Graft is licensed under both, without additional terms.

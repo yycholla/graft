@@ -237,9 +237,9 @@ pub layer Observation.Request: Observation needs { Observer } {
 pub layer ObservedResolver: Resolver needs { Resolver, Observation } {
     fn resolve_type(abstract_name: str, row: std.json.Value) -> Option<str> { Resolver.resolve_type(abstract_name, row) }
 
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, Fault>> {
         Observation.enter(owner, field, parents.len())
-        let results = Resolver.batch(owner, field, args, parents)
+        let results = Resolver.batch(owner, field, args, parents, selected)
         Observation.leave(if results.len() == parents.len() { count_failures(results) } else { parents.len() })
         results
     }

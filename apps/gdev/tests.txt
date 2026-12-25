@@ -186,6 +186,7 @@ graft.refused requests say which part is wrong
 graft.reject invalid schemas before queries
 graft.request scoped resolver
 graft.resolvers choose the code of an error with their error type
+graft.resolvers learn two levels of what the response reads
 graft.serial mutation continues after nullable errors and stops on root null
 graft.spec 2.1 ignored tokens include BOM between tokens
 graft.spec 2.1 names are case sensitive and may contain digits after the first character
@@ -399,6 +400,7 @@ graphed.a watched model needs a key
 graphed.a wider unique index does not make the key unique
 graphed.aggregates describe only columns that opted in
 graphed.aliases and merged selections share reads and escape text
+graphed.aliases of one aggregate share a statement with all their values
 graphed.all parents together read a bounded number of groups
 graphed.all parents together read a bounded number of rows
 graphed.an older policy refuses every broad write
@@ -423,6 +425,7 @@ graphed.delete honors the soft-delete column
 graphed.derived postgres projection
 graphed.derived schema and values exclude storage fields
 graphed.different pages cannot share a type name and cursors need a key
+graphed.empty periods come from a bounded series
 graphed.empty postgres relation and negative pagination never query
 graphed.filters bind every value and combine with the policy
 graphed.filters that match every row or need hidden columns never reach SQL

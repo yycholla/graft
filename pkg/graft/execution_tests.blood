@@ -14,7 +14,7 @@ priv service Trace {
 priv layer Fixture(root: str): Resolver, Trace {
     let log: std.sync.Mutex<str> = std.sync.Mutex.new<str>("")
     fn calls() -> str { log.with { s => s.clone() } }
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, Fault>> {
         log.with { mut s => s.push("$field ") }
         let out: Vec<Result<std.json.Value, Fault>> = []
         for parent in parents {
@@ -235,7 +235,7 @@ test "spec 7.2 a scalar cannot write text that is not a JSON number" {
 priv layer Calls: Resolver, Trace {
     let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     fn calls() -> str { "${count.load(.Relaxed)}" }
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, Fault>> {
         if field == "root" { return [.Ok(parse_json(r#"{"id":1}"#))] }
         [.Ok(.Str { value: "${count.fetch_add(1, .Relaxed)}" })]
     }
@@ -301,5 +301,31 @@ test "spec 6.4.4 row visibility never hides a failed item" {
     let r = Sensors.schema()?
     provide { HideRows, Sensors.Broken, Sensors.Routes } {
         assert r.execute("{rows{level}}", "{}")? == r#"{"data":{"rows":[null]},"errors":[{"message":"no row","locations":[{"line":1,"column":2}],"path":["rows",0],"extensions":{"code":"APPLICATION_ERROR"}}]}"#
+    }
+}
+
+// Every node is named after what the query selects of it.
+priv layer Selecting: Resolver {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, Fault>> {
+        if field == "label" {
+            assert selected.is_empty()
+            return properties(field, parents)
+        }
+        let node = std.json.object()
+        node.push("label", .Str { value: std.text.join(selected, " ") })
+        Vec.filled<Result<std.json.Value, Fault>>(parents.len(), .Ok(node.finish()))
+    }
+}
+
+test "resolvers learn two levels of what the response reads" {
+    let node = ObjectType { name: "Node", fields: [describe_field("label", "String", true), nested("next", "Node", true)] }
+    let root = Field { name: "node", ty: TypeRef { name: "Node" }, args: [Input { name: "n", ty: TypeRef { name: "Int" } }] }
+    let r = Registry.build(Schema { objects: [ObjectType { name: "Query", fields: [move root] }, move node] })?
+    provide { Unrestricted, Selecting } {
+        // Names come without aliases, directives, fragments, metadata or a third level.
+        let q = "query($$no:Boolean=false){node{x:label ...F next @include(if:$$no){label}}} fragment F on Node{__typename label n:next{next{next{label}}}}"
+        assert r.execute(q, "{}")? == r#"{"data":{"node":{"x":"label next next.next","__typename":"Node","label":"label next next.next","n":{"next":{"next":{"label":"label"}}}}}}"#
+        // Equal calls run once, for all of their aliases. Others stay apart.
+        assert r.execute("{a:node{label} b:node{next{label}} c:node(n:1){label}}", "{}")? == r#"{"data":{"a":{"label":"label next next.label"},"b":{"next":{"label":"label"}},"c":{"label":"label"}}}"#
     }
 }

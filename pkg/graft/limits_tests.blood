@@ -15,7 +15,7 @@ priv fn numbered(n: u64) -> str {
 priv layer Rows(n: u64): Resolver, Trace {
     let log: std.sync.Mutex<str> = std.sync.Mutex.new<str>("")
     fn calls() -> str { log.with { s => s.clone() } }
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, Fault>> {
         log.with { mut s => s.push("$field ") }
         let out: Vec<Result<std.json.Value, Fault>> = []
         for _ in parents {

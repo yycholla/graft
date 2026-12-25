@@ -19,7 +19,8 @@ pub struct PgColumn {
     pub group: bool = false,
     /// The output format of PgAttrs.
     pub format: str = "",
-    /// Lengths of time that aggregates can group by, such as `day,month`.
+    /// Lengths of time that aggregates can group by, such as `day,month`. The
+    /// column is a `date` if its format is `text`, and else a `timestamptz`.
     pub periods: str = "",
 }
 

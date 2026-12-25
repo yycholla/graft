@@ -38,7 +38,7 @@ priv layer Script(events: Vec<str>): EventSource, EventSink, Resolver, Log {
         log.with { mut s => s.push("$response;") }
         !response.contains("stop")
     }
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, Fault>> {
         if field == "sender" { return [.Err(fault("TEST", "Unknown sender"))] }
         properties(field, parents)
     }
@@ -229,7 +229,7 @@ priv layer Slow: EventSource, EventSink, Resolver {
     }
     fn close(stream: u64) {}
     fn send(response: str) -> bool { response == "{\"data\":{\"ticks\":7}}" }
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> { properties(field, parents) }
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, Fault>> { properties(field, parents) }
 }
 
 test "a waiting source keeps the subscription open" {

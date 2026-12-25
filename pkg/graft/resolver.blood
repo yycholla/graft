@@ -3,6 +3,12 @@ namespace graft
 /// The provider owns request context. Return one result per parent, in order.
 /// Errors are public and included in the GraphQL response. Use
 /// `failed` for an error in a single list item.
+///
+/// `selected` names what the query reads of the result, by schema name and without
+/// duplicates: the fields below this one, such as `sum`, and the fields below
+/// those, such as `sum.words`. It is empty for a scalar. A resolver may leave out
+/// other values, and may also ignore it. A layer that keeps results for another
+/// request has to keep them by `selected` too.
 pub service Resolver {
     /// Called only for interface and union results. The engine checks membership.
     fn resolve_type(abstract_name: str, row: std.json.Value) -> Option<str> from {} {
@@ -10,7 +16,7 @@ pub service Resolver {
         .None
     }
 
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> from {}
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, Fault>> from {}
 
     /// The engine announces each operation here. `ObservedResolver` listens, and
     /// other layers need none of these. A layer that wraps a resolver above
@@ -293,7 +299,7 @@ priv fn collect_sets(fields: Vec<Selection>, indices: Vec<u64>, owner: str, work
     sets
 }
 
-priv fn fetch_batch(r: Registry, owner: str, name: str, args: std.json.Value, parents: Vec<std.json.Value>, mut work: Work) -> Vec<Result<std.json.Value, Fault>> needs { Resolver, Access } fails { QueryError } {
+priv fn fetch_batch(r: Registry, owner: str, name: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>, mut work: Work) -> Vec<Result<std.json.Value, Fault>> needs { Resolver, Access } fails { QueryError } {
     // Exclude denied parents from the backend call, then restore original positions.
     let positions: Vec<Option<u64>> = []
     let count: u64 = 0
@@ -308,13 +314,13 @@ priv fn fetch_batch(r: Registry, owner: str, name: str, args: std.json.Value, pa
     }
     let batch: Vec<Result<std.json.Value, Fault>> = []
     if count == parents.len() {
-        batch = run_batch(r, owner, name, args, parents, mut work)
+        batch = run_batch(r, owner, name, args, parents, selected, mut work)
     } else if count > 0 {
         let allowed: Vec<std.json.Value> = []
         for i in 0..parents.len() {
             if positions[i].is_some() { allowed.push(parents[i].clone()) }
         }
-        batch = run_batch(r, owner, name, args, allowed, mut work)
+        batch = run_batch(r, owner, name, args, allowed, selected, mut work)
     }
     if work.lost { return [] }
     let results: Vec<Result<std.json.Value, Fault>> = []
@@ -332,9 +338,9 @@ priv fn fetch_batch(r: Registry, owner: str, name: str, args: std.json.Value, pa
     results
 }
 
-priv fn run_batch(r: Registry, owner: str, name: str, args: std.json.Value, parents: Vec<std.json.Value>, mut work: Work) -> Vec<Result<std.json.Value, Fault>> needs { Resolver } {
+priv fn run_batch(r: Registry, owner: str, name: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>, mut work: Work) -> Vec<Result<std.json.Value, Fault>> needs { Resolver } {
     if owner.starts_with("__") || name.starts_with("__") { return meta_batch(r, owner, name, args, parents, mut work) }
-    Resolver.batch(owner, name, args, parents)
+    Resolver.batch(owner, name, args, parents, selected)
 }
 
 // A nested query can ask for the whole schema once per row, so stop before the
@@ -538,6 +544,27 @@ priv fn call_keys(fields: Vec<Selection>, sets: Vec<FieldSet>, owner: str, seria
     keys
 }
 
+// What the response reads of one backend call, which can serve several aliases.
+// Two levels suffice for generated aggregates, and a deep query stays cheap.
+priv fn selected_below(fields: Vec<Selection>, sets: Vec<FieldSet>, shared: [u64], work: Work) -> Vec<str> {
+    let names: Set<str> = Set.new()
+    for s in shared {
+        for member in sets[s].members {
+            for i in work.children[member] {
+                let name = fields[i].name
+                if name.starts_with("__") { continue }
+                let _ = names.insert(name.clone())
+                for j in work.children[i] {
+                    if !fields[j].name.starts_with("__") { let _ = names.insert("$name.${fields[j].name}") }
+                }
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for name in names.items_view() { out.push(name.clone()) }
+    out
+}
+
 // Every null caused by a limit needs an error, so choose nulls that need few:
 // a field of a single object takes the error for everything below it, and its
 // siblings that did not run get their own. A batch of several parents gives up
@@ -548,7 +575,11 @@ priv fn run_fields(r: Registry, fields: Vec<Selection>, sets: Vec<FieldSet>, own
     let serial = work.serial && top
     let calls = call_keys(fields, sets, owner, serial)
     let uses: Map<str, u64> = Map.new()
-    for call in calls { uses.insert(call.clone(), (uses.lookup(call) ?? 0) + 1) }
+    let sharing: Map<str, Vec<u64>> = Map.new()
+    for s in 0..calls.len() {
+        uses.insert(calls[s].clone(), (uses.lookup(calls[s]) ?? 0) + 1)
+        sharing.push_entry(calls[s].clone(), s)
+    }
     let cache: Map<str, Vec<Result<std.json.Value, Fault>>> = Map.new()
     // Fields that finished must not be lost because a later one has no room to
     // report the limit. Hold that room. Reads give it up when it is a large part
@@ -593,7 +624,9 @@ priv fn run_fields(r: Registry, fields: Vec<Selection>, sets: Vec<FieldSet>, own
             let left = uses.lookup(calls[s]) ?? 1
             let stored: Vec<Result<std.json.Value, Fault>> = []
             if cache.remove(calls[s]) is .Some(found) { stored = move found } else {
-                stored = fetch_batch(r, owner, f.name, f.arguments_for(owner), parents, mut work)?
+                let selected: Vec<str> = []
+                if !introspects(owner, f.name) && sharing.get_view(calls[s]) is .Some(shared) { selected = selected_below(fields, sets, shared.view_of(), work) }
+                stored = fetch_batch(r, owner, f.name, f.arguments_for(owner), parents, selected, mut work)?
             }
             // Keep results only as long as a later alias needs them.
             uses.insert(calls[s].clone(), left - 1)

@@ -1,0 +1,7 @@
+{
+  "checks": [
+    { "name": "gdev verify", "run": "blood run gdev.main -- verify", "minutes": 20 },
+    { "name": "live PostgreSQL checks", "skip": "they need Docker. Run tools/start-local.sh, then tools/check-writes.sh and tools/check-server.py" }
+  ],
+  "guard": ["apps/gdev", "tools"]
+}

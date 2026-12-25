@@ -38,7 +38,7 @@ apps/explorer/build --app examples/library
 
 ## Building
 
-Use `apps/explorer/build` instead of `blood build`. Blood does not let an external package include headers from outside its own folder, which `ui` needs for wgpu. The script builds in a generated workspace under `.blood`, with the versions from `package.lock`. It puts `graft-explorer-fonts` beside the program. Keep the two together, or set `GRAFT_EXPLORER_FONTS`. It needs clang and [wgpu-native](https://github.com/gfx-rs/wgpu-native), in `~/.local/wgpu-native` or the folder that `WGPU_NATIVE` names. Without the fonts, the window uses the system's monospaced face.
+Use `apps/explorer/build` instead of `blood build`. Blood does not let an external package include headers from outside its own folder, which `ui` needs for wgpu. The script builds in a generated workspace under `.blood`, with the versions from `package.lock`. It puts `graft-explorer-fonts` beside the program. Keep the two together, or set `GRAFT_EXPLORER_FONTS`. It needs Clang 19 or newer and [wgpu-native](https://github.com/gfx-rs/wgpu-native), in `~/.local/wgpu-native` or the folder that `WGPU_NATIVE` names. Without the fonts, the window uses the system's monospaced face.
 
 For the same reason, `blood test` cannot run tests in a package that depends on `ui`. The logic and its tests are in [graft.explorer](../../pkg/graft_explorer/) and [graft.explorer.remote](../../pkg/graft_explorer_remote/), and [graft.explorer.window](../../pkg/graft_explorer_window/) only draws.
 

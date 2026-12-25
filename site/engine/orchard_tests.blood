@@ -102,6 +102,27 @@ test "the bleeding tree stands alone, in the gap that the others leave" {
     }
 }
 
+test "the walker has six different poses, each inside its own frame" {
+    let n: u64 = 720 * 160
+    let tones = Vec.filled<u8>(n, 0)
+    let z = Vec.filled<f32>(n, 0.0)
+    let light = z.clone()
+    wood(5, 720, mut tones, mut z, mut light)
+    for pose in 0..6 {
+        let same = true
+        let filled = false
+        for y in 0..160 {
+            assert tones[y * 720 + pose * 120] == 0
+            for x in 0..120 {
+                let here = tones[y * 720 + pose * 120 + x]
+                if here > 0 { filled = true }
+                if here != tones[y * 720 + (pose + 1) % 6 * 120 + x] { same = false }
+            }
+        }
+        assert filled && !same
+    }
+}
+
 test "fog clears around the cursor and closes again" {
     let n: u64 = 40 * 24
     let now = Vec.filled<f32>(n * 3, 0.0)

@@ -335,6 +335,7 @@ orchard.fog clears around the cursor and closes again
 orchard.ink prints red and bone, and leaves the rest clear
 orchard.the bleeding tree stands alone, in the gap that the others leave
 orchard.the policy refuses a field, hides a value or drops an object
+orchard.the walker has six different poses, each inside its own frame
 server.server authenticates before running GraphQL
 viewer.standalone viewer
 viewer.typed ID binding rejects opaque keys on numeric resolvers with an alias path

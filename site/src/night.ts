@@ -1,4 +1,5 @@
 import type {Engine, Point} from "./engine"
+import {stalk, stalker, STRIDE, TALL} from "./stalker"
 
 // The forest and the fog come from engine/forest.blood. This shader puts the
 // moon behind them and prints everything through one coarse halftone.
@@ -7,10 +8,16 @@ void main() { gl_Position = vec4(vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4. - 
 
 /** Half the distance between two eyes, on a screen 900 pixels high. */
 const GAP = 4.5, PAIRS = 9
+/** The walker stands between the pines and the brush. Its poses are drawn in frames this wide for their height. */
+const WALK = 1.2, FRAME = .75, POSES = 6
 const fragment = `#version 300 es
 #define GAP ${GAP.toFixed(1)}
 #define PAIRS ${PAIRS}
 #define BRUSH 1.4
+#define WALK ${WALK.toFixed(1)}
+#define FRAME ${FRAME}
+#define POSES ${POSES.toFixed(1)}
+#define TALL ${TALL}
 #define NIGHT .45
 #define GLOOM .24
 #define HAZE .72
@@ -18,7 +25,10 @@ precision highp float;
 uniform vec2 size, look;
 uniform float time, dusk, lift;
 uniform vec3 lamp;
-uniform sampler2D near, mid, far, brush, heart, air, grain;
+// Where the walker's feet are on its layer, its pose, and which way it faces.
+uniform vec4 walk;
+uniform float wary;
+uniform sampler2D near, mid, far, brush, heart, walker, air, grain;
 uniform vec2 spots[PAIRS];
 out vec4 ink;
 
@@ -73,6 +83,26 @@ float hollow(vec2 p) {
 }
 // The foreground repeats the brush, larger and mirrored, in front of the reader.
 float hedge(vec2 uv) { return tone(brush, vec2(.8 - uv.x * .6, uv.y * .6 + .225), 3.); }
+// The walker's own pixel, from the sheet of poses. The sheet is printed mirrored.
+vec2 beside(vec2 uv) {
+  vec2 at = (uv - .5) * (1. - .035 * WALK) + .5 + look * .012 * WALK;
+  at.y += lift * .05 * WALK;
+  return (at - walk.xy) * vec2(size.x / size.y, 1) / TALL;
+}
+float husk(vec2 uv) {
+  vec2 q = beside(uv);
+  q = vec2(.5 + q.x * walk.w / FRAME, q.y + .985);
+  if (q.x < 0. || q.x > 1. || q.y < 0. || q.y > 1.) return 0.;
+  // One pose melts into the next.
+  float pose = floor(walk.z), next = mod(pose + 1., POSES);
+  return mix(texture(walker, vec2(1. - (pose + q.x) / POSES, q.y)).r, texture(walker, vec2(1. - (next + q.x) / POSES, q.y)).r, walk.z - pose) * 1.25;
+}
+float pair(vec2 p, vec2 at, float lid) {
+  vec2 q = p - at;
+  q.x = abs(q.x) - GAP * unit();
+  q.y /= max(lid * .75, .05);
+  return step(length(q), 1.9 * unit()) * lid;
+}
 float eyes(vec2 p) {
   float seen = 0.;
   for (int i = 0; i < PAIRS; i++) {
@@ -82,12 +112,13 @@ float eyes(vec2 p) {
     // Each pair comes and goes on its own, and blinks while it is there.
     float awake = smoothstep(-.15, .1, sin(time * (.13 + .02 * n) + n * 2.4));
     float lid = dark * awake * smoothstep(0., .02, abs(fract(time * .07 + n * .37) - .5));
-    vec2 q = p - spot(i);
-    q.x = abs(q.x) - GAP * unit();
-    q.y /= max(lid * .75, .05);
-    seen = max(seen, step(length(q), 1.9 * unit()) * lid * (.6 + .13 * mod(n, 4.)));
+    seen = max(seen, pair(p, spot(i), lid) * (.6 + .13 * mod(n, 4.)));
   }
   vec2 uv = p / size;
+  // The walker's eyes sit in its face, wherever it goes.
+  vec2 face = walk.xy + vec2(walk.w * .077 * size.y / size.x, -.775) * TALL;
+  face = (face - vec2(0, lift * .05 * WALK) - look * .012 * WALK - .5) / (1. - .035 * WALK) + .5;
+  if (tone(brush, uv, BRUSH) < .004) seen = max(seen, pair(p, floor(face * size), wary) * .9);
   return seen > 0. && max(max(tone(mid, uv, 2.2), tone(heart, uv, 2.2)), max(hedge(uv), tone(near, uv, 3.2))) < .004 ? seen : 0.;
 }
 
@@ -149,7 +180,15 @@ vec3 scene(vec2 p) {
   roll(light, mist * a.y * .9, a.x * .62 * veil);
   stand(light, tone(far, uv, 1.), BARK, .16, beam * .4);
   roll(light, mist * a.y, (low * .5 + a.x * .55 - .1) * veil);
-  stand(light, tone(brush, uv, BRUSH), BARK, .2, beam * .7);
+  // Something stands behind the brush. In the light it is a black shape with mist
+  // at its back. In the dark it is barely there.
+  vec2 back = (beside(uv) + vec2(0, .56)) * vec2(2.3, 1.5);
+  light = mix(light, vec3(.4, .37, .35) * (.6 + .5 * thick) * beam, .85 * exp(-dot(back, back) * 1.6) * min(1., beam * 2.5));
+  float leaf = tone(brush, uv, BRUSH);
+  float bark = husk(uv), body = min(1., bark * 4.) * mix(.3, 1., min(1., beam * 2.5));
+  light = mix(light, BARK * (.012 + .1 * smoothstep(.6, 1., bark) * beam), body);
+  if (leaf > .004) body = 0.;
+  stand(light, leaf, BARK, .2, beam * .7);
   light *= 1. - .97 * hollow(p);
   roll(light, mist * b.y, low * .3 * veil);
   stand(light, tone(mid, uv, 2.2), BARK, .3, beam);
@@ -160,7 +199,7 @@ vec3 scene(vec2 p) {
   stand(light, tone(near, uv, 3.2), BARK, .34, beam * 1.3);
   roll(light, mist * c.y * 1.2, (low * .5 + c.x * .7 - .3) * veil);
   // Lit air, so that the disc shows even where there is nothing to hit.
-  light += vec3(.1, .094, .086) * (.55 + .9 * thick) * disc * lamp.z;
+  light += vec3(.1, .094, .086) * (.55 + .9 * thick) * disc * lamp.z * (1. - .85 * body);
   return light;
 }
 
@@ -188,7 +227,7 @@ void main() {
 
 const ROWS = 80, WOOD = 760
 const depths = ["near", "mid", "far", "brush", "heart"] as const
-type Layer = typeof depths[number] | "air" | "grain"
+type Layer = typeof depths[number] | "walker" | "air" | "grain"
 
 /** Places inside the brush for pairs of eyes, clear of anything nearer. A negative x means none. */
 function hides(brush: Uint8Array, trees: Uint8Array[], wide: number) {
@@ -230,8 +269,8 @@ export function night(engine: Engine, canvas: HTMLCanvasElement, button: HTMLBut
   gl.useProgram(program)
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
   const at = (name: string) => gl.getUniformLocation(program, name)
-  const spot = {size: at("size"), look: at("look"), time: at("time"), dusk: at("dusk"), lift: at("lift"), lamp: at("lamp")}
-  const layers = Object.fromEntries(([...depths, "air", "grain"] as const).map((name, i) => {
+  const spot = {size: at("size"), look: at("look"), time: at("time"), dusk: at("dusk"), lift: at("lift"), lamp: at("lamp"), walk: at("walk"), wary: at("wary")}
+  const layers = Object.fromEntries(([...depths, "walker", "air", "grain"] as const).map((name, i) => {
     gl.uniform1i(at(name), i)
     return [name, {unit: i, texture: gl.createTexture()}]
   })) as Record<Layer, {unit: number; texture: WebGLTexture}>
@@ -247,10 +286,14 @@ export function night(engine: Engine, canvas: HTMLCanvasElement, button: HTMLBut
   let seed = 1
   upload("grain", 64, 64, Uint8Array.from({length: 4096}, () => (seed = seed * 48271 % 2147483647) >> 8 & 255))
 
+  const TALLEST = 320
+  upload("walker", TALLEST * FRAME * POSES, TALLEST, engine.wood(5, TALLEST * FRAME * POSES, TALLEST))
+
   let w = 0, h = 0, cols = 0, planted = 0
   let fog = new Float32Array(), air = new Uint8Array()
   let cursor: Point | undefined, last: Point | undefined, touched = -Infinity
   let look = [0, 0], glow = 0, beam: Point | undefined, time = 40, before = 0, frame = 0
+  let walker: ReturnType<typeof stalker> | undefined, wary = 0
   const quiet = matchMedia("(prefers-reduced-motion: reduce)")
   let still = quiet.matches
 
@@ -312,12 +355,29 @@ export function night(engine: Engine, canvas: HTMLCanvasElement, button: HTMLBut
     const power = cursor && !idle ? 1 : .6
     glow += (power - glow) * (still ? 1 : 1 - Math.exp(-dt * 4))
     const end = Math.max(1, document.documentElement.scrollHeight - innerHeight)
+    const lift = Math.max(0, Math.min(scrollY, end - scrollY, h)) / h
+    // The walker keeps to the pale trees beside the title, where it has the most cover.
+    const wide = w / h, range: Point = wide > 1.2 ? [wide * .44, wide * .7] : [wide * .12, wide * .88]
+    walker ??= stalker(wide * .6)
+    walker.x = Math.min(range[1], Math.max(range[0], walker.x))
+    // The same rise as `hill` in forest.blood, which prints mirrored.
+    const u = wide - walker.x, ground = .885 + .018 * Math.sin(u * 3.1 + 2) + .009 * Math.sin(u * 8.3 + 1)
+    const shrink = 1 - .035 * WALK
+    const feet: Point = [
+      ((walker.x / wide - .5 - look[0]! * .012 * WALK) / shrink + .5) * wide,
+      (ground - .5 - look[1]! * .012 * WALK - lift * .05 * WALK) / shrink + .5,
+    ]
+    if (!still) stalk(walker, feet, [beam[0] / h, beam[1] / h], Math.min(1, wide * 1.6) * .2, range, dt)
+    // Its eyes shut in the light and while it walks, and open again slowly.
+    wary = walker.dark && !walker.walking ? Math.min(1, wary + dt * .8) : Math.max(0, wary - dt * 8)
+    gl.uniform4f(spot.walk, walker.x / wide, ground, walker.walked / STRIDE * POSES % POSES, walker.facing)
+    gl.uniform1f(spot.wary, wary)
     gl.uniform2f(spot.size, w, h)
     gl.uniform2f(spot.look, look[0]!, look[1]!)
     gl.uniform3f(spot.lamp, beam[0], beam[1], glow)
     gl.uniform1f(spot.time, time)
     gl.uniform1f(spot.dusk, Math.min(1, Math.max(0, scrollY / end)))
-    gl.uniform1f(spot.lift, Math.max(0, Math.min(scrollY, end - scrollY, h)) / h)
+    gl.uniform1f(spot.lift, lift)
     gl.drawArrays(gl.TRIANGLES, 0, 3)
     if (!still) frame = requestAnimationFrame(draw)
   }

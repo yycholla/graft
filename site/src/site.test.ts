@@ -2,6 +2,7 @@ import {expect, test} from "bun:test"
 import {access, batching, examples, mutation} from "./demos"
 import {Engine} from "./engine"
 import {highlight} from "./highlight"
+import {stalk, stalker, WAIT} from "./stalker"
 import {fields, graft, prune} from "./query"
 
 const engine = await Engine.load(await Bun.file(`${import.meta.dir}/../node_modules/.cache/orchard.wasm`).arrayBuffer())
@@ -70,4 +71,28 @@ test("the forest fills its frame, and fog clears where the cursor was", () => {
   engine.waft(fog, 40, [10, 12], [20, 12], 4, .03)
   expect(fog[12 * 40 + 20]).toBe(1)
   expect(fog[39]).toBeLessThan(.01)
+})
+
+test("the walker freezes in the light, and moves only after a while in the dark", () => {
+  const s = stalker(1.3), away = [.4, .5] as const
+  const frames = (lamp: readonly [number, number], seconds: number) => {
+    for (let t = 0; t < seconds; t += .02) stalk(s, [s.x, .88], lamp, .2, [.8, 1.5], .02)
+  }
+  frames([1.3, .7], 20)
+  expect(s).toEqual(stalker(1.3))
+  frames(away, WAIT - .1)
+  expect(s.walked).toBe(0)
+  frames(away, 2)
+  expect(s.walking).toBe(true)
+  expect(s.walked).toBeGreaterThan(.03)
+  expect(s.x).toBeLessThan(1.3)
+  // Caught again, it holds the very same step, and the wait starts over.
+  const {x, walked, facing} = s
+  frames([x, .7], 5)
+  expect(s.walking).toBe(false)
+  frames(away, WAIT - .1)
+  expect(s).toMatchObject({x, walked, facing})
+  frames(away, 90)
+  expect(s.x).toBeGreaterThanOrEqual(.8)
+  expect(s.x).toBeLessThanOrEqual(1.5)
 })

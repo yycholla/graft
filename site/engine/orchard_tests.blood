@@ -76,7 +76,7 @@ test "a refused request leaves a stump" {
 }
 
 test "every depth of the forest leaves sky above and ground below" {
-    for depth in 0..3u64 {
+    for depth in 0..4u64 {
         for w in [120u64, 420] {
             let n = w * 240
             let tones = Vec.filled<u8>(n, 0)

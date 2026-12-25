@@ -5,11 +5,17 @@ import type {Engine, Point} from "./engine"
 const vertex = `#version 300 es
 void main() { gl_Position = vec4(vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4. - 1., 0, 1); }`
 
+/** Half the distance between two eyes, on a screen 900 pixels high. */
+const GAP = 4.5, PAIRS = 9
 const fragment = `#version 300 es
+#define GAP ${GAP.toFixed(1)}
+#define PAIRS ${PAIRS}
+#define BRUSH 1.4
 precision highp float;
 uniform vec2 size, look;
 uniform float time, dusk, lift;
-uniform sampler2D near, mid, far, air, grain;
+uniform sampler2D near, mid, far, brush, air, grain;
+uniform vec2 spots[PAIRS];
 out vec4 ink;
 
 float cloud(vec2 p) {
@@ -26,6 +32,40 @@ void stand(inout vec3 light, float t, float shine, float air) {
 }
 void roll(inout vec3 light, vec3 glow, float amount) {
   light = mix(light, glow, clamp(amount, 0., 1.));
+}
+
+// Something watches from hollows in the brush, but only where the fog has gone.
+// The spots come from the page, which knows where the leaves are thick.
+// They move with the brush, which is farther away than the bare trees.
+vec2 spot(int i) {
+  vec2 at = (spots[i] - vec2(0, lift * .05 * BRUSH) - look * .012 * BRUSH - .5) / (1. - .035 * BRUSH) + .5;
+  return floor(at * size);
+}
+float unit() { return clamp(size.y / 900., .8, 1.5); }
+float hollow(vec2 p) {
+  float dark = 0., fray = 2. * cloud(p * .9) - 1.;
+  for (int i = 0; i < PAIRS; i++) {
+    if (spots[i].x < 0.) continue;
+    vec2 q = (p - spot(i)) / (GAP * unit());
+    dark = max(dark, 1. - smoothstep(1.6, 3.4, length(q * vec2(1, 1.5)) + fray));
+  }
+  return dark;
+}
+// The foreground repeats the brush, larger and mirrored, in front of the reader.
+float hedge(vec2 uv) { return tone(brush, vec2(.8 - uv.x * .6, uv.y * .6 + .225), 3.); }
+float eyes(vec2 p) {
+  float seen = 0.;
+  for (int i = 0; i < PAIRS; i++) {
+    if (spots[i].x < 0.) continue;
+    float n = float(i);
+    float lid = smoothstep(.55, .95, texture(air, spot(i) / size).r) * smoothstep(0., .02, abs(fract(time * .07 + n * .37) - .5));
+    vec2 q = p - spot(i);
+    q.x = abs(q.x) - GAP * unit();
+    q.y /= max(lid * .75, .05);
+    seen = max(seen, step(length(q), 1.9 * unit()) * lid * (.6 + .13 * mod(n, 4.)));
+  }
+  vec2 uv = p / size;
+  return seen > 0. && max(max(tone(mid, uv, 2.2), hedge(uv)), tone(near, uv, 3.2)) < .004 ? seen : 0.;
 }
 
 vec3 scene(vec2 p) {
@@ -58,33 +98,21 @@ vec3 scene(vec2 p) {
   roll(light, mist * .8, smoothstep(.45, .8, a) * .4 * shut);
   stand(light, tone(far, uv, 1.), .16, open);
   roll(light, mist, (bank * .62 + smoothstep(.36, .7, a) * .55 - .12) * shut);
-  stand(light, tone(mid, uv, 2.), .3, open);
+  stand(light, tone(brush, uv, BRUSH), .2, open);
+  light *= 1. - .97 * hollow(p) * open;
+  roll(light, mist, bank * .3 * shut);
+  stand(light, tone(mid, uv, 2.2), .3, open);
   roll(light, mist * 1.08, (bank * .6 + smoothstep(.36, .7, b) * .75 - .22) * shut);
+  stand(light, hedge(uv), .07, open);
   stand(light, tone(near, uv, 3.2), .34, open);
   roll(light, mist * .9, (bank * .42 + smoothstep(.42, .72, c) * .5 - .26) * shut);
   return light;
 }
 
-// Something watches from the mid trees, but only where the fog has gone.
-float eyes(vec2 p) {
-  float seen = 0., unit = max(size.y / 900., .75);
-  for (int i = 0; i < 7; i++) {
-    float n = float(i);
-    vec2 at = vec2(fract(n * .381 + .17) * .9 + .05, .6 + .2 * fract(n * .618 + .3));
-    float open = smoothstep(.55, .9, texture(air, at).r);
-    float beat = fract(time * .11 + n * .37);
-    float lid = open * smoothstep(0., .02, abs(beat - .5));
-    vec2 q = p - floor(at * size);
-    q.x = abs(q.x) - (6. + mod(n, 3.) * 1.5) * unit;
-    q.y /= max(lid, .05);
-    seen = max(seen, step(length(q), 2.7 * unit) * step(.15, lid));
-  }
-  return seen;
-}
-
 void main() {
   vec2 p = vec2(gl_FragCoord.x, size.y - gl_FragCoord.y);
-  if (eyes(p) > 0.) { ink = vec4(.98, .82, .5, 1); return; }
+  float gaze = eyes(p);
+  if (gaze > 0.) { ink = vec4(vec3(.8, .42, .18) * gaze, 1); return; }
   // Square dots on a screen turned by about fifteen degrees.
   const mat2 turn = mat2(.966, -.259, .259, .966);
   const float pitch = 3.4;
@@ -104,7 +132,31 @@ void main() {
 }`
 
 const ROWS = 60, WOOD = 760
-type Layer = "near" | "mid" | "far" | "air" | "grain"
+const depths = ["near", "mid", "far", "brush"] as const
+type Layer = typeof depths[number] | "air" | "grain"
+
+/** Places inside the brush for pairs of eyes, clear of anything nearer. A negative x means none. */
+function hides(brush: Uint8Array, trees: Uint8Array, wide: number) {
+  const spots = new Float32Array(PAIRS * 2).fill(-1), gap = Math.round(GAP * WOOD / 900)
+  const leaf = (x: number, y: number) => brush[y * wide + x]! > 0
+  // Undoes the shader's `hedge`, near enough while nothing moves.
+  const free = (x: number, y: number) => !trees[y * wide + x]
+    && !leaf(Math.round((.8 - x / wide * .6) * wide), Math.round((y / WOOD * .6 + .225) * WOOD))
+  for (let n = 0; n < PAIRS; n++) {
+    const start = Math.round((n + .2 + .6 * (n * .618 % 1)) / PAIRS * wide)
+    seek: for (let step = 0; step < wide / PAIRS / 2; step++) {
+      const x = start + (step % 2 ? step : -step), reach = gap + 5
+      if (x < reach || x >= wide - reach) continue
+      for (let y = Math.round(WOOD * .7); y < WOOD * .86; y += 2) {
+        if (![-reach, 0, reach].every(d => leaf(x + d, y - 5) && leaf(x + d, y + 5))) continue
+        if (![-gap, gap].every(d => [-3, 0, 3].every(e => free(x + d + e, y)))) continue
+        spots.set([x / wide, y / WOOD], n * 2)
+        break seek
+      }
+    }
+  }
+  return spots
+}
 
 export function night(engine: Engine, canvas: HTMLCanvasElement, button: HTMLButtonElement) {
   const gl = canvas.getContext("webgl2", {alpha: false, antialias: false, powerPreference: "low-power"})
@@ -124,7 +176,7 @@ export function night(engine: Engine, canvas: HTMLCanvasElement, button: HTMLBut
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
   const at = (name: string) => gl.getUniformLocation(program, name)
   const spot = {size: at("size"), look: at("look"), time: at("time"), dusk: at("dusk"), lift: at("lift")}
-  const layers = Object.fromEntries((["near", "mid", "far", "air", "grain"] as const).map((name, i) => {
+  const layers = Object.fromEntries(([...depths, "air", "grain"] as const).map((name, i) => {
     gl.uniform1i(at(name), i)
     return [name, {unit: i, texture: gl.createTexture()}]
   })) as Record<Layer, {unit: number; texture: WebGLTexture}>
@@ -160,7 +212,12 @@ export function night(engine: Engine, canvas: HTMLCanvasElement, button: HTMLBut
     if (Math.abs(shape / planted - 1) > .12 || !planted) {
       planted = shape
       const wide = Math.round(WOOD * shape)
-      for (const [i, name] of (["near", "mid", "far"] as const).entries()) upload(name, wide, WOOD, engine.wood(i, wide, WOOD))
+      const woods = depths.map((name, i) => {
+        const tones = engine.wood(i, wide, WOOD)
+        upload(name, wide, WOOD, tones)
+        return tones
+      })
+      gl.uniform2fv(at("spots[0]"), hides(woods[3]!, woods[1]!, wide))
     }
     cols = Math.max(2, Math.round(ROWS * w / h))
     fog = new Float32Array(cols * ROWS * 3)

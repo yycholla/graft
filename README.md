@@ -1,6 +1,4 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
-
-# Graft
+# ![Graft](site/public/card.png)
 
 Graft is a GraphQL library for Blood 0.0.22. It implements queries, mutations and subscriptions from the September 2025 specification. The core uses only the standard library. Applications provide resolvers and access policies through Blood services.
 

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Run generated writes against a scratch database in the disposable stack
-# started by tools/start-local.sh. The seeded database is never touched.
+# Run generated writes against a scratch database in the disposable PostgreSQL
+# from tools/compose.yml.
 set -euo pipefail
-compose="${1:?Pass the compose.yml printed by tools/start-local.sh}"
 root=$(cd "$(dirname "$0")/.." && pwd)
+compose="${1:-$root/tools/compose.yml}"
 db="graphed_writes_$$"
 work=$(mktemp -d "${TMPDIR:-/tmp}/graphed-writes.XXXXXX")
 pg() { docker compose -f "$compose" exec -T pg psql -XqU postgres -v ON_ERROR_STOP=1 "$@"; }
@@ -31,7 +31,9 @@ CREATE TABLE entries (
     editor text
 );
 SQL
+mkdir "$work/site"
 cp -r "$root"/{workspace.blood,package.lock,pkg,apps,examples} "$work"
+cp -r "$root/site/engine" "$work/site"
 cp "$root/tools/writes.blood.in" "$work/pkg/graphed/live_tests.blood"
 cd "$work"
 GRAPHED_WRITE_URL="postgres://postgres:postgres@127.0.0.1:15434/$db?sslmode=disable" \

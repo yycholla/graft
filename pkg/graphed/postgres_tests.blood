@@ -1,15 +1,15 @@
 namespace graphed
 
 @derive(PgModel, sql.Row, std.Json, graft.Object)
-@PgModel(schema: "hr_public", table: "departments")
+@PgModel(schema: "library", table: "shelves")
 priv struct PgDemo {
     @PgModel(format: "text") pub id: str,
-    @PgModel(column: "parent_department_id", format: "text") pub parentId: Option<str>,
+    @PgModel(column: "parent_shelf_id", format: "text") pub parentId: Option<str>,
 }
 
 test "derived postgres projection" {
-    assert PgDemo.pg_table() == r#""hr_public"."departments" AS t"#
-    assert PgDemo.pg_projection() == r#"t."id"::text AS "id", t."parent_department_id"::text AS "parentId""#
+    assert PgDemo.pg_table() == r#""library"."shelves" AS t"#
+    assert PgDemo.pg_projection() == r#"t."id"::text AS "id", t."parent_shelf_id"::text AS "parentId""#
     let name = "O'Brien"
     let q = pg_select<PgDemo>(sql"WHERE t.name = $name")
     assert q.param_count() == 1

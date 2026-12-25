@@ -1,0 +1,312 @@
+// Persisted queries: clients send the SHA-256 of a document instead of its text.
+// Follows Apollo's protocol for automatic persisted queries.
+namespace graft.http
+
+/// Documents that the application knows at startup. Build it with `load_documents`.
+pub struct TrustedDocuments {
+    // The text for each hash.
+    priv texts: Map<str, str> = Map.new(),
+}
+
+pub fn TrustedDocuments.count(d: TrustedDocuments) -> u64 { d.texts.len() }
+
+/// Everything that is wrong with a manifest.
+pub struct ManifestError {
+    pub problems: Vec<str>,
+}
+
+@derive(Copy)
+pub struct DocumentConfig {
+    /// Refuse every document that is not trusted, and store none.
+    pub strict: bool = false,
+    /// Most documents stored for clients. Trusted ones do not count. 0 stores none.
+    pub entries: u64 = 1000,
+    /// Most memory for stored documents, counting 512 bytes for each beside its text.
+    pub bytes: u64 = 8_388_608,
+}
+
+/// Finds documents by hash for `expand`, which checks every hash and document
+/// before it calls `store`. To share documents between servers, implement this
+/// over a store that all of them reach.
+pub shareable service Documents {
+    /// Whether to refuse every document that `find` does not return.
+    fn strict() -> bool
+    fn find(hash: str, user: str) -> Option<str>
+    fn store(hash: str, text: str, user: str)
+}
+
+/// The hash that clients send for a document: SHA-256 in lower-case hexadecimal.
+pub fn document_hash(text: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text))) }
+
+priv fn is_hash(text: str) -> bool { text.len() == 64 && std.enc.is_lower_hex(text) }
+
+/// Read a JSON object that maps the hash of each document to its text. Fails
+/// with every problem: a hash that does not match, a repeated hash, and each
+/// error of a document that does not fit the schema.
+pub fn load_documents(r: graft.Registry, manifest: str) -> TrustedDocuments fails { ManifestError } {
+    let .Ok(root) = try std.json.Value.parse(manifest) else { fail ManifestError { problems: ["The manifest is not valid JSON"] } }
+    let .Object { keys, values } = root else { fail ManifestError { problems: ["The manifest must be a JSON object"] } }
+    let documents = TrustedDocuments {}
+    let problems: Vec<str> = []
+    for i in 0..keys.len() {
+        let hash = keys.get(i)
+        let .Str { value: text } = values.get(i) else {
+            problems.push("$hash: the document must be a string")
+            continue
+        }
+        if documents.texts.contains(hash) { problems.push("$hash: listed twice") }
+        if !is_hash(hash) {
+            problems.push("$hash: not 64 lower-case hexadecimal digits")
+        } else if document_hash(text) != hash {
+            problems.push("$hash: the document has the hash ${document_hash(text)}")
+        }
+        for problem in r.check(text) { problems.push("$hash: ${describe(problem)}") }
+        documents.texts.insert(hash.clone(), text.clone())
+    }
+    if !problems.is_empty() { fail ManifestError { problems: move problems } }
+    documents
+}
+
+priv fn describe(problem: graft.RequestError) -> str {
+    let text = problem.error.message()
+    for at in problem.locations { return "$text at line ${at.line}, column ${at.column}" }
+    text
+}
+
+/// Put the text of a persisted query into the request, so that `start`,
+/// `respond` and `stream` see an ordinary one. Call this first for every
+/// request, after signing in, and use only the request it returns. `.Err` is
+/// the answer for a request that must not run.
+///
+/// `user` is any text that identifies the caller, as for `limited`. With it, one
+/// user cannot push out the documents of others.
+pub fn expand(r: graft.Registry, req: http.Request, user: str = "") -> Result<http.Request, http.Response> needs { Documents } {
+    let call = match read_parameters(req) {
+        .Ok(value) => value,
+        .Err(refusal) => return .Err(refuse(refusal)),
+    }
+    match find_document(r, call, user) {
+        .Ok(.Some(text)) => .Ok(with_text(req, call, text)),
+        .Ok(.None) => .Ok(copy_request(req)),
+        .Err(refusal) => .Err(refuse(refusal)),
+    }
+}
+
+// The text to add to the request, or `.None` when it already has its own.
+priv fn find_document(r: graft.Registry, call: Call, user: str) -> Result<Option<str>, Refusal> needs { Documents } {
+    let strict = Documents.strict()
+    if call.extensions == .Null {
+        if strict && Documents.find(document_hash(call.query), user).is_none() { return .Err(not_listed()) }
+        return .Ok(.None)
+    }
+    let hash = match read_hash(call.extensions) {
+        .Ok(value) => value,
+        .Err(refusal) => return .Err(refusal.clone()),
+    }
+    if !call.hash_only && document_hash(call.query) != hash { return mismatch("provided sha does not match query") }
+    let known = Documents.find(hash, user)
+    if call.hash_only {
+        if known is .None { return .Err(hash_refusal(call, "PersistedQueryNotFound", graft.PERSISTED_QUERY_NOT_FOUND)) }
+        return .Ok(known)
+    }
+    if known is .None {
+        if strict { return .Err(not_listed()) }
+        // `respond` explains what is wrong with a document that does not pass.
+        if r.check(call.query).is_empty() { Documents.store(hash, call.query, user) }
+    }
+    .Ok(.None)
+}
+
+priv fn read_hash(extensions: std.json.Value) -> Result<str, Refusal> {
+    let persisted = extensions.get("persistedQuery") ?? .Null
+    if !(persisted is .Object { .. }) { return bad_hash("persistedQuery must be an object") }
+    if repeats(extensions, "persistedQuery") || repeats(persisted, "version") || repeats(persisted, "sha256Hash") {
+        return bad_hash("Duplicate member in persistedQuery")
+    }
+    if (persisted.get("version") ?? .Null).as_u64() != .Some(1) { return bad_hash("Unsupported persisted query version") }
+    let .Str { value: hash } = persisted.get("sha256Hash") ?? .Null else { return bad_hash("sha256Hash must be a string") }
+    if !is_hash(hash) { return bad_hash("sha256Hash must be 64 lower-case hexadecimal digits") }
+    .Ok(hash.clone())
+}
+
+// Another reader of the request might see a different value.
+priv fn repeats(object: std.json.Value, name: str) -> bool {
+    let .Object { keys, .. } = object else { return false }
+    let count: u64 = 0
+    for i in 0..keys.len() { if keys.get(i) == name { count += 1 } }
+    count > 1
+}
+
+priv fn bad_hash(message: str) -> Result<str, Refusal> { .Err(Refusal { status: 400, message: message.clone() }) }
+
+priv fn mismatch(message: str) -> Result<Option<str>, Refusal> { .Err(Refusal { status: 400, message: message.clone() }) }
+
+priv fn not_listed() -> Refusal {
+    Refusal { status: 403, message: "Only listed documents can run here", code: graft.PERSISTED_QUERY_NOT_IN_LIST }
+}
+
+// Clients look for exactly these messages and codes, and then send the text.
+// Apollo Server answers 200, because some clients read no body otherwise.
+priv fn hash_refusal(call: Call, message: str, code: str) -> Refusal {
+    Refusal { status: 200, message: message.clone(), code: code.clone(), media: call.media.clone() }
+}
+
+// The spans of a request point into its buffer. The new text goes to the end of
+// a copy, so that all other spans stay right.
+priv fn with_text(req: http.Request, call: Call, text: str) -> http.Request {
+    let out = copy_request(req)
+    let from = out.rx.len()
+    if call.write {
+        let name = match call.operation {
+            .Some(value) => std.json.encode(value),
+            .None => "null",
+        }
+        out.rx.push_str("{\"query\":${std.json.encode(text)},\"operationName\":$name,\"variables\":${call.variables}}")
+        out.body_span = span_to_end(out.rx, from)
+        out.head.content_length = out.body_span.len.to_u64()
+        out.head.chunked = false
+        return out
+    }
+    let target = req.head.target
+    out.rx.push_bytes(req.rx.view_of()[target.off.to_u64()..target.off.to_u64() + target.len.to_u64()])
+    let query = "&query="
+    std.enc.push_percent(mut query, text, .Component)
+    out.rx.push_str(query)
+    out.head.target = span_to_end(out.rx, from)
+    out
+}
+
+priv fn span_to_end(rx: std.bytes.Bytes, from: u64) -> std.bytes.Span {
+    std.bytes.Span { off: from.to_u32(), len: (rx.len() - from).to_u32() }
+}
+
+priv struct Stored {
+    priv text: str,
+    // Empty when several users share the document, or nobody was named.
+    priv owner: str,
+    priv used: u64,
+}
+
+@derive(Copy)
+priv struct Share {
+    priv entries: u64 = 0,
+    priv bytes: u64 = 0,
+}
+
+priv struct Archive {
+    priv all: std.SecureMap<str, Stored>,
+    // What each owner has in `all`. Owners without documents are left out.
+    priv shares: std.SecureMap<str, Share>,
+    priv total: Share = Share {},
+    // Counts uses, to tell which document was not used for longest.
+    priv uses: u64 = 0,
+}
+
+priv const OVERHEAD: u64 = 512
+
+// Clients choose the hashes, so the maps must resist chosen keys. Without system
+// randomness the limits still hold, only lookups could be slowed.
+priv fn archive() -> std.sync.Mutex<Archive> needs { std.sys.Random } {
+    let seed: [u8; 16] = [0; 16]
+    if (try std.sys.Random.bytes(16)) is .Ok(drawn) { for i in 0..std.num.min<u64>(drawn.len(), 16) { seed[i] = drawn[i] } }
+    std.sync.Mutex.new(Archive {
+        all: std.SecureMap.with_key<str, Stored>(std.crypto.SipKey.from_bytes(seed)),
+        shares: std.SecureMap.with_key<str, Share>(std.crypto.SipKey.from_bytes(seed)),
+    })
+}
+
+/// Holds the trusted documents, and unless `config.strict` also those that
+/// clients send with their hash. All workers of one server process share it.
+pub layer Documents.Memory(config: DocumentConfig, trusted: TrustedDocuments): Documents needs { std.sys.Random } {
+    let state: std.sync.Mutex<Archive> = archive()
+
+    fn strict() -> bool { config.strict }
+
+    fn find(hash: str, user: str) -> Option<str> {
+        if trusted.texts.get_cloned(hash) is .Some(text) { return .Some(text) }
+        if config.strict { return .None }
+        let owner = owner_name(user)
+        state.with { mut s => take_down(mut s, hash, owner) }
+    }
+
+    fn store(hash: str, text: str, user: str) {
+        if config.strict { return }
+        let owner = owner_name(user)
+        state.with { mut s => put_up(mut s, config, hash, text, owner) }
+    }
+}
+
+// Long names would use memory that no limit counts.
+priv fn owner_name(user: str) -> str { if user.len() > 64 { document_hash(user) } else { user.clone() } }
+
+priv fn cost(text: str) -> u64 { text.len() + OVERHEAD }
+
+priv fn charge(mut s: Archive, owner: str, bytes: u64) {
+    let share = s.shares.get_cloned_str(owner) ?? Share {}
+    s.shares.insert(owner.clone(), Share { entries: share.entries + 1, bytes: share.bytes + bytes })
+    s.total = Share { entries: s.total.entries + 1, bytes: s.total.bytes + bytes }
+}
+
+priv fn discharge(mut s: Archive, owner: str, bytes: u64) {
+    let share = s.shares.get_cloned_str(owner) ?? return
+    if share.entries == 1 {
+        let _ = s.shares.remove(owner)
+    } else {
+        s.shares.insert(owner.clone(), Share { entries: share.entries - 1, bytes: share.bytes - bytes })
+    }
+    s.total = Share { entries: s.total.entries - 1, bytes: s.total.bytes - bytes }
+}
+
+priv fn take_down(mut s: Archive, hash: str, user: str) -> Option<str> {
+    let i = s.all.index_of_str_opt(hash) ?? return .None
+    s.uses += 1
+    let owner = s.all.values_view()[i].owner.clone()
+    let text = s.all.values_view()[i].text.clone()
+    let entries = s.all.values_view_mut()
+    entries[i].used = s.uses
+    if owner != "" && owner != user {
+        // A second user makes the document common property.
+        entries[i].owner = ""
+        discharge(mut s, owner, cost(text))
+        charge(mut s, "", cost(text))
+    }
+    .Some(text)
+}
+
+priv fn put_up(mut s: Archive, config: DocumentConfig, hash: str, text: str, owner: str) {
+    let bytes = cost(text)
+    // Another worker can have stored it since `find`.
+    if config.entries == 0 || bytes > config.bytes || s.all.contains_str(hash) { return }
+    while s.total.entries >= config.entries { remove_one(mut s, owner, 1, config.entries, { share => share.entries }) }
+    while s.total.bytes > config.bytes - bytes { remove_one(mut s, owner, bytes, config.bytes, { share => share.bytes }) }
+    s.uses += 1
+    charge(mut s, owner, bytes)
+    s.all.insert(hash.clone(), Stored { text: text.clone(), owner: owner.clone(), used: s.uses })
+}
+
+// Makes room for a document of `newcomer` by removing the oldest one of the
+// owner that would hold the most. Common documents stay until they fill three
+// quarters, which leaves room for new ones to prove themselves.
+priv fn remove_one(mut s: Archive, newcomer: str, size: u64, limit: u64, measure: |Share| -> u64) {
+    let owner = ""
+    if measure(s.shares.get_cloned_str("") ?? Share {}) <= limit / 4 * 3 {
+        let most: u64 = 0
+        s.shares.for_each { name, share => {
+            let held = measure(share) + (if name == newcomer { size } else { 0 })
+            if name != "" && held > most {
+                most = held
+                owner = name.clone()
+            }
+        } }
+    }
+    let oldest = ""
+    let used = std.u64.MAX
+    s.all.for_each { hash, entry => {
+        if entry.owner == owner && entry.used < used {
+            used = entry.used
+            oldest = hash.clone()
+        }
+    } }
+    let entry = s.all.remove(oldest) ?? return
+    discharge(mut s, owner, cost(entry.text))
+}

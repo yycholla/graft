@@ -134,6 +134,9 @@ Every error in a GraphQL response has a code in `extensions.code`. Clients shoul
 | `OPERATION_RESOLUTION_FAILURE` | `OPERATION_FAILED` | No operation could be selected, or this kind cannot run here |
 | `BAD_USER_INPUT` | `BAD_USER_INPUT` | A variable, filter, cursor or page size cannot be used |
 | `BAD_REQUEST` | `BAD_REQUEST` | The endpoint could not read the HTTP request |
+| `PERSISTED_QUERY_NOT_FOUND` | `PERSISTED_QUERY_NOT_FOUND` | The server does not know this hash. Send the text with it |
+| `PERSISTED_QUERY_NOT_SUPPORTED` | `PERSISTED_QUERY_NOT_SUPPORTED` | The endpoint does not look up [persisted queries](#persisted-queries) |
+| `PERSISTED_QUERY_NOT_IN_LIST` | `PERSISTED_QUERY_NOT_IN_LIST` | The endpoint runs only listed documents |
 | `FORBIDDEN` | `FORBIDDEN` | An access policy refused |
 | `NOT_FOUND` | `NOT_FOUND` | No such row, or none that the caller may change |
 | `CONFLICT` | `CONFLICT` | A database constraint refused the write |
@@ -628,10 +631,10 @@ layer Api(registry: graft.Registry): http.App {
 
 | Status | Meaning |
 |---|---|
-| 200 | Complete result, or a partial result for a client that accepts only `application/json` |
+| 200 | Complete result, or a partial result for a client that accepts only `application/json`. Also an unknown hash of a [persisted query](#persisted-queries) |
 | 294 | Result with field errors, as the draft recommends for the GraphQL media type |
 | 400 | Invalid JSON, Unicode, query string or GraphQL syntax |
-| 403 | Refused by `Access.select_field` |
+| 403 | Refused by `Access.select_field`, or not in the list of [persisted queries](#persisted-queries) |
 | 405, 406, 415 | Wrong method, response type or request type |
 | 422 | Malformed parameters, failed validation, operation selection or variable coercion, a limit reached before execution, or a subscription without an event stream |
 | 500 | Failed transaction or inconsistent schema. After a failed commit the write may still have been applied |
@@ -760,6 +763,57 @@ Provide `graft.http.UserQuota.Memory(graft.http.UserLimits {})` once, before the
 - **Each server process counts for itself.** Implement `UserQuota` over a shared store for limits across processes.
 
 [Tests](pkg/graft_http/quota_tests.blood) cover the counting. [check-server.py](tools/check-server.py) checks that one member of the [notes server](#postgresql-example-server) cannot hold up another.
+
+### Persisted queries
+
+A client can send the SHA-256 of a document instead of its text. [`graft.http.expand`](pkg/graft_http/persisted.blood) looks up the text and returns an ordinary request for `start` and `respond`. Call it after signing in, and use only the request that it returns:
+
+```blood
+fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+    let .Some(user) = sign_in(req, token) else { return .Reply(unauthorized()) }
+    let .Ok(registry) = try Board.schema() else { return .Reply(http.Response.status(500)) }
+    let ready = match graft.http.expand(registry, req, user) {
+        .Ok(value) => value,
+        .Err(refusal) => return .Reply(refusal),
+    }
+    if graft.http.start(registry, meta, ready) is .Some(outcome) { return outcome }
+    provide { graft.Unrestricted, Board.Session(user), Board.Routes } { .Reply(graft.http.respond(registry, ready)) }
+}
+```
+
+`StreamHandler.stream` receives the expanded request and needs no change. Add `graft.http.Documents` to the `needs` of the layer, and provide `graft.http.Documents.Memory(config, trusted)` once, before the handler. It has two modes:
+
+- **Automatic persisted queries**, the default, work with Apollo Client's `createPersistedQueryLink`. A client sends `"extensions":{"persistedQuery":{"version":1,"sha256Hash":"..."}}` by POST or GET. An unknown hash gets `PersistedQueryNotFound`, and the client repeats the request with the text, which is then stored. This saves bandwidth and restricts nobody.
+- **An allowlist** with `DocumentConfig { strict: true }`. Only the documents in `trusted` run, sent by hash or as exactly the same text. Any other text gets 403, and introspection does too unless it is listed.
+
+Load trusted documents at startup from a JSON object of the form `{"<sha256>": "<document>"}`. Every hash and document is checked, and `problems` lists everything that is wrong:
+
+```blood
+let trusted = graft.http.load_documents(registry, manifest) catch {
+    graft.http.ManifestError { problems } => {
+        for problem in problems { std.sys.Stdio.eprintln(problem) }
+        return 1
+    },
+}
+```
+
+`jq '.operations | map({(.id): .body}) | add'` converts the manifest of Apollo's `generate-persisted-query-manifest`.
+
+| `DocumentConfig` | Default | Limits |
+|---|---|---|
+| `entries` | 1,000 | Documents stored for clients. 0 stores none. |
+| `bytes` | 8 MiB | Their text, plus 512 bytes for each |
+
+- Unknown hashes and endpoints without `expand` answer with status 200, as Apollo Server does. A hash that does not match its text, or a malformed `persistedQuery`, gets 400. A client that accepts only events gets the 200 answers as an event.
+- Hashes are 64 lower-case hexadecimal digits. Only documents that pass validation are stored. Trusted documents are never dropped and do not count towards the limits.
+- Everything else stays the same. Mutations by hash over GET get 405, `Access` is asked for every request, and `graft.Limits` applies to the text.
+- When the store is full, the user with the most documents loses the one that was unused for longest. Documents that two users have used are kept over others until they fill three quarters. So one user cannot push out the documents of others. **Someone with two accounts can**, and so can anyone if you leave out `user`. The cost is one more round trip for each lost document.
+- `expand` runs before `limited`, so storing does not count towards the [limits for each user](#limits-for-each-user). Parsing and validating took 7 to 15 microseconds for queries of 158 and 275 bytes, so parsed documents are not cached.
+- `expand` copies the request, including its credentials, and the copy is not wiped.
+- Each server process has its own store. Implement `graft.http.Documents` over a shared one if clients often meet a different process.
+- `documentId` from the [persisted documents proposal](https://github.com/graphql/graphql-over-http/pull/264) is not read. In December 2026 it was still an open draft whose text could change.
+
+[Tests](pkg/graft_http/persisted_tests.blood) cover the handshake, both modes, eviction and subscriptions over sockets.
 
 ## Generated PostgreSQL graphs
 

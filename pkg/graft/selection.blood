@@ -27,8 +27,8 @@ pub enum QueryError {
     SubscriptionNotAllowed,
     // A subscription selects exactly one field, unconditionally.
     SubscriptionRoot { name: str },
-    // The event source refused to open. The message is public.
-    SubscriptionFailed { message: str },
+    // The event source refused to open. The fault is public.
+    SubscriptionFailed { fault: Fault },
 }
 
 /// A public message for a request error. It names only client input and schema elements.
@@ -58,7 +58,7 @@ pub fn QueryError.message(error: QueryError) -> str {
         .SubscriptionNotAllowed => "Subscriptions are not allowed here",
         .SubscriptionRoot { name } if name == "" => "A subscription must select exactly one field unconditionally",
         .SubscriptionRoot { name } => "Subscription $name must select exactly one field unconditionally",
-        .SubscriptionFailed { message } => message.clone(),
+        .SubscriptionFailed { fault: cause } => cause.message.clone(),
     }
 }
 
@@ -133,12 +133,12 @@ priv fn plan_document(r: Registry, doc: Document, operation_name: Option<str>, j
     match coerce_variables(r, op.defs, json) {
         .Ok(vars) => match (try plan_operation(r, doc, op, vars, executing)) {
             .Ok(fields) => .Ok(Plan { kind: op.kind, fields: fields.clone() }),
-            .Err(error) => .Err([RequestError { error: error.clone(), locations: [locate(doc.source, op.at)] }]),
+            .Err(error) => .Err([RequestError { error: error.clone(), locations: [locate(doc.source, op.at)], from_variables: true }]),
         },
         .Err(found) => {
             for p in found {
                 let locations: Vec<Location> = if p.at is .Some(at) { [locate(doc.source, at)] } else { [] }
-                problems.push(RequestError { error: p.error.clone(), locations })
+                problems.push(RequestError { error: p.error.clone(), locations, from_variables: true })
             }
             .Err(move problems)
         },
@@ -197,7 +197,7 @@ pub fn refusal(problems: Vec<RequestError>) -> str {
     for p in problems {
         let entry = "{\"message\":${std.json.encode(p.error.message())}"
         if !p.locations.is_empty() { entry.push(",\"locations\":${locations_json(p.locations)}") }
-        entry.push("}")
+        entry.push(",${extensions_json(p.code())}}")
         out.push(move entry)
     }
     "{\"errors\":[${std.text.join(out, ",")}]}"

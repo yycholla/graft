@@ -399,7 +399,7 @@ pub fn register_graph_with_leaves(query: str, routes: Vec<PgRoute>, move codecs:
     })?
 }
 
-pub fn load_route<T: PgModel + sql.Row + std.Json + graft.Object, G: PgGraph>(spec: PgGraphAttrs, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> needs { sql.Db, SqlAccess } fails { sql.Error } {
+pub fn load_route<T: PgModel + sql.Row + std.Json + graft.Object, G: PgGraph>(spec: PgGraphAttrs, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, graft.Fault>> needs { sql.Db, SqlAccess } fails { sql.Error } {
     let deleted = PgModel.pg_deleted<T>()
     let predicate = sql"TRUE"
     if deleted != "" { predicate = sql"t.${sql.ident(deleted)} IS NULL" }
@@ -408,8 +408,8 @@ pub fn load_route<T: PgModel + sql.Row + std.Json + graft.Object, G: PgGraph>(sp
     let edges: Vec<PgEdge> = if (args.get("filter") ?? .Null) == .Null { [] } else { PgGraph.pg_edges<G>() }
     let arrangement = match (try arrange(target, edges, spec, args)) {
         .Ok(value) => value,
-        .Err(.Refused { message }) => {
-            return Vec.filled<Result<std.json.Value, str>>(if spec.owner == spec.query { 1 } else { parents.len() }, .Err(message.clone()))
+        .Err(.Refused { fault }) => {
+            return Vec.filled<Result<std.json.Value, graft.Fault>>(if spec.owner == spec.query { 1 } else { parents.len() }, .Err(fault.clone()))
         },
         .Err(.InvalidGraph) => fail .Usage,
     }

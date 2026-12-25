@@ -3,8 +3,8 @@
 namespace graphed
 
 priv enum BadArguments {
-    // The message is public.
-    Refused { message: str },
+    // The fault is public.
+    Refused { fault: graft.Fault },
     // The graph or its policy is wrong. Registration reports most of these first.
     InvalidGraph,
 }
@@ -243,7 +243,7 @@ priv fn chosen_terms(t: Target, spec: PgGraphAttrs, order: std.json.Value) -> Ve
     let terms: Vec<OrderTerm> = []
     if order is .List { items } {
         for i in 0..items.len() {
-            let .Object { keys, values } = items.get(i) else { fail .Refused { message: "Invalid order" } }
+            let .Object { keys, values } = items.get(i) else { fail .Refused { fault: bad_input("Invalid order") } }
             for k in 0..keys.len() {
                 let c = opted(t, keys.get(k), false)?
                 add_term(mut terms, OrderTerm { column: c.column.clone(), desc: values.get(k) == .Str { value: "DESC" }, required: c.required })
@@ -282,10 +282,10 @@ priv fn add_term(mut terms: Vec<OrderTerm>, move term: OrderTerm) {
 priv fn opted(t: Target, name: str, filter: bool) -> PgColumn needs { SqlAccess } fails { BadArguments } {
     for c in t.columns {
         if c.name != name || !(if filter { c.filter } else { c.sort }) { continue }
-        if !SqlAccess.queryable(t.model, name) { fail .Refused { message: "Forbidden" } }
+        if !SqlAccess.queryable(t.model, name) { fail .Refused { fault: graft.fault(graft.FORBIDDEN, "Forbidden") } }
         return c.clone()
     }
-    fail .Refused { message: "Unknown column $name" }
+    fail .Refused { fault: bad_input("Unknown column $name") }
 }
 
 // The table's own column type decides how the text is read. The subquery runs
@@ -310,19 +310,19 @@ priv fn any_of(parts: Vec<sql.Query>) -> sql.Query {
 }
 
 priv fn spend_condition(mut left: Budget) fails { BadArguments } {
-    if left.conditions == 0 { fail .Refused { message: "The filter has more than $CONDITIONS conditions" } }
+    if left.conditions == 0 { fail .Refused { fault: graft.fault(graft.LIMIT_EXCEEDED, "The filter has more than $CONDITIONS conditions") } }
     left.conditions -= 1
 }
 
 // An ignored null could turn a missing variable into an unfiltered result.
 priv fn filter_sql(t: Target, edges: Vec<PgEdge>, filter: std.json.Value, mut left: Budget) -> sql.Query needs { SqlAccess } fails { BadArguments } {
-    let .Object { keys, values } = filter else { fail .Refused { message: "A filter cannot be null" } }
+    let .Object { keys, values } = filter else { fail .Refused { fault: bad_input("A filter cannot be null") } }
     let parts: Vec<sql.Query> = []
     for i in 0..keys.len() {
         let name = keys.get(i)
         let value = values.get(i)
         if name == "and" || name == "or" {
-            let .List { items } = value else { fail .Refused { message: "$name cannot be null" } }
+            let .List { items } = value else { fail .Refused { fault: bad_input("$name cannot be null") } }
             let inner: Vec<sql.Query> = []
             for k in 0..items.len() {
                 spend_condition(mut left)?
@@ -338,12 +338,12 @@ priv fn filter_sql(t: Target, edges: Vec<PgEdge>, filter: std.json.Value, mut le
             parts.push(sql"(($inner) IS NOT TRUE)")
         } else if edge_at(t, edges, name) is .Some(at) {
             spend_condition(mut left)?
-            if !SqlAccess.queryable(t.model, name) { fail .Refused { message: "Forbidden" } }
+            if !SqlAccess.queryable(t.model, name) { fail .Refused { fault: graft.fault(graft.FORBIDDEN, "Forbidden") } }
             if !edges[at].spec.many {
                 parts.push(related_sql(t, edges, at, value, false, mut left)?)
                 continue
             }
-            let .Object { keys: modes, values: filters } = value else { fail .Refused { message: "$name cannot be null" } }
+            let .Object { keys: modes, values: filters } = value else { fail .Refused { fault: bad_input("$name cannot be null") } }
             for k in 0..modes.len() {
                 let mode = modes.get(k)
                 let found = related_sql(t, edges, at, filters.get(k), mode == "every", mut left)?
@@ -351,7 +351,7 @@ priv fn filter_sql(t: Target, edges: Vec<PgEdge>, filter: std.json.Value, mut le
             }
         } else {
             let column = opted(t, name, true)?
-            let .Object { keys: ops, values: operands } = value else { fail .Refused { message: "$name cannot be null" } }
+            let .Object { keys: ops, values: operands } = value else { fail .Refused { fault: bad_input("$name cannot be null") } }
             for k in 0..ops.len() {
                 spend_condition(mut left)?
                 parts.push(compare(t.relation, column, ops.get(k), operands.get(k))?)
@@ -374,7 +374,7 @@ priv fn edge_at(t: Target, edges: Vec<PgEdge>, name: str) -> Option<u64> {
 // the outer row. PostgreSQL turns this into a semi-join, or an anti-join after
 // NOT. With IN it would search the whole list again for every row.
 priv fn related_sql(t: Target, edges: Vec<PgEdge>, at: u64, filter: std.json.Value, unmatched: bool, mut left: Budget) -> sql.Query needs { SqlAccess } fails { BadArguments } {
-    if left.relations == 0 { fail .Refused { message: "The filter has more than $RELATIONS relationship conditions" } }
+    if left.relations == 0 { fail .Refused { fault: graft.fault(graft.LIMIT_EXCEEDED, "The filter has more than $RELATIONS relationship conditions") } }
     left.relations -= 1
     let spec = edges[at].spec
     let target = edges[at].target
@@ -390,13 +390,13 @@ priv fn related_sql(t: Target, edges: Vec<PgEdge>, at: u64, filter: std.json.Val
 
 priv fn compare(relation: str, c: PgColumn, op: str, value: std.json.Value) -> sql.Query fails { BadArguments } {
     let column = sql"t.${sql.ident(c.column)}"
-    if value == .Null { fail .Refused { message: "$op cannot be null. Use isNull" } }
+    if value == .Null { fail .Refused { fault: bad_input("$op cannot be null. Use isNull") } }
     if op == "isNull" {
         if (value.as_bool() ?? false) { return sql"$column IS NULL" }
         return sql"$column IS NOT NULL"
     }
     if op == "in" {
-        let .List { items } = value else { fail .Refused { message: "in needs a list" } }
+        let .List { items } = value else { fail .Refused { fault: bad_input("in needs a list") } }
         let rows = std.buf.new<std.json.Value>()
         for i in 0..items.len() {
             let row = std.json.object()
@@ -407,7 +407,7 @@ priv fn compare(relation: str, c: PgColumn, op: str, value: std.json.Value) -> s
         return sql"$column IN (SELECT r.${sql.ident(c.column)} FROM jsonb_populate_recordset(NULL::${sql.frag(relation)}, $text::jsonb) AS r)"
     }
     if text_operators().contains(op) {
-        let .Str { value: text } = value else { fail .Refused { message: "$op needs text" } }
+        let .Str { value: text } = value else { fail .Refused { fault: bad_input("$op needs text") } }
         // Exact matches need no pattern syntax, so nothing has to be escaped.
         return match op {
             "contains" => sql"strpos($column::text, $text::text) > 0",
@@ -423,6 +423,6 @@ priv fn compare(relation: str, c: PgColumn, op: str, value: std.json.Value) -> s
         "lte" => sql"$column <= $right",
         "gt" => sql"$column > $right",
         "gte" => sql"$column >= $right",
-        _ => fail .Refused { message: "Unknown comparison $op" },
+        _ => fail .Refused { fault: bad_input("Unknown comparison $op") },
     }
 }

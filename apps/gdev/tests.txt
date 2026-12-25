@@ -1,5 +1,6 @@
 gdev.ratchet rejects replacements even with an unchanged count
 graft.a client schema reports the server's own problems
+graft.a code cannot break out of the response
 graft.a document that repeats shared fragments validates in bounded time
 graft.a read-only request cannot reach the mutation root through other types
 graft.a response that is not introspection says what is missing
@@ -138,8 +139,10 @@ graft.prepared execution isolates loader edits and rechecks the active policy
 graft.query output wrappers preserve enum names and independent nullability
 graft.query-only execution refuses the selected mutation before access and resolvers
 graft.recursive object fields and nested list wrappers
+graft.refused requests say which part is wrong
 graft.reject invalid schemas before queries
 graft.request scoped resolver
+graft.resolvers choose the code of an error with their error type
 graft.serial mutation continues after nullable errors and stops on root null
 graft.spec 2.1 ignored tokens include BOM between tokens
 graft.spec 2.1 names are case sensitive and may contain digits after the first character

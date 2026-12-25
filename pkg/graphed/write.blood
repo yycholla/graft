@@ -116,9 +116,11 @@ priv struct WritePlan {
     priv payload: str = "",
 }
 
+priv fn bad_input(message: str) -> graft.Fault { graft.fault(graft.BAD_USER_INPUT, message) }
+
 // The allowlist decides which columns appear in SQL. Values travel in one
 // bound JSON object keyed by database column.
-priv fn write_plan(model: str, columns: Vec<PgColumn>, action: WriteAction, args: std.json.Value) -> Result<WritePlan, str> needs { SqlWrite } {
+priv fn write_plan(model: str, columns: Vec<PgColumn>, action: WriteAction, args: std.json.Value) -> Result<WritePlan, graft.Fault> needs { SqlWrite } {
     let plan = WritePlan {}
     let supplied = false
     let payload = std.json.object()
@@ -126,27 +128,27 @@ priv fn write_plan(model: str, columns: Vec<PgColumn>, action: WriteAction, args
     for c in columns {
         if c.key && action != .Create {
             let value = args.get(c.name) ?? .Null
-            if value == .Null { return .Err("${c.name} is required") }
+            if value == .Null { return .Err(bad_input("${c.name} is required")) }
             plan.keys.push("t.\"${c.column}\" = n.\"${c.column}\"")
             payload.push(c.column, value)
         }
         if assigns_column(c, action) {
             // A missing value is a policy defect, so keep the column private.
-            let .Some(value) = SqlWrite.assign(model, action, c.name) else { return .Err("Database write failed") }
-            if value == .Null && c.required { return .Err("Database write failed") }
+            let .Some(value) = SqlWrite.assign(model, action, c.name) else { return .Err(graft.fault(graft.INTERNAL, "Database write failed")) }
+            if value == .Null && c.required { return .Err(graft.fault(graft.INTERNAL, "Database write failed")) }
             plan.columns.push(c.column.clone())
             payload.push(c.column, value)
             continue
         }
         if !writes_column(c, action) { continue }
         let .Ok(value) = try input.get(c.name) else { continue }
-        if value == .Null && c.required { return .Err("${c.name} cannot be null") }
+        if value == .Null && c.required { return .Err(bad_input("${c.name} cannot be null")) }
         supplied = true
         plan.columns.push(c.column.clone())
         payload.push(c.column, value)
     }
-    if action != .Delete && !supplied { return .Err("No fields to write") }
-    if action != .Create && plan.keys.is_empty() { return .Err("Missing row key") }
+    if action != .Delete && !supplied { return .Err(bad_input("No fields to write")) }
+    if action != .Create && plan.keys.is_empty() { return .Err(graft.fault(graft.INTERNAL, "Missing row key")) }
     plan.payload = std.json.encode(payload.finish())
     .Ok(plan)
 }
@@ -198,23 +200,23 @@ priv fn write_query<T: PgModel>(plan: WritePlan, action: WriteAction, visible: R
     sql"UPDATE $relation AS t SET $assign FROM $row AS n $stored $proposed $returning"
 }
 
-priv fn write_error(error: sql.Error) -> str {
+priv fn write_error(error: sql.Error) -> graft.Fault {
     match error {
-        .UniqueViolation | .ForeignKeyViolation | .Constraint => "Constraint violation",
-        _ => "Database write failed",
+        .UniqueViolation | .ForeignKeyViolation | .Constraint => graft.fault(graft.CONFLICT, "Constraint violation"),
+        _ => graft.fault(graft.DATABASE_ERROR, "Database write failed"),
     }
 }
 
 /// Run one allowlisted write and return the public row. A missing row and a
 /// row outside the caller's scope produce the same message.
-pub fn write_route<T: PgModel + sql.Row + std.Json + graft.Object>(spec: PgGraphAttrs, args: std.json.Value) -> Vec<Result<std.json.Value, str>> needs { sql.Db, SqlAccess, SqlWrite } fails { sql.Error } {
+pub fn write_route<T: PgModel + sql.Row + std.Json + graft.Object>(spec: PgGraphAttrs, args: std.json.Value) -> Vec<Result<std.json.Value, graft.Fault>> needs { sql.Db, SqlAccess, SqlWrite } fails { sql.Error } {
     let .Some(action) = write_action(spec.write) else { fail .Usage }
     let model = graft.Object.description<T>().name
     let allowed = SqlWrite.write_rows(model, action, args)
-    if allowed is .Deny { return [.Err("Forbidden")] }
+    if allowed is .Deny { return [.Err(graft.fault(graft.FORBIDDEN, "Forbidden"))] }
     let plan = match write_plan(model, PgModel.pg_columns<T>(), action, args) {
         .Ok(value) => value,
-        .Err(message) => return [.Err(message.clone())],
+        .Err(error) => return [.Err(error.clone())],
     }
     let visible: RowScope = if action == .Create { .All } else { SqlAccess.rows(model) }
     let query = write_query<T>(plan, action, visible, allowed)?
@@ -222,7 +224,7 @@ pub fn write_route<T: PgModel + sql.Row + std.Json + graft.Object>(spec: PgGraph
         .Ok(value) => value,
         .Err(error) => return [.Err(write_error(error))],
     }
-    if rows.len() > 1 { return [.Err("Row key matched more than one row")] }
-    if rows.is_empty() { return [.Err(if action == .Create { "Forbidden" } else { "Not found" })] }
+    if rows.len() > 1 { return [.Err(graft.fault(graft.INTERNAL, "Row key matched more than one row"))] }
+    if rows.is_empty() { return [.Err(if action == .Create { graft.fault(graft.FORBIDDEN, "Forbidden") } else { graft.fault(graft.NOT_FOUND, "Not found") })] }
     [.Ok(pg_json(rows[0])?)]
 }

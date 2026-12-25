@@ -21,16 +21,16 @@ priv layer Script(events: Vec<str>): EventSource, EventSink, Resolver, Log {
     let log: std.sync.Mutex<str> = std.sync.Mutex.new<str>("")
     let position: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     fn text() -> str { log.with { s => s.clone() } }
-    fn open(field: str, args: std.json.Value) -> Result<u64, str> {
+    fn open(field: str, args: std.json.Value) -> Result<u64, Fault> {
         log.with { mut s => s.push("open $field ${std.json.encode(args)};") }
-        if events.len() > 0 && events[0] == "?" { return .Err("Room is closed") }
+        if events.len() > 0 && events[0] == "?" { return .Err(fault(UNAVAILABLE, "Room is closed")) }
         .Ok(7)
     }
     fn next(stream: u64) -> SourceEvent {
         let i = position.fetch_add(1, .Relaxed)
         if i >= events.len() { return .Done }
         let event = events[i]
-        if event.starts_with("!") { return .Failed { message: event[1..].clone() } }
+        if event.starts_with("!") { return .Failed { fault: fault("TEST", event[1..].clone()) } }
         .Value { value: parse_json(event) }
     }
     fn close(stream: u64) { log.with { mut s => s.push("close $stream;") } }
@@ -38,8 +38,8 @@ priv layer Script(events: Vec<str>): EventSource, EventSink, Resolver, Log {
         log.with { mut s => s.push("$response;") }
         !response.contains("stop")
     }
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
-        if field == "sender" { return [.Err("Unknown sender")] }
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> {
+        if field == "sender" { return [.Err(fault("TEST", "Unknown sender"))] }
         properties(field, parents)
     }
 }
@@ -51,7 +51,7 @@ test "spec 6.2.3.2 each event runs the whole selection in order and execution er
     provide { Unrestricted, Script(events) } {
         let s = r.subscribe(q, .Some("Watch"), r#"{"r":123}"#)?
         assert Log.text() == r#"open message {"room":123};"#
-        let first = r#"{"data":{"m":{"text":"a","sender":null}},"errors":[{"message":"Unknown sender","locations":[{"line":1,"column":60}],"path":["m","sender"]}]}"#
+        let first = r#"{"data":{"m":{"text":"a","sender":null}},"errors":[{"message":"Unknown sender","locations":[{"line":1,"column":60}],"path":["m","sender"],"extensions":{"code":"TEST"}}]}"#
         assert s.next() is .Response { body } && body == first
         assert s.next() is .Response { body } && body == r#"{"data":{"m":null}}"#
         assert s.next() is .Response { body } && body.starts_with(r#"{"data":{"m":null},"errors":[{"message":"Missing field","#)
@@ -68,7 +68,7 @@ test "spec 6.2.3.1 a source that fails to open is a request error with no data" 
     provide { Unrestricted, Script(["?"]) } {
         match (try r.run_subscription("subscription { ticks }", .None, "{}")) {
             .Ok(_) => assert false,
-            .Err(error) => assert refusal([error]) == r#"{"errors":[{"message":"Room is closed","locations":[{"line":1,"column":16}]}]}"#,
+            .Err(error) => assert refusal([error]) == r#"{"errors":[{"message":"Room is closed","locations":[{"line":1,"column":16}],"extensions":{"code":"UNAVAILABLE"}}]}"#,
         }
         assert Log.text() == "open ticks {};"
     }
@@ -98,7 +98,7 @@ test "spec 6.2.3.1 invalid requests and denied fields never open the source" {
 test "spec 6.2.3.2 a source error completes the response stream with that error" {
     let r = Registry.build(chat())?
     provide { Unrestricted, Script([r#"{"ticks":1}"#, "!Connection lost", r#"{"ticks":2}"#]) } {
-        assert r.run_subscription("subscription {ticks}", .None, "{}")? is .Err("Connection lost")
+        assert r.run_subscription("subscription {ticks}", .None, "{}")? is .Err(e) && e == fault("TEST", "Connection lost")
         assert Log.text() == r#"open ticks {};{"data":{"ticks":1}};close 7;"#
     }
 }
@@ -126,7 +126,7 @@ priv layer Expiring: Access {
 test "spec 6.2.3.2 an internal failure such as revoked access cancels the source" {
     let r = Registry.build(chat())?
     provide { Expiring, Script([r#"{"ticks":1}"#, r#"{"ticks":2}"#]) } {
-        assert r.run_subscription("subscription {ticks}", .None, "{}")? is .Err("Forbidden")
+        assert r.run_subscription("subscription {ticks}", .None, "{}")? is .Err(e) && e == fault(FORBIDDEN, "Forbidden")
         assert Log.text() == r#"open ticks {};{"data":{"ticks":1}};close 7;"#
     }
 }
@@ -219,7 +219,7 @@ test "operation kind follows the chosen operation" {
 // Waits twice, gives one event, waits again and ends.
 priv layer Slow: EventSource, EventSink, Resolver {
     let turn: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
-    fn open(field: str, args: std.json.Value) -> Result<u64, str> { .Ok(1) }
+    fn open(field: str, args: std.json.Value) -> Result<u64, Fault> { .Ok(1) }
     fn next(stream: u64) -> SourceEvent {
         match turn.fetch_add(1, .Relaxed) {
             0 | 1 | 3 => .Waiting,
@@ -229,7 +229,7 @@ priv layer Slow: EventSource, EventSink, Resolver {
     }
     fn close(stream: u64) {}
     fn send(response: str) -> bool { response == "{\"data\":{\"ticks\":7}}" }
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> { properties(field, parents) }
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> { properties(field, parents) }
 }
 
 test "a waiting source keeps the subscription open" {

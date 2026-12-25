@@ -17,7 +17,7 @@ priv struct PostData {
     pub title: str,
 }
 
-priv fn sql_batch(owner: str, field: str, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> needs { sql.Db } fails { sql.Error, std.json.Bad, NotFound } {
+priv fn sql_batch(owner: str, field: str, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, graft.Fault>> needs { sql.Db } fails { sql.Error, std.json.Bad, NotFound } {
     if owner == "Query" && field == "authors" {
         let rows = sql"SELECT id, name FROM authors ORDER BY id".query_as<AuthorData>()?
         return [.Ok(std.json.decode<std.json.Value>(std.json.encode(rows))?)]
@@ -29,7 +29,7 @@ priv fn sql_batch(owner: str, field: str, parents: Vec<std.json.Value>) -> Vec<R
             ids.push(std.json.decode<i64>(std.json.encode(id))?)
         }
         let groups = sql.load_many<PostData, i64>("posts", "author_id", ids, |post: PostData| -> i64 { post.author_id })?
-        let results: Vec<Result<std.json.Value, str>> = []
+        let results: Vec<Result<std.json.Value, graft.Fault>> = []
         for id in ids {
             let posts = groups.lookup(id) ?? []
             results.push(.Ok(std.json.decode<std.json.Value>(std.json.encode(posts))?))
@@ -40,9 +40,9 @@ priv fn sql_batch(owner: str, field: str, parents: Vec<std.json.Value>) -> Vec<R
 }
 
 priv layer WriterResolver: graft.Resolver needs { sql.Db } {
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, graft.Fault>> {
         sql_batch(owner, field, parents) catch {
-            _ => Vec.filled<Result<std.json.Value, str>>(parents.len(), .Err("Failed to load authors")),
+            _ => Vec.filled<Result<std.json.Value, graft.Fault>>(parents.len(), .Err(graft.fault("TEST", "Failed to load authors"))),
         }
     }
 }

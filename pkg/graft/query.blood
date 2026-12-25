@@ -14,7 +14,7 @@ pub trait field {}
 pub trait mutation {}
 
 /// Expose an operation on the subscription root. It opens a stream and returns
-/// its id as `Stream<T>` or `Result<Stream<T>, str>`.
+/// its id as `Stream<T>` or `Result<Stream<T>, E>`.
 pub trait subscription {}
 
 @deriver(graft.derive_query, attrs: graft.QueryAttrs, outputs: ["fn {T}.schema", "fn {T}.schema_with", "fn {T}.schema_parts", "layer {T}.Routes", "layer {T}.Streams"], uses: [
@@ -22,7 +22,7 @@ pub trait subscription {}
     graft.query_result, graft.query_args, graft.query_bind, graft.batch_error, graft.field, std.Option,
     graft.query_parents, graft.query_results, graft.QueryOptions, graft.build_query_with, graft.mutation, graft.mutation_route,
     graft.subscription, graft.subscription_route, graft.EventSource, graft.EventFeed, graft.open_stream, graft.stream_error,
-    graft.Schema, graft.query_schema, graft.described_route, graft.deprecated_route,
+    graft.Schema, graft.query_schema, graft.described_route, graft.deprecated_route, graft.fault,
 ])
 pub trait Query {}
 
@@ -66,13 +66,13 @@ pub fn query_bind<A: Arguments>(args: std.json.Value) -> Option<A> {
     try A.bind(args)
 }
 
-pub fn query_result<T: QueryOutput>(value: T) -> Vec<Result<std.json.Value, str>> {
+pub fn query_result<T: QueryOutput>(value: T) -> Vec<Result<std.json.Value, Fault>> {
     [T.output(value)]
 }
 
-pub fn batch_error(parents: Vec<std.json.Value>, message: str) -> Vec<Result<std.json.Value, str>> {
-    let out: Vec<Result<std.json.Value, str>> = []
-    for _parent in parents { out.push(.Err(message.clone())) }
+pub fn batch_error<E: Failure>(parents: Vec<std.json.Value>, error: E) -> Vec<Result<std.json.Value, Fault>> {
+    let out: Vec<Result<std.json.Value, Fault>> = []
+    for _parent in parents { out.push(.Err(E.fault(error))) }
     out
 }
 
@@ -184,7 +184,7 @@ priv fn query_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let parents = std.meta.param(mut b, 3)
     let routes: Vec<std.meta.Expr> = []
     let body: std.meta.Expr = quote { $(s.uses[2])($field, $parents) }
-    let open: std.meta.Expr = quote { $(s.uses[22])("Unknown subscription field") }
+    let open: std.meta.Expr = quote { $(s.uses[22])($(s.uses[27])("INTERNAL_SERVER_ERROR", "Unknown subscription field")) }
     for op in ops {
         let sig = op.sig
         let name = sig.name.clone()
@@ -214,7 +214,7 @@ priv fn query_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         let nested = !write && !stream && source != root
         let first = if nested { 1u64 } else { 0u64 }
         if !sig.fails.is_empty() || sig.params.len() < first || sig.params.len() > first + 1 {
-            return .Refuse { field: sig.name.clone(), reason: "use optional Arguments after any parent batch and return Result<T, str> for public errors" }
+            return .Refuse { field: sig.name.clone(), reason: "use optional Arguments after any parent batch and return Result<T, E> with an E: Failure, such as str, for public errors" }
         }
         for param in sig.params {
             if !(param.convention is .Read) { return .Refuse { field: sig.name.clone(), reason: "resolver parameters must be read-only" } }
@@ -253,7 +253,7 @@ priv fn query_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
             if sig.params.len() > 0 {
                 let ty = sig.params[0].ty
                 let bound: std.meta.Expr = quote { $(s.uses[7])::<$ty>($field) }
-                let bad: std.meta.Expr = quote { $(s.uses[22])("Invalid resolver arguments") }
+                let bad: std.meta.Expr = quote { $(s.uses[22])($(s.uses[27])("BAD_USER_INPUT", "Invalid resolver arguments")) }
                 opened = bind_match(mut b, s.uses[10], bound, "input", opened, bad)
             }
             open = quote { if $owner == $name { $opened } else { $open } }
@@ -265,14 +265,14 @@ priv fn query_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
                 return .Refuse { field: sig.name.clone(), reason: "object fields take Vec<ParentKey> first" }
             }
             let bound: std.meta.Expr = quote { $(s.uses[11])::<$key>($parents) }
-            let bad: std.meta.Expr = quote { $(s.uses[8])($parents, "Invalid resolver parent") }
+            let bad: std.meta.Expr = quote { $(s.uses[8])($parents, $(s.uses[27])("INTERNAL_SERVER_ERROR", "Invalid resolver parent")) }
             let batch: std.meta.Expr = quote { $(s.uses[12])($keys, $call) }
             result = bind_match(mut b, s.uses[10], bound, "keys", batch, bad)
         }
         if sig.params.len() > first {
             let ty = sig.params[first].ty
             let bound: std.meta.Expr = quote { $(s.uses[7])::<$ty>($args) }
-            let bad: std.meta.Expr = quote { $(s.uses[8])($parents, "Invalid resolver arguments") }
+            let bad: std.meta.Expr = quote { $(s.uses[8])($parents, $(s.uses[27])("BAD_USER_INPUT", "Invalid resolver arguments")) }
             result = bind_match(mut b, s.uses[10], bound, "input", result, bad)
         }
         body = quote { if $owner == $source && $field == $name { $result } else { $body } }
@@ -324,16 +324,16 @@ pub fn query_parents<P: Arguments>(parents: Vec<std.json.Value>) -> Option<Query
     .Some(QueryParents { values, positions, count: parents.len() })
 }
 
-pub fn query_results<P, T: QueryOutput>(keys: QueryParents<P>, values: Vec<T>) -> Vec<Result<std.json.Value, str>> {
+pub fn query_results<P, T: QueryOutput>(keys: QueryParents<P>, values: Vec<T>) -> Vec<Result<std.json.Value, Fault>> {
     scatter_results(keys, values) { value => T.output(value) }
 }
 
-priv fn scatter_results<P, T>(keys: QueryParents<P>, values: Vec<T>, encode: T -> Result<std.json.Value, str>) -> Vec<Result<std.json.Value, str>> {
-    let out: Vec<Result<std.json.Value, str>> = []
-    for _i in 0..keys.count { out.push(.Err("Invalid resolver parent")) }
+priv fn scatter_results<P, T>(keys: QueryParents<P>, values: Vec<T>, encode: T -> Result<std.json.Value, Fault>) -> Vec<Result<std.json.Value, Fault>> {
+    let out: Vec<Result<std.json.Value, Fault>> = []
+    for _i in 0..keys.count { out.push(.Err(internal("Invalid resolver parent"))) }
     for i in 0..keys.positions.len() {
         out[keys.positions[i]] = if values.len() == keys.positions.len() { encode(values[i]) } else {
-            .Err("Resolver returned the wrong batch size")
+            .Err(internal("Resolver returned the wrong batch size"))
         }
     }
     out

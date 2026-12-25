@@ -16,7 +16,7 @@ test "derived postgres projection" {
 }
 
 priv layer PgFailure: PgRoutes {
-    fn load(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> fails { sql.Error } {
+    fn load(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, graft.Fault>> fails { sql.Error } {
         fail .Connection
     }
 }
@@ -24,7 +24,7 @@ priv layer PgFailure: PgRoutes {
 test "postgres resolver keeps driver failures private" {
     let r = graft.Registry.new([graft.ObjectType { name: "Query", fields: [graft.describe_field("viewer", "String", false)] }], [])?
     provide { Unrestricted, PgFailure, PgResolver } {
-        assert r.execute("{ me:viewer }", "{}")? == r#"{"data":{"me":null},"errors":[{"message":"Database read failed","locations":[{"line":1,"column":3}],"path":["me"]}]}"#
+        assert r.execute("{ me:viewer }", "{}")? == r#"{"data":{"me":null},"errors":[{"message":"Database read failed","locations":[{"line":1,"column":3}],"path":["me"],"extensions":{"code":"DATABASE_ERROR"}}]}"#
     }
 }
 

@@ -14,7 +14,7 @@ priv layer DirectoryAccess(viewer: str): Access {
 }
 
 priv layer DirectoryData: Resolver {
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> {
         if owner == "Query" {
             let data = r#"[{"name":"hidden","contact":"secret"},{"name":"Ada","contact":"A"},{"name":"Lin","contact":"L"}]"#
             return [.Ok(std.json.decode<std.json.Value>(data) ?? .Null)]
@@ -40,7 +40,7 @@ test "field policy partitions batches and compacts list paths per request" {
     ], [])?
     let q = "{ team:people { name info:contact } }"
     provide { DirectoryAccess("Ada"), DirectoryData } {
-        assert r.execute(q, "{}")? == r#"{"data":{"team":[{"name":"Ada","info":"A"},{"name":"Lin","info":null}]},"errors":[{"message":"Forbidden","locations":[{"line":1,"column":22}],"path":["team",1,"info"]}]}"#
+        assert r.execute(q, "{}")? == r#"{"data":{"team":[{"name":"Ada","info":"A"},{"name":"Lin","info":null}]},"errors":[{"message":"Forbidden","locations":[{"line":1,"column":22}],"path":["team",1,"info"],"extensions":{"code":"FORBIDDEN"}}]}"#
         assert (try r.execute("{ people { name leak:salary } }", "{}")).is_err()
         let operations = "query Names { people { name } } query Pay { people { salary } }"
         assert r.execute_operation(operations, .Some("Names"), "{}")? == r#"{"data":{"people":[{"name":"Ada"},{"name":"Lin"}]}}"#
@@ -51,7 +51,7 @@ test "field policy partitions batches and compacts list paths per request" {
         assert (try r.execute(r#"query($b:Boolean){ people(blocked:$b){ name } }"#, r#"{"b":true}"#)).is_err()
     }
     provide { DirectoryAccess("Lin"), DirectoryData } {
-        assert r.execute(q, "{}")? == r#"{"data":{"team":[{"name":"Ada","info":null},{"name":"Lin","info":"L"}]},"errors":[{"message":"Forbidden","locations":[{"line":1,"column":22}],"path":["team",0,"info"]}]}"#
+        assert r.execute(q, "{}")? == r#"{"data":{"team":[{"name":"Ada","info":null},{"name":"Lin","info":"L"}]},"errors":[{"message":"Forbidden","locations":[{"line":1,"column":22}],"path":["team",0,"info"],"extensions":{"code":"FORBIDDEN"}}]}"#
     }
     provide { DirectoryAccess("unknown"), DirectoryData } {
         let result = r.execute(q, "{}")?
@@ -84,6 +84,6 @@ test "abstract fields check concrete policies and compact mixed list error paths
     }
     provide { LibraryPolicy, LibraryData } {
         let q = "{results:hits{__typename ...on Book{label} ...on Writer{x:bio}}}"
-        assert r.execute(q, "{}")? == r#"{"data":{"results":[{"__typename":"Writer","x":null}]},"errors":[{"message":"Forbidden","locations":[{"line":1,"column":57}],"path":["results",0,"x"]}]}"#
+        assert r.execute(q, "{}")? == r#"{"data":{"results":[{"__typename":"Writer","x":null}]},"errors":[{"message":"Forbidden","locations":[{"line":1,"column":57}],"path":["results",0,"x"],"extensions":{"code":"FORBIDDEN"}}]}"#
     }
 }

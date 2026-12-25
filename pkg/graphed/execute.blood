@@ -73,12 +73,12 @@ priv struct RootValue {
 
 // Keep relationships separate from the public projection passed to policies.
 priv layer LoadedRows(roots: Vec<RootValue>, model: str, edge: str): graft.Resolver {
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, graft.Fault>> {
         if owner == "Query" {
             for root in roots {
                 if root.args == args { return [.Ok(root.value.clone())] }
             }
-            return [.Err("Missing root batch")]
+            return [.Err(graft.fault(graft.INTERNAL, "Missing root batch"))]
         }
         if owner != model { return graft.properties(field, parents) }
         if field == edge { return graft.properties("children", parents) }

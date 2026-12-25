@@ -4,7 +4,7 @@ namespace graft.http
 priv fn told(event: graft.SourceEvent) -> str {
     match event {
         .Value { value } => std.json.encode(value),
-        .Failed { message } => "failed: $message",
+        .Failed { fault } => "failed: ${fault.message}",
         .Waiting => "waiting",
         .Done => "done",
         .Interrupted => "interrupted",

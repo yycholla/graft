@@ -53,7 +53,7 @@ priv fn Listener.take(mut l: Listener) -> Option<SourceEvent> {
         return .Some(.Value { value })
     }
     if l.cut { return .Some(.Interrupted) }
-    if l.behind { return .Some(.Failed { message: "The subscriber fell too far behind" }) }
+    if l.behind { return .Some(.Failed { fault: fault(UNAVAILABLE, "The subscriber fell too far behind") }) }
     .None
 }
 

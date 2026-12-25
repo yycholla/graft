@@ -1,7 +1,7 @@
 namespace graft
 
 /// The provider owns request context. Return one result per parent, in order.
-/// Error strings are public messages included in the GraphQL response. Use
+/// Errors are public and included in the GraphQL response. Use
 /// `failed` for an error in a single list item.
 pub service Resolver {
     /// Called only for interface and union results. The engine checks membership.
@@ -10,39 +10,42 @@ pub service Resolver {
         .None
     }
 
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> from {}
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> from {}
 }
 
 /// Explicit fallback for ordinary JSON-backed fields on trusted records.
-pub fn properties(field: str, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
-    let out: Vec<Result<std.json.Value, str>> = []
+pub fn properties(field: str, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> {
+    let out: Vec<Result<std.json.Value, Fault>> = []
     for row in parents {
         if (try row.get(field)) is .Ok(value) {
             out.push(.Ok(value))
         } else {
-            out.push(.Err("Missing field"))
+            out.push(.Err(internal("Missing field")))
         }
     }
     out
 }
 
 /// A result that stands for an execution error. Use it for one list item or one
-/// member of a row, where `Result` cannot reach. The engine reports `message` at
+/// member of a row, where `Result` cannot reach. The engine reports the error at
 /// that position and treats the position as null.
 ///
-/// JSON text always gives an object as many keys as values. This object has a value
+/// JSON text always gives an object as many keys as values. This object has values
 /// without a key, so decoded backend or client data can never look like it.
-pub fn failed(message: str) -> std.json.Value {
+pub fn failed<E: Failure>(error: E) -> std.json.Value {
+    let Fault { code, message } = E.fault(error)
     let values = std.buf.new<std.json.Value>()
-    values.push(.Str { value: message.clone() })
+    values.push(.Str { value: code })
+    values.push(.Str { value: message })
     .Object { keys: std.buf.new<str>(), values }
 }
 
-priv fn failure(v: std.json.Value) -> Option<str> {
+priv fn failure(v: std.json.Value) -> Option<Fault> {
     let .Object { keys, values } = v else { return .None }
-    if keys.len() != 0 || values.len() != 1 { return .None }
-    if values.get(0) is .Str { value } { return .Some(value.clone()) }
-    .None
+    if keys.len() != 0 || values.len() != 2 { return .None }
+    let .Str { value: code } = values.get(0) else { return .None }
+    let .Str { value: message } = values.get(1) else { return .None }
+    .Some(fault(code, message))
 }
 
 // The selections that share one response key on one concrete type.
@@ -207,27 +210,33 @@ priv fn path_json(fields: Vec<Selection>, work: Work, path: u64) -> str {
 }
 
 // The punctuation and keys of one error, with the comma before it.
-priv const ERROR_FRAME: u64 = 36
+priv const ERROR_FRAME: u64 = 61
 
-priv fn error_size(fields: Vec<Selection>, work: Work, path: u64, place: str, message: str) -> u64 {
-    ERROR_FRAME + message.len() + place.len() + path_size(fields, work, path)
+// `"extensions":{"code":""}`, which `ERROR_FRAME` includes.
+priv const EXTENSIONS_FRAME: u64 = 24
+
+priv fn error_size(fields: Vec<Selection>, work: Work, path: u64, place: str, error: Fault) -> u64 {
+    ERROR_FRAME + error.message.len() + error.code.len() + place.len() + path_size(fields, work, path)
 }
 
-priv fn report(fields: Vec<Selection>, mut work: Work, path: u64, place: str, message: str) {
+priv fn report(fields: Vec<Selection>, mut work: Work, path: u64, place: str, error: Fault) {
     let first = if work.errors.is_empty() { ERRORS_FRAME } else { 0 }
-    // The raw message is never longer than its JSON, so this bounds what follows.
-    let size = error_size(fields, work, path, place, message) + first
+    // The raw text is never longer than its JSON, so this bounds what follows.
+    let size = error_size(fields, work, path, place, error) + first
     if work.lost || size > work.room {
         lose(mut work)
         return
     }
-    let text = std.json.encode(message)
-    if !pay(mut work, size - message.len() + text.len()) { return }
-    work.errors.push("{\"message\":$text,\"locations\":$place,\"path\":[${path_json(fields, work, path)}]}")
+    // Encoding adds the quotes of the message and any escapes.
+    let text = std.json.encode(error.message)
+    let extra = extensions_json(error.code)
+    let grown = (text.len() - error.message.len()) + (extra.len() - EXTENSIONS_FRAME - error.code.len())
+    if !pay(mut work, size + grown) { return }
+    work.errors.push("{\"message\":$text,\"locations\":$place,\"path\":[${path_json(fields, work, path)}],$extra}")
 }
 
 priv fn limit_size(fields: Vec<Selection>, work: Work, path: u64, place: str) -> u64 {
-    error_size(fields, work, path, place, QueryError.Limit.message()) + 2 + NULL_SIZE
+    error_size(fields, work, path, place, Failure.fault(QueryError.Limit)) + 2 + NULL_SIZE
 }
 
 priv const NULL_SIZE: u64 = 4
@@ -271,7 +280,7 @@ priv fn collect_sets(fields: Vec<Selection>, indices: Vec<u64>, owner: str, work
     sets
 }
 
-priv fn fetch_batch(r: Registry, owner: str, name: str, args: std.json.Value, parents: Vec<std.json.Value>, mut work: Work) -> Vec<Result<std.json.Value, str>> needs { Resolver, Access } fails { QueryError } {
+priv fn fetch_batch(r: Registry, owner: str, name: str, args: std.json.Value, parents: Vec<std.json.Value>, mut work: Work) -> Vec<Result<std.json.Value, Fault>> needs { Resolver, Access } fails { QueryError } {
     // Exclude denied parents from the backend call, then restore original positions.
     let positions: Vec<Option<u64>> = []
     let count: u64 = 0
@@ -284,7 +293,7 @@ priv fn fetch_batch(r: Registry, owner: str, name: str, args: std.json.Value, pa
             positions.push(.None)
         }
     }
-    let batch: Vec<Result<std.json.Value, str>> = []
+    let batch: Vec<Result<std.json.Value, Fault>> = []
     if count == parents.len() {
         batch = run_batch(r, owner, name, args, parents, mut work)
     } else if count > 0 {
@@ -295,30 +304,30 @@ priv fn fetch_batch(r: Registry, owner: str, name: str, args: std.json.Value, pa
         batch = run_batch(r, owner, name, args, allowed, mut work)
     }
     if work.lost { return [] }
-    let results: Vec<Result<std.json.Value, str>> = []
+    let results: Vec<Result<std.json.Value, Fault>> = []
     for pos in positions {
         if pos is .Some(i) {
             if batch.len() == count {
-                results.push(std.Vec.replace(mut batch, i, .Ok(.Null)) ?? .Err("Internal error"))
+                results.push(std.Vec.replace(mut batch, i, .Ok(.Null)) ?? .Err(internal("Internal error")))
             } else {
-                results.push(.Err("Resolver returned the wrong batch size"))
+                results.push(.Err(internal("Resolver returned the wrong batch size")))
             }
         } else {
-            results.push(.Err(if args == .Null { "Invalid field arguments" } else { "Forbidden" }))
+            results.push(.Err(if args == .Null { fault(BAD_USER_INPUT, "Invalid field arguments") } else { fault(FORBIDDEN, "Forbidden") }))
         }
     }
     results
 }
 
-priv fn run_batch(r: Registry, owner: str, name: str, args: std.json.Value, parents: Vec<std.json.Value>, mut work: Work) -> Vec<Result<std.json.Value, str>> needs { Resolver } {
+priv fn run_batch(r: Registry, owner: str, name: str, args: std.json.Value, parents: Vec<std.json.Value>, mut work: Work) -> Vec<Result<std.json.Value, Fault>> needs { Resolver } {
     if owner.starts_with("__") || name.starts_with("__") { return meta_batch(r, owner, name, args, parents, mut work) }
     Resolver.batch(owner, name, args, parents)
 }
 
 // A nested query can ask for the whole schema once per row, so stop before the
 // values outgrow what the response may still hold.
-priv fn meta_batch(r: Registry, owner: str, name: str, args: std.json.Value, parents: Vec<std.json.Value>, mut work: Work) -> Vec<Result<std.json.Value, str>> {
-    let batch: Vec<Result<std.json.Value, str>> = []
+priv fn meta_batch(r: Registry, owner: str, name: str, args: std.json.Value, parents: Vec<std.json.Value>, mut work: Work) -> Vec<Result<std.json.Value, Fault>> {
+    let batch: Vec<Result<std.json.Value, Fault>> = []
     let items: u64 = 0
     let bytes: u64 = 0
     for parent in parents {
@@ -413,11 +422,11 @@ priv fn complete_values(r: Registry, fields: Vec<Selection>, set: FieldSet, ty: 
     for i in 0..values.len() {
         if work.lost { return [] }
         let v = std.Vec.replace(mut values, i, .Null) ?? .Null
-        let problem: Option<str> = .None
+        let problem: Option<Fault> = .None
         if v is .Null {
-            if ty.non_null() { problem = .Some("Required field returned null") }
-        } else if failure(v) is .Some(message) {
-            problem = .Some(message.clone())
+            if ty.non_null() { problem = .Some(internal("Required field returned null")) }
+        } else if failure(v) is .Some(error) {
+            problem = .Some(error.clone())
         } else if list && v is .List { items } {
             if !charge(mut work, items.len(), ty.name.starts_with("__")) { return [] }
             let kept: u64 = 0
@@ -438,9 +447,9 @@ priv fn complete_values(r: Registry, fields: Vec<Selection>, set: FieldSet, ty: 
         } else if !list && object && v is .Object { .. } {
             let actual = if resolved.is_empty() { concrete_type(r, ty.name, v) } else { resolved[i].clone() }
             if actual == "" {
-                problem = .Some("Invalid runtime type for ${ty.name}")
+                problem = .Some(internal("Invalid runtime type for ${ty.name}"))
             } else if resolved.is_empty() && !visible_row(ty.name, actual, v) {
-                if ty.non_null() { problem = .Some("Required field returned null") }
+                if ty.non_null() { problem = .Some(internal("Required field returned null")) }
             } else {
                 names.push(actual.clone())
                 lengths.push(.Some(1))
@@ -449,7 +458,7 @@ priv fn complete_values(r: Registry, fields: Vec<Selection>, set: FieldSet, ty: 
                 continue
             }
         } else {
-            problem = .Some("Invalid result for ${ty.sdl()}")
+            problem = .Some(internal("Invalid result for ${ty.sdl()}"))
             if !list && !object {
                 if !leaf_fits(v, work) {
                     lose(mut work)
@@ -462,7 +471,7 @@ priv fn complete_values(r: Registry, fields: Vec<Selection>, set: FieldSet, ty: 
                 }
             }
         }
-        if problem is .Some(message) { report(fields, mut work, paths[i], set.place, message) }
+        if problem is .Some(error) { report(fields, mut work, paths[i], set.place, error) }
         let _ = pay(mut work, NULL_SIZE)
         lengths.push(.None)
         cells.push("null")
@@ -527,7 +536,7 @@ priv fn run_fields(r: Registry, fields: Vec<Selection>, sets: Vec<FieldSet>, own
     let calls = call_keys(fields, sets, owner, serial)
     let uses: Map<str, u64> = Map.new()
     for call in calls { uses.insert(call.clone(), (uses.lookup(call) ?? 0) + 1) }
-    let cache: Map<str, Vec<Result<std.json.Value, str>>> = Map.new()
+    let cache: Map<str, Vec<Result<std.json.Value, Fault>>> = Map.new()
     // Fields that finished must not be lost because a later one has no room to
     // report the limit. Hold that room. Reads give it up when it is a large part
     // of the budget, but writes that ran must always be reported, so refuse the
@@ -564,12 +573,12 @@ priv fn run_fields(r: Registry, fields: Vec<Selection>, sets: Vec<FieldSet>, own
                 return []
             }
             work.room += own
-            if !void { report(fields, mut work, cell_paths[0], set.place, QueryError.Limit.message()) }
+            if !void { report(fields, mut work, cell_paths[0], set.place, Failure.fault(QueryError.Limit)) }
             let _ = pay(mut work, NULL_SIZE)
             cells.push("null")
         } else {
             let left = uses.lookup(calls[s]) ?? 1
-            let stored: Vec<Result<std.json.Value, str>> = []
+            let stored: Vec<Result<std.json.Value, Fault>> = []
             if cache.remove(calls[s]) is .Some(found) { stored = move found } else {
                 stored = fetch_batch(r, owner, f.name, f.arguments_for(owner), parents, mut work)?
             }
@@ -585,7 +594,7 @@ priv fn run_fields(r: Registry, fields: Vec<Selection>, sets: Vec<FieldSet>, own
             work.lost = false
             work.room = room + own
             work.errors.truncate(known)
-            report(fields, mut work, cell_paths[0], set.place, QueryError.Limit.message())
+            report(fields, mut work, cell_paths[0], set.place, Failure.fault(QueryError.Limit))
             if !pay(mut work, NULL_SIZE) { return [] }
             cells = ["null"]
         }
@@ -598,7 +607,7 @@ priv fn run_fields(r: Registry, fields: Vec<Selection>, sets: Vec<FieldSet>, own
 }
 
 // Report failed rows of one field and complete the others.
-priv fn complete_results(r: Registry, fields: Vec<Selection>, set: FieldSet, ty: TypeRef, move results: Vec<Result<std.json.Value, str>>, paths: Vec<u64>, mut work: Work) -> Vec<str> needs { Resolver, Access } fails { QueryError } {
+priv fn complete_results(r: Registry, fields: Vec<Selection>, set: FieldSet, ty: TypeRef, move results: Vec<Result<std.json.Value, Fault>>, paths: Vec<u64>, mut work: Work) -> Vec<str> needs { Resolver, Access } fails { QueryError } {
     let values: Vec<std.json.Value> = []
     let value_paths: Vec<u64> = []
     let positions: Vec<Option<u64>> = []
@@ -610,8 +619,8 @@ priv fn complete_results(r: Registry, fields: Vec<Selection>, set: FieldSet, ty:
                 values.push(move value)
                 value_paths.push(paths[row])
             },
-            .Err(message) => {
-                report(fields, mut work, paths[row], set.place, message)
+            .Err(error) => {
+                report(fields, mut work, paths[row], set.place, error)
                 if !pay(mut work, NULL_SIZE) { return [] }
                 positions.push(.None)
             },
@@ -771,7 +780,7 @@ priv fn execute_plan(r: Registry, plan: Plan, strict_access: bool) -> str needs 
 // The whole response when not even an error with a path fits. It is the only
 // text that may be longer than `limits.response_bytes`.
 priv fn limit_only(mut work: Work) -> str {
-    work.errors = ["{\"message\":${std.json.encode(QueryError.Limit.message())}}"]
+    work.errors = ["{\"message\":${std.json.encode(QueryError.Limit.message())},${extensions_json(LIMIT_EXCEEDED)}}"]
     "{\"data\":null,\"errors\":[${work.errors[0]}]}"
 }
 
@@ -801,12 +810,12 @@ pub fn decode_args<T: std.Json>(args: std.json.Value) -> T fails { std.json.Bad 
 /// a non-finite number inside an `Option`, which reads as null, a value made with
 /// `failed` inside a field of `T`, which reads as `{}`, and floats of a type whose
 /// JSON cannot be read back into the same type. Return `f64`, a derived `Object`
-/// or a `Vec<Result<T, str>>` from a `Query` service to report those.
-pub fn resolved<T: std.Json>(value: T) -> Result<std.json.Value, str> {
+/// or a `Vec<Result<T, E>>` from a `Query` service to report those.
+pub fn resolved<T: std.Json>(value: T) -> Result<std.json.Value, Fault> {
     let text = std.json.encode(value)
-    let .Ok(data) = try std.json.decode<std.json.Value>(text) else { return .Err("Invalid resolver result") }
+    let .Ok(data) = try std.json.decode<std.json.Value>(text) else { return .Err(internal("Invalid resolver result")) }
     if text.contains("null") && (try std.json.decode<T>(text)) is .Err(bad) {
-        if bad.found == .Null && (bad.expected == "f64" || bad.expected == "f32") { return .Err(NON_FINITE) }
+        if bad.found == .Null && (bad.expected == "f64" || bad.expected == "f32") { return .Err(internal(NON_FINITE)) }
     }
     .Ok(data)
 }

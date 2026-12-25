@@ -60,7 +60,8 @@ test "refused relationship filters never reach SQL" {
             ("{or:[${"{next:{}}, ".repeat(11)}]}", "The filter has more than 10 relationship conditions"),
             ("{next:{or:[${"{}, ".repeat(100)}]}}", "The filter has more than 100 conditions"),
         ] {
-            assert r.execute("{books(filter:$filter){items{id}} __typename}", "{}")?.contains("\"message\":\"$message\"")
+            let answer = r.execute("{books(filter:$filter){items{id}} __typename}", "{}")?
+            assert answer.contains("\"message\":\"$message\"") && answer.contains("\"code\":\"${refused_code(message)}\"")
         }
         assert statements().is_empty()
     }

@@ -71,7 +71,7 @@ pub struct StreamJob {
 }
 
 priv fn unavailable() -> http.Response {
-    refuse(Refusal { status: 503, message: "Too many open subscriptions", header: .Some(("Retry-After", "5")) })
+    refuse(Refusal { status: 503, message: "Too many open subscriptions", code: graft.UNAVAILABLE, header: .Some(("Retry-After", "5")) })
 }
 
 /// Refuses subscriptions.
@@ -493,8 +493,8 @@ pub fn send_next(mut s: graft.Subscription, out: EventStream) -> bool needs { St
     match s.next() {
         .Response { body } => Streams.send(out, event_text(body)),
         .Waiting => true,
-        .Failed { message } => {
-            let error = graft.RequestError { error: .SubscriptionFailed { message: message.clone() } }
+        .Failed { fault } => {
+            let error = graft.RequestError { error: .SubscriptionFailed { fault: fault.clone() } }
             let _ = Streams.send(out, "${event_text(graft.refusal([error]))}$COMPLETE")
             false
         },

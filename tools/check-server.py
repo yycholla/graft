@@ -94,10 +94,15 @@ def missing_path():
         return error.code
 
 
+CODES = {"Forbidden": "FORBIDDEN", "Not found": "NOT_FOUND", "Constraint violation": "CONFLICT",
+         "Database read failed": "DATABASE_ERROR"}
+
+
 def failure(query, field, message, start=None):
     """Every query here is one line, so the column is the field's offset."""
     place = {"line": 1, "column": query.index(start or field) + 1}
-    return 294, {"data": None, "errors": [{"message": message, "locations": [place], "path": [field]}]}
+    return 294, {"data": None, "errors": [{"message": message, "locations": [place], "path": [field],
+                                         "extensions": {"code": CODES[message]}}]}
 
 
 BLOCKED = f"SELECT count(*) FROM pg_stat_activity WHERE usename = '{ROLE}' AND wait_event_type = 'Lock'"
@@ -118,7 +123,8 @@ def scenarios(server):
         forged = f'mutation{{createNote(input:{{title:"Forged",{name}:{value}}}){{id}}}}'
         check(f"client {name} refused", send(forged),
               (422, {"errors": [{"message": f"Invalid input {name}",
-                                 "locations": [{"line": 1, "column": forged.index("input") + 1}]}]}))
+                                 "locations": [{"line": 1, "column": forged.index("input") + 1}],
+                                 "extensions": {"code": "GRAPHQL_VALIDATION_FAILED"}}]}))
     check("same title in another tenant", send(ADD, {"t": "First"}, "eve-token"),
           (200, {"data": {"createNote": {"title": "First", "author": {"name": "Eve"}}}}))
     psql(f"DELETE FROM notes WHERE author_id = '{EVE}'", DB)
@@ -159,7 +165,7 @@ def scenarios(server):
     check("notes by author name", [send(by % name)[1]["data"]["notes"]["totalCount"] for name in ("Ada", "Eve", "Nobody")],
           [count(f"author_id = '{ADA}' AND deleted_at IS NULL"), 0, 0])
     who = '{notes(filter:{author:{email:{containsInsensitive:"ada@"}}}){totalCount}}'
-    check("email filter through notes", send(who)[1]["errors"][0]["message"], "Forbidden")
+    check("email filter through notes", send(who)[1]["errors"][0]["extensions"], {"code": "FORBIDDEN"})
     check("members without notes", send('{members(filter:{notes:{none:{}}}){name}}')[1]["data"],
           {"members": [{"name": name} for name in psql("SELECT name FROM members m WHERE tenant_id = 1 AND NOT EXISTS "
                                                        "(SELECT 1 FROM notes WHERE author_id = m.id AND deleted_at IS NULL) ORDER BY name", DB).split()]})

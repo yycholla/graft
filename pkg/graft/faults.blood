@@ -1,0 +1,92 @@
+// Public errors with a code that programs can rely on. Messages are for people
+// and may change.
+namespace graft
+
+/// The request does not follow the GraphQL grammar.
+pub const PARSE_FAILED: str = "GRAPHQL_PARSE_FAILED"
+/// The document does not fit the schema.
+pub const VALIDATION_FAILED: str = "GRAPHQL_VALIDATION_FAILED"
+/// The request does not say which operation to run, or it cannot run here.
+pub const OPERATION_FAILED: str = "OPERATION_RESOLUTION_FAILURE"
+/// A variable or an argument has a value that cannot be used.
+pub const BAD_USER_INPUT: str = "BAD_USER_INPUT"
+/// The transport could not read the request.
+pub const BAD_REQUEST: str = "BAD_REQUEST"
+/// The access policy refused.
+pub const FORBIDDEN: str = "FORBIDDEN"
+/// The row does not exist, or the caller may not know that it does.
+pub const NOT_FOUND: str = "NOT_FOUND"
+/// The change conflicts with stored data, such as a name that is taken.
+pub const CONFLICT: str = "CONFLICT"
+/// The request is too large or too expensive.
+pub const LIMIT_EXCEEDED: str = "LIMIT_EXCEEDED"
+/// The server cannot do this at the moment. Trying again later can help.
+pub const UNAVAILABLE: str = "UNAVAILABLE"
+/// The database refused or did not answer.
+pub const DATABASE_ERROR: str = "DATABASE_ERROR"
+/// The outcome of the writes is unknown.
+pub const TRANSACTION_FAILED: str = "TRANSACTION_FAILED"
+/// A defect in the server.
+pub const INTERNAL: str = "INTERNAL_SERVER_ERROR"
+/// A resolver gave a message without a code.
+pub const APPLICATION_ERROR: str = "APPLICATION_ERROR"
+
+/// One public error. The code goes to `extensions.code`. Use a constant such as
+/// `graft.NOT_FOUND`, or a code of your own in the same style.
+@derive(Eq)
+pub struct Fault {
+    pub code: str,
+    pub message: str,
+}
+
+pub fn fault(code: str, message: str) -> Fault { Fault { code: code.clone(), message: message.clone() } }
+
+/// An error type that resolvers can return. Implement it for an enum to keep
+/// the errors of a service typed until they reach the response.
+pub trait Failure {
+    fn fault(error: Self) -> Fault
+}
+
+impl Failure for Fault {
+    fn fault(error: Fault) -> Fault { error.clone() }
+}
+
+impl Failure for str {
+    fn fault(error: str) -> Fault { fault(APPLICATION_ERROR, error) }
+}
+
+impl Failure for QueryError {
+    fn fault(error: QueryError) -> Fault {
+        if error is .SubscriptionFailed { fault: cause } { return cause.clone() }
+        fault(error.code(), error.message())
+    }
+}
+
+priv fn internal(message: str) -> Fault { fault(INTERNAL, message) }
+
+/// The code for a request error in a document. Values from variables have
+/// their own code, which only `RequestError.code` can tell apart.
+pub fn QueryError.code(error: QueryError) -> str {
+    match error {
+        .Forbidden => FORBIDDEN,
+        .Syntax => PARSE_FAILED,
+        .MutationUnavailable | .MutationNotAllowed | .OperationNameRequired | .UnknownOperation { .. } => OPERATION_FAILED,
+        .SubscriptionUnavailable | .SubscriptionNotAllowed => OPERATION_FAILED,
+        .LoneAnonymousOperation | .NotExecutable | .Fragment { .. } | .Directive { .. } | .Duplicate { .. } => VALIDATION_FAILED,
+        .InvalidInput { .. } | .Variable { .. } | .UnknownField { .. } | .Conflict { .. } => VALIDATION_FAILED,
+        .Subselection { .. } | .SubscriptionRoot { .. } => VALIDATION_FAILED,
+        .Limit => LIMIT_EXCEEDED,
+        .TransactionFailed => TRANSACTION_FAILED,
+        .InvalidSchema | .Cardinality { .. } => INTERNAL,
+        .SubscriptionFailed { fault: cause } => cause.code,
+    }.clone()
+}
+
+pub fn RequestError.code(problem: RequestError) -> str {
+    match problem.error {
+        .Syntax | .InvalidInput { .. } | .Variable { .. } if problem.from_variables => BAD_USER_INPUT.clone(),
+        error => error.code(),
+    }
+}
+
+priv fn extensions_json(code: str) -> str { "\"extensions\":{\"code\":${std.json.encode(code)}}" }

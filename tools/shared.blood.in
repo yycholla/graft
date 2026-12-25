@@ -1,0 +1,119 @@
+namespace graft.shared
+
+priv const LIMITS: graft.http.UserLimits = graft.http.UserLimits { running: 3, streams: 2, per_minute: 0 }
+
+priv fn entered(user: str, usage: graft.http.Usage, limits: graft.http.UserLimits) -> str needs { Store } {
+    match Store.enter(user, usage, limits) {
+        .Some(denial) => "${denial.fault.message} ${denial.retry_after_s}",
+        .None => "ok",
+    }
+}
+
+priv fn rows(table: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    match table {
+        "seats" => sql"SELECT count(*) FROM graft.seats".scalar<i64>()?,
+        "callers" => sql"SELECT count(*) FROM graft.callers".scalar<i64>()?,
+        _ => sql"SELECT count(*) FROM graft.documents".scalar<i64>()?,
+    }
+}
+
+// Counts how many of 40 attempts from four threads the database admits.
+priv fn rush(user: str, limits: graft.http.UserLimits) -> u64 needs { Store, std.tasks.Tasks } {
+    let admitted: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..4 {
+            let task = fork { for _ in 0..10 { if Store.enter(user, .Request, limits) is .None { let _ = admitted.fetch_add(1, .Relaxed) } } }
+            tasks.push_linear(move task)
+        }
+        for task in move tasks { std.tasks.Task.join_ok(move task) }
+    }
+    admitted.load(.Relaxed)
+}
+
+test "live shared limits, queries and metrics" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        let config = Config { server: "one", user_documents: 2, documents: 3 }
+        provide { sql.pg.Pooled(pool), Store.Postgres(pool, config) } {
+            // The database admits exactly three, whoever asks first.
+            assert rush("ada", LIMITS) == 3
+            provide { Store.Postgres(pool, Config { server: "two" }) } {
+                assert entered("ada", .Request, LIMITS) == "Too many requests at once 1"
+                assert entered("ada", .Stream, LIMITS) == "ok"
+                assert entered("lin", .Request, LIMITS) == "ok"
+                // Nobody entered here, so nothing is freed.
+                Store.leave("ada", .Request)
+                assert entered("ada", .Request, LIMITS) == "Too many requests at once 1"
+            }
+            assert entered("ada", .Stream, LIMITS) == "ok"
+            assert entered("ada", .Stream, LIMITS) == "Too many open subscriptions for one user 5"
+            Store.leave("ada", .Request)
+            assert entered("ada", .Request, LIMITS) == "ok"
+
+            // The rate holds across processes too, and the names of users stay out of the database.
+            let rate = graft.http.UserLimits { running: 100, per_minute: 6, burst: 5 }
+            assert rush("zoe", rate) == 5
+            provide { Store.Postgres(pool, Config {}) } { assert entered("zoe", .Request, rate) == "Too many requests 10" }
+            assert sql"SELECT count(*) FROM graft.callers WHERE name IN ('ada', 'zoe') OR length(name) <> 64".scalar<i64>()? == 0
+
+            // A seat that its process does not renew stops counting. The others come back.
+            let _ = sql"UPDATE graft.seats SET until = now() - interval '1 second'".exec()?
+            assert Store.sync("up 1") is .Ok(_)
+            assert sql"SELECT count(*) FROM graft.seats WHERE until > now()".scalar<i64>()? == 9
+            assert sql"SELECT count(*) FROM graft.seats WHERE until <= now()".scalar<i64>()? == 2
+            assert entered("lin", .Request, graft.http.UserLimits { running: 1 }) == "ok"
+            let _ = sql"UPDATE graft.seats SET until = now() - interval '2 hours'".exec()?
+            let _ = sql"UPDATE graft.callers SET paid_until = now() - interval '1 second'".exec()?
+            provide { Store.Postgres(pool, Config {}) } { assert Store.sync("") is .Ok(_) }
+            assert rows("seats")? == 0
+            assert rows("callers")? == 0
+
+            // Metrics of every live process.
+            provide { Store.Postgres(pool, Config { server: "two" }) } {
+                assert Store.sync("# TYPE up gauge\nup 2\n") is .Ok(_)
+                assert Store.sync("# TYPE up gauge\nup 3\n") is .Ok(_)
+                let page = all_metrics("# TYPE up gauge\nup 4\n")
+                assert page.starts_with("# TYPE up gauge\nup{server=\"two\"} 4\n")
+            }
+            let _ = sql"DELETE FROM graft.servers WHERE name <> 'two'".exec()?
+            assert Store.sync("# TYPE up gauge\nup 1\n") is .Ok(_)
+            assert all_metrics("# TYPE up gauge\nup 1\n") == "# TYPE up gauge\nup{server=\"one\"} 1\nup{server=\"two\"} 3\n"
+            let _ = sql"UPDATE graft.servers SET seen_at = now() - interval '1 minute' WHERE name = 'two'".exec()?
+            assert Store.sync("# TYPE up gauge\nup 1\n") is .Ok(_)
+            assert all_metrics("# TYPE up gauge\nup 1\n") == "# TYPE up gauge\nup{server=\"one\"} 1\n"
+
+            // A user keeps the two newest queries, and a shared one does not count.
+            for name in ["a", "b", "c"] { Store.store(name, "{$name}", "ada") }
+            assert rows("documents")? == 2
+            assert Store.find("c", "lin") == .Some("{c}")
+            assert sql"SELECT owner FROM graft.documents WHERE hash = 'c'".scalar<str>()? == ""
+            for name in ["d", "e", "é"] { Store.store(name, "{$name}", "ada") }
+            assert Store.find("c", "ada") == .Some("{c}")
+            assert Store.find("é", "ada") == .Some("{é}")
+            assert Store.find("d", "ada") == .None
+            Store.store("f", "{f}", "lin")
+            // Four are stored, and the shared one stays although it is the oldest.
+            let _ = sql"UPDATE graft.documents SET used_at = now() - interval '1 day' WHERE hash = 'c'".exec()?
+            assert Store.sync("") is .Ok(_)
+            assert rows("documents")? == 3
+            assert Store.find("c", "eve") == .Some("{c}")
+            let _ = sql"UPDATE graft.documents SET used_at = now() - interval '31 days'".exec()?
+            assert Store.sync("") is .Ok(_)
+            assert rows("documents")? == 0
+        }
+
+        // Without a database the limits of this process hold, and only the first call waits.
+        let nowhere = sql.pg.Pool.open_url("postgres://postgres@127.0.0.1:9/none?sslmode=disable")?
+        defer nowhere.close()
+        provide { graft.http.UserQuota.Memory(LIMITS), Store.Postgres(nowhere, Config { retry_ms: 60000 }), SharedQuota(LIMITS) } {
+            for _ in 0..3 { assert graft.http.UserQuota.enter("ada", .Request).is_none() }
+            assert graft.http.UserQuota.enter("ada", .Request).is_some()
+            graft.http.UserQuota.leave("ada", .Request)
+            assert graft.http.UserQuota.enter("ada", .Request).is_none()
+            assert Store.find("a", "ada") == .None
+            assert Store.sync("") is .Err(_)
+        }
+    }
+}

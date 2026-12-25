@@ -7,10 +7,11 @@ One process of `graft.http.serve_streams` shares these between all callers:
 | Worker threads | `http.WorkerConfig.workers` | Requests wait |
 | Running and waiting requests | `offload.max_in_flight` | 503 with `Retry-After`, in plain text |
 | Subscriptions | `StreamConfig.streams`, 64 by default | 503 with `Retry-After` |
+| [WebSockets](../how-to/use-websockets.md) | `SocketConfig.connections`, 256 by default | 503 |
 | One user's share | [`UserLimits`](../how-to/limit-each-user.md) | 429 with `Retry-After` |
 | Database connections | The size of your pool | The statement waits, then fails |
 
-Every process counts for itself. With four processes behind a proxy, a user can have four times as much.
+Every process counts for itself. With four processes behind a proxy, a user can have four times as much, unless they [share the limits](#several-processes).
 
 ## Workers
 
@@ -49,4 +50,14 @@ The [store for persisted queries](../how-to/use-persisted-queries.md) is in memo
 - When the store is full, the user with the most documents loses the one that was unused for longest. Documents that two users have used are kept over others until they fill three quarters. So one user cannot push out the documents of others. **Someone with two accounts can**, and so can anyone if you leave out `user`. The cost is one more round trip for each lost document.
 - `expand` runs before `limited`, so storing does not count towards the [limits for each user](../how-to/limit-each-user.md). Parsing and validating took 7 to 15 microseconds for queries of 158 and 275 bytes, so parsed documents are not cached.
 - `expand` copies the request, including its credentials, and the copy is not wiped.
-- Each server process has its own store. Implement `graft.http.Documents` over a shared one if clients often meet a different process.
+- Each server process has its own store, unless you add `SharedDocuments`.
+
+## Several processes
+
+[`graft.shared`](../how-to/share-limits-between-servers.md) counts in PostgreSQL:
+
+- A request first passes the limits of its own process, and then those of all processes. A user who is over the limit in one process never reaches the database.
+- Each running request and open subscription holds a seat, which its process renews every 10 seconds. A crashed process loses its seats after 30.
+- The database locks the user for the moment of counting, so two processes cannot both give away the last seat. Requests of different users do not wait for each other.
+- After a failure a process uses only its own memory for a second, and then asks the database again. A user can have more than the limits during that time.
+- A stored query is read from the database once per process and then kept in memory. Its text must match its hash, so whoever can write to the table still cannot swap a query for another.

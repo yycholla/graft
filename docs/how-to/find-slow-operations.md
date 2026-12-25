@@ -59,8 +59,9 @@ This field took 240 microseconds for two parents, of which 223 went to 2 SQL sta
 
 - Reports never hold arguments, variables, SQL text, SQL parameters or error messages. For the text of slow statements, add `sql.SlowLog`.
 - Clients choose operation names. A metric label uses only the names listed in `operations`, and counts all others as `other`. The slow log prints a name only if it is a GraphQL name, and at most 64 bytes of it.
-- For your own consumer, such as an OpenTelemetry exporter, implement [`graft.Observer`](../../pkg/graft/observe.blood). Wrap another observer and forward the rest with `..`. It runs on the thread of the request, so it must be quick and safe to share.
-- **Each server process counts for itself**, and a restart begins at zero.
+- To follow one request through all of its steps, [export traces](export-traces.md).
+- For your own consumer, implement [`graft.Observer`](../../pkg/graft/observe.blood). Wrap another observer and forward the rest with `..`. It runs on the thread of the request, so it must be quick and safe to share.
+- **Each server process counts for itself**, and a restart begins at zero. One page can [show them all](share-limits-between-servers.md#4-show-all-metrics-on-one-page).
 
 ### What is not reported
 

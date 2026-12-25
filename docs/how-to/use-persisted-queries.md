@@ -60,4 +60,4 @@ Then provide `graft.http.Documents.Memory(graft.http.DocumentConfig { strict: tr
 | `entries` | 1,000 | Documents stored for clients. 0 stores none. |
 | `bytes` | 8 MiB | Their text, plus 512 bytes for each |
 
-[Server capacity](../deep-dives/server-capacity.md#stored-queries) explains which documents are dropped when the store is full.
+[Server capacity](../deep-dives/server-capacity.md#stored-queries) explains which documents are dropped when the store is full. Several processes can [share one store](share-limits-between-servers.md).

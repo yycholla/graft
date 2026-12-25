@@ -157,25 +157,31 @@ priv fn hash_refusal(call: Call, message: str, code: str) -> Refusal {
 // The spans of a request point into its buffer. The new text goes to the end of
 // a copy, so that all other spans stay right.
 priv fn with_text(req: http.Request, call: Call, text: str) -> http.Request {
-    let out = copy_request(req)
-    let from = out.rx.len()
     if call.write {
         let name = match call.operation {
             .Some(value) => std.json.encode(value),
             .None => "null",
         }
-        out.rx.push_str("{\"query\":${std.json.encode(text)},\"operationName\":$name,\"variables\":${call.variables}}")
-        out.body_span = span_to_end(out.rx, from)
-        out.head.content_length = out.body_span.len.to_u64()
-        out.head.chunked = false
-        return out
+        return with_body(req, "{\"query\":${std.json.encode(text)},\"operationName\":$name,\"variables\":${call.variables}}")
     }
+    let out = copy_request(req)
+    let from = out.rx.len()
     let target = req.head.target
     out.rx.push_bytes(req.rx.view_of()[target.off.to_u64()..target.off.to_u64() + target.len.to_u64()])
     let query = "&query="
     std.enc.push_percent(mut query, text, .Component)
     out.rx.push_str(query)
     out.head.target = span_to_end(out.rx, from)
+    out
+}
+
+priv fn with_body(req: http.Request, body: str) -> http.Request {
+    let out = copy_request(req)
+    let from = out.rx.len()
+    out.rx.push_str(body)
+    out.body_span = span_to_end(out.rx, from)
+    out.head.content_length = body.len()
+    out.head.chunked = false
     out
 }
 

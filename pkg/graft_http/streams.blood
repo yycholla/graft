@@ -59,9 +59,10 @@ pub shareable service Streams {
     fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep
     /// Call from `http.Exchange.on_close`.
     fn closed(meta: http.RequestMeta)
-    /// Wake the event loop of `handle` for new events, and end all streams once
-    /// the server is stopping. Runs on its own thread and returns after `stop`.
-    fn watch(handle: http.ServerHandle)
+    /// Wake the event loop of `handle` and the thread that serves WebSockets for
+    /// new events, and end all streams once the server is stopping. Runs on its
+    /// own thread and returns after `stop`.
+    fn watch(handle: http.ServerHandle, sockets: std.sys.Waker)
     /// End every stream and thread.
     fn stop()
 }
@@ -88,7 +89,7 @@ pub layer Streams.None: Streams {
     fn finish(out: EventStream) {}
     fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep { .Done }
     fn closed(meta: http.RequestMeta) {}
-    fn watch(handle: http.ServerHandle) {}
+    fn watch(handle: http.ServerHandle, sockets: std.sys.Waker) {}
     fn stop() {}
 }
 
@@ -189,12 +190,15 @@ pub layer Streams.Threads(config: StreamConfig): Streams needs { std.sys.Clock }
 
     fn count() -> u64 { config.streams }
 
-    fn watch(handle: http.ServerHandle) {
+    fn watch(handle: http.ServerHandle, sockets: std.sys.Waker) {
         loop {
             let rung = signal.bell[0].acquire_timeout(1, std.time.nanos(LOOK_MS * 1000000))
             // One wake covers everything written before it.
             while signal.bell[0].try_acquire_one() {}
-            if rung { handle.wake() }
+            if rung {
+                handle.wake()
+                sockets.wake()
+            }
             let stopping = handle.is_stopping()
             let (first, stopped) = state.with { mut s => {
                 let first = stopping && !s.stopping
@@ -399,22 +403,27 @@ priv fn read_seat(mut s: Seat, mut out: std.bytes.Bytes) -> (http.PullStep, bool
     let first = !s.pulled
     s.pulled = true
     let from = s.taken
-    let to = std.num.min<u64>(s.buffer.len(), from + CHUNK)
-    if from == to {
-        if s.thread { return (.Wait, first) }
-        // The connection closes after this, so free the seat before the client can
-        // see it and subscribe again.
-        s.client = false
-        return (.Done, first)
-    }
+    let to = std.num.min<u64>(s.buffer.len() - held_back(s), from + CHUNK)
+    if from == to && s.thread { return (.Wait, first) }
     out.push_bytes(s.buffer.view_of()[from..to])
     s.taken = to
     if to == s.buffer.len() {
         // Drops the memory of one large event.
         s.buffer = std.bytes.Bytes.new()
         s.taken = 0
+        if !s.thread {
+            // Free the seat before the client can see the end and subscribe again.
+            s.client = false
+            return (.Done, first)
+        }
     }
     (.More, first || s.buffer.len() - s.taken < HIGH_WATER)
+}
+
+// The client may subscribe again as soon as it reads `complete`, so that event
+// waits until the thread is free.
+priv fn held_back(s: Seat) -> u64 {
+    if s.thread && s.buffer.view_of()[s.taken..s.buffer.len()].ends_with(COMPLETE) { COMPLETE.len() } else { 0 }
 }
 
 priv fn abandoned(s: Seat, now: u64) -> bool {

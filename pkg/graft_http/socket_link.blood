@@ -1,0 +1,344 @@
+// One WebSocket and the operations on it. Follows the graphql-transport-ws
+// protocol of the graphql-ws library. Nothing here reads or writes the network.
+namespace graft.http
+
+priv const SUBPROTOCOL: str = "graphql-transport-ws"
+
+priv struct Link {
+    priv id: u64,
+    // The request that opened the socket. Its headers go with every operation.
+    priv opened: http.Request,
+    priv authorization: Option<str> = .None,
+    priv input: std.bytes.Bytes = std.bytes.Bytes.new(),
+    // The parts of a message that came in several frames.
+    priv message: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv unfinished: bool = false,
+    priv output: std.bytes.Bytes = std.bytes.Bytes.new(),
+    // Bytes at the start of `output` that were sent.
+    priv sent: u64 = 0,
+    priv ready: bool = false,
+    // A close frame is in `output`. Nothing may follow it.
+    priv ending: bool = false,
+    priv running: Vec<Running> = [],
+    // In milliseconds.
+    priv since: u64 = 0,
+    priv heard_at: u64 = 0,
+    priv pinged_at: u64 = 0,
+}
+
+// An operation that has not completed.
+priv struct Running {
+    // The client's name for it.
+    priv name: str,
+    priv meta: http.RequestMeta,
+    // Set once it is a stream.
+    priv flight: Option<http.FlightId> = .None,
+    priv events: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+/// One operation of a WebSocket, as an ordinary request.
+pub struct SocketCall {
+    pub meta: http.RequestMeta,
+    pub req: http.Request,
+    priv link: u64 = 0,
+}
+
+// What the owner of a link must do after giving it input.
+priv struct Errands {
+    // Numbers every operation, over all links.
+    priv next: u64,
+    priv calls: Vec<SocketCall> = [],
+    // Streams that nobody reads any more.
+    priv dropped: Vec<http.RequestMeta> = [],
+}
+
+// The server never gives a connection a generation this high.
+priv fn call_id(n: u64) -> http.ConnId {
+    http.ConnId { slot: (n & 0xffff_ffff).to_u32(), gen: (0x8000_0000 | ((n >> 32) & 0x7fff_ffff)).to_u32() }
+}
+
+priv fn frame_out(mut l: Link, opcode: u8, payload: [u8]) {
+    if !l.ending { http.ws_encode_frame_into(mut l.output, true, opcode, payload, .None) }
+}
+
+priv fn tell(mut l: Link, text: str) { frame_out(mut l, http.WS_OPCODE_TEXT, std.bytes.of_str(text)) }
+
+priv fn tell_about(mut l: Link, kind: str, name: str, payload: str) {
+    tell(mut l, "{\"id\":${std.json.encode(name)},\"type\":\"$kind\",\"payload\":$payload}")
+}
+
+priv fn completed(mut l: Link, name: str) { tell(mut l, "{\"id\":${std.json.encode(name)},\"type\":\"complete\"}") }
+
+// Clients try again after 1001 and 1012, and give up after 44xx.
+priv fn end_link(mut l: Link, mut e: Errands, code: u16, reason: str) {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u16_be(code)
+    payload.push_str(reason)
+    frame_out(mut l, http.WS_OPCODE_CLOSE, payload)
+    l.ending = true
+    for one in l.running { e.dropped.push(one.meta) }
+    l.running.clear()
+    l.input.clear()
+}
+
+priv fn read_frames(mut l: Link, mut e: Errands, config: SocketConfig) {
+    let at: u64 = 0
+    while !l.ending {
+        match http.ws_decode_frame(l.input.view_of()[at..l.input.len()], config.message_bytes) {
+            .Incomplete => break,
+            .TooLarge { .. } => end_link(mut l, mut e, http.WS_CLOSE_MESSAGE_TOO_BIG, "Message too big"),
+            .Malformed => end_link(mut l, mut e, http.WS_CLOSE_PROTOCOL_ERROR, "Malformed frame"),
+            .Frame { frame, consumed } => {
+                at += consumed
+                read_frame(mut l, mut e, config, frame)
+            },
+        }
+    }
+    if !l.ending { l.input.consume(at) }
+}
+
+priv fn read_frame(mut l: Link, mut e: Errands, config: SocketConfig, frame: http.WsFrame) {
+    if !frame.masked {
+        end_link(mut l, mut e, http.WS_CLOSE_PROTOCOL_ERROR, "Client frames must be masked")
+        return
+    }
+    if frame.opcode == http.WS_OPCODE_CLOSE {
+        end_link(mut l, mut e, http.WS_CLOSE_NORMAL, "")
+        return
+    }
+    if frame.opcode == http.WS_OPCODE_PING {
+        frame_out(mut l, http.WS_OPCODE_PONG, frame.payload)
+        return
+    }
+    if frame.opcode == http.WS_OPCODE_PONG { return }
+    if frame.opcode == http.WS_OPCODE_BINARY {
+        end_link(mut l, mut e, http.WS_CLOSE_UNSUPPORTED_DATA, "Send text")
+        return
+    }
+    if (frame.opcode == http.WS_OPCODE_CONTINUATION) != l.unfinished {
+        end_link(mut l, mut e, http.WS_CLOSE_PROTOCOL_ERROR, "Unexpected fragment")
+        return
+    }
+    if l.message.len() + frame.payload.len() > config.message_bytes {
+        end_link(mut l, mut e, http.WS_CLOSE_MESSAGE_TOO_BIG, "Message too big")
+        return
+    }
+    l.message.push_bytes(frame.payload)
+    l.unfinished = !frame.fin
+    if l.unfinished { return }
+    let whole = std.mem.replace<std.bytes.Bytes>(mut l.message, std.bytes.Bytes.new())
+    let .Ok(text) = try whole.to_str() else {
+        end_link(mut l, mut e, http.WS_CLOSE_INVALID_PAYLOAD, "Text must be UTF-8")
+        return
+    }
+    read_message(mut l, mut e, config, text)
+}
+
+priv const BAD_MESSAGE: u16 = 4400
+priv const NOT_SIGNED_IN: u16 = 4401
+priv const TOO_SLOW: u16 = 4408
+priv const TAKEN: u16 = 4409
+priv const REPEATED: u16 = 4429
+
+// Close reasons and answers repeat the name, so keep it short.
+priv const NAME_BYTES: u64 = 128
+
+priv fn string_member(object: std.json.Value, name: str) -> Option<str> {
+    let .Str { value } = object.get(name) ?? .Null else { return .None }
+    .Some(value.clone())
+}
+
+priv fn read_message(mut l: Link, mut e: Errands, config: SocketConfig, text: str) {
+    // Decoding replaces what is not Unicode, and would pass altered text on.
+    let parsed = if graft.lone_surrogate(std.bytes.of_str(text)) { Option<std.json.Value>.None } else { (try std.json.Value.parse(text)).ok() }
+    let .Some(message) = parsed else {
+        end_link(mut l, mut e, BAD_MESSAGE, "Invalid message")
+        return
+    }
+    let kind = string_member(message, "type") ?? ""
+    let payload = message.get("payload") ?? .Null
+    match kind {
+        "connection_init" => {
+            if l.ready {
+                end_link(mut l, mut e, REPEATED, "Too many initialisation requests")
+                return
+            }
+            // Browsers cannot send headers with a WebSocket, so clients put this one here.
+            let given = string_member(payload, "Authorization")
+            if given is .None { given = string_member(payload, "authorization") }
+            if !header_text(given ?? "") {
+                end_link(mut l, mut e, BAD_MESSAGE, "Invalid Authorization")
+                return
+            }
+            l.authorization = given
+            l.ready = true
+            tell(mut l, "{\"type\":\"connection_ack\"}")
+        },
+        "ping" => tell(mut l, "{\"type\":\"pong\"}"),
+        "pong" => (),
+        "subscribe" => subscribe_to(mut l, mut e, config, message, payload),
+        "complete" => {
+            let name = string_member(message, "id") ?? ""
+            for i in 0..l.running.len() {
+                if l.running[i].name == name {
+                    e.dropped.push(l.running[i].meta)
+                    forget(mut l, i)
+                    return
+                }
+            }
+        },
+        _ => end_link(mut l, mut e, BAD_MESSAGE, "Invalid message"),
+    }
+}
+
+priv fn header_text(value: str) -> bool {
+    for i in 0..value.len() { if value.byte(i) < ' ' || value.byte(i) == 127 { return false } }
+    true
+}
+
+priv fn subscribe_to(mut l: Link, mut e: Errands, config: SocketConfig, message: std.json.Value, payload: std.json.Value) {
+    if !l.ready {
+        end_link(mut l, mut e, NOT_SIGNED_IN, "Unauthorized")
+        return
+    }
+    let name = string_member(message, "id") ?? ""
+    if name == "" || name.len() > NAME_BYTES || !(payload is .Object { .. }) {
+        end_link(mut l, mut e, BAD_MESSAGE, "Invalid message")
+        return
+    }
+    for one in l.running {
+        if one.name == name {
+            end_link(mut l, mut e, TAKEN, if name.len() <= 64 { "Subscriber for $name already exists" } else { "Subscriber already exists" })
+            return
+        }
+    }
+    if l.running.len() >= config.operations {
+        refuse_call(mut l, name, "At most ${config.operations} operations can run on one connection", graft.LIMIT_EXCEEDED)
+        return
+    }
+    e.next += 1
+    let meta = http.RequestMeta { request_id: e.next, conn_id: call_id(e.next), route_id: POST_ROUTE, match_status: 200 }
+    e.calls.push(SocketCall { meta, req: as_request(l.opened, l.authorization, std.json.encode(payload)), link: l.id })
+    l.running.push(Running { name: name.clone(), meta })
+}
+
+priv fn refuse_call(mut l: Link, name: str, message: str, code: str) {
+    tell_about(mut l, "error", name, "[{\"message\":${std.json.encode(message)},\"extensions\":{\"code\":\"$code\"}}]")
+}
+
+// The POST that would ask for the same over HTTP.
+priv fn as_request(opened: http.Request, authorization: Option<str>, body: str) -> http.Request {
+    let out = with_body(opened, body)
+    let from = out.rx.len()
+    let span = opened.head.headers
+    let lines = std.text.from_utf8_slice(opened.rx.view_of()[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()]) ?? ""
+    let count: u32 = 2
+    for line in lines.split("\r\n") {
+        let colon = line.find(":") ?? continue
+        let name = std.text.ascii_lower_str(line[0..colon].clone())
+        if !travels(name) || (name == "authorization" && authorization.is_some()) { continue }
+        out.rx.push_str("$line\r\n")
+        count += 1
+    }
+    out.rx.push_str("Accept: $JSON, $EVENTS\r\nContent-Type: $JSON\r\n")
+    if authorization is .Some(value) {
+        out.rx.push_str("Authorization: $value\r\n")
+        count += 1
+    }
+    out.head.method = .Post
+    out.head.headers = span_to_end(out.rx, from)
+    out.head.header_count = count
+    out.head.header_mask = 0xff
+    out.head.upgrade = false
+    out.route_id = POST_ROUTE
+    out.match_status = 200
+    out
+}
+
+// Whether a header of the opening request also describes its operations.
+priv fn travels(name: str) -> bool {
+    !name.starts_with("sec-websocket-") && !name.starts_with("content-")
+        && !STAYING.contains(" $name ")
+}
+
+priv const STAYING: str = " accept accept-encoding connection expect te transfer-encoding upgrade "
+
+/// How an operation of a WebSocket began.
+pub enum SocketAnswer {
+    Reply { response: http.Response },
+    Stream { flight: http.FlightId },
+    Failed,
+}
+
+priv fn position(l: Link, meta: http.RequestMeta) -> Option<u64> {
+    for i in 0..l.running.len() { if l.running[i].meta.request_id == meta.request_id { return .Some(i) } }
+    .None
+}
+
+priv fn forget(mut l: Link, i: u64) { let _ = l.running.swap_remove(i) catch { std.NotFound { .. } => return } }
+
+priv fn settle(mut l: Link, mut e: Errands, meta: http.RequestMeta, answer: SocketAnswer) {
+    let .Some(i) = position(l, meta) else {
+        // The client completed the operation before it began.
+        e.dropped.push(meta)
+        return
+    }
+    let response = match answer {
+        .Stream { flight } => {
+            l.running[i].flight = .Some(flight)
+            return
+        },
+        .Reply { response } => response.clone(),
+        .Failed => http.Response.status(500),
+    }
+    // The credentials belong to the connection, so no other operation can work either.
+    if response.status == 401 {
+        end_link(mut l, mut e, NOT_SIGNED_IN, "Unauthorized")
+        return
+    }
+    let name = l.running[i].name.clone()
+    forget(mut l, i)
+    let body = element(response)
+    let value = std.json.Value.parse(body) ?? .Null
+    if has_member(value, "data") {
+        tell_about(mut l, "next", name, body)
+        completed(mut l, name)
+        return
+    }
+    // Nothing ran. This message also completes the operation.
+    tell_about(mut l, "error", name, std.json.encode(value.get("errors") ?? .Null))
+}
+
+// Pass on what a stream produced. `over` means that it has ended.
+priv fn relay(mut l: Link, mut e: Errands, meta: http.RequestMeta, bytes: [u8], over: bool) {
+    let .Some(i) = position(l, meta) else { return }
+    let name = l.running[i].name.clone()
+    // Search only what is new, because one event can come in many pieces.
+    let from = std.u64.saturating_sub(l.running[i].events.len(), 1)
+    l.running[i].events.push_bytes(bytes)
+    let events = std.mem.replace<std.bytes.Bytes>(mut l.running[i].events, std.bytes.Bytes.new())
+    let at: u64 = 0
+    loop {
+        let end = std.bytes.find(events.view_of(), std.num.max<u64>(from, at), events.len(), "\n\n")
+        if end >= events.len() { break }
+        let event = std.text.from_utf8_slice(events.view_of()[at..end]) ?? ""
+        at = end + 2
+        if event.starts_with("event: complete\n") {
+            forget(mut l, i)
+            completed(mut l, name)
+            return
+        }
+        // Heartbeats have no name. The socket has its own.
+        if event.starts_with(NEXT) { tell_about(mut l, "next", name, event[NEXT.len()..event.len()]) }
+    }
+    if over {
+        // Without `complete` the client has to subscribe again, and only a new connection makes it do so.
+        end_link(mut l, mut e, SERVICE_RESTART, "Subscription interrupted")
+        return
+    }
+    events.consume(at)
+    l.running[i].events = move events
+}
+
+priv const NEXT: str = "event: next\ndata: "
+priv const SERVICE_RESTART: u16 = 1012

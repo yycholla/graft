@@ -1,0 +1,74 @@
+namespace graft.shared
+
+test "one page shows every metric of every server once" {
+    let a = "# HELP hits Hits\n# TYPE hits counter\nhits{page=\"a b\"} 3\nhits{} 1\n# HELP up Up\n# TYPE up gauge\nup 1\n"
+    let b = "# HELP extra Extra\n# TYPE extra histogram\nextra_bucket{le=\"+Inf\"} 2\nextra_sum 0.5\n# HELP hits Hits\n# TYPE hits counter\nhits{page=\"c\"} 9\n"
+    assert combine([Page { server: "one", text: a }, Page { server: "t\"wo\\", text: b }, Page { server: "three", text: "" }]) == r#"# HELP hits Hits
+# TYPE hits counter
+hits{server="one",page="a b"} 3
+hits{server="one"} 1
+hits{server="t\"wo\\",page="c"} 9
+# HELP up Up
+# TYPE up gauge
+up{server="one"} 1
+# HELP extra Extra
+# TYPE extra histogram
+extra_bucket{server="t\"wo\\",le="+Inf"} 2
+extra_sum{server="t\"wo\\"} 0.5
+"#
+}
+
+// Admits `room` seats in all, and knows one document.
+priv layer Store.Fake(room: u64, hash: str, text: str): Store {
+    let used: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn enter(user: str, usage: graft.http.Usage, limits: graft.http.UserLimits) -> Option<graft.http.Denial> {
+        if used.load(.Relaxed) >= room { return .Some(denied(usage, -1)) }
+        let _ = used.fetch_add(1, .Relaxed)
+        .None
+    }
+    fn leave(user: str, usage: graft.http.Usage) { let _ = used.fetch_sub(1, .Relaxed) }
+    fn find(wanted: str, user: str) -> Option<str> { if wanted == hash { .Some(text.clone()) } else { .None } }
+    fn store(hash: str, text: str, user: str) {}
+    fn beat_ms() -> u64 { 1 }
+    fn sync(metrics: str) -> Result<(), sql.Error> { .Ok(()) }
+    fn server() -> str { "fake" }
+    fn others() -> Vec<Page> { [] }
+}
+
+priv fn denial() -> str needs { graft.http.UserQuota } {
+    match graft.http.UserQuota.enter("ada", .Request) {
+        .Some(denial) => "${denial.fault.message} ${denial.retry_after_s}",
+        .None => "admitted",
+    }
+}
+
+test "a user must be inside the limits of the process and of all processes" {
+    let limits = graft.http.UserLimits { running: 3, per_minute: 0 }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, graft.http.UserQuota.Memory(limits) } {
+        provide { Store.Fake(2, "", ""), SharedQuota(limits) } {
+            assert denial() == "admitted"
+            assert denial() == "admitted"
+            assert denial() == "Too many requests at once 1"
+            graft.http.UserQuota.leave("ada", .Request)
+            assert denial() == "admitted"
+        }
+        // The refusal gave back the place in this process: two are still in use here.
+        assert denial() == "admitted"
+        assert denial() == "Too many requests at once 1"
+    }
+}
+
+test "a query from another process is kept, and only if it matches its hash" {
+    let text = "{ok}"
+    let hash = graft.http.document_hash(text)
+    let other = graft.http.document_hash("{other}")
+    provide { std.sys.Random.Fixed, graft.http.Documents.Memory(graft.http.DocumentConfig {}, graft.http.TrustedDocuments.none()) } {
+        provide { Store.Fake(0, hash, text), SharedDocuments } { assert graft.http.Documents.find(hash, "ada") == .Some(text.clone()) }
+        assert graft.http.Documents.find(hash, "ada") == .Some(text.clone())
+        provide { Store.Fake(0, other, text), SharedDocuments } { assert graft.http.Documents.find(other, "ada") == .None }
+    }
+    provide { std.sys.Random.Fixed, graft.http.Documents.Memory(graft.http.DocumentConfig { strict: true }, graft.http.TrustedDocuments.none()) } {
+        // A strict server runs nothing that another process stored.
+        provide { Store.Fake(0, hash, text), SharedDocuments } { assert graft.http.Documents.find(hash, "ada") == .None }
+    }
+}

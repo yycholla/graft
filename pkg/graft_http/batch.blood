@@ -1,0 +1,86 @@
+// Several operations in one POST, as a JSON array of ordinary request bodies.
+// Apollo Client and others send these when batching is turned on.
+namespace graft.http
+
+@derive(Copy)
+pub struct BatchConfig {
+    /// Most operations in one request.
+    pub operations: u64 = 10,
+}
+
+/// Answer a request whose body is a JSON array, by calling `run` for each
+/// operation in it, one after another. `.None` means that the request is not a
+/// batch, so go on as usual. Call this after signing in and before `expand`,
+/// `start` and `limited`, and do the rest inside `run`, so that each operation
+/// counts by itself.
+///
+/// The answer is an array in the same order. Its status is 200 unless all
+/// operations ended with one other status.
+pub fn batch(req: http.Request, config: BatchConfig, run: |http.Request| -> http.Response) -> Option<http.Response> {
+    if req.method() != .Post || !starts_array(req.body_bytes()) { return .None }
+    let media = match accepted(req) {
+        .Ok(value) => value,
+        .Err(refusal) => return .Some(refuse(refusal)),
+    }
+    if media == EVENTS { return .Some(refuse(Refusal { status: 406, message: "A batch is answered with $JSON", media: JSON })) }
+    let body = match read_body(req) {
+        .Ok(value) => value,
+        .Err(refusal) => return .Some(refuse(refusal)),
+    }
+    let .List { items } = body else { return .None }
+    if items.len() == 0 { return .Some(refuse(Refusal { status: 422, message: "The batch is empty" })) }
+    if items.len() > config.operations {
+        return .Some(refuse(Refusal { status: 422, message: "At most ${config.operations} operations can be sent at once" }))
+    }
+    let out = "["
+    let shared: Option<http.Response> = .None
+    let mixed = false
+    for i in 0..items.len() {
+        let answer = run(with_body(req, std.json.encode(items.get(i))))
+        if i > 0 { out.push(",") }
+        out.push(element(answer))
+        if shared is .Some(first) { mixed = mixed || first.status != answer.status } else { shared = .Some(move answer) }
+    }
+    out.push("]")
+    // A client that was refused as a whole needs headers such as Retry-After.
+    if !mixed && shared is .Some(first) && first.status >= 400 {
+        let response = first.clone()
+        response.body = .Text(out.clone())
+        return .Some(response)
+    }
+    .Some(send(200, media, move out))
+}
+
+priv fn starts_array(body: [u8]) -> bool {
+    for c in body {
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' { continue }
+        return c == '['
+    }
+    false
+}
+
+// The GraphQL response in an answer. A layer in front of GraphQL, such as
+// authentication, may have answered in some other way.
+priv fn element(answer: http.Response) -> str {
+    if answer.body is .Text(found) && is_response(found) { return found.clone() }
+    let code = match answer.status {
+        401 => graft.UNAUTHENTICATED,
+        403 => graft.FORBIDDEN,
+        429 => graft.RATE_LIMITED,
+        status if status >= 400 && status < 500 => graft.BAD_REQUEST,
+        503 => graft.UNAVAILABLE,
+        _ => graft.INTERNAL,
+    }
+    "{\"errors\":[{\"message\":\"Refused with HTTP status ${answer.status}\",\"extensions\":{\"code\":\"$code\"}}]}"
+}
+
+priv fn is_response(text: str) -> bool {
+    let .Ok(value) = try std.json.Value.parse(text) else { return false }
+    has_member(value, "data") || has_member(value, "errors")
+}
+
+priv fn has_member(value: std.json.Value, name: str) -> bool {
+    let .Object { keys, .. } = value else { return false }
+    for i in 0..keys.len() { if keys.get(i) == name { return true } }
+    false
+}

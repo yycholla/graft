@@ -107,7 +107,8 @@ pub fn main() -> u8 {
         }
         provide {
             std.tasks.PoolTasks, Store.Memory, graft.Topics.Memory(graft.TopicLimits {}),
-            graft.http.Streams.Threads(graft.http.StreamConfig {}), Api(token), graft.http.StreamEndpoint("/graphql"),
+            graft.http.Streams.Threads(graft.http.StreamConfig {}), graft.http.Sockets.Threads(graft.http.SocketConfig {}),
+            Api(token), graft.http.StreamEndpoint("/graphql"), graft.http.SocketEndpoint("/graphql/socket"),
         } {
             serve(port.to_u16()) catch { _ => {
                 std.sys.Stdio.eprintln("Could not serve on port $port")
@@ -120,7 +121,7 @@ pub fn main() -> u8 {
 
 priv fn serve(port: u16)
     needs {
-        http.Exchange, http.WorkerHandler, graft.http.Streams, graft.http.StreamHandler,
+        http.Exchange, http.WorkerHandler, graft.http.Streams, graft.http.StreamHandler, graft.http.Sockets,
         std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio,
     }
     fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded }
@@ -131,7 +132,7 @@ priv fn serve(port: u16)
     defer handle.release()
     std.sys.Stdio.eprintln("http://127.0.0.1:$port/graphql")
     let workers = http.WorkerConfig { workers: 4, offload: http.OffloadOptions { max_in_flight: 64 } }
-    graft.http.serve_streams(move server, workers, signals)?
+    graft.http.serve_sockets(move server, workers, signals)?
 }
 
 // Runs the handler without a server or threads.

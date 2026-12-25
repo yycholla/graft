@@ -11,7 +11,7 @@ pub fn worker_routes(mut b: http.RouterBuilder, path: str, get_id: u32, post_id:
 /// Send every GraphQL request at `path` to `http.WorkerHandler`. The event loop
 /// answers only unknown paths and methods.
 pub layer WorkerEndpoint(path: str): http.Exchange {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { worker_routes(mut b, path, 0, 1)? }
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { worker_routes(mut b, path, 0, POST_ROUTE)? }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         // A matched request arrives here only when no worker pool is running.
@@ -21,7 +21,7 @@ pub layer WorkerEndpoint(path: str): http.Exchange {
 
 /// Like `WorkerEndpoint`, and also sends the events of open subscriptions.
 pub layer StreamEndpoint(path: str): http.Exchange needs { Streams } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { worker_routes(mut b, path, 0, 1)? }
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { worker_routes(mut b, path, 0, POST_ROUTE)? }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         .Reply(http.unmatched_response(req) ?? http.Response.status(503))
@@ -53,6 +53,17 @@ pub fn serve_streams(move server: http.BoundServer, workers: http.WorkerConfig, 
     needs { http.Exchange, http.WorkerHandler, Streams, StreamHandler, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
     fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded }
 {
+    provide { Sockets.None } { serve_sockets(move server, workers, signals)? }
+}
+
+/// Like `serve_streams`, and also serve the WebSockets that `SocketEndpoint` accepts.
+pub fn serve_sockets(move server: http.BoundServer, workers: http.WorkerConfig, signals: std.sys.SignalWatcher)
+    needs {
+        http.Exchange, http.WorkerHandler, Streams, StreamHandler, Sockets, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.sys.Signals,
+    }
+    fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded }
+{
     let pool = match try http.WorkerPool.new(workers) {
         .Ok(made) => move made,
         .Err(error) => {
@@ -64,24 +75,52 @@ pub fn serve_streams(move server: http.BoundServer, workers: http.WorkerConfig, 
     // Threads that are not available would leave requests waiting forever.
     let limit = http.WorkerPool.max_workers()
     let streams = Streams.count()
-    if streams > limit || workers.workers > limit - streams {
+    let calls = Sockets.count()
+    let wanted = std.u64.saturating_add(workers.workers, std.u64.saturating_add(streams, calls))
+    if wanted > limit {
         server.close()
-        fail http.WorkerLimitExceeded { requested: std.u64.saturating_add(workers.workers, streams), limit }
+        fail http.WorkerLimitExceeded { requested: wanted, limit }
     }
+    let poller = match try std.sys.Poll.open() {
+        .Ok(made) => move made,
+        .Err(error) => {
+            server.close()
+            fail error
+        },
+    }
+    let waker = match try poller.waker(std.sys.Token { raw: BELL }) {
+        .Ok(made) => move made,
+        .Err(error) => {
+            server.close()
+            fail error
+        },
+    }
+    defer waker.release()
+    // The only way to move it into another thread.
+    let parcel = std.sync.Channel.new<std.sys.Poller>(1)
+    let _ = parcel.try_send(move poller)
+    defer std.sync.Channel.release(move parcel)
     let handle = server.handle()
     defer handle.release()
     provide { http.SseHub.None, http.PipeLane.None, http.Ticker.None, http.WorkerLane.FromPool(pool) } {
         scope {
             let running = fork { pool.run() }
             let streaming = fork { run_streams(streams) }
-            let watching = fork { Streams.watch(handle) }
+            let watching = fork { Streams.watch(handle, waker) }
+            let calling = fork { run_calls(calls) }
+            let linking = fork { if (try parcel.recv()) is .Ok(received) { Sockets.run(handle, move received) } }
+            let minding = fork { Sockets.watch(waker) }
             // Closing also lets the threads finish when serving fails.
             defer {
+                Sockets.stop()
                 Streams.stop()
                 pool.close()
                 std.tasks.Task.join_ok(move running)
                 std.tasks.Task.join_ok(move streaming)
                 std.tasks.Task.join_ok(move watching)
+                std.tasks.Task.join_ok(move calling)
+                std.tasks.Task.join_ok(move linking)
+                std.tasks.Task.join_ok(move minding)
             }
             server.run_on_signals(signals)?
         }

@@ -45,6 +45,6 @@ A user over a limit gets `429` with `Retry-After` and the code `RATE_LIMITED`.
 
 - Signing in happens before the limits apply. Limit failed sign-ins in your reverse proxy.
 - One request can still be expensive. `graft.Limits` bounds that.
-- **Each server process counts for itself.** Implement `UserQuota` over a shared store for limits across processes.
+- **Each server process counts for itself**, unless you [share the limits](share-limits-between-servers.md).
 
 [Server capacity](../deep-dives/server-capacity.md) shows how these limits relate to workers and streams.

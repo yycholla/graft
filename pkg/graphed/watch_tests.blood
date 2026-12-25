@@ -85,7 +85,7 @@ test "a change is read again under the subscriber's policy" {
         sql.RecorderCtrl.push_rows(memo(2, "Top", .None))
         assert told(s.next()) == r#"{"data":{"memoChanged":{"action":"UPDATED","id":"1","row":{"title":"First","parent":{"title":"Top"}}}}}"#
         let read = statements()[0]
-        assert read.0.contains(r#"JOIN jsonb_populate_record(NULL::"public"."memos", "#)
+        assert read.0.contains(r#"JOIN jsonb_populate_record(ROW((NULL::"public"."memos").*)::"public"."memos", "#)
         assert read.0.contains(r#"ON t."memo_id" = n."memo_id" WHERE (t."deleted_at" IS NULL) AND (t.tenant_id = "#)
         assert read.1 == [.Text(r#"{"memo_id":1}"#), .Int(7)]
 

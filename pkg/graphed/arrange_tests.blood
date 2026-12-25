@@ -92,7 +92,7 @@ test "filters bind every value and combine with the policy" {
         assert !text.contains("OR 1=1")
         assert params[0] == .Text("{\"title\":\"$injection\"}")
         assert params[1] == .Text("%")
-        assert text.contains(r#"t."title" IS DISTINCT FROM (SELECT (jsonb_populate_record(NULL::"public"."books", "#)
+        assert text.contains(r#"t."title" IS DISTINCT FROM (SELECT (jsonb_populate_record(ROW((NULL::"public"."books").*)::"public"."books", "#)
         assert text.contains(r#"strpos(t."title"::text, "#)
         assert text.contains(r#") IS NOT TRUE)"#)
         assert text.contains(r#"t."added" IS NULL"#) && text.contains(") AND (t.shelf < 3)")

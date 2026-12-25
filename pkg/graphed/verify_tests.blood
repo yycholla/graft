@@ -24,7 +24,7 @@ priv fn live_table() -> LiveTable {
 
 priv fn live(name: str, shown: str, oid: i64, required: bool) -> LiveColumn {
     LiveColumn {
-        id: CRATES.clone(), name: name.clone(), shown: shown.clone(), oid, builtin: true, texty: oid == TEXT, strict: false,
+        id: CRATES.clone(), name: name.clone(), shown: shown.clone(), oid, builtin: true, texty: oid == TEXT,
         required, filled: false, fixed: false, readable: true, insertable: true, updatable: true,
     }
 }
@@ -54,7 +54,7 @@ priv fn column_rows(columns: Vec<LiveColumn>) -> sql.Rows {
     let items: Vec<sql.Record> = []
     for c in columns {
         items.push(sql.Record { vals: [
-            .Text(c.id.clone()), .Text(c.name.clone()), .Text(c.shown.clone()), .Int(c.oid), .Bool(c.builtin), .Bool(c.texty), .Bool(c.strict),
+            .Text(c.id.clone()), .Text(c.name.clone()), .Text(c.shown.clone()), .Int(c.oid), .Bool(c.builtin), .Bool(c.texty),
             .Bool(c.required), .Bool(c.filled), .Bool(c.fixed), .Bool(c.readable), .Bool(c.insertable), .Bool(c.updatable),
         ] })
     }
@@ -141,18 +141,15 @@ test "a trigger may supply what a create omits" {
     assert found.len() == 1 && found[0].starts_with("warning: Mutation.createCrate: this create never writes")
 }
 
-test "a not-null domain breaks filters and writes that leave it out" {
+test "a not-null domain matters only to a create without a default" {
     let columns = crate_columns()
     let code = live("code", "app.code", TEXT, true)
-    code.strict = true
-    code.filled = true
     columns.push(code)
-    let tail = "Put NOT NULL on the column instead"
     assert crate_problems(live_table(), columns, crate_indexes(), [])? == [
-        "error: CrateRow.label: app.crates.code has the NOT NULL domain app.code, so this filter fails. $tail",
-        "error: Mutation.createCrate: app.crates.code has the NOT NULL domain app.code, so this write fails. $tail",
-        "error: Mutation.deleteCrate: app.crates.code has the NOT NULL domain app.code, so this write fails. $tail",
+        "error: Mutation.createCrate: this create never writes columns of app.crates that are NOT NULL without a default (code)",
     ]
+    columns[columns.len() - 1].filled = true
+    assert crate_problems(live_table(), columns, crate_indexes(), [])?.is_empty()
 }
 
 test "views have no indexes or not-null columns to compare" {

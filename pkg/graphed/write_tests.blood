@@ -82,7 +82,7 @@ test "create binds one payload and omits defaulted columns" {
         let q = r#"mutation Add($t:String!){made:createNote(input:{title:$t,tenantId:1,body:null}){title}}"#
         assert r.execute(q, r#"{"t":"O'Brien"}"#)? == r#"{"data":{"made":{"title":"O'Brien"}}}"#
         let (text, params) = last_write()
-        assert text.starts_with(r#"INSERT INTO "public"."notes" AS t ("title", "body_text", "tenant_id") SELECT t."title", t."body_text", t."tenant_id" FROM jsonb_populate_record(NULL::"public"."notes", $1::jsonb) AS t"#)
+        assert text.starts_with(r#"INSERT INTO "public"."notes" AS t ("title", "body_text", "tenant_id") SELECT t."title", t."body_text", t."tenant_id" FROM jsonb_populate_record(ROW((NULL::"public"."notes").*)::"public"."notes", $1::jsonb) AS t"#)
         assert params == [.Text(r#"{"title":"O'Brien","body_text":null,"tenant_id":1}"#)]
     }
 }

@@ -110,7 +110,7 @@ priv fn no_database() -> http.Response {
 
 // Sign in, look up a persisted query and run the request inside the member's limits.
 priv fn answer(registry: graft.Registry, meta: http.RequestMeta, req: http.Request) -> http.Outcome
-    needs { sql.Db, graft.http.Streams, graft.http.UserQuota, graft.http.Documents }
+    needs { sql.Db, graft.Observation, graft.http.Streams, graft.http.UserQuota, graft.http.Documents }
 {
     let .Some(token) = req.bearer() else { return .Reply(unauthorized()) }
     let .Ok(session) = try sign_in(token) else { return .Reply(no_database()) }
@@ -121,7 +121,7 @@ priv fn answer(registry: graft.Registry, meta: http.RequestMeta, req: http.Reque
     }
     if graft.http.start(registry, meta, ready) is .Some(outcome) { return outcome }
     let response = graft.http.limited(me.id) {
-        provide { MemberPolicy(me), sql.QueryBudget(STATEMENTS), graphed.SqlTransaction, NotesGraph.Routes, graphed.PgResolver } {
+        provide { MemberPolicy(me), sql.QueryBudget(STATEMENTS), graphed.SqlTransaction, NotesGraph.Routes, graphed.PgResolver, graft.ObservedResolver } {
             graft.http.respond_atomic(registry, ready)
         }
     }
@@ -135,17 +135,17 @@ priv fn answer(registry: graft.Registry, meta: http.RequestMeta, req: http.Reque
 /// Subscriptions use `events`, so that a change with many subscribers cannot
 /// take the connections of requests.
 layer Worker(pool: sql.pg.Pool, events: sql.pg.Pool): http.WorkerHandler, graft.http.StreamHandler
-    needs { graft.Topics, graft.http.Streams, graft.http.UserQuota, graft.http.Documents, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { graft.Observer, graft.Topics, graft.http.Streams, graft.http.UserQuota, graft.http.Documents, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
 {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         let .Ok(registry) = try schema() else { return .Reply(http.Response.status(500)) }
-        provide { sql.pg.Pooled(pool) } { answer(registry, meta, req) }
+        provide { sql.pg.Pooled(pool), graft.Observation.Request, graphed.ObservedDb } { answer(registry, meta, req) }
     }
 
     // Runs on the thread of one subscription.
     fn stream(meta: http.RequestMeta, req: http.Request, out: graft.http.EventStream) {
         let .Ok(registry) = try schema() else { return }
-        provide { sql.pg.Pooled(events) } { watch(registry, req, out) }
+        provide { sql.pg.Pooled(events), graft.Observation.Request, graphed.ObservedDb } { watch(registry, req, out) }
     }
 }
 
@@ -156,7 +156,7 @@ priv const RECHECK_NS: u64 = 5_000_000_000
 /// `complete` event when the session ends or changes. The client then connects
 /// again and gets the new policy or 401.
 priv fn watch(registry: graft.Registry, req: http.Request, out: graft.http.EventStream)
-    needs { sql.Db, graft.Topics, graft.http.Streams, graft.http.UserQuota, std.sys.Clock }
+    needs { sql.Db, graft.Observation, graft.Topics, graft.http.Streams, graft.http.UserQuota, std.sys.Clock }
 {
     let token = req.bearer() ?? ""
     let .Ok(session) = try sign_in(token) else {
@@ -176,7 +176,7 @@ priv fn watch(registry: graft.Registry, req: http.Request, out: graft.http.Event
                     checked = std.sys.Clock.now()
                 }
                 // Each event gets its own budget. The read of the changed row counts too.
-                provide { sql.QueryBudget(STATEMENTS), sql.ReadOnly, NotesGraph.Streams, NotesGraph.Routes, graphed.PgResolver } {
+                provide { sql.QueryBudget(STATEMENTS), sql.ReadOnly, NotesGraph.Streams, NotesGraph.Routes, graphed.PgResolver, graft.ObservedResolver } {
                     graft.http.send_next(mut s, out)
                 }
             } })
@@ -217,6 +217,26 @@ priv fn user_limits() -> Option<graft.http.UserLimits> needs { std.sys.Env } {
 priv fn setting(name: str, fallback: u64) -> Option<u64> needs { std.sys.Env } {
     let .Some(text) = std.sys.Env.var(name) else { return .Some(fallback) }
     (try std.num.parse_u64(text)).ok()
+}
+
+priv const METRICS_ROUTE: u32 = 2
+
+/// Serves the metrics at `/metrics` to whoever has the token. Without a token
+/// there is no such page, because it shows how the service is used.
+layer MetricsPage(token: Option<str>): http.Exchange needs { http.Exchange, graft.observe.Metrics } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.Exchange.routes(mut b)?
+        if token.is_some() { b.add(.Get, "/metrics", METRICS_ROUTE)? }
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if req.route_id() != METRICS_ROUTE { return http.Exchange.handle(meta, mut req, body) }
+        // Comparing hashes does not reveal how much of a guess was right.
+        let given = token_hash(req.bearer() ?? "")
+        let .Some(expected) = token else { return .Reply(http.Response.status(404)) }
+        if given != token_hash(expected) { return .Reply(unauthorized()) }
+        .Reply(http.Response.text(200, graft.observe.Metrics.prometheus()).with_header("Content-Type", graft.observe.PROMETHEUS))
+    }
+    ..
 }
 
 // Only the queries in this file may run. It maps the SHA-256 of each to its text.
@@ -263,6 +283,15 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("Invalid GraphQL schema")
             return 1
         }
+        let .Some(slow) = setting("SLOW_MS", 500) else {
+            std.sys.Stdio.eprintln("SLOW_MS must be a number")
+            return 2
+        }
+        let page = std.sys.Env.var("METRICS_TOKEN")
+        if page == .Some("") {
+            std.sys.Stdio.eprintln("METRICS_TOKEN must not be empty")
+            return 2
+        }
         let listed = std.sys.Env.var("TRUSTED_QUERIES")
         let trusted = graft.http.TrustedDocuments.none()
         if listed is .Some(path) {
@@ -283,8 +312,12 @@ pub fn main() -> u8 {
         defer events.close()
         provide {
             std.tasks.PoolTasks, graft.Topics.Memory(graft.TopicLimits { waiting: 1000 }),
-            graft.http.Streams.Threads(graft.http.StreamConfig {}), graft.http.UserQuota.Memory(limits),
+            std.Log.Null, log.Stderr(log.Stderr.Config { format: .Json }),
+            graft.observe.Timer, graft.observe.Metrics.Memory(graft.observe.MetricsConfig {}),
+            graft.observe.SlowLog(graft.observe.SlowLogConfig { threshold_ms: slow }),
+            graft.http.Streams.Threads(graft.http.StreamConfig {}), graft.http.ObservedStreams, graft.http.UserQuota.Memory(limits),
             graft.http.Documents.Memory(graft.http.DocumentConfig { strict: listed.is_some() }, trusted), Worker(pool, events), graft.http.StreamEndpoint("/graphql"),
+            MetricsPage(page), graft.http.ObservedExchange,
         } {
             serve(port.to_u16(), config, events) catch { _ => {
                 std.sys.Stdio.eprintln("Could not serve on port $port")

@@ -11,12 +11,13 @@ pub service Transaction {
 /// Queries use ordinary execution. Only an authorized, selected mutation with
 /// application fields enters the transaction.
 pub fn Registry.execute_atomic(r: Registry, source: str, operation_name: Option<str>, json: str) -> str needs { Access, Resolver, Transaction } fails { QueryError } {
-    let plan = executable(r, source, operation_name, json)?
-    atomic_plan(r, plan)?
+    let plan = begin_request(r, source, operation_name, json)?
+    end_operation(try atomic_plan(r, plan))?
 }
 
 pub fn Execution.execute_atomic(e: Execution) -> str needs { Access, Resolver, Transaction } fails { QueryError } {
-    atomic_plan(e.registry, e.plan)?
+    begin_plan(e.plan)
+    end_operation(try atomic_plan(e.registry, e.plan))?
 }
 
 priv fn atomic_plan(r: Registry, plan: Plan) -> str needs { Access, Resolver, Transaction } fails { QueryError } {

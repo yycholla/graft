@@ -166,8 +166,8 @@ def environment(**settings):
                 DATABASE_URL=f"postgres://{ROLE}:local-check@127.0.0.1:15434/{DB}?sslmode=disable", **settings)
 
 
-def start(binary, **settings):
-    server = subprocess.Popen([binary], env=environment(**settings))
+def start(binary, stderr=None, **settings):
+    server = subprocess.Popen([binary], env=environment(**settings), stderr=stderr)
     for _ in range(50):
         try:
             socket.create_connection(("127.0.0.1", port), 1).close()
@@ -239,7 +239,45 @@ def trusted(binary, folder):
             server.wait()
 
 
+def metrics(token):
+    request = Request(URL.replace("/graphql", "/metrics"), headers={"Authorization": "Bearer " + token})
+    try:
+        with urlopen(request, timeout=20) as response:
+            return response.status, response.read().decode()
+    except HTTPError as error:
+        return error.code, ""
+
+
+def observed(binary, folder):
+    """Metrics and the slow log show where time goes, and nothing about the data."""
+    path = Path(folder) / "log"
+    with open(path, "w") as log:
+        server = start(binary, stderr=log, SLOW_MS="0", METRICS_TOKEN="watcher")
+        try:
+            secret = 'query Find{notes(filter:{title:{eq:"Secret title"}}){totalCount}}'
+            check("a query to observe", send(secret)[0], 200)
+            check("a refusal to observe", send("{members{name}}", token="nope")[0], 401)
+            stream, code = listen("ada-token")
+            check("a subscription to observe", code, 200)
+            check("metrics need their own token", metrics("ada-token")[0], 401)
+            code, text = metrics("watcher")
+            lines = text.splitlines()
+            for line in ('graft_operations_total{kind="query",operation="",outcome="complete"} 1',
+                         'graft_sql_duration_seconds_count{type="Query",field="notes",kind="query"} 1',
+                         'graft_http_responses_total{status="401"} 2', "graft_streams_open 1"):
+                check("metric " + line.split("{")[0].split()[0], line if line in lines else text, line)
+            stream.close()
+        finally:
+            server.send_signal(signal.SIGTERM)
+            check("clean shutdown", server.wait(10), 0)
+    written = path.read_text()
+    slow = [json.loads(line) for line in written.splitlines() if "graft.slow" in line]
+    check("slow log", (len(slow), "Find" in str(slow), "Query.notes" in str(slow)), (1, True, True))
+    check("neither shows data", [word for word in ("Secret", "ada", "title", "watcher") if word in written + text], [])
+
+
 def scenarios(server):
+    check("no metrics without a token", metrics("")[0], 404)
     check("no token", send("{members{name}}", token=None)[0], 401)
     check("unknown token", send("{members{name}}", token="nope")[0], 401)
     check("expired token", send("{members{name}}", token="old-token")[0], 401)
@@ -413,6 +451,7 @@ with tempfile.TemporaryDirectory() as folder:
         psql(seed, DB)
         startup(binary)
         trusted(binary, folder)
+        observed(binary, folder)
         server = start(binary, USER_PER_MINUTE="60")
         limits(server)
         # The rest overloads the whole server with the requests of one member.

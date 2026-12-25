@@ -118,3 +118,23 @@ test "search finds types and fields, with prefixes first" {
     assert found(b, "email") == ["Member.email"]
     assert found(b, "Note")[0] == "Query.notes" && found(b, "note").contains("NoteInput")
 }
+
+test "problems are those of the operation at the caret" {
+    let s = Desk.new("x")
+    s.book = .Some(Book.new(sample_schema()))
+    s.update(.Pasted { pane: .Query, text: "query A { notes { totalCount } }\nquery B($$limit: Int!) { members(limit: $$limit) { id } }" })
+    assert s.problems.len() == 1
+    s.update(.Place { pane: .Query, at: 0, extend: false, clicks: 1 })
+    assert s.problems.is_empty()
+    s.update(.Press { pane: .Query, stroke: .Bottom, extend: false })
+    assert s.problems.len() == 1
+}
+
+test "pasted lines may end in any way" {
+    let s = Desk.new("x")
+    s.book = .Some(Book.new(sample_schema()))
+    s.update(.Pasted { pane: .Query, text: "{\r notes {\r\n itemz { id } } }" })
+    assert s.query.text == "{\n notes {\n itemz { id } } }"
+    s.update(.Visit { at: 0 })
+    assert s.query.selected() == "itemz"
+}

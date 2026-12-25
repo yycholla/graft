@@ -337,3 +337,163 @@ test "surrogate checks tolerate malformed JSON" {
     assert !lone_surrogate("\"\\ud83\"") && !lone_surrogate("\\u") && !lone_surrogate("\\uzzzz")
     assert !lone_surrogate(r#""\\ud800""#) && lone_surrogate(r#""\ud800""#)
 }
+
+priv fn repeated(text: str, count: u64) -> str { std.text.join(Vec.filled<str>(count, text.clone()), "") }
+
+priv fn any_schema(limits: Limits) -> Registry fails { SchemaError } {
+    let leaf = Field { name: "f", ty: TypeRef { name: "String" }, args: [
+        Input { name: "any", ty: TypeRef { name: "Any" } }, Input { name: "id", ty: TypeRef { name: "ID" } },
+        Input { name: "real", ty: TypeRef { name: "Float" } }, Input { name: "text", ty: TypeRef { name: "String" } },
+    ] }
+    Registry.build(Schema {
+        limits, subscription: .Some("Subscription"), scalars: [ScalarCodec { name: "Any", parse: any_value, serialize: any_value }],
+        objects: [
+            ObjectType { name: "Query", fields: [leaf, describe_field("one", "Query", false)] },
+            ObjectType { name: "Subscription", fields: [describe_field("event", "String", false)] },
+        ],
+    })?
+}
+
+test "a custom scalar literal is not weighed past the values limit" {
+    let r = any_schema(Limits { values: 1000 })?
+    let vars = Variables { values: std.SecureMap.with_key<str, std.json.Value>(table_key("")) }
+    vars.values.insert("v", parse_json("[${repeated("0,", 900)}0]"))
+    let use = marker(VARIABLE, "v")
+    for literal in [parse_literal("[]")?, parse_literal("{}")?] {
+        let many = if literal is .List { .. } { listed(use, 50) } else { membered(use, 50) }
+        vars.spent = 0
+        assert (try coerce(r, mut vars, TypeRef { name: "Any" }, many, true, false, 0)) is .Err(.Limit)
+        assert vars.spent < 2000
+    }
+}
+
+priv fn listed(item: std.json.Value, count: u64) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for _ in 0..count { items.push(item.clone()) }
+    .List { items }
+}
+
+priv fn membered(item: std.json.Value, count: u64) -> std.json.Value {
+    let out = std.json.object()
+    for i in 0..count { out.push("k$i", item) }
+    out.finish()
+}
+
+test "long names and numbers count towards the values limit at every use" {
+    let r = any_schema(Limits { values: 1000 })?
+    let digits = repeated("9", 6400)
+    for argument in ["text:\"$digits\"", "id:$digits", "real:0.$digits", "any:{k$digits:1}", "any:$digits"] {
+        let once = "{one{...F}} fragment F on Query{f($argument)}"
+        assert r.check_request(once, .None, "{}").is_empty()
+        let spread = ""
+        for i in 0..12 { spread.push("a$i:one{...F} ") }
+        let problems = r.check_request("{$spread} fragment F on Query{f($argument)}", .None, "{}")
+        assert problems.len() == 1 && problems[0].error is .Limit
+    }
+}
+
+// Every kind of nesting: fields through an interface and lists, fragments,
+// input objects, literals and type references.
+priv fn nested_schema(limits: Limits) -> Registry fails { SchemaError } {
+    let lists = TypeRef { name: "Face" }.list(true).list(true).list(true).list(true)
+    let node = TypeRef { name: "Tree" }.list(false).list(false).list(false).list(false)
+    let fields: Vec<Field> = [
+        Field { name: "many", ty: lists },
+        Field { name: "v", ty: TypeRef { name: "String" }, args: [Input { name: "tree", ty: TypeRef { name: "Tree" } }, Input { name: "any", ty: TypeRef { name: "Any" } }] },
+    ]
+    Registry.build(Schema {
+        limits, scalars: [ScalarCodec { name: "Any", parse: any_value, serialize: any_value }],
+        inputs: [InputObject { name: "Tree", fields: [Input { name: "l", ty: node }] }],
+        interfaces: [ObjectType { name: "Face", fields: fields.clone() }],
+        objects: [ObjectType { name: "Query", fields: fields.clone() }, ObjectType { name: "Row", interfaces: ["Face"], fields }],
+    })?
+}
+
+priv layer Grids: Resolver {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, Fault>> {
+        Vec.filled<Result<std.json.Value, Fault>>(parents.len(), .Ok(if field == "v" { string_value("x") } else { parse_json("[[[[{}]]]]") }))
+    }
+    fn resolve_type(name: str, row: std.json.Value) -> Option<str> { .Some("Row") }
+}
+
+priv fn nested_requests(depth: u64) -> Vec<str> {
+    [
+        "{${repeated("many{", depth)}v${repeated("}", depth)}}",
+        "{${repeated("...{", depth)}v${repeated("}", depth)}}",
+        "{v(tree:${repeated("{l:", depth)}{}${repeated("}", depth)})}",
+        "{v(any:${repeated("[", depth)}1${repeated("]", depth)})}",
+        "{v(any:${repeated("{k:", depth)}1${repeated("}", depth)})}",
+        "query($$v:${repeated("[", depth)}Any${repeated("]", depth)}){v(any:$$v)}",
+        "{__type(name:\"Row\"){${repeated("fields{type{", depth / 2)}name${repeated("}}", depth / 2)}}}",
+    ]
+}
+
+test "a depth above the maximum is lowered wherever limits enter" {
+    let built = nested_schema(Limits { depth: 1000 })?
+    assert built.limits.depth == MAX_DEPTH
+    let changed = nested_schema(Limits {})?.with_limits(Limits { depth: 1000 })
+    assert changed.limits.depth == MAX_DEPTH
+    assert Tiny.schema_with(QueryOptions { limits: Limits { depth: 1000 } })?.limits.depth == MAX_DEPTH
+    assert nested_schema(Limits { depth: 5 })?.limits.depth == 5
+    for q in nested_requests(990) {
+        assert built.check_request(q, .None, "{}").len() == 1
+        assert problem_lines(changed.check(q)).starts_with(LIMIT_TEXT)
+    }
+    provide { Unrestricted, Grids } {
+        // The deepest fields that are allowed still run.
+        let deepest = built.execute(nested_requests(MAX_DEPTH - 1)[0], "{}")?
+        assert deepest.contains(r#"[[[[{"v":"x"}]]]]"#) && !deepest.contains("errors")
+    }
+}
+
+test "a refusal stays small, whatever the client wrote" {
+    let r = any_schema(Limits { response_bytes: 4000 })?
+    let name = repeated("n", 50000)
+    let skips = "event ${repeated("event@skip(if:true) ", 60)}"
+    let spreads = ""
+    for i in 0..60 { spreads.push("query Q$i{...F} ") }
+    for q in ["subscription $name{$skips}", "$spreads fragment F on Query{f(text:$$$name)}", "{$name}", "{${repeated("$name ", 1)} ${repeated("nope ", 60)}}"] {
+        let problems = r.check(q)
+        assert !problems.is_empty() && refusal(problems).len() <= 4000
+    }
+    let vars = ""
+    let defs = ""
+    for i in 0..40 {
+        vars.push("${if i > 0 { "," } else { "" }}\"v$i\":1")
+        defs.push("$$v$i:String ")
+    }
+    let uses = ""
+    for i in 0..40 { uses.push("a$i:f(text:$$v$i) ") }
+    let found = r.check_request("query($defs){$uses}", .None, "{$vars}")
+    assert found.len() > 1 && refusal(found).len() <= 4000
+    assert QueryError.UnknownField { name: "price" }.message() == "Unknown field price"
+    assert QueryError.UnknownField { name: repeated("é", 500) }.message().len() < 150
+}
+
+// 300 types implement `Face`. The arguments of `T0` have another default.
+priv fn faces(limits: Limits) -> Registry fails { SchemaError } {
+    let objects: Vec<ObjectType> = [ObjectType { name: "Query", fields: [describe_field("face", "Face", false)] }]
+    let f = Field { name: "f", ty: TypeRef { name: "String" }, args: [Input { name: "x", ty: TypeRef { name: "Int" } }] }
+    for i in 0..300 { objects.push(ObjectType { name: "T$i", interfaces: ["Face"], fields: [f.clone()] }) }
+    objects[1].fields[0].args[0].fallback = .Some(int_value(7))
+    objects[2].fields[0].args.push(Input { name: "more", ty: TypeRef { name: "Int" }, fallback: .Some(int_value(8)) })
+    Registry.build(Schema { objects, interfaces: [ObjectType { name: "Face", fields: [f] }], limits })?
+}
+
+test "equal arguments of implementing types are bound once" {
+    let r = faces(Limits { values: 100 })?
+    let uses = ""
+    for i in 0..10 { uses.push("a$i:f(x:1) ") }
+    assert r.check_request("{face{$uses}}", .None, "{}").is_empty()
+    let plan = resolve_fields(r, "{face{f}}", .None, "{}", false)?
+    let shown: Vec<str> = []
+    for name in ["T0", "T1", "T2"] { shown.push(std.json.encode(plan[2].arguments_for(name))) }
+    assert shown == [r#"{"x":7}"#, r#"{"more":8}"#, "{}"]
+    // Types that need a value of their own still pay for it.
+    assert faces(Limits { values: 5 })?.check_request("{face{f(x:1)}}", .None, "{}").len() == 1
+}
+
+test "every document has its own key for tables of names" {
+    assert table_key("{a}").hash13("a") != table_key("{b}").hash13("a")
+    assert table_key("{a}").hash13("a") == table_key("{a}").hash13("a")
+}

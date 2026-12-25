@@ -38,10 +38,15 @@ pub fn Book.new(move schema: graft.Schema) -> Book {
     for i in 0..from.enums.len() { book.entries.insert(from.enums[i].name.clone(), Entry { kind: .Enum, at: i }) }
     for i in 0..from.inputs.len() { book.entries.insert(from.inputs[i].name.clone(), Entry { kind: .Input, at: i }) }
     for i in 0..from.scalars.len() { book.entries.insert(from.scalars[i].name.clone(), Entry { kind: .Scalar, at: i }) }
-    for root in book.roots() { book.names.push(book.root_type(root) ?? "") }
+    let seen: Set<str> = Set.new()
+    for root in book.roots() {
+        let name = book.root_type(root) ?? ""
+        let _ = seen.insert(name.clone())
+        book.names.push(name)
+    }
     for kind in [Kind.Object, .Interface, .Union, .Input, .Enum, .Scalar] {
         let owned = book.names_of(kind)
-        for name in owned { if !book.names.contains(name) { book.names.push(name.clone()) } }
+        for name in owned { if seen.insert(name.clone()) { book.names.push(name.clone()) } }
     }
     if (try graft.Registry.build(from.clone())) is .Ok(registry) {
         book.sdl = registry.sdl()
@@ -79,8 +84,8 @@ pub fn Book.root_type(b: Book, keyword: str) -> Option<str> {
 }
 
 pub fn Book.kind(b: Book, name: str) -> Option<Kind> {
-    if b.entries.get_view(name) is .Some(e) { return .Some(e.kind) }
     if graft.builtin(name) { return .Some(.Scalar) }
+    if b.entries.get_view(name) is .Some(e) { return .Some(e.kind) }
     .None
 }
 
@@ -177,7 +182,7 @@ pub fn Book.type_at(b: Book, keyword: str, path: str) -> Option<str> {
     let .Some(name) = b.root_type(keyword) else { return .None }
     if path.is_empty() { return .Some(name) }
     for step in path.split(".") {
-        if step.starts_with("<") {
+        if step.starts_with("<") && step.ends_with(">") {
             if step.len() > 2 { name = step[1..step.len() - 1].clone() }
             continue
         }

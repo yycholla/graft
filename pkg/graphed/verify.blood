@@ -100,6 +100,7 @@ priv struct TypePair {
 }
 
 // A comparison in the generated SQL, reported if PostgreSQL has no operator for it.
+// Without a second type, the first one must have an order.
 priv struct Comparison {
     priv types: TypePair,
     priv problem: PgProblem,
@@ -154,9 +155,12 @@ priv const TEXT: i64 = 25
 priv const OID: i64 = 26
 priv const FLOAT4: i64 = 700
 priv const FLOAT8: i64 = 701
+priv const BPCHAR: i64 = 1042
 priv const DATE: i64 = 1082
+priv const TIME: i64 = 1083
 priv const TIMESTAMP: i64 = 1114
 priv const TIMESTAMPTZ: i64 = 1184
+priv const TIMETZ: i64 = 1266
 priv const UUID: i64 = 2950
 
 priv const CAN_UPDATE: i64 = 4
@@ -183,6 +187,15 @@ priv fn Report.compare(mut r: Report, a: i64, b: i64, owner: str, field: str, mo
         types: TypePair { a, b },
         problem: PgProblem { severity: .Error, owner: owner.clone(), field: field.clone(), message },
     })
+}
+
+priv fn Report.sort(mut r: Report, oid: i64, owner: str, field: str, move message: str) {
+    r.compare(oid, if ordered(oid) { oid } else { 0 }, owner, field, move message)
+}
+
+// Common types that need no question about their order.
+priv fn ordered(oid: i64) -> bool {
+    value_kind(oid) != "str" || zoneless(oid) || oid == TEXT || oid == TIMESTAMPTZ || oid == UUID
 }
 
 /// Compare a graph with the connected PostgreSQL, as the role that serves its
@@ -323,15 +336,24 @@ priv fn read_indexes(names: str) -> Vec<LiveIndex> needs { sql.Db } fails { sql.
 }
 
 // The pairs that `=` does not accept, by the rules PostgreSQL uses to choose an
-// operator: visible in search_path, with implicit casts only. Enums, arrays,
-// ranges and composite types equal their own kind through polymorphic operators.
+// operator: visible in search_path, with implicit casts only. Enums, ranges and
+// composite types equal their own kind through polymorphic operators. An array
+// compares its elements, and like a sort that needs an operator class.
 priv fn incomparable(pairs: Vec<TypePair>) -> Vec<TypePair> needs { sql.Db } fails { sql.Error } {
     let json = std.json.encode(pairs)
     sql"""
         SELECT w.a, w.b FROM jsonb_to_recordset($json::jsonb) AS w(a bigint, b bigint)
         JOIN pg_catalog.pg_type l ON l.oid = w.a::oid
-        JOIN pg_catalog.pg_type r ON r.oid = w.b::oid
-        WHERE NOT (w.a = w.b AND l.typtype IN ('e', 'r', 'm', 'c'))
+        JOIN pg_catalog.pg_type r ON r.oid = CASE WHEN w.b = 0 THEN w.a ELSE w.b END::oid
+        JOIN pg_catalog.pg_type e ON e.oid = CASE WHEN l.typcategory = 'A' AND l.typelem <> 0 THEN l.typelem ELSE l.oid END
+        WHERE CASE WHEN w.b = 0 OR (w.a = w.b AND l.typcategory = 'A') THEN
+            e.typtype = 'b' AND (e.oid = l.oid OR e.typcategory <> 'A') AND NOT EXISTS (
+                SELECT 1 FROM pg_catalog.pg_opclass o JOIN pg_catalog.pg_am m ON m.oid = o.opcmethod
+                WHERE o.opcdefault AND (m.amname = 'btree' OR (m.amname = 'hash' AND w.b <> 0))
+                    AND (o.opcintype = e.oid OR EXISTS (SELECT 1 FROM pg_catalog.pg_cast k
+                        WHERE k.castsource = e.oid AND k.casttarget = o.opcintype AND k.castcontext = 'i' AND k.castmethod = 'b'))
+            )
+        ELSE NOT (w.a = w.b AND l.typtype IN ('e', 'r', 'm', 'c'))
             AND NOT (l.typcategory = 'A' AND r.typcategory = 'A')
             AND NOT EXISTS (
                 SELECT 1 FROM pg_catalog.pg_operator o WHERE o.oprname = '=' AND pg_operator_is_visible(o.oid)
@@ -340,6 +362,7 @@ priv fn incomparable(pairs: Vec<TypePair>) -> Vec<TypePair> needs { sql.Db } fai
                     AND (o.oprright = r.oid OR EXISTS (SELECT 1 FROM pg_catalog.pg_cast k
                         WHERE k.castsource = r.oid AND k.casttarget = o.oprright AND k.castcontext = 'i'))
             )
+        END
         """.query_as<TypePair>()?
 }
 
@@ -453,8 +476,11 @@ priv fn check_model(mut r: Report, c: Catalog, route: PgRoute) {
         }
         if !column.filter && !column.sort && !column.group && !column.aggregate { continue }
         let .Some(live) = c.columns.lookup("$id.${column.column}") else { continue }
-        if column.filter || column.sort || column.group {
+        if column.filter {
             r.compare(live.oid, live.oid, model, column.name, "PostgreSQL cannot compare values of type ${live.shown}, so this column cannot be filtered, sorted or grouped")
+        }
+        if column.sort || column.group {
+            r.sort(live.oid, model, column.name, "PostgreSQL cannot sort values of type ${live.shown}, so this column cannot be sorted or grouped")
         }
         if column.aggregate {
             r.extremes.push(Extreme { oid: live.oid, problem: PgProblem {
@@ -486,8 +512,9 @@ priv fn check_fields(mut r: Report, c: Catalog, route: PgRoute, id: str, joined:
         if decode_problem(shape, live) is .Some((severity, message)) {
             r.add(severity, model, column.name, "$id.${column.column} $message")
         }
-        if column.required && !live.required && stores_rows(table) {
-            r.add(.Error, model, column.name, "$id.${column.column} can be null, but the field is not an Option")
+        // The definition of a foreign table can leave out NOT NULL.
+        if column.required && !live.required && (stores_rows(table) || table.kind == "f") {
+            r.add(if table.kind == "f" { .Warning } else { .Error }, model, column.name, "$id.${column.column} can be null, but the field is not an Option")
         }
     }
 }
@@ -516,6 +543,9 @@ priv fn decode_problem(shape: PgShape, live: LiveColumn) -> Option<(PgSeverity, 
     }
     if wants == "int" && bits < column_bits(live.oid) {
         return .Some((.Warning, "has type ${live.shown}, and larger values do not fit into ${shape.kind}"))
+    }
+    if shape.kind.starts_with("u") && live.oid != OID && column_bits(live.oid) > 0 && given == "int" {
+        return .Some((.Warning, "has type ${live.shown}, and negative values do not fit into ${shape.kind}"))
     }
     .None
 }
@@ -560,17 +590,24 @@ priv fn check_unique(mut r: Report, c: Catalog, route: PgRoute, id: str, keys: V
         // Already reported.
         if !c.columns.contains("$id.$name") { return }
     }
-    for index in c.indexes {
-        if index.id != id || !index.single { continue }
-        // A partial index may cover exactly the rows that are not deleted.
-        if index.partial && route.deleted == "" { continue }
-        let covered = true
-        for name in index_names(index) {
-            if !keys.contains(name) { covered = false }
-        }
-        if covered { return }
-    }
+    if c.unique(id, keys, route.deleted != "") { return }
     r.add(.Warning, route.model.name, "", "no unique index covers the key (${std.text.join(keys, ", ")}) of $id, so a write or cursor may meet several rows")
+}
+
+// Whether a unique index has only columns from `keys`. A partial one may cover
+// exactly the rows that are not deleted.
+priv fn Catalog.unique(c: Catalog, id: str, keys: Vec<str>, partial: bool) -> bool {
+    for index in c.indexes {
+        if index.id == id && index.single && (partial || !index.partial) && within(index_names(index), keys) { return true }
+    }
+    false
+}
+
+priv fn within(names: Vec<str>, all: Vec<str>) -> bool {
+    for name in names {
+        if !all.contains(name) { return false }
+    }
+    true
 }
 
 priv fn PgGraphAttrs.need(spec: PgGraphAttrs, why: str) -> Need {
@@ -585,7 +622,7 @@ priv fn check_read(mut r: Report, c: Catalog, route: PgRoute) {
     // Registration reports an invalid order.
     for term in order_terms(spec.order) ?? [] {
         let .Some(live) = read_column(mut r, c, id, term.column, spec.need(", which `order` names")) else { continue }
-        r.compare(live.oid, live.oid, spec.owner, spec.name, "`order` names $id.${term.column}, but PostgreSQL cannot sort values of type ${live.shown}")
+        r.sort(live.oid, spec.owner, spec.name, "`order` names $id.${term.column}, but PostgreSQL cannot sort values of type ${live.shown}")
     }
     if spec.filter != "" && read_column(mut r, c, id, spec.column, spec.need(", which `column` names")) is .Some(live) {
         r.compare(live.oid, BOOL, spec.owner, spec.name, "`filter` needs a boolean column, but $id.${spec.column} has type ${live.shown}")
@@ -632,6 +669,10 @@ priv fn check_edge(mut r: Report, c: Catalog, route: PgRoute, routes: Vec<PgRout
     let name = "$keyed.${result.column} (${live.shown})"
     r.compare(live.oid, key_oid(spec.kind), spec.owner, spec.name, "PostgreSQL cannot compare $name with ${spec.kind} keys without a cast. Check `kind`")
     check_index(mut r, c, keyed, result.column, spec)
+    if !spec.many && !spec.aggregate && c.indexed && known_table(c, keyed) is .Some(table) && stores_rows(table) &&
+        !c.unique(keyed, [result.column.clone()], route.deleted != "" || spec.through != "") {
+        r.add(.Warning, spec.owner, spec.name, "no unique index covers $keyed.${result.column}, so a parent may match several rows, which is an error")
+    }
     for owner in routes {
         if owner.model.name != spec.owner { continue }
         let .Some(parent) = field_column(owner, spec.parent) else { return }
@@ -643,10 +684,34 @@ priv fn check_edge(mut r: Report, c: Catalog, route: PgRoute, routes: Vec<PgRout
         if spec.filterable {
             r.compare(live.oid, from.oid, spec.owner, spec.name, "PostgreSQL cannot compare $name with $origin without a cast, so filters on this relationship fail")
         }
-        if spec.kind == "uuid" && from.texty {
+        if spec.kind == "uuid" && never_uuid(from.oid) {
+            r.add(.Error, spec.owner, spec.name, "$origin can never be cast to uuid")
+        } else if spec.kind == "uuid" && from.oid != UUID && (from.texty || from.builtin) {
             r.add(.Warning, spec.owner, spec.name, "$origin is cast to uuid, so one malformed value fails the whole read")
         }
+        if spec.kind == "text" {
+            check_spelling(mut r, spec, "$source.${parent.column}", parent, from)
+            // Pages and aggregates never read the key of a related row.
+            if spec.page == "" && !spec.aggregate { check_spelling(mut r, spec, "$keyed.${result.column}", result, live) }
+        }
+        if spec.required && !parent.required {
+            r.add(.Warning, spec.owner, spec.name, "`required` needs a value, but the key ${spec.owner}.${spec.parent} can be null")
+        }
         return
+    }
+}
+
+// Their text is too short for a uuid or has other characters.
+priv fn never_uuid(oid: i64) -> bool {
+    value_kind(oid) != "str" || zoneless(oid) || oid == TIMESTAMPTZ || oid == TIME || oid == TIMETZ
+}
+
+// The generated SQL compares text keys with the stored value.
+priv fn check_spelling(mut r: Report, spec: PgGraphAttrs, place: str, column: PgColumn, live: LiveColumn) {
+    if column.format == "upper" {
+        r.add(.Warning, spec.owner, spec.name, "$place is read in upper case but compared as it is stored, so some keys do not match")
+    } else if column.format == "" && live.oid == BPCHAR {
+        r.add(.Warning, spec.owner, spec.name, "$place (${live.shown}) is read with trailing spaces but compared without them, so some keys do not match. Add `format: \"text\"`")
     }
 }
 
@@ -670,7 +735,11 @@ priv fn check_broad(mut r: Report, c: Catalog, route: PgRoute, kind: BroadWrite)
     match kind {
         .CreateMany => {
             check_write(mut r, c, route, .Create)
-            r.merges.push(route.spec.need(""))
+            if known_table(c, table_id(route.relation)) is .Some(table) && table.kind == "f" {
+                r.add(.Error, route.spec.owner, route.spec.name, "createMany needs a table of this database, because PostgreSQL cannot MERGE into a foreign table")
+            } else {
+                r.merges.push(route.spec.need(""))
+            }
         },
         .UpdateMany => check_write(mut r, c, route, .Update),
         .DeleteMany => check_write(mut r, c, route, .Delete),
@@ -698,15 +767,13 @@ priv fn check_conflict(mut r: Report, c: Catalog, route: PgRoute) {
         if c.columns.lookup("$id.$name") is .Some(live) && !live.updatable { denied.push(name.clone()) }
     }
     if !denied.is_empty() { r.add(.Error, spec.owner, spec.name, "the role needs UPDATE on $id (${std.text.join(denied, ", ")})") }
-    if !c.indexed || known_table(c, id).is_none() { return }
+    let .Some(table) = known_table(c, id) else { return }
+    // PostgreSQL uses the indexes of the table behind a view.
+    if !c.indexed || table.kind == "v" { return }
     for index in c.indexes {
         let names = index_names(index)
-        if index.id != id || !index.single || (index.partial && route.deleted == "") || names.len() != target.len() { continue }
-        let same = true
-        for name in names {
-            if !target.contains(name) { same = false }
-        }
-        if same { return }
+        if index.id != id || !index.single || (index.partial && route.deleted == "") { continue }
+        if within(names, target) && within(target, names) { return }
     }
     r.add(.Error, spec.owner, spec.name, "no unique index has exactly the columns of `conflict` (${std.text.join(target, ", ")}) on $id")
 }
@@ -737,14 +804,15 @@ priv fn check_write(mut r: Report, c: Catalog, route: PgRoute, action: WriteActi
         let .Some(live) = c.columns.lookup("$id.${column.column}") else { continue }
         if live.fixed { r.add(.Error, spec.owner, spec.name, "$id.${column.column} is generated by PostgreSQL and cannot be written") }
         if !(if action == .Create { live.insertable } else { live.updatable }) { denied.push(column.column.clone()) }
-        if action == .Create && column.create && live.required && !live.filled {
+        if !live.required || !writes_column(column, action) { continue }
+        let bare = action == .Create && !live.filled
+        if bare && column.optional {
             // A trigger can still supply the value.
-            if column.optional {
-                let severity: PgSeverity = if table.triggered { .Warning } else { .Error }
-                r.add(severity, spec.owner, spec.name, "$id.${column.column} is NOT NULL without a default, so `optional` lets clients omit a needed value")
-            } else if !column.required {
-                r.add(.Warning, spec.owner, spec.name, "$id.${column.column} is NOT NULL without a default, but the input accepts null")
-            }
+            let severity: PgSeverity = if table.triggered { .Warning } else { .Error }
+            r.add(severity, spec.owner, spec.name, "$id.${column.column} is NOT NULL without a default, so `optional` lets clients omit a needed value")
+        } else if !column.required {
+            // A default does not replace a null.
+            r.add(.Warning, spec.owner, spec.name, "$id.${column.column} is NOT NULL${if bare { " without a default" } else { "" }}, but the input accepts null")
         }
     }
     if !denied.is_empty() { r.add(.Error, spec.owner, spec.name, "the role needs $verb on $id (${std.text.join(denied, ", ")})") }
@@ -773,7 +841,7 @@ priv fn check_delete(mut r: Report, c: Catalog, route: PgRoute, table: LiveTable
     let place = "${table.id}.${route.deleted}"
     if live.fixed { r.add(.Error, spec.owner, spec.name, "$place is generated by PostgreSQL and cannot be written") }
     if !live.updatable { r.add(.Error, spec.owner, spec.name, "the role needs UPDATE on $place, because this delete is soft") }
-    if !live.texty && (live.oid == UUID || value_kind(live.oid) != "str") {
+    if live.builtin && !live.texty && !zoneless(live.oid) && live.oid != TIMESTAMPTZ && live.oid != TIME && live.oid != TIMETZ {
         r.add(.Error, spec.owner, spec.name, "a soft delete stores now(), but $place has type ${live.shown}")
     }
 }

@@ -48,7 +48,8 @@ pub fn serve(move server: http.BoundServer, workers: http.WorkerConfig, signals:
 
 /// Like `serve`, and also run `StreamHandler` for the subscriptions that
 /// `start` hands to `Streams`. When the server stops they end without a
-/// `complete` event, so that clients reconnect.
+/// `complete` event, so that clients reconnect. To serve again, provide a new
+/// `Streams.Threads`, because the old one refuses every subscription.
 pub fn serve_streams(move server: http.BoundServer, workers: http.WorkerConfig, signals: std.sys.SignalWatcher)
     needs { http.Exchange, http.WorkerHandler, Streams, StreamHandler, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
     fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded }

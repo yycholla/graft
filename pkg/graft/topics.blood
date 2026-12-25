@@ -26,8 +26,17 @@ pub struct TopicLimits {
     /// Most events waiting for one subscriber. One that falls further behind
     /// receives those events, and then its stream fails.
     pub waiting: u64 = 100,
+    /// Most memory for the events waiting for one subscriber, estimated as 64
+    /// bytes for each JSON value and key plus their text. A larger event is
+    /// still delivered when nothing else waits.
+    pub waiting_bytes: u64 = 1048576,
     /// How long `next` waits before it returns `Waiting`.
     pub wait_ms: u64 = 250,
+}
+
+priv struct Queued {
+    priv value: std.json.Value,
+    priv size: u64,
 }
 
 priv struct Listener {
@@ -35,19 +44,25 @@ priv struct Listener {
     priv id: u64 = 0,
     priv uses: u64 = 0,
     priv topic: str = "",
-    priv events: Vec<std.json.Value> = [],
+    priv events: Vec<Queued> = [],
     // Events before this one were delivered.
     priv from: u64 = 0,
+    // The size of the events that wait.
+    priv bytes: u64 = 0,
     priv behind: bool = false,
     priv cut: bool = false,
 }
 
-priv fn Listener.take(mut l: Listener) -> Option<SourceEvent> {
+priv fn take_event(mut l: Listener) -> Option<SourceEvent> {
     if l.from < l.events.len() {
-        let value = std.mem.replace<std.json.Value>(mut l.events[l.from], .Null)
+        let Queued { value, size } = std.mem.replace<Queued>(mut l.events[l.from], Queued { value: .Null, size: 0 })
         l.from += 1
-        if l.from == l.events.len() {
-            l.events.clear()
+        l.bytes -= size
+        // Moving at most as many events as were delivered keeps the average cost constant.
+        if l.from * 2 >= l.events.len() {
+            let rest = l.events.len() - l.from
+            for i in 0..rest { l.events.swap(i, l.from + i) }
+            l.events.truncate(rest)
             l.from = 0
         }
         return .Some(.Value { value })
@@ -57,27 +72,64 @@ priv fn Listener.take(mut l: Listener) -> Option<SourceEvent> {
     .None
 }
 
+priv fn queue_event(mut l: Listener, value: std.json.Value, size: u64, limits: TopicLimits) {
+    if l.behind || l.cut { return }
+    let count = l.events.len() - l.from
+    if count >= limits.waiting || (count > 0 && l.bytes + size > limits.waiting_bytes) {
+        l.behind = true
+        return
+    }
+    l.events.push(Queued { value: value.clone(), size })
+    l.bytes += size
+}
+
+// Rounded up from the size of a `std.json.Value`.
+priv const VALUE_BYTES: u64 = 64
+
+// JSON text would be a poor measure, because a list of digits takes thirty
+// times its text.
+priv fn memory_of(value: std.json.Value) -> u64 {
+    match value {
+        .Str { value: text } => VALUE_BYTES + text.len(),
+        .Number { value: number } => VALUE_BYTES + number.text.len(),
+        .List { items } => {
+            let total = VALUE_BYTES
+            for i in 0..items.len() { total += memory_of(items.get(i)) }
+            total
+        },
+        .Object { keys, values } => {
+            let total = VALUE_BYTES
+            for i in 0..keys.len() { total += VALUE_BYTES + keys.get(i).len() }
+            for i in 0..values.len() { total += memory_of(values.get(i)) }
+            total
+        },
+        _ => VALUE_BYTES,
+    }
+}
+
+// Call this after the event is stored. Whoever takes a permit that is still
+// there looks for events afterwards, so that one is enough.
+priv fn wake(signal: std.sync.Semaphore) {
+    if signal.available_permits() == 0 { signal.release(1) }
+}
+
 pub layer Topics.Memory(limits: TopicLimits): Topics {
     let places: std.sync.Mutex<Vec<Listener>> = empty_places(limits)
     // One per place. A permit means that the place may have an event.
     let signals: Vec<std.sync.Semaphore> = closed_signals(limits)
 
     fn publish(topic: str, value: std.json.Value) -> u64 {
+        let size = memory_of(value)
         let reached = places.with { mut ls => {
             let found: Vec<u64> = []
             for i in 0..ls.len() {
                 if ls[i].id == 0 || ls[i].topic != topic { continue }
                 found.push(i)
-                if ls[i].behind || ls[i].cut { continue }
-                if ls[i].events.len() - ls[i].from >= limits.waiting {
-                    ls[i].behind = true
-                } else {
-                    ls[i].events.push(value.clone())
-                }
+                queue_event(mut ls[i], value, size, limits)
             }
             found
         } }
-        for i in reached { signals[i].release(1) }
+        for i in reached { wake(signals[i]) }
         reached.len()
     }
 
@@ -89,6 +141,8 @@ pub layer Topics.Memory(limits: TopicLimits): Topics {
                 let uses = ls[i].uses + 1
                 let id = uses * ls.len() + i
                 ls[i] = Listener { id, uses, topic: topic.clone() }
+                // Left over from the subscriber before. No event is stored yet.
+                while signals[i].try_acquire_one() {}
                 return .Some(id)
             }
             .None
@@ -101,7 +155,7 @@ pub layer Topics.Memory(limits: TopicLimits): Topics {
         // A permit can be left over from an event that was already taken.
         for round in 0..2 {
             let (open, event) = places.with { mut ls => {
-                if stream == 0 || ls[i].id != stream { (false, Option<SourceEvent>.None) } else { (true, ls[i].take()) }
+                if stream == 0 || ls[i].id != stream { (false, Option<SourceEvent>.None) } else { (true, take_event(mut ls[i])) }
             } }
             if !open { return .Done }
             if event is .Some(found) { return found }
@@ -124,7 +178,7 @@ pub layer Topics.Memory(limits: TopicLimits): Topics {
                 if ls[i].id != 0 { ls[i].cut = true }
             }
         } }
-        for i in 0..signals.len() { signals[i].release(1) }
+        for i in 0..signals.len() { wake(signals[i]) }
     }
 }
 

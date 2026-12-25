@@ -25,11 +25,11 @@ pub fn rows(b: Book, s: Desk) -> Vec<Row> {
     let o = outline(d.query)
     let block = d.block(o, s.keyword)
     let root = b.root_type(s.keyword) ?? ""
-    under(b, s, d, o, block, root, "", 0, mut out)
+    under(b, s, d.query, members_of(d.variables), o, block, root, "", 0, mut out)
     out
 }
 
-priv fn under(b: Book, s: Desk, d: Draft, o: Outline, block: Option<u64>, owner: str, path: str, depth: u64, mut out: Vec<Row>) {
+priv fn under(b: Book, s: Desk, query: str, variables: Option<(Vec<str>, Vec<std.json.Value>)>, o: Outline, block: Option<u64>, owner: str, path: str, depth: u64, mut out: Vec<Row>) {
     for f in b.fields(owner) {
         if out.len() >= MAX_ROWS { return }
         let at = joined(path, f.name)
@@ -39,10 +39,11 @@ priv fn under(b: Book, s: Desk, d: Draft, o: Outline, block: Option<u64>, owner:
         out.push(Row { path: at.clone(), name: f.name.clone(), ty: f.ty.clone(), depth, on: pick is .Some(_), open, deep: deep || !f.args.is_empty(), deprecated: f.deprecated is .Some(_) })
         if !open { continue }
         for a in f.args {
-            let fill: Filling = if pick is .Some(i) { filling(d, o, o.picks[i], a.name) } else { .Absent }
+            if out.len() >= MAX_ROWS { return }
+            let fill: Filling = if pick is .Some(i) { filled(query, variables, o.picks[i], a.name) } else { .Absent }
             out.push(Row { path: at.clone(), name: a.name.clone(), ty: a.ty.clone(), depth: depth + 1, on: !(fill is .Absent), required: a.ty.non_null() && a.fallback is .None, deprecated: a.deprecated is .Some(_), argument: .Some(fill) })
         }
-        if deep { under(b, s, d, o, block, f.ty.name, at, depth + 1, mut out) }
+        if deep { under(b, s, query, variables, o, block, f.ty.name, at, depth + 1, mut out) }
     }
     for m in b.members(owner) {
         if out.len() >= MAX_ROWS { return }
@@ -50,6 +51,6 @@ priv fn under(b: Book, s: Desk, d: Draft, o: Outline, block: Option<u64>, owner:
         let on = if block is .Some(i) { o.find(i, at) is .Some(_) } else { false }
         let open = s.open.contains("${s.keyword}:$at")
         out.push(Row { path: at.clone(), name: "on $m", ty: graft.TypeRef { name: m.clone() }, depth, on, open, deep: true })
-        if open { under(b, s, d, o, block, m, at, depth + 1, mut out) }
+        if open { under(b, s, query, variables, o, block, m, at, depth + 1, mut out) }
     }
 }

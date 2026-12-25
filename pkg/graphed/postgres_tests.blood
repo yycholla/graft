@@ -15,6 +15,48 @@ test "derived postgres projection" {
     assert q.param_count() == 1
 }
 
+@derive(Copy, PgModel, sql.Row, std.Json, graft.Object)
+@PgModel(table: "probes")
+priv struct ProbeRow {
+    @graft.Object(id: true) @PgModel(key: true) pub id: i64,
+    @graft.Object(expose: true) pub level: Option<f64>,
+    @PgModel(column: "next_id") pub nextId: Option<i64>,
+}
+
+@derive(PgGraph)
+priv struct ProbeGraph {
+    @PgGraph(page: "ProbePage", cursors: true) pub probes: ProbeRow,
+    @PgGraph(owner: "ProbeRow", parent: "nextId", kind: "integer") pub next: ProbeRow,
+}
+
+test "a number that JSON cannot hold is a field error and not null" {
+    let r = ProbeGraph.pg_schema()?
+    let zero: f64 = 0.0
+    provide { Unrestricted, sql.Recorder(.Postgres), ProbeGraph.Routes, PgResolver } {
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id", "level", "nextId", "#cursor"], items: [
+            sql.Record { vals: [.Int(1), .Real(zero / zero), .Null, .Text("[1]")] },
+            sql.Record { vals: [.Int(2), .Null, .Null, .Text("[2]")] },
+            sql.Record { vals: [.Int(3), .Real(2.5), .Int(4), .Text("[3]")] },
+        ] })
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id", "level", "nextId"], items: [sql.Record { vals: [.Int(4), .Real(1.0 / zero), .Null] }] })
+        let answer = r.execute("{probes{items{id level next{level}}}}", "{}")?
+        assert answer.starts_with(r#"{"data":{"probes":{"items":[{"id":"1","level":null,"next":null},{"id":"2","level":null,"next":null},{"id":"3","level":2.5,"next":{"level":null}}]}}"#)
+        assert answer.split("Float cannot represent a non-finite number").len() == 3
+        assert answer.contains(r#""path":["probes","items",0,"level"]"#) && answer.contains(r#""path":["probes","items",2,"next","level"]"#)
+    }
+}
+
+@derive(PgModel, sql.Row, std.Json, graft.Object)
+@PgModel(table: "slots")
+priv struct SlotRow {
+    @graft.Object(scalar: "DateTime") @PgModel(format: "utc") pub at: str,
+}
+
+// `to_char` gives null for an infinite timestamp, which a plain `str` cannot hold.
+test "the utc format keeps an infinite timestamp as text" {
+    assert SlotRow.pg_projection() == r#"COALESCE(to_char(t."at" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') || '+00:00', t."at"::text) AS "at""#
+}
+
 priv layer PgFailure: PgRoutes {
     fn load(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, graft.Fault>> fails { sql.Error } {
         fail .Connection

@@ -247,3 +247,29 @@ test "a waiting source keeps the subscription open" {
         Subscription.cancel(move s)
     }
 }
+
+test "a read-only subscription cannot reach the mutation root" {
+    let r = Registry.build(Schema {
+        mutation: .Some("Mutation"), subscription: .Some("Subscription"), allow_root_references: true,
+        objects: [
+            ObjectType { name: "Query", fields: [describe_field("ok", "String", false)] },
+            ObjectType { name: "Mutation", fields: [describe_field("wipe", "String", false)] },
+            ObjectType { name: "Tick", fields: [describe_field("root", "Mutation", false), describe_field("n", "Int", false)] },
+            ObjectType { name: "Subscription", fields: [describe_field("tick", "Tick", false)] },
+        ],
+    })?
+    let write = "subscription {tick{n root{wipe}}}"
+    provide { Unrestricted, Script([]) } {
+        match (try r.subscribe_query(write, .None, "{}")) {
+            .Ok(s) => {
+                Subscription.cancel(move s)
+                assert false
+            },
+            .Err(refused) => { assert refused.error is .MutationNotAllowed },
+        }
+        assert Log.text() == ""
+        Subscription.cancel(move r.subscribe_query("subscription {tick{n}}", .None, "{}")?)
+        Subscription.cancel(move r.subscribe(write, .None, "{}")?)
+        assert Log.text() == "open tick {};close 7;open tick {};close 7;"
+    }
+}

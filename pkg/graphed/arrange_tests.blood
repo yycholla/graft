@@ -120,6 +120,10 @@ test "refused arguments never reach SQL" {
             let answer = r.execute("$head{books($args){items{id}} __typename}", r#"{"n":null}"#)?
             assert answer.contains("\"message\":\"$message\"") && answer.contains("\"code\":\"${refused_code(message)}\"")
         }
+        for name in ["limit", "offset"] {
+            let answer = r.execute("{shelf($name:-1){id}}", "{}")?
+            assert answer.contains("$name cannot be negative") && answer.contains("BAD_USER_INPUT")
+        }
         assert statements().is_empty()
         // Columns that did not opt in are not part of the schema.
         assert (try r.execute("{books(filter:{shelf:{eq:1}}){items{id}}}", "{}")).is_err()
@@ -164,6 +168,27 @@ test "cursor pages read one extra row and count only on request" {
         let (count, bound) = last_statement()
         assert count.starts_with("SELECT count(*)") && count.contains("t.shelf < 3") && count.contains(r#"t."deleted_at" IS NULL"#)
         assert bound == [.Text(r#"{"title":"T"}"#)]
+    }
+}
+
+test "a page accepts every cursor that it hands out" {
+    let r = book_schema()?
+    let query = "query($$a:String){books(first:1,after:$$a){pageInfo{endCursor}}}"
+    provide { sql.Recorder(.Postgres), Reader, BookGraph.Routes, PgResolver } {
+        // A long text, a jsonb object and an array.
+        for place in ["[\"${"x".repeat(100000)}\",#]", r#"[{"a":[1]},#]"#, r#"[["a"],#]"#] {
+            sql.RecorderCtrl.push_rows(book_rows(1, place))
+            let end = std.json.encode(std.json.decode<std.json.Value>(r.execute(query, "{}")?)?.get("data")?.get("books")?.get("pageInfo")?.get("endCursor")?)
+            sql.RecorderCtrl.push_rows(book_rows(0, ""))
+            assert r.execute(query, "{\"a\":$end}")? == r#"{"data":{"books":{"pageInfo":{"endCursor":null}}}}"#
+        }
+        // A longer cursor would not fit into a request.
+        sql.RecorderCtrl.push_rows(book_rows(1, "[\"${"x".repeat(400000)}\",#]"))
+        let answer = r.execute("{books(first:1){items{id} pageInfo{endCursor}}}", "{}")?
+        assert answer.contains(r#""items":[{"id":"0"}]"#) && answer.contains("The order values of this row are too long for a cursor")
+        let sent = statements().len()
+        assert r.execute(query, "{\"a\":\"${"x".repeat(520001)}\"}")?.contains("Invalid after cursor for this order")
+        assert statements().len() == sent
     }
 }
 

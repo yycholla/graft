@@ -166,6 +166,8 @@ priv fn load_roots<P: graft.Object + Link + sql.Table + sql.Row, C: graft.Object
     if Link.single<P>() && visible != 1 { fail .Cardinality { field: Link.edge_name<P>() } }
     let groups = load_children_for<C>(ids)?
     let roots: Vec<RootValue> = []
+    // Each request copies its rows.
+    let copied: u64 = 0
     for request in requests {
         let rows: Vec<std.json.Value> = []
         for parent in parents {
@@ -178,8 +180,11 @@ priv fn load_roots<P: graft.Object + Link + sql.Table + sql.Row, C: graft.Object
                 } else {
                     window_value(Link.edge_name<C>(), Link.single<C>(), [], request.children)?
                 }
+                if children is .List { items } { copied += items.len() }
                 row.push("children", children)
             }
+            copied += 1
+            if copied > ROWS_MOST { fail .Limit }
             rows.push(row.finish())
         }
         let value = window_value(Link.edge_name<P>(), Link.single<P>(), rows, Window {})?

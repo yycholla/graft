@@ -21,3 +21,29 @@ test "only objects with a topic are forwarded" {
         assert graft.Topics.listen(r#"notes:7 {"topic":"notes:7","action":"UPDATED"}"#) == .Some(1)
     }
 }
+
+// Signs one client in and then says nothing until the client gives up.
+priv fn mute_server(listener: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let client = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move client)
+    // AuthenticationOk, BackendKeyData and ReadyForQuery.
+    let hello: Vec<u8> = ['R', 0, 0, 0, 8, 0, 0, 0, 0, 'K', 0, 0, 0, 12, 0, 0, 0, 1, 0, 0, 0, 2, 'Z', 0, 0, 0, 5, 'I']
+    std.sys.Net.send(client, hello)?
+    let heard = std.bytes.Bytes.new()
+    while std.sys.Net.recv(client, mut heard)? > 0 {}
+}
+
+test "a server that never answers LISTEN counts as lost" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Heard, sql.Recorder(.Postgres) } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let pg = pg.Config { host: "127.0.0.1", port: std.sys.Net.local_port(listener)?, user: "u", database: "d", sslmode: .Disable }
+        let stop = std.sync.WaitFlag.new()
+        defer stop.close()
+        scope {
+            let server = fork { (try mute_server(listener)).is_ok() }
+            assert (try follow(ListenConfig { pg, beat_ms: 1 }, stop, { => assert false })) is .Err(.Io(_))
+            assert std.tasks.Task.join_ok(move server)
+        }
+    }
+}

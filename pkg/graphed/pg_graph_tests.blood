@@ -141,3 +141,114 @@ test "generated graph binds enum and scalar serializers without SQL format expre
 test "generated graph rejects unregistered numeric custom scalars before SQL" {
     assert (try TicketGraph.pg_schema()) is .Err(.UnknownType { name: "TicketCode" })
 }
+
+@derive(Copy, PgGraph)
+priv struct PeerList {
+    pub writers: WriterRow,
+    @PgGraph(owner: "WriterRow", parent: "bossId", result: "bossId", kind: "integer", many: true) pub peers: WriterRow,
+}
+
+test "a plain relationship list hands out a bounded number of rows" {
+    let r = PeerList.pg_schema()?
+    provide { Unrestricted, sql.Recorder(.Postgres), PeerList.Routes, PgResolver } {
+        sql.RecorderCtrl.push_rows(peer_rows(400, false))
+        sql.RecorderCtrl.push_rows(peer_rows(300, false))
+        assert r.execute("{writers{peers{id}}}", "{}")?.contains("Too many rows. Ask for smaller pages")
+        // One row more than the bound tells a full list from a cut one.
+        assert last_statement().0.ends_with(" LIMIT 100001")
+    }
+}
+
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(table: "nodes")
+priv struct NodeRow {
+    @graft.Object(expose: true) @PgModel(format: "upper") pub id: str,
+    @PgModel(column: "boss_id") pub bossId: Option<str>,
+}
+
+@derive(PgGraph)
+priv struct NodeGraph {
+    pub nodes: NodeRow,
+    @PgGraph(owner: "NodeRow", parent: "bossId") pub boss: NodeRow,
+}
+
+test "a relationship finds a uuid in any spelling" {
+    let r = NodeGraph.pg_schema()?
+    let upper = "AAAAAAAA-0000-0000-0000-000000000001"
+    provide { Unrestricted, sql.Recorder(.Postgres), NodeGraph.Routes, PgResolver } {
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id", "bossId"], items: [
+            sql.Record { vals: [.Text("B"), .Text("aaaaaaaa-0000-0000-0000-000000000001")] },
+            sql.Record { vals: [.Text("C"), .Text("{aaaaaaaa000000000000000000000001}")] },
+        ] })
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id", "bossId"], items: [sql.Record { vals: [.Text(upper.clone()), .Null] }] })
+        assert r.execute("{nodes{boss{id}}}", "{}")? == "{\"data\":{\"nodes\":[{\"boss\":{\"id\":\"$upper\"}},{\"boss\":{\"id\":\"$upper\"}}]}}"
+    }
+}
+
+test "a related row without a parent is an error" {
+    let r = NodeGraph.pg_schema()?
+    provide { Unrestricted, sql.Recorder(.Postgres), NodeGraph.Routes, PgResolver } {
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id", "bossId"], items: [sql.Record { vals: [.Text("B"), .Text("a")] }] })
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id", "bossId"], items: [sql.Record { vals: [.Text("c"), .Null] }] })
+        assert r.execute("{nodes{boss{id}}}", "{}")?.contains("A related row has a key that no parent asked for")
+    }
+}
+
+@derive(Copy, PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(table: "switches")
+priv struct SwitchRow {
+    @graft.Object(id: true) @PgModel(key: true) pub id: i64,
+    @PgModel(column: "is_live") pub live: bool,
+}
+
+@derive(Copy, PgGraph)
+priv struct SwitchPages {
+    @PgGraph(page: "SwitchPage", cursors: true, filter: "isLive", column: "is_live") pub switches: SwitchRow,
+}
+
+@derive(Copy, PgGraph)
+priv struct SwitchList {
+    @PgGraph(filter: "isLive", column: "is_live") pub switches: SwitchRow,
+}
+
+// Refuses one column, named by its field.
+priv layer NoLive: graft.Access, SqlAccess {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+    fn rows(model: str) -> RowScope { .All }
+    fn queryable(model: str, field: str) -> bool { model != "SwitchRow" || field != "live" }
+}
+
+test "totalCount repeats the graph's own filter" {
+    let r = SwitchPages.pg_schema()?
+    provide { Unrestricted, sql.Recorder(.Postgres), SwitchPages.Routes, PgResolver } {
+        for (filter, bound) in [
+            ("{isLive:true}", Option<bool>.Some(true)), ("{isLive:false}", .Some(false)), ("{isLive:null}", .None), ("{}", .None), ("null", .None),
+        ] {
+            sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id", "live", "#cursor"], items: [sql.Record { vals: [.Int(1), .Bool(true), .Text("[1]")] }] })
+            sql.RecorderCtrl.push_rows(sql.Rows { columns: ["count"], items: [sql.Record { vals: [.Int(7)] }] })
+            assert r.execute("{switches(filter:$filter){totalCount items{id}}}", "{}")? == r#"{"data":{"switches":{"totalCount":7,"items":[{"id":"1"}]}}}"#
+            let (count, params) = last_statement()
+            assert count.starts_with("SELECT count(*)") && count.contains(r#"t."is_live" ="#) == bound.is_some()
+            if bound is .Some(value) { assert params == [.Bool(value)] } else { assert params.is_empty() }
+        }
+    }
+}
+
+test "the policy decides about the graph's own filter" {
+    let paged = SwitchPages.pg_schema()?
+    let plain = SwitchList.pg_schema()?
+    provide { NoLive, sql.Recorder(.Postgres) } {
+        provide { SwitchPages.Routes, PgResolver } {
+            assert paged.execute("{switches(filter:{isLive:true}){totalCount}}", "{}")?.contains(r#""code":"FORBIDDEN""#)
+        }
+        provide { SwitchList.Routes, PgResolver } {
+            assert plain.execute("{switches(filter:{isLive:false}){id} __typename}", "{}")?.contains(r#""code":"FORBIDDEN""#)
+            assert statements().is_empty()
+            // Nothing is compared, so there is nothing to refuse.
+            sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id", "live"], items: [] })
+            assert plain.execute("{switches(filter:{isLive:null}){id}}", "{}")? == r#"{"data":{"switches":[]}}"#
+        }
+    }
+}

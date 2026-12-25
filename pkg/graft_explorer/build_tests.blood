@@ -114,3 +114,97 @@ test "every single tick gives a query that the schema accepts" {
         assert whole.query == "" && (whole.variables == "" || whole.variables == "{}")
     }
 }
+
+test "each operation keeps the variables that it still uses" {
+    let b = Book.new(sample_schema())
+    let d = Draft { query: "query A($$limit: Int) { notes(limit: $$limit) { totalCount } }\nquery B($$limit: Int) { members(limit: $$limit) { id } }\n", variables: "{\"limit\": 7}" }
+    d = d.toggle_argument(b, "query", "notes", "limit")
+    assert d.query == "query A { notes { totalCount } }\nquery B($$limit: Int) { members(limit: $$limit) { id } }\n"
+    assert d.variables == "{\"limit\": 7}"
+    d.caret = d.query.len()
+    d = d.toggle_argument(b, "query", "members", "limit")
+    assert d.query == "query A { notes { totalCount } }\nquery B { members { id } }\n" && d.variables == "{}"
+    // The last use takes every definition with it, however little text follows.
+    let short = Draft { query: "query A($$limit: Int) { notes(limit: $$limit) { totalCount } }\nquery B($$limit: Int)" }
+    assert short.toggle_argument(b, "query", "notes", "limit").query == "query A { notes { totalCount } }\nquery B"
+    // A fragment may belong to either operation.
+    let shared = Draft { query: "query A($$n: Int, $$o: Int) { notes(limit: $$n, offset: $$o) { totalCount } ...F }\nfragment F on Query { members(limit: $$n) { id } }" }
+    assert shared.toggle_field(b, "query", "notes").query == "query A($$n: Int) { ...F }\nfragment F on Query { members(limit: $$n) { id } }"
+}
+
+test "several variables leave one list together" {
+    let b = Book.new(sample_schema())
+    for (names, left) in [("a, b, x", "x"), ("x, a, b", "x"), ("a, x, b, y", "x, y"), ("a, b", "")] {
+        let defs = std.text.join(names.split(", ").map({ n => "$$$n: Int" }), ", ")
+        let kept = std.text.join(left.split(", ").filter({ n => !n.is_empty() }).map({ n => "$$$n: Int" }), ", ")
+        let d = Draft { query: "query Q($defs) { notes(limit: $$a, offset: $$b) { totalCount } members(limit: $$x, offset: $$y) { id } }" }
+        let list = if kept.is_empty() { "" } else { "($kept)" }
+        assert d.toggle_field(b, "query", "notes").query == "query Q$list { members(limit: $$x, offset: $$y) { id } }"
+    }
+}
+
+test "an unfinished list is cut without what follows it" {
+    let b = Book.new(sample_schema())
+    for (before, after) in [
+        ("{ notes(limit: 5", "{ notes"),
+        ("{ notes(limit: 5 }", "{ notes}"),
+        ("{ notes(limit: 5 { totalCount } }", "{ notes{ totalCount } }"),
+        ("query Q($$limit: Int { notes(limit: $$limit) { totalCount } }", "query Q { notes { totalCount } }"),
+    ] {
+        assert Draft { query: before.clone() }.toggle_argument(b, "query", "notes", "limit").query == after
+    }
+}
+
+test "what stood on both sides of a cut stays apart" {
+    let b = Book.new(sample_schema())
+    let d = Draft { query: "{ find { ... on Note { id author{id}title } } }" }
+    assert d.toggle_field(b, "query", "find.<Note>.author").query == "{ find { ... on Note { id title } } }"
+    let m = Draft { query: "mutation { updateNote(id:$$a input:{title:\"x\"}zed:1){id} }" }
+    assert m.toggle_argument(b, "mutation", "updateNote", "input").query == "mutation { updateNote(id:$$a zed:1){id} }"
+}
+
+test "nothing is written into a comment" {
+    let b = Book.new(sample_schema())
+    let d = Draft { query: "query Q(\n  $$limit: Int # size\n) { notes(\n  limit: $$limit # first\n) { totalCount } }" }
+    d = d.toggle_argument(b, "query", "notes", "offset")
+    assert d.query == "query Q(\n  $$limit: Int, $$offset: Int # size\n) { notes(\n  limit: $$limit, offset: $$offset # first\n) { totalCount } }"
+    assert Draft { query: "{ notes { totalCount # all" }.toggle_field(b, "query", "notes.items.id").query == "{ notes { totalCount # all\n  items {\n    id\n  }\n"
+}
+
+test "operations never share a variable by accident" {
+    let b = Book.new(sample_schema())
+    let d = Draft { query: "query A($$limit: Int) { notes(limit: $$limit) { totalCount } }\nquery B { members { id } }\n", variables: "{\"limit\": 77}" }
+    d.caret = d.query.len()
+    d = d.toggle_argument(b, "query", "members", "limit")
+    assert d.query.ends_with("query B($$membersLimit: Int) { members(limit: $$membersLimit) { id } }\n")
+    assert d.variables == "{\n  \"limit\": 77,\n  \"membersLimit\": 10\n}"
+}
+
+test "one tick fills in a bounded number of members" {
+    let schema = sample_schema()
+    let wide: Vec<graft.Input> = []
+    for i in 0..12 { wide.push(graft.Input { name: "f$i", ty: need("Wide") }) }
+    schema.inputs.push(graft.InputObject { name: "Wide", fields: wide })
+    schema.objects[0].fields.push(graft.Field { name: "ask", ty: maybe("Int"), args: [graft.Input { name: "a", ty: need("Wide") }, graft.Input { name: "b", ty: need("Wide") }] })
+    let d = Draft {}.toggle_field(Book.new(schema), "query", "ask")
+    assert d.variables.split("\"f").len() == MAX_MEMBERS + 1
+    let .Some((keys, _)) = members_of(d.variables) else { assert false }
+    assert keys == ["a", "b"]
+}
+
+test "a path that the schema lacks changes nothing" {
+    let b = Book.new(sample_schema())
+    let deep = "members"
+    for _ in 0..MAX_DEPTH / 2 { deep.push(".notes.author") }
+    for path in ["é", "<", "<é", "notes.é", "notes.<", deep] {
+        let d = Draft {}.toggle_field(b, "query", path)
+        assert d.query == "" && !d.note.is_empty()
+    }
+}
+
+test "a built-in scalar stays a scalar when a schema redefines it" {
+    let schema = sample_schema()
+    schema.objects.push(graft.ObjectType { name: "String", fields: [graft.Field { name: "s", ty: need("String") }] })
+    let d = Draft {}.toggle_field(Book.new(schema), "query", "notes.items.title")
+    assert d.has("query", "notes.items.title")
+}

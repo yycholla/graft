@@ -40,3 +40,13 @@ test "a recursive schema stays within the row limit" {
     let n = rows(b, s).len()
     assert n > 500 && n < 640
 }
+
+test "arguments count toward the row limit" {
+    let schema = sample_schema()
+    let args: Vec<graft.Input> = []
+    for i in 0..MAX_ROWS { args.push(graft.Input { name: "a$i", ty: maybe("Int") }) }
+    schema.objects[0].fields[0].args = args
+    let s = Desk.new("shop")
+    s.update(.Expand { path: "notes" })
+    assert rows(Book.new(schema), s).len() == MAX_ROWS
+}

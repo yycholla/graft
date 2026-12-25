@@ -51,3 +51,23 @@ test "a changing tree starts at the old shape and ends at the new one" {
     // The tape on the trunk is always red.
     assert red && clear
 }
+
+test "long keys do not add up in the paths of a response tree" {
+    let long = "x".repeat(5000)
+    let v = std.json.decode<std.json.Value>("{\"$long\":[{\"a\":{\"b\":1}},{\"a\":2}],\"c\":3}")?
+    let g = response_grove(v, 500.0, 500.0, 100.0)
+    let seen: Set<str> = Set.new()
+    for b in g.branches {
+        assert b.path.len() < 210
+        assert seen.insert(b.path.clone())
+    }
+    assert g.branches[1].label == long && g.branches[g.branches.len() - 8].path == "data.c"
+}
+
+test "ink reaches the bottom left of a tall tree" {
+    let b = Branch { path: "a", label: "", shape: Shape { x0: 8.0, y0: 7990.0, r0: 6.0, cx: 8.0, cy: 7900.0, x1: 8.0, y1: 7800.0, r1: 6.0 } }
+    let ink = printed([b], 16, 8000)
+    let bright = false
+    for y in 7800..7990 { if ink[(y * 16 + 8) * 4] > 100 { bright = true } }
+    assert bright
+}

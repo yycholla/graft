@@ -74,13 +74,17 @@ priv fn pair_rows(pairs: Vec<TypePair>) -> sql.Rows {
 }
 
 priv fn crate_problems(table: LiveTable, columns: Vec<LiveColumn>, indexes: Vec<LiveIndex>, bad: Vec<TypePair>) -> Vec<str> fails { sql.Error } {
+    problems<CrateGraph>(table, columns, indexes, bad)?
+}
+
+priv fn problems<G: PgGraph>(table: LiveTable, columns: Vec<LiveColumn>, indexes: Vec<LiveIndex>, bad: Vec<TypePair>) -> Vec<str> fails { sql.Error } {
     provide { sql.Recorder(.Postgres) } {
         sql.RecorderCtrl.push_rows(table_rows([table.clone()]))
         sql.RecorderCtrl.push_rows(column_rows(columns))
         sql.RecorderCtrl.push_rows(index_rows(indexes))
         sql.RecorderCtrl.push_rows(pair_rows(bad))
         let out: Vec<str> = []
-        for p in pg_check<CrateGraph>()? { out.push(p.text()) }
+        for p in pg_check<G>()? { out.push(p.text()) }
         out
     }
 }
@@ -225,4 +229,193 @@ test "types that convert themselves are left alone" {
     let small = PgShape { name: "x", kind: "i32" }
     assert decode_problem(small, live("x", "bigint", INT8, true)) is .Some((.Warning, _))
     assert decode_problem(small, live("x", "smallint", INT2, true)).is_none()
+}
+
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(schema: "app", table: "crates", deleted: "gone_at")
+priv struct StickerRow {
+    @graft.Object(id: true) @PgModel(key: true, create: true) pub id: i64,
+    @graft.Object(expose: true) @PgModel(create: true) pub label: str,
+    @graft.Object(expose: true) @PgModel(create: true, update: true) pub note: Option<str>,
+}
+
+@derive(PgGraph)
+priv struct UpsertGraph {
+    pub tags: StickerRow,
+    @PgGraph(write: "upsert", conflict: "id,label") pub putTag: StickerRow,
+}
+
+@derive(PgGraph)
+priv struct OneKeyUpsert {
+    pub tags: StickerRow,
+    @PgGraph(write: "upsert", conflict: "id") pub putTag: StickerRow,
+}
+
+priv fn tag_columns() -> Vec<LiveColumn> {
+    [live("id", "bigint", INT8, true), live("label", "text", TEXT, true), live("note", "text", TEXT, false), live("gone_at", "timestamp with time zone", TIMESTAMPTZ, false)]
+}
+
+test "an upsert needs an index on the same set of columns" {
+    let table = live_table()
+    let key = index(r#"["id"]"#, true)
+    let missing = "error: Mutation.putTag: no unique index has exactly the columns of `conflict` (id, label) on app.crates"
+    assert problems<UpsertGraph>(table, tag_columns(), [key.clone()], [])? == [missing.clone()]
+    assert problems<UpsertGraph>(table, tag_columns(), [index(r#"["label","id"]"#, true), key.clone()], [])?.is_empty()
+    // PostgreSQL allows an index to repeat a column.
+    let twice = index(r#"["id","id"]"#, true)
+    assert problems<UpsertGraph>(table, tag_columns(), [twice.clone()], [])? == [missing.clone()]
+    assert problems<OneKeyUpsert>(table, tag_columns(), [twice], [])?.is_empty()
+    // A foreign table cannot do it. A view uses the indexes of its table.
+    table.kind = "f"
+    assert problems<UpsertGraph>(table, tag_columns(), [], [])? == [missing]
+    table.kind = "v"
+    assert problems<UpsertGraph>(table, tag_columns(), [], [])?.is_empty()
+}
+
+test "a soft delete needs a column that can hold a time" {
+    for (shown, oid) in [("numeric", 1700i64), ("interval", 1186), ("jsonb", 3802), ("app.mood", 90000)] {
+        let columns = crate_columns()
+        columns[3] = live("gone_at", shown, oid, false)
+        assert crate_problems(live_table(), columns, crate_indexes(), [])? == ["error: Mutation.deleteCrate: a soft delete stores now(), but app.crates.gone_at has type $shown"]
+        columns[3].builtin = false
+        assert crate_problems(live_table(), columns, crate_indexes(), [])?.is_empty()
+    }
+    for (shown, oid) in [("date", DATE), ("time without time zone", 1083), ("time with time zone", 1266), ("timestamp without time zone", TIMESTAMP), ("text", TEXT)] {
+        let columns = crate_columns()
+        columns[3] = live("gone_at", shown, oid, false)
+        assert crate_problems(live_table(), columns, crate_indexes(), [])?.is_empty()
+    }
+}
+
+@derive(PgGraph)
+priv struct BulkGraph {
+    pub crates: CrateRow,
+    @PgGraph(write: "createMany") pub createCrates: CrateRow,
+}
+
+test "a foreign table can be read but not merged into" {
+    let table = live_table()
+    let columns = crate_columns()
+    columns[1].required = false
+    table.kind = "f"
+    assert problems<BulkGraph>(table, columns, [], [])? == [
+        // Its definition can lack a NOT NULL that the other server has.
+        "warning: CrateRow.label: app.crates.label can be null, but the field is not an Option",
+        "error: Mutation.createCrates: createMany needs a table of this database, because PostgreSQL cannot MERGE into a foreign table",
+    ]
+}
+
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(schema: "app", table: "crates", deleted: "gone_at")
+priv struct RefRow {
+    @graft.Object(expose: true) @PgModel(key: true, format: "text") pub id: str,
+    @PgModel(column: "parent_ref", format: "text") pub parentRef: Option<str>,
+}
+
+@derive(PgGraph)
+priv struct RefGraph {
+    pub refs: RefRow,
+    @PgGraph(owner: "RefRow", parent: "parentRef", required: true) pub up: RefRow,
+}
+
+priv fn ref_problems(shown: str, oid: i64) -> Vec<str> fails { sql.Error } {
+    let columns: Vec<LiveColumn> = [live("id", "uuid", UUID, true), live("parent_ref", shown, oid, false), live("gone_at", "timestamp with time zone", TIMESTAMPTZ, false)]
+    problems<RefGraph>(live_table(), columns, [index(r#"["id"]"#, true)], [])?
+}
+
+test "a uuid relationship needs parent keys that can be a uuid" {
+    let nullable = "warning: RefRow.up: `required` needs a value, but the key RefRow.parentRef can be null"
+    assert ref_problems("uuid", UUID)? == [nullable.clone()]
+    for (shown, oid) in [("date", DATE), ("bigint", INT8), ("timestamp with time zone", TIMESTAMPTZ)] {
+        assert ref_problems(shown, oid)? == ["error: RefRow.up: app.crates.parent_ref ($shown) can never be cast to uuid", nullable.clone()]
+    }
+    // Digits and labels can look like one.
+    for (shown, oid) in [("text", TEXT), ("numeric", 1700i64), ("app.mood", 90000)] {
+        assert ref_problems(shown, oid)? == ["warning: RefRow.up: app.crates.parent_ref ($shown) is cast to uuid, so one malformed value fails the whole read", nullable.clone()]
+    }
+}
+
+test "a single relationship needs a unique key" {
+    let columns: Vec<LiveColumn> = [live("id", "uuid", UUID, true), live("parent_ref", "uuid", UUID, true), live("gone_at", "timestamp with time zone", TIMESTAMPTZ, false)]
+    let shared = "warning: RefRow.up: no unique index covers app.crates.id, so a parent may match several rows, which is an error"
+    assert problems<RefGraph>(live_table(), columns, [index(r#"["id"]"#, false)], [])?.contains(shared)
+    assert problems<RefGraph>(live_table(), columns, [index(r#"["id","parent_ref"]"#, true)], [])?.contains(shared)
+    let partial = index(r#"["id"]"#, true)
+    partial.partial = true
+    assert !problems<RefGraph>(live_table(), columns, [partial], [])?.contains(shared)
+    let view = live_table()
+    view.kind = "v"
+    assert !problems<RefGraph>(view, columns, [], [])?.contains(shared)
+}
+
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(schema: "app", table: "crates")
+priv struct CodeRow {
+    @graft.Object(expose: true) @PgModel(key: true) pub code: str,
+    @graft.Object(expose: true) @PgModel(format: "upper") pub twin: str,
+}
+
+@derive(PgGraph)
+priv struct CodeGraph {
+    @PgGraph(order: "code") pub codes: CodeRow,
+    @PgGraph(owner: "CodeRow", parent: "twin", result: "code", kind: "text", many: true, order: "code") pub twins: CodeRow,
+}
+
+test "text keys need one spelling" {
+    let columns: Vec<LiveColumn> = [live("code", "text", TEXT, true), live("twin", "text", TEXT, true)]
+    let key = index(r#"["code"]"#, true)
+    assert problems<CodeGraph>(live_table(), columns, [key.clone()], [])? == [
+        "warning: CodeRow.twins: app.crates.twin is read in upper case but compared as it is stored, so some keys do not match",
+    ]
+    columns[0] = live("code", "character(5)", 1042, true)
+    assert problems<CodeGraph>(live_table(), columns, [key], [])?.contains(
+        "warning: CodeRow.twins: app.crates.code (character(5)) is read with trailing spaces but compared without them, so some keys do not match. Add `format: \"text\"`",
+    )
+}
+
+test "an input that accepts null warns for a column that does not" {
+    let columns = tag_columns()
+    columns[2].required = true
+    let indexes: Vec<LiveIndex> = [index(r#"["id"]"#, true)]
+    assert problems<OneKeyUpsert>(live_table(), columns, indexes, [])? == ["warning: Mutation.putTag: app.crates.note is NOT NULL without a default, but the input accepts null"]
+    columns[2].filled = true
+    assert problems<OneKeyUpsert>(live_table(), columns, indexes, [])? == ["warning: Mutation.putTag: app.crates.note is NOT NULL, but the input accepts null"]
+    assert problems<StickerUpdate>(live_table(), columns, indexes, [])? == ["warning: Mutation.updateTag: app.crates.note is NOT NULL, but the input accepts null"]
+}
+
+@derive(PgGraph)
+priv struct StickerUpdate {
+    pub tags: StickerRow,
+    @PgGraph(write: "update") pub updateTag: StickerRow,
+}
+
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(schema: "app", table: "crates")
+priv struct AreaRow {
+    @graft.Object(id: true) @PgModel(key: true) pub id: i64,
+    @graft.Object(expose: true) @PgModel(format: "text", sort: true) pub area: str,
+    pub bytes: Vec<u8>,
+}
+
+@derive(PgGraph)
+priv struct AreaGraph { @PgGraph(order: "id,area") pub areas: AreaRow }
+
+test "a sorted column needs an order and not only equality" {
+    let columns: Vec<LiveColumn> = [live("id", "bigint", INT8, true), live("area", "box", 603, true), live("bytes", "text", TEXT, true)]
+    let key = index(r#"["id"]"#, true)
+    assert problems<AreaGraph>(live_table(), columns, [key.clone()], [TypePair { a: 603, b: 0 }])? == [
+        "error: AreaRow.bytes: app.crates.bytes has type text, which cannot be read as bytes",
+        "error: AreaRow.area: PostgreSQL cannot sort values of type box, so this column cannot be sorted or grouped",
+        "error: Query.areas: `order` names app.crates.area, but PostgreSQL cannot sort values of type box",
+    ]
+    columns[2] = live("bytes", "bytea", BYTEA, true)
+    assert problems<AreaGraph>(live_table(), columns, [key], [])?.is_empty()
+}
+
+test "an unsigned field cannot hold negative values" {
+    let count = PgShape { name: "x", kind: "u64" }
+    assert decode_problem(count, live("x", "bigint", INT8, true)) == .Some((.Warning, "has type bigint, and negative values do not fit into u64"))
+    assert decode_problem(count, live("x", "oid", OID, true)).is_none()
+    let small = PgShape { name: "x", kind: "u16" }
+    assert decode_problem(small, live("x", "integer", INT4, true)) == .Some((.Warning, "has type integer, and larger values do not fit into u16"))
 }

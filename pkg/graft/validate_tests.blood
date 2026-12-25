@@ -542,7 +542,7 @@ test "a document that repeats shared fragments validates in bounded time" {
     assert check_pets(q)? == ""
     // Running out of steps is not mistaken for an unused variable.
     let .Ok(doc) = parse_document(q, Limits {}) else { fail QueryError.Syntax }
-    let c = Checker { directives: [], types: Vec.filled(doc.bodies.len(), ""), steps: 0 }
+    let c = new_checker(doc, [], 0)
     check_definitions(pet_registry()?, doc, mut c)
     check_variables(pet_registry()?, doc, 0, mut c)
     assert c.exhausted && c.problems.is_empty()
@@ -618,4 +618,45 @@ test "spec 3.6.1 whole number defaults are valid for Int" {
     ]))
     let r = Registry.build(move schema)?
     assert r.sdl().contains("n(a: Int = 100): Int")
+}
+
+test "a subscription pays for every directive and stops when the report is full" {
+    let r = pet_registry()?
+    let .Ok(doc) = parse_document("subscription { newMessage ${repeated("@skip(if: true) ", 40)} { body } }", Limits {}) else { assert false }
+    let c = new_checker(doc, builtin_directives(), 30)
+    check_definitions(r, doc, mut c)
+    assert c.exhausted
+    let .Ok(more) = parse_document("${repeated("subscription { ...F } ", 100)} fragment F on Subscription { newMessage ${repeated("@skip(if: true) ", 60)} { body } }", Limits {}) else { assert false }
+    let full = new_checker(more, builtin_directives(), 1000)
+    check_definitions(r, more, mut full)
+    assert full.problems.len() == MAX_PROBLEMS && !full.exhausted
+}
+
+@budget(max_steps: 25000000)
+priv fn check_padded(r: Registry, q: str) -> Vec<RequestError> { r.check(q) }
+
+test "locations of many errors take one pass over the document" {
+    let vars = ""
+    for i in 0..50 { vars.push("$$v$i ") }
+    let q = "${repeated(" ", 60000)}\n{ ${repeated("arguments { anyArgField(any: [$vars]) } ", 10)} }"
+    let found = check_padded(pet_registry()?, q)
+    assert found.len() == 50 && found[0].locations.len() == 10
+    assert found[0].locations[0] == Location { line: 2, column: 27 }
+    assert found[49].locations[1].line == 2 && found[49].locations[1].column > found[49].locations[0].column
+}
+
+test "nested object literals are not copied at every level" {
+    let names = repeated("a ", 2000)
+    let flat = "{ f(x: [$names]) }"
+    let deep = "{ f(x: ${repeated("{a:", 25)}[$names]${repeated("}", 25)}) }"
+    let start = std.perf.heap_allocs()
+    assert parse_document(flat, Limits {}).is_ok()
+    let once = std.perf.heap_allocs() - start
+    assert parse_document(deep, Limits {}).is_ok()
+    assert std.perf.heap_allocs() - start < once * 3
+}
+
+test "one conflict is reported once, in document order" {
+    assert check_pets("{ pet { x: name ... on Dog { x: barkVolume } } }")? == "Conflicting selections for x 1:9 1:30"
+    assert check_pets("{ pet { ... on Dog { x: barkVolume } x: name } }")? == "Conflicting selections for x 1:22 1:38"
 }

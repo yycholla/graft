@@ -36,7 +36,7 @@ Refused requests list every problem as `{"errors":[{"message":"...","locations":
 
 ## Persisted queries
 
-- Unknown hashes and endpoints without `expand` answer with status 200, as Apollo Server does. A hash that does not match its text, or a malformed `persistedQuery`, gets 400. A client that accepts only events gets the 200 answers as an event.
+- Unknown hashes and endpoints without `expand` or `look_up` answer with status 200, as Apollo Server does. A hash that does not match its text, or a malformed `persistedQuery`, gets 400. A client that accepts only events gets the 200 answers as an event.
 - Hashes are 64 lower-case hexadecimal digits. Only documents that pass validation are stored. Trusted documents are never dropped and do not count towards the limits.
 - Everything else stays the same. Mutations by hash over GET get 405, `Access` is asked for every request, and `graft.Limits` applies to the text.
 - `documentId` from the [persisted documents proposal](https://github.com/graphql/graphql-over-http/pull/264) is not read. In December 2026 it was still an open draft whose text could change.
@@ -44,6 +44,6 @@ Refused requests list every problem as `{"errors":[{"message":"...","locations":
 ## Browsers
 
 - Requiring JSON makes browsers send a CORS preflight before a cross-site POST, so another site cannot send a mutation with a plain form.
-- GET cannot change anything. Mutations get 405 before access checks or resolvers, and `execute_query` also refuses queries that reach the mutation root through other types.
+- GET cannot change anything. Mutations get 405 before access checks or resolvers, and `execute_query` also refuses queries that reach the mutation root through other types. Subscriptions that reach it get 405 before their source opens.
 - Responses carry `Cache-Control: no-store` because they depend on the caller.
 - The endpoint adds no CORS headers.

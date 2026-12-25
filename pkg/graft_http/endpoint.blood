@@ -64,7 +64,7 @@ priv struct Refusal {
 priv const METHODS: str = "GET, HEAD, POST"
 
 priv fn refuse(refusal: Refusal) -> http.Response {
-    let body = "{\"errors\":[{\"message\":${std.json.encode(refusal.message)},\"extensions\":{\"code\":\"${refusal.code}\"}}]}"
+    let body = "{\"errors\":[{\"message\":${std.json.encode(refusal.message)},\"extensions\":{\"code\":${std.json.encode(refusal.code)}}}]}"
     if refusal.media == EVENTS { body = "${event_text(body)}$COMPLETE" }
     let response = send(refusal.status, refusal.media, move body)
     if refusal.header is .Some(pair) {

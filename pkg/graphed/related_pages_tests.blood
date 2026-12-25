@@ -115,6 +115,8 @@ test "all parents together read a bounded number of rows" {
         assert r.execute("{shelf{copies(offset:1){id}}}", "{}")?.contains("Too many rows. Ask for smaller pages")
         let (_, params) = last_statement()
         assert params.contains(.Int(100001))
+        // The limit of one parent also has room for the row that tells of more.
+        assert !params.contains(.Int(100000))
     }
 }
 
@@ -157,4 +159,23 @@ priv struct KeylessEdges {
 test "different pages cannot share a type name and cursors need a key" {
     assert (try MixedPages.pg_schema()).is_err()
     assert (try KeylessEdges.pg_schema()).is_err()
+}
+
+test "parents that share a key count its rows each time" {
+    let r = PeerGraph.pg_schema()?
+    provide { sql.Recorder(.Postgres), Unrestricted, PeerGraph.Routes, PgResolver } {
+        sql.RecorderCtrl.push_rows(peer_rows(400, false))
+        sql.RecorderCtrl.push_rows(peer_rows(300, true))
+        assert r.execute("{writers{peers{items{id}}}}", "{}")?.contains("Too many rows. Ask for smaller pages")
+    }
+}
+
+priv fn peer_rows(count: i64, paged: bool) -> sql.Rows {
+    let columns: Vec<str> = ["id", "bossId"]
+    if paged { columns = ["id", "bossId", "#cursor", "#parent"] }
+    let items: Vec<sql.Record> = []
+    for i in 0..count {
+        items.push(sql.Record { vals: if paged { [.Int(i), .Int(1), .Text(""), .Int(1)] } else { [.Int(i), .Int(1)] } })
+    }
+    sql.Rows { columns, items }
 }

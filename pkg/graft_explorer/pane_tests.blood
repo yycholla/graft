@@ -93,3 +93,9 @@ test "no key sequence leaves the caret inside a character" {
         }
     }
 }
+
+test "a click past the end lands at the end" {
+    let p = Pane { text: "a\nbc" }
+    p.pick_line(9)
+    assert p.selected() == "bc"
+}

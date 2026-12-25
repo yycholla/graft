@@ -69,7 +69,7 @@ curl -NG http://127.0.0.1:8080/graphql -H "Authorization: Bearer $token" -H 'Acc
 
 1. Hash the bearer token and look up an unexpired session. A missing or unknown session gets `401`. A database failure gets `503`.
 2. Build `MemberPolicy` from that session. One layer implements `graft.Access`, `graphed.SqlAccess` and `graphed.SqlWrite`.
-3. Look up a [persisted query](use-persisted-queries.md) if the client sent a hash.
+3. Look up a [persisted query](use-persisted-queries.md) if the client sent a hash. A new one is stored within the member's limits.
 4. Run `respond_atomic` inside `SqlTransaction`, so a mutation commits completely or not at all.
 
 Members read their own tenant and change only their own notes. Administrators can edit or delete any note in the tenant. Email addresses are visible to their owner and to administrators.

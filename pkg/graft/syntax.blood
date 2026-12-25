@@ -18,6 +18,10 @@ pub struct RequestError {
     pub from_variables: bool = false,
 }
 
+// The deepest nesting that fits the stack of a server thread. A development
+// build uses about 40 KiB for each level of an interface in four lists.
+priv const MAX_DEPTH: u64 = 64
+
 /// Bounds on one request. They protect the server and are not part of the GraphQL grammar.
 @derive(Copy)
 pub struct Limits {
@@ -25,7 +29,8 @@ pub struct Limits {
     pub variable_bytes: u64 = 1048576,
     /// Fields, spreads and inline fragments written in the document.
     pub selections: u64 = 1000,
-    /// Nesting of selection sets, input values and type references.
+    /// Nesting of selection sets, input values and type references. At most 64:
+    /// a higher value is lowered to that, because each level needs stack space.
     pub depth: u64 = 32,
     /// Selected fields after fragments are expanded for the executed operation.
     pub fields: u64 = 1000,
@@ -37,6 +42,8 @@ pub struct Limits {
     /// server's own reply limit, so that a mutation that ran always gets an answer.
     pub response_bytes: u64 = 8388608,
 }
+
+priv fn lowered(limits: Limits) -> Limits { Limits { depth: std.num.min(limits.depth, MAX_DEPTH), ..limits } }
 
 @derive(Copy, Eq)
 pub enum OperationKind { Query, Mutation, Subscription }
@@ -98,10 +105,28 @@ priv struct Operation {
 // that validation can report them.
 priv struct Document {
     priv source: str = "",
+    // For tables of names from this document.
+    priv key: std.crypto.SipKey,
     priv operations: Vec<Operation> = [],
     priv fragments: Vec<Fragment> = [],
     priv nodes: Vec<Node> = [],
     priv bodies: Vec<Vec<u64>> = [[]],
+}
+
+// A client can choose names that share one slot of an ordinary table. This key
+// depends on every byte of the document, so no document can be built around it.
+priv fn table_key(source: str) -> std.crypto.SipKey {
+    let hash = std.hash.blake3(source)
+    let key: [u8; 16] = [0; 16]
+    for i in 0..16 { key[i] = hash[i] }
+    std.crypto.SipKey.from_bytes(key)
+}
+
+// Whether `name` was new to the set.
+priv fn add_name(mut names: std.SecureMap<str, bool>, name: str) -> bool {
+    let known = names.len()
+    let _ = names.ensure_str(name, true)
+    names.len() > known
 }
 
 priv fn locate(source: str, at: u64) -> Location {
@@ -377,9 +402,14 @@ priv fn marker(kind: str, name: str) -> std.json.Value {
 
 priv fn sorted_object(move members: Vec<Argument>) -> std.json.Value {
     members.sort_by { a, b => a.name.cmp(b.name) }
-    let out = std.json.object()
-    for m in members { out.push(m.name, m.value) }
-    out.finish()
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    for m in move members {
+        let Argument { name, value, at: _ } = move m
+        keys.push(move name)
+        values.push(move value)
+    }
+    .Object { keys, values }
 }
 
 // Members keep duplicates, and sorting makes merge checks independent of order.
@@ -421,7 +451,7 @@ priv fn parse_value(mut p: Parser, depth: u64, constant: bool) -> std.json.Value
 
 /// One constant value and nothing else, such as an introspected default.
 priv fn parse_literal(text: str) -> std.json.Value fails { QueryError } {
-    let p = Parser { source: text.clone() }
+    let p = Parser { source: text.clone(), limits: Limits { depth: std.json.MAX_DEPTH } }
     let value = parse_value(mut p, 0, true)?
     p.skip()
     if !p.done() { fail .Syntax }
@@ -566,7 +596,7 @@ priv fn parse_all(mut p: Parser, mut doc: Document) fails { QueryError } {
 priv fn parse_document(source: str, limits: Limits) -> Result<Document, RequestError> {
     if source.len() > limits.document_bytes { return .Err(RequestError { error: .Limit }) }
     let p = Parser { source: source.clone(), limits }
-    let doc = Document { source: source.clone() }
+    let doc = Document { source: source.clone(), key: table_key(source) }
     match (try parse_all(mut p, mut doc)) {
         .Ok(_) => .Ok(move doc),
         .Err(error) => .Err(RequestError { error: error.clone(), locations: [locate(source, p.at)] }),

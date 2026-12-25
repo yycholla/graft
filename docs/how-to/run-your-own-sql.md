@@ -16,7 +16,7 @@ Use these when a [generated graph](generate-a-postgresql-api.md) cannot express 
 
 ## Read related rows
 
-`pg_related<T>` deduplicates non-null parent keys and sends one bound JSON array per relationship batch. Set `PgRelation.kind` to UUID, text or integer. Supply a trusted `join` fragment (empty for direct relations), a boolean `predicate` without WHERE, a key expression in `column` and deterministic ordering. The adapter groups projected rows by the result key and restores parent order. A missing match yields null or an empty list. All-null keys skip SQL.
+`pg_related<T>` deduplicates non-null parent keys and sends one bound JSON array per relationship batch. Set `PgRelation.kind` to UUID, text or integer. Supply a trusted `join` fragment (empty for direct relations), a boolean `predicate` without WHERE, a key expression in `column` and deterministic ordering. The adapter groups projected rows by the result key and restores parent order. A UUID may have any spelling that PostgreSQL accepts. Other keys must have the same text on both sides, and a row that matches no parent is an error. A `many` relation returns at most 100,000 rows for all parents together, so end its ordering with `LIMIT 100001` to keep the statement bounded too. A missing match yields null or an empty list. All-null keys skip SQL.
 
 ## Any other source
 

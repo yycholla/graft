@@ -22,7 +22,9 @@ priv fn spliced(source: str, splices: Vec<Splice>) -> str {
     for s in order {
         if s.at < at { continue }
         out.push(source[at..s.at])
-        out.push(s.text)
+        // Two words that lose what stood between them need a space instead.
+        let joins = s.text.is_empty() && s.at < s.end && !out.is_empty() && word_byte(out.byte(out.len() - 1)) && s.end < source.len() && word_byte(source.byte(s.end))
+        out.push(if joins { " " } else { s.text })
         at = s.end
     }
     out.push(source[at..source.len()])
@@ -32,7 +34,21 @@ priv fn spliced(source: str, splices: Vec<Splice>) -> str {
 priv struct NewVariable { priv name: str, priv ty: graft.TypeRef, priv value: std.json.Value }
 
 // What one edit adds outside the selection sets.
-priv struct Additions { priv taken: Vec<str> = [], priv variables: Vec<NewVariable> = [] }
+priv struct Additions {
+    priv taken: Set<str> = Set.new(),
+    priv variables: Vec<NewVariable> = [],
+    // Members of input objects that this edit may still fill in.
+    priv room: u64 = MAX_MEMBERS,
+}
+
+priv const MAX_MEMBERS: u64 = 200
+
+// Operations share one variables object, so a new name must be free in all of them.
+priv fn taken(o: Outline) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for b in o.blocks { for v in b.defs { let _ = out.insert(v.name.clone()) } }
+    out
+}
 
 /// The operation that edits apply to: the one at the caret if it has the right
 /// kind, or else the first of that kind.
@@ -54,7 +70,7 @@ priv fn capital(name: str) -> str {
     "${std.text.ascii_upper_str(head)}${name[1..name.len()]}"
 }
 
-priv fn free_name(taken: Vec<str>, field: str, arg: str) -> str {
+priv fn free_name(taken: Set<str>, field: str, arg: str) -> str {
     if !taken.contains(arg) { return arg.clone() }
     let long = "$field${capital(arg)}"
     let name = long.clone()
@@ -65,6 +81,12 @@ priv fn free_name(taken: Vec<str>, field: str, arg: str) -> str {
 
 /// A value to start from: the default, the first choice, or an empty value.
 pub fn Book.sample(b: Book, ty: graft.TypeRef, fallback: Option<std.json.Value>, depth: u64) -> std.json.Value {
+    let room = MAX_MEMBERS
+    b.sample_within(ty, fallback, depth, mut room)
+}
+
+// Stops filling in input objects when `room` runs out.
+priv fn Book.sample_within(b: Book, ty: graft.TypeRef, fallback: Option<std.json.Value>, depth: u64, mut room: u64) -> std.json.Value {
     if fallback is .Some(v) { return v.clone() }
     if !ty.lists.is_empty() { return .List { items: std.buf.new<std.json.Value>() } }
     match ty.name {
@@ -78,8 +100,12 @@ pub fn Book.sample(b: Book, ty: graft.TypeRef, fallback: Option<std.json.Value>,
     if depth < 6 { if b.input(ty.name) is .Some(def) {
         let out = std.json.object()
         for i in 0..def.fields.len() {
+            if room == 0 { break }
             let f = def.fields[i]
-            if (f.ty.non_null() && f.fallback is .None) || (def.one_of && i == 0) { out.push(f.name, b.sample(f.ty, .None, depth + 1)) }
+            if (f.ty.non_null() && f.fallback is .None) || (def.one_of && i == 0) {
+                room -= 1
+                out.push(f.name, b.sample_within(f.ty, .None, depth + 1, mut room))
+            }
         }
         return out.finish()
     } }
@@ -88,8 +114,9 @@ pub fn Book.sample(b: Book, ty: graft.TypeRef, fallback: Option<std.json.Value>,
 
 priv fn bind(b: Book, mut more: Additions, field: str, arg: graft.Input) -> str {
     let name = free_name(more.taken, field, arg.name)
-    more.taken.push(name.clone())
-    more.variables.push(NewVariable { name: name.clone(), ty: arg.ty.clone(), value: b.sample(arg.ty, arg.fallback, 0) })
+    let _ = more.taken.insert(name.clone())
+    let value = b.sample_within(arg.ty, arg.fallback, 0, mut more.room)
+    more.variables.push(NewVariable { name: name.clone(), ty: arg.ty.clone(), value })
     "${arg.name}: $$$name"
 }
 
@@ -154,11 +181,19 @@ priv fn content_end(s: str, body: Span) -> u64 {
     end
 }
 
+// After the last token of a list. A comment runs to the end of its line, so
+// nothing can follow it there.
+priv fn list_end(s: str, list: Span) -> u64 {
+    let end = list.at
+    for t in tokens(s[list.at..list.end]) { if !(t.kind is .Comment) { end = list.at + t.end } }
+    end
+}
+
 priv fn define(source: str, block: Block, more: Additions, mut out: Vec<Splice>) {
     if more.variables.is_empty() { return }
     let text = std.text.join(more.variables.map({ v => "$$${v.name}: ${v.ty.sdl()}" }), ", ")
     if block.variables is .Some(span) {
-        let at = content_end(source, span)
+        let at = list_end(source, span)
         out.push(Splice { at, end: at, text: if at == span.at { text } else { ", $text" } })
     } else if block.shorthand {
         out.push(Splice { at: block.head_end, end: block.head_end, text: "query ($text) " })
@@ -168,24 +203,22 @@ priv fn define(source: str, block: Block, more: Additions, mut out: Vec<Splice>)
 }
 
 priv fn with_values(d: Draft, more: Additions) -> (str, str) {
-    let json = d.variables.clone()
-    let note = ""
-    for v in more.variables {
-        if assigned(json, v.name, v.value) is .Some(next) { json = next }
-        else { note = "Variables are not a JSON object, so $$${v.name} has no value yet" }
-    }
-    (json, note)
+    if more.variables.is_empty() { return (d.variables.clone(), "") }
+    if with_members(d.variables, more.variables.map({ v => (v.name.clone(), v.value.clone()) })) is .Some(json) { return (json, "") }
+    (d.variables.clone(), "Variables are not a JSON object, so $$${more.variables[0].name} has no value yet")
 }
 
 /// Sets one variable. `.None` means that the text is not a JSON object.
-pub fn assigned(json: str, name: str, value: std.json.Value) -> Option<str> {
+pub fn assigned(json: str, name: str, value: std.json.Value) -> Option<str> { with_members(json, [(name.clone(), value.clone())]) }
+
+// The names in `new` differ from each other.
+priv fn with_members(json: str, new: Vec<(str, std.json.Value)>) -> Option<str> {
     let .Some((keys, values)) = members_of(json) else { return .None }
+    let left: Map<str, std.json.Value> = Map.new()
+    for (name, value) in new { left.insert(name.clone(), value.clone()) }
     let out = std.json.object()
-    let found = false
-    for i in 0..keys.len() {
-        if keys[i] == name { found = true; out.push(name, value) } else { out.push(keys[i], values[i]) }
-    }
-    if !found { out.push(name, value) }
+    for i in 0..keys.len() { out.push(keys[i], left.remove(keys[i]) ?? values[i].clone()) }
+    for (name, value) in new { if left.contains(name) { out.push(name, value) } }
     .Some(pretty(out.finish()))
 }
 
@@ -212,14 +245,15 @@ pub fn members_of(json: str) -> Option<(Vec<str>, Vec<std.json.Value>)> {
 priv fn add(b: Book, d: Draft, keyword: str, path: str, arg: str) -> Draft {
     let steps: Vec<str> = path.split(".").map({ s => s.clone() })
     let .Some(root) = b.root_type(keyword) else { return d.clone() }
-    let o = outline(d.query)
-    let more = Additions {}
-    let found = d.block(o, keyword)
     let next = d.clone()
+    if b.type_at(keyword, path) is .None { next.note = "The schema has no $path"; return next }
+    if steps.len() > MAX_DEPTH { next.note = "The builder stops at $MAX_DEPTH levels"; return next }
+    let o = outline(d.query)
+    let more = Additions { taken: taken(o) }
+    let found = d.block(o, keyword)
     let query = ""
     if found is .Some(at) && o.blocks[at].body is .Some(whole) {
         let block = o.blocks[at].clone()
-        more.taken = block.defs.map({ v => v.name.clone() })
         // The deepest selection that exists already.
         let depth: u64 = 0
         let owner = root.clone()
@@ -238,8 +272,8 @@ priv fn add(b: Book, d: Draft, keyword: str, path: str, arg: str) -> Draft {
         let body: Option<Span> = if here is .Some(p) { p.body } else { .Some(whole) }
         if body is .Some(span) {
             let end = content_end(d.query, span)
-            // The closing brace of a one-line set stays on its line.
-            let inline = end > span.at && !d.query[span.at..span.end].contains("\n")
+            // The closing brace of a one-line set stays on its line. Nothing can follow a comment there.
+            let inline = end > span.at && !d.query[span.at..span.end].contains("\n") && end == list_end(d.query, span)
             let parent_pad = indent_at(d.query, if here is .Some(p) { p.span.at } else { block.span.at })
             let pad = "$parent_pad  "
             for p in o.picks {
@@ -281,50 +315,72 @@ priv fn add(b: Book, d: Draft, keyword: str, path: str, arg: str) -> Draft {
     next
 }
 
-// Removes one item from a comma separated list, and an emptied list with its parentheses.
-priv fn drop_item(list: Span, items: Vec<Span>, at: u64) -> Splice {
-    if items.len() == 1 { return Splice { at: list.at - 1, end: list.end + 1, text: "" } }
-    if at > 0 { return Splice { at: items[at - 1].end, end: items[at].end, text: "" } }
-    Splice { at: items[0].at, end: items[1].at, text: "" }
+// Removes items from a comma separated list, and an emptied list with its parentheses.
+priv fn drop_items(source: str, list: Span, items: Vec<Span>, gone: Set<u64>) -> Vec<Splice> {
+    let first: u64 = 0
+    while first < items.len() && gone.contains(first) { first += 1 }
+    if first == items.len() {
+        // An unfinished list has no closing parenthesis.
+        let closed = list.end < source.len() && source.byte(list.end) == ')'
+        return [Splice { at: list.at - 1, end: if closed { list.end + 1 } else { list.end }, text: "" }]
+    }
+    let out: Vec<Splice> = []
+    if first > 0 { out.push(Splice { at: items[0].at, end: items[first].at, text: "" }) }
+    for i in first + 1..items.len() { if gone.contains(i) { out.push(Splice { at: items[i - 1].end, end: items[i].end, text: "" }) } }
+    out
 }
 
-priv fn mentions(source: str, o: Outline, name: str) -> bool {
+// The blocks that use each variable, once for every use. Definitions do not count.
+priv fn uses(source: str, o: Outline) -> Map<str, Vec<u64>> {
+    let defined: Set<u64> = Set.new()
+    for b in o.blocks { for v in b.defs { let _ = defined.insert(v.span.at) } }
+    let out: Map<str, Vec<u64>> = Map.new()
+    let block: u64 = 0
     for t in tokens(source) {
-        if !(t.kind is .Variable) || source[t.at + 1..t.end] != name { continue }
-        let defining = false
-        for b in o.blocks { for v in b.defs { if v.span.at == t.at { defining = true } } }
-        if !defining { return true }
+        while block + 1 < o.blocks.len() && o.blocks[block + 1].span.at <= t.at { block += 1 }
+        if !(t.kind is .Variable) || defined.contains(t.at) { continue }
+        let name = source[t.at + 1..t.end].clone()
+        let all = out.remove(name) ?? []
+        all.push(block)
+        out.insert(name, all)
     }
-    false
+    out
 }
 
 // Takes out the variables that the last edit left without a use.
 priv fn tidy(before: Draft, after: Draft) -> Draft {
+    let old = outline(before.query)
+    let o = outline(after.query)
+    let was = uses(before.query, old)
+    let now = uses(after.query, o)
     let next = after.clone()
-    let was = outline(before.query)
-    for b in was.blocks { for v in b.defs {
-        if !mentions(before.query, was, v.name) { continue }
-        let o = outline(next.query)
-        if mentions(next.query, o, v.name) { continue }
-        for block in o.blocks {
-            let .Some(list) = block.variables else { continue }
-            for i in 0..block.defs.len() {
-                if block.defs[i].name != v.name { continue }
-                let cut = drop_item(list, block.defs.map({ d => d.span }), i)
-                if cut.at > 0 && cut.at < list.at && next.query.byte(cut.at - 1) == ' ' { cut.at -= 1 }
-                if next.caret >= cut.end { next.caret -= cut.end - cut.at }
-                next.query = spliced(next.query, [cut])
-                break
-            }
+    let cuts: Vec<Splice> = []
+    for at in 0..o.blocks.len() {
+        let block = o.blocks[at].clone()
+        let .Some(list) = block.variables else { continue }
+        let gone: Set<u64> = Set.new()
+        for i in 0..block.defs.len() {
+            let left = now.lookup(block.defs[i].name) ?? []
+            if left.len() == (was.lookup(block.defs[i].name) ?? []).len() { continue }
+            // A fragment may belong to any operation.
+            if !left.any({ x => x == at || o.blocks[x].keyword == "fragment" }) { let _ = gone.insert(i) }
         }
-        if members_of(next.variables) is .Some((keys, values)) {
-            if keys.contains(v.name) {
-                let out = std.json.object()
-                for i in 0..keys.len() { if keys[i] != v.name { out.push(keys[i], values[i]) } }
-                next.variables = if keys.len() == 1 { "{}" } else { pretty(out.finish()) }
-            }
+        if gone.len() == 0 { continue }
+        for cut in drop_items(after.query, list, block.defs.map({ d => d.span }), gone) {
+            let from = if cut.at > 0 && cut.at < list.at && after.query.byte(cut.at - 1) == ' ' { cut.at - 1 } else { cut.at }
+            if after.caret >= cut.end { next.caret -= cut.end - from }
+            cuts.push(Splice { at: from, end: cut.end, text: "" })
         }
-    } }
+    }
+    next.query = spliced(after.query, cuts)
+    let unused: Set<str> = Set.new()
+    for b in old.blocks { for v in b.defs { if was.contains(v.name) && !now.contains(v.name) { let _ = unused.insert(v.name.clone()) } } }
+    if members_of(after.variables) is .Some((keys, values)) {
+        let out = std.json.object()
+        let kept: u64 = 0
+        for i in 0..keys.len() { if !unused.contains(keys[i]) { out.push(keys[i], values[i]); kept += 1 } }
+        if kept < keys.len() { next.variables = if kept == 0 { "{}" } else { pretty(out.finish()) } }
+    }
     next
 }
 
@@ -392,19 +448,21 @@ pub fn Draft.toggle_argument(d: Draft, b: Book, keyword: str, path: str, arg: st
     for n in 0..p.args.len() {
         if p.args[n].name != arg { continue }
         let .Some(list) = p.arguments else { break }
-        next.query = spliced(d.query, [drop_item(list, p.args.map({ a => a.span }), n)])
+        let only: Set<u64> = Set.new()
+        let _ = only.insert(n)
+        next.query = spliced(d.query, drop_items(d.query, list, p.args.map({ a => a.span }), only))
         next.caret = p.name_span.end
         return settled(tidy(d, next))
     }
     let .Some((owner, name)) = b.owner_at(keyword, path) else { return next }
     let .Some(f) = b.field(owner, name) else { return next }
-    let more = Additions { taken: o.blocks[block].defs.map({ v => v.name.clone() }) }
+    let more = Additions { taken: taken(o) }
     let edits: Vec<Splice> = []
     for a in f.args {
         if a.name != arg { continue }
         let text = bind(b, mut more, name, a)
         if p.arguments is .Some(list) {
-            let at = content_end(d.query, list)
+            let at = list_end(d.query, list)
             edits.push(Splice { at, end: at, text: if at == list.at { text } else { ", $text" } })
         } else { edits.push(Splice { at: p.name_span.end, end: p.name_span.end, text: "($text)" }) }
     }
@@ -427,13 +485,16 @@ pub enum Filling {
     Literal { text: str },
 }
 
-pub fn filling(d: Draft, o: Outline, pick: Pick, arg: str) -> Filling {
+pub fn filling(d: Draft, o: Outline, pick: Pick, arg: str) -> Filling { filled(d.query, members_of(d.variables), pick, arg) }
+
+// `filling` for a caller that has many arguments and one set of variables.
+priv fn filled(query: str, variables: Option<(Vec<str>, Vec<std.json.Value>)>, pick: Pick, arg: str) -> Filling {
     for a in pick.args {
         if a.name != arg { continue }
-        let text = d.query[a.value.at..a.value.end].clone()
+        let text = query[a.value.at..a.value.end].clone()
         if !text.starts_with("$$") || text.len() < 2 { return .Literal { text } }
         let name = text[1..text.len()].clone()
-        let .Some((keys, values)) = members_of(d.variables) else { return .Variable { name, text: "" } }
+        let .Some((keys, values)) = variables else { return .Variable { name, text: "" } }
         for i in 0..keys.len() { if keys[i] == name {
             return .Variable { name, text: match values[i] { .Str { value } => value.clone(), _ => std.json.encode(values[i]) } }
         } }

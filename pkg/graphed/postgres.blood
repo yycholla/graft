@@ -80,6 +80,9 @@ priv fn pg_input_scalar(s: std.meta.Schema, ty: std.meta.Ty) -> str {
 
 // The Blood type as `sql.FromVal` sees it. Empty for types that convert themselves.
 priv fn pg_shape_type(s: std.meta.Schema, ty: std.meta.Ty) -> str {
+    if std.meta.instance_item(s, ty, "std.Vec") is .Some(item) {
+        return if s.types[item.id] is .Scalar { kind: .U8 } { "bytes" } else { "" }
+    }
     match s.types[ty.id] {
         .Str => "str",
         .Bool => "bool",
@@ -103,7 +106,8 @@ priv fn pg_format(col: str, format: str) -> Option<str> {
         "" => .Some(col.clone()),
         "text" => .Some("$col::text"),
         "upper" => .Some("upper($col::text)"),
-        "utc" => .Some("to_char($col AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US') || '+00:00'"),
+        // An infinite timestamp stays the text "infinity", as `to_char` gives null for it.
+        "utc" => .Some("COALESCE(to_char($col AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US') || '+00:00', $col::text)"),
         _ => .None,
     }
 }
@@ -307,6 +311,31 @@ priv fn pg_json<T: std.Json>(row: T) -> std.json.Value fails { sql.Error } {
     value
 }
 
+// A row as JSON, which has no NaN and no infinity. They are errors of their
+// fields, because null would look like a missing value.
+priv fn pg_row<T: PgModel + std.Json + graft.Object>(row: T) -> std.json.Value fails { sql.Error } {
+    let data = pg_json(row)?
+    let lost = false
+    for shape in PgModel.pg_shapes<T>() {
+        if (shape.kind == "f64" || shape.kind == "f32") && (data.get(shape.name) ?? .Null) == .Null { lost = true }
+    }
+    if !lost { return data }
+    let shown = graft.Object.project<T>(row)
+    let out = std.json.object()
+    let .Object { keys, values } = data else { fail .Decode }
+    for i in 0..keys.len() {
+        let value = values.get(i)
+        out.push(keys.get(i), if value == .Null { shown.get(keys.get(i)) ?? .Null } else { value.clone() })
+    }
+    out.finish()
+}
+
+priv fn pg_rows<T: PgModel + std.Json + graft.Object>(rows: Vec<T>) -> std.json.Value fails { sql.Error } {
+    let items = std.buf.new<std.json.Value>()
+    for row in rows { items.push(pg_row(row)?) }
+    .List { items }
+}
+
 /// Root list or connection. A separate count also works for offsets beyond the last row.
 pub fn pg_page<T: PgModel + sql.Row + std.Json + graft.Object>(args: std.json.Value, predicate: sql.Query, ordering: sql.Query, connection: bool) -> std.json.Value needs { sql.Db, SqlAccess } fails { sql.Error } {
     let .Ok(requested) = try page_number(args, "limit", 100) else { fail .Usage }
@@ -314,7 +343,7 @@ pub fn pg_page<T: PgModel + sql.Row + std.Json + graft.Object>(args: std.json.Va
     let limit = std.num.min(requested, 1000)
     let scoped = scoped_where(predicate, SqlAccess.rows(graft.Object.description<T>().name))?
     let rows = pg_select<T>(sql"$scoped $ordering LIMIT $limit OFFSET $offset").query_as<T>()?
-    let items = pg_json(rows)?
+    let items = pg_rows(rows)?
     if !connection { return items }
     let table = sql.frag(PgModel.pg_table<T>())
     let count = sql"SELECT count(*) FROM $table $scoped".scalar<i64>()?
@@ -357,46 +386,32 @@ priv fn pg_key(row: std.json.Value, name: str) -> Option<str> fails { sql.Error 
 /// A single bound JSON array avoids a separate parameter per parent.
 /// Casting on the parameter side preserves the database column's index type.
 pub fn pg_related<T: PgModel + sql.Row + std.Json + graft.Object>(parents: Vec<std.json.Value>, edge: PgRelation) -> Vec<Result<std.json.Value, graft.Fault>> needs { sql.Db, SqlAccess } fails { sql.Error } {
-    let keys: Set<str> = Set.new()
-    let ids: Vec<Option<str>> = []
-    for parent in parents {
-        let id = pg_key(parent, edge.parent)?
-        if id is .Some(key) { let _ = keys.insert(key.clone()) }
-        ids.push(move id)
-    }
-    let groups: Map<str, Vec<std.json.Value>> = Map.new()
-    if keys.len() > 0 {
-        let unique: Vec<str> = []
-        for key in keys.items_view() { unique.push(key.clone()) }
-        let json = std.json.encode(unique)
-        let cast = match edge.kind {
-            .Uuid => sql"v::uuid",
-            .Integer => sql"v::bigint",
-            .Text => sql"v",
-        }
+    let keys = parent_keys(parents, edge.parent, edge.kind)?
+    let groups: Vec<Vec<std.json.Value>> = [[]]
+    for _ in 0..keys.count { groups.push([]) }
+    if keys.count > 0 {
         let scoped = scoped_where(edge.predicate, SqlAccess.rows(graft.Object.description<T>().name))?
-        let clause = sql"${edge.join} $scoped AND ${edge.column} IN (SELECT $cast FROM jsonb_array_elements_text($json::jsonb) AS k(v)) ${edge.ordering}"
+        let clause = sql"${edge.join} $scoped AND ${edge.column} IN (SELECT ${keys.value} FROM ${keys.table}) ${edge.ordering}"
         let rows = pg_select<T>(clause).query_as<T>()?
         for row in rows {
-            let value = pg_json(row)?
+            let value = pg_row(row)?
             let .Some(key) = pg_key(value, edge.result)? else { fail .Decode }
-            let group: Vec<std.json.Value> = groups.remove(key) ?? []
-            group.push(move value)
-            groups.insert(key.clone(), move group)
+            let .Some(at) = keys.seen.lookup(same_key(key, edge.kind)) else {
+                let error = graft.fault(graft.INTERNAL, "A related row has a key that no parent asked for")
+                return Vec.filled<Result<std.json.Value, graft.Fault>>(parents.len(), .Err(error))
+            }
+            groups[at].push(move value)
         }
     }
+    if edge.many && too_many(groups, keys.at) { return too_many_rows(parents.len()) }
     let results: Vec<Result<std.json.Value, graft.Fault>> = []
-    for id in ids {
-        let rows: Vec<std.json.Value> = []
-        if id is .Some(key) { rows = groups.lookup(key) ?? [] }
+    for at in keys.at {
         if edge.many {
-            let items = std.buf.new<std.json.Value>()
-            for row in rows { items.push(row.clone()) }
-            results.push(.Ok(.List { items }))
-        } else if rows.len() > 1 {
+            results.push(.Ok(json_list(groups[at])))
+        } else if groups[at].len() > 1 {
             results.push(.Err(graft.fault(graft.INTERNAL, "Expected at most one related row")))
         } else {
-            results.push(.Ok(rows.get_cloned(0) ?? .Null))
+            results.push(.Ok(groups[at].get_cloned(0) ?? .Null))
         }
     }
     results

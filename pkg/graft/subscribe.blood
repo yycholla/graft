@@ -69,6 +69,17 @@ pub linear struct Subscription {
 /// Validate and authorize a subscription, then open its source. Every failure is
 /// a request error: answer with `refusal([error])`, which has no data.
 pub fn Registry.subscribe(r: Registry, source: str, operation_name: Option<str>, json: str) -> Subscription from { r } needs { Access, EventSource } fails { RequestError } {
+    open_subscription(r, source, operation_name, json, false)?
+}
+
+/// Like `subscribe`, but refuse a subscription that reaches the mutation root
+/// through other types. Use this for transports whose requests must be free of
+/// side effects, such as HTTP GET.
+pub fn Registry.subscribe_query(r: Registry, source: str, operation_name: Option<str>, json: str) -> Subscription from { r } needs { Access, EventSource } fails { RequestError } {
+    open_subscription(r, source, operation_name, json, true)?
+}
+
+priv fn open_subscription(r: Registry, source: str, operation_name: Option<str>, json: str, read_only: bool) -> Subscription from { r } needs { Access, EventSource } fails { RequestError } {
     let plan = match (try resolve_plan(r, source, operation_name, json, true)) {
         .Ok(plan) => plan.clone(),
         .Err(error) => {
@@ -80,6 +91,7 @@ pub fn Registry.subscribe(r: Registry, source: str, operation_name: Option<str>,
     if plan.kind != .Subscription {
         fail RequestError { error: .SubscriptionFailed { fault: fault(OPERATION_FAILED, "The operation is not a subscription") } }
     }
+    if read_only && reaches_mutation(r, plan.fields) { fail RequestError { error: .MutationNotAllowed } }
     if (try authorize(plan.fields)).is_err() { fail RequestError { error: .Forbidden } }
     let sets = collect_sets(plan.fields, [0], plan.fields[0].owner, start_work(r, plan))
     let name = if operation_name is .Some(text) { text.clone() } else { "operation" }

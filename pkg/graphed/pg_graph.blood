@@ -22,13 +22,14 @@ pub struct PgGraphAttrs {
     pub filter: str = "",
     pub column: str = "",
     pub filterable: bool = false,
+    pub aggregate: bool = false,
 }
 
 @deriver(graphed.derive_graph, attrs: graphed.PgGraphAttrs, outputs: ["default", "layer {T}.Routes", "layer {T}.Streams"], uses: [
     graphed.pg_route, graphed.register_graph_with_root, graphed.load_route, graft.properties, graphed.PgRoutes, sql.Db, graphed.PgGraphAttrs, graphed.SqlAccess, graphed.register_graph_with_leaves,
     graphed.write_route, graphed.SqlWrite,
     graft.EventSource, graphed.open_watch, graphed.next_change, graphed.close_watch, graft.Topics, graphed.SqlWatch, graft.Access, graphed.unknown_watch, graphed.no_change,
-    graphed.count_route, graphed.pages_of, graphed.pg_edge,
+    graphed.count_route, graphed.pages_of, graphed.pg_edge, graphed.aggregate_route,
 ])
 pub trait PgGraph {
     fn pg_schema() -> graft.Registry fails { graft.SchemaError }
@@ -143,7 +144,11 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         let filter = std.meta.attr_str(a, "filter", "")?
         let column = std.meta.attr_str(a, "column", "")?
         let filterable = std.meta.attr_bool(a, "filterable")?
+        let aggregate = std.meta.attr_bool(a, "aggregate")?
         let root = source == query
+        if aggregate && (page != "" || cursors || many || required || filterable || filter != "" || column != "" || order != "id") {
+            return .Refuse { field: f.name.clone(), reason: "an aggregate accepts only name, owner, parent, result, kind and a join" }
+        }
         if root && filterable {
             return .Refuse { field: f.name.clone(), reason: "filterable belongs on a relationship" }
         }
@@ -168,7 +173,7 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         let config: std.meta.Expr = quote { $(s.uses[6]) {
             query: $query, owner: $source, name: $name, page: $page, cursors: $cursors, parent: $parent, result: $result,
             many: $many, required: $required, kind: $kind, through: $through,
-            via: $via, target: $target, order: $order, filter: $filter, column: $column, filterable: $filterable,
+            via: $via, target: $target, order: $order, filter: $filter, column: $column, filterable: $filterable, aggregate: $aggregate,
         } }
         let route: std.meta.Expr = quote { $(s.uses[0])::<$(f.ty)>($config) }
         routes.push(route)
@@ -177,6 +182,7 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
             edges.push(edge)
         }
         let call: std.meta.Expr = quote { $(s.uses[2])::<$(f.ty), $model>($config, $args, $parents)? }
+        if aggregate { call = quote { $(s.uses[23])::<$(f.ty), $model>($config, $args, $parents)? } }
         dispatch = quote { if $owner == $source && $field == $name { $call } else { $dispatch } }
         if cursors || (!root && page != "") {
             // Several fields can share a page type, so a page names its own.
@@ -328,6 +334,8 @@ pub fn register_graph_with_leaves(query: str, routes: Vec<PgRoute>, move codecs:
                 if item.name == change.name { known = true }
             }
             if !known { types.push(move change) }
+        } else if spec.aggregate && spec.owner == spec.query {
+            root.fields.push(aggregate_field(route, routes, mut types, mut inputs))
         } else if spec.owner == spec.query { root.fields.push(graph_root(route, routes, mut types, mut inputs)) }
         let model = route.model
         if models.lookup(model.name) is .Some(prev) {
@@ -370,6 +378,10 @@ pub fn register_graph_with_leaves(query: str, routes: Vec<PgRoute>, move codecs:
         for route in routes {
             let spec = route.spec
             if spec.owner != name || spec.write != "" || spec.watch { continue }
+            if spec.aggregate {
+                obj.fields.push(aggregate_field(route, routes, mut types, mut inputs))
+                continue
+            }
             let ty = graft.TypeRef { name: route.model.name.clone(), required: spec.many || spec.required }
             if spec.many { ty = ty.list(true) }
             let edge = graft.Field { name: spec.name.clone(), ty }

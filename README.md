@@ -859,6 +859,7 @@ The [notes server](examples/notes/main.blood) is a complete example with its row
 | `kind` | Defaults to `uuid`. Use `text` for text columns or `integer` for i32/i64 keys. Optional keys are supported. |
 | `through`, `via`, `target` | Join a schema-qualified bridge table on its `via` column and the target table's `target` column (default `id`). Mark the bridge result key with `@PgModel(joined: true, column: "book_id")`. |
 | `order` | Comma-separated target SQL columns, default `id`. Prefix a descending column with `-`. |
+| `aggregate: true` | Return counts, sums and other [aggregates](#aggregates) instead of rows. |
 | `filterable: true` | Let filters on the owner follow this relationship. See [Filters on related rows](#filters-on-related-rows). |
 | `filter`, `column` | Generate one optional Boolean filter on a root. The SQL column need not be part of the projection. Cannot be combined with other filters on the same model. |
 
@@ -960,6 +961,55 @@ pub memberNotes: NoteRow,
 - Index the key together with the order, such as `(author_id, created_at DESC, id)`. PostgreSQL then reads only the start of each list. For 100 members with 3,000 notes each, the statement for five notes per member took 1.5 ms, and reading the full lists took 213 ms. Counting still visits every matching row, and took 340 ms.
 
 [Offline tests](pkg/graphed/arrange_tests.blood) check the generated SQL and refusals, also for [relationship pages](pkg/graphed/related_pages_tests.blood) and [relationship filters](pkg/graphed/related_filter_tests.blood). The [live tests](tools/queries.blood.in) page through every order in both directions, across nulls and ties, and compare the results with plain SQL. They compare filters on related rows in the same way, with and without a policy that hides some of them. They run with [check-writes.sh](#behavior).
+
+### Aggregates
+
+`aggregate: true` on a graph field counts and summarizes rows instead of returning them. It works on a root and on a relationship:
+
+```blood
+@graft.Object(expose: true) @PgModel(aggregate: true) pub words: i32,
+@graft.Object(scalar: "UUID") @PgModel(column: "author_id", format: "text", group: true) pub authorId: str,
+
+@PgGraph(aggregate: true) pub noteStats: NoteRow,
+@PgGraph(owner: "MemberRow", parent: "id", result: "authorId", aggregate: true, name: "noteStats") pub memberStats: NoteRow,
+```
+
+```graphql
+{
+  noteStats(filter: { title: { contains: "plan" } }, groupBy: [authorId], orderBy: [{ sum: { words: DESC } }], limit: 10) {
+    key { authorId }
+    count
+    sum { words }
+    avg { words }
+    max { words }
+  }
+  members { name noteStats { count sum { words } } }
+}
+```
+
+Without `groupBy` the list has one row for everything that matches, also if nothing does. Columns opt in one by one, and a model without any can still be counted.
+
+| Value | Type |
+|---|---|
+| `count` | `Int`, so more than 2,147,483,647 rows are an error |
+| `sum` of integers | `String` with exact decimal digits, because sums can exceed 64 bits |
+| `sum` of floats, and every `avg` | `Float` |
+| `min`, `max` and `key` | The type of the column, with its enum, custom scalar and format |
+
+- `sum` and `avg` exist for integer and float columns, and `min` and `max` also for text. `Boolean` columns can only be grouped. A `numeric` column that the model reads as text has no `sum`.
+- Nulls do not count towards a column's values. `sum`, `avg`, `min` and `max` of nothing are null, and `count` is 0. Rows with a null key form a group of their own.
+- **Aggregates reveal values.** `min`, `max` and a group of one row show a stored value as it is, and comparing totals under different filters can do the same. `SqlAccess.rows` and soft deletes apply as for reads. `SqlAccess.queryable` is asked for every column that is filtered, grouped, sorted or aggregated. It allows opted-in columns by default, and `read_field` is not asked for the model's columns.
+- A refused column in an argument fails the field before any SQL. A refused column among the values is left out of the statement, and reports `Forbidden` only where a query selects it.
+- A group shows only the keys in `groupBy`. Selecting another one is an error, so that it cannot be mistaken for null.
+- Sort by `count`, `key` or any aggregate. Groups sort by their keys last, so the order is total. Nulls sort as in [filters and sorting](#filters-sorting-and-cursors).
+- `limit` is 100 groups by default and at most 1,000, for each parent. Continue with `offset`. All parents of a field together get at most 100,000 groups, and more report `LIMIT_EXCEEDED`.
+- Each field runs one statement, also for all parents of a relationship. Resolvers do not learn what a query selects, so **the statement computes every opted-in column that the caller may use**, not only the selected ones. Opt in what you need.
+- NaN and infinity are field errors. A float sum beyond the range of `Float` fails the whole field with `Database read failed`. So does a column type without `min` in PostgreSQL, such as `uuid` in version 17. Use `group` alone for those.
+- Every matching row is read. Index the filter and relationship keys, and set a statement timeout.
+- Timestamps group by their exact value. For days or months, add a generated column to the table and group by that.
+- `Access` sees the generated types by name: `NoteRowAggregate`, and `NoteRowKey`, `NoteRowSum`, `NoteRowAvg`, `NoteRowMin` and `NoteRowMax`.
+
+[Offline tests](pkg/graphed/aggregate_tests.blood) check the SQL, types and refusals. The [live tests](tools/queries.blood.in) compare the results with plain SQL.
 
 ## Generated PostgreSQL writes
 

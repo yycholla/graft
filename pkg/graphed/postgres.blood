@@ -15,6 +15,8 @@ pub struct PgAttrs {
     pub assign: str = "",
     pub filter: bool = false,
     pub sort: bool = false,
+    pub aggregate: bool = false,
+    pub group: bool = false,
 }
 
 @deriver(graphed.derive_pg, attrs: graphed.PgAttrs, uses: [graphed.PgColumn, graphed.PgShape])
@@ -94,6 +96,17 @@ priv fn pg_shape_type(s: std.meta.Schema, ty: std.meta.Ty) -> str {
     }
 }
 
+// The expression that reads `col` in one of the output formats.
+priv fn pg_format(col: str, format: str) -> Option<str> {
+    match format {
+        "" => .Some(col.clone()),
+        "text" => .Some("$col::text"),
+        "upper" => .Some("upper($col::text)"),
+        "utc" => .Some("to_char($col AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US') || '+00:00'"),
+        _ => .None,
+    }
+}
+
 // Only fixed SQL templates and validated identifiers enter generated fragments.
 pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
     let info = std.meta.def_info(s, s.target)
@@ -143,6 +156,8 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
         let assign_update = false
         let filter = false
         let sort = false
+        let aggregate = false
+        let group = false
         keys.push(std.meta.str_lit(mut b, pg_key_type(s, ty)))
         let column = f.name.clone()
         let format = ""
@@ -166,6 +181,10 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
                 filter = value
             } else if a.key == "sort" && a.value is .Bool { value } {
                 sort = value
+            } else if a.key == "aggregate" && a.value is .Bool { value } {
+                aggregate = value
+            } else if a.key == "group" && a.value is .Bool { value } {
+                group = value
             } else if a.key == "assign" && a.value is .Str { value } {
                 assign_create = value == "create" || value == "both"
                 assign_update = value == "update" || value == "both"
@@ -173,7 +192,7 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
                     return .Refuse { field: f.name.clone(), reason: "expected assign: create, update or both" }
                 }
             } else {
-                return .Refuse { field: f.name.clone(), reason: "expected column, joined, format, key, create, update, optional, assign, filter or sort" }
+                return .Refuse { field: f.name.clone(), reason: "expected column, joined, format, key, create, update, optional, assign, filter, sort, aggregate or group" }
             }
         }
         if !pg_ident(column) || !pg_ident(f.name) {
@@ -189,6 +208,15 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
         }
         if filter && (f.name == "and" || f.name == "or" || f.name == "not") {
             return .Refuse { field: f.name.clone(), reason: "and, or and not combine filters" }
+        }
+        if (aggregate || group) && (alias == "j" || format == "upper") {
+            return .Refuse { field: f.name.clone(), reason: "a joined or upper column cannot be aggregated or grouped" }
+        }
+        if (aggregate || group) && pg_input_scalar(s, ty) == "" {
+            return .Refuse { field: f.name.clone(), reason: "only text, integer, float and Boolean columns can be aggregated or grouped" }
+        }
+        if aggregate && pg_input_scalar(s, ty) == "Boolean" {
+            return .Refuse { field: f.name.clone(), reason: "a Boolean has no sum or minimum, but can be grouped" }
         }
         if optional && !create {
             return .Refuse { field: f.name.clone(), reason: "optional applies to create columns" }
@@ -217,18 +245,14 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
             name: $(f.name), column: $column, scalar: $scalar, required: $required,
             key: $is_key, create: $create, update: $update, optional: $optional,
             assign_create: $assign_create, assign_update: $assign_update,
-            filter: $filter, sort: $sort,
+            filter: $filter, sort: $sort, aggregate: $aggregate, group: $group, format: $format,
         } })
         let shape = pg_shape_type(s, ty)
         let bridged = alias == "j"
         shapes.push(quote { $(s.uses[1]) { name: $(f.name), kind: $shape, format: $format, joined: $bridged } })
         lookup = quote { if $key == $(f.name) { $col } else { $lookup } }
-        let expr = match format {
-            "" => col.clone(),
-            "text" => "$col::text",
-            "upper" => "upper($col::text)",
-            "utc" => "to_char($col AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US') || '+00:00'",
-            _ => return .Refuse { field: f.name.clone(), reason: "unsupported PostgreSQL format" },
+        let .Some(expr) = pg_format(col, format) else {
+            return .Refuse { field: f.name.clone(), reason: "unsupported PostgreSQL format" }
         }
         columns.push("$expr AS \"${f.name}\"")
     }

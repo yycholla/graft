@@ -15,6 +15,10 @@ pub struct PgColumn {
     pub assign_update: bool = false,
     pub filter: bool = false,
     pub sort: bool = false,
+    pub aggregate: bool = false,
+    pub group: bool = false,
+    /// The output format of PgAttrs.
+    pub format: str = "",
 }
 
 @derive(Copy, Eq)

@@ -162,14 +162,18 @@ priv fn operators(column: graft.Input) -> graft.InputObject {
     graft.InputObject { name: "${ty.name}Filter", fields }
 }
 
-// Adds `filter` and `orderBy` to a field that returns many rows.
-priv fn arrange_args(route: PgRoute, routes: Vec<PgRoute>, mut field: graft.Field, mut inputs: Vec<graft.InputObject>) {
-    let model = route.model.name
+priv fn filter_arg(route: PgRoute, routes: Vec<PgRoute>, mut field: graft.Field, mut inputs: Vec<graft.InputObject>) {
     if route.spec.filter == "" && filterable(route.model, route.columns, routes) {
         let seen: Set<str> = Set.new()
         let ty = filter_input(route.model, route.columns, routes, mut seen, mut inputs)
         field.args.push(graft.Input { name: "filter", ty })
     }
+}
+
+// Adds `filter` and `orderBy` to a field that returns many rows.
+priv fn arrange_args(route: PgRoute, routes: Vec<PgRoute>, mut field: graft.Field, mut inputs: Vec<graft.InputObject>) {
+    let model = route.model.name
+    filter_arg(route, routes, mut field, mut inputs)
     let sorts: Vec<graft.Input> = []
     for c in route.columns {
         if c.sort {

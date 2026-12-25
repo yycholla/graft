@@ -96,3 +96,15 @@ test "a refusal is a GraphQL error and the place is free after the answer" {
         assert limited("ada", { => http.Response.status(200) }).status == 200
     }
 }
+
+priv layer PlanQuota: UserQuota {
+    fn enter(user: str, usage: Usage) -> Option<Denial> { .Some(Denial { fault: graft.fault("PLAN \"free\"", "Too \"many\""), retry_after_s: 1 }) }
+    fn leave(user: str, usage: Usage) {}
+}
+
+test "any code of an application's own quota gives valid JSON" {
+    provide { PlanQuota } {
+        let refused = limited("ada") { http.Response.status(200) }
+        assert refused.body == .Text(r#"{"errors":[{"message":"Too \"many\"","extensions":{"code":"PLAN \"free\""}}]}"#)
+    }
+}

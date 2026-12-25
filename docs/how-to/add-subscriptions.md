@@ -26,6 +26,7 @@ priv layer Board.Session(user: str): Board, graft.EventFeed needs { Store, graft
     fn messages() -> Vec<str> { Store.all() }
     fn post(input: Message) -> Result<Option<str>, BoardError> {
         if input.text.is_empty() { return .Err(.Empty) }
+        if input.text.len() > LONGEST { return .Err(.Long) }
         let line = "$user: ${input.text}"
         Store.add(line)
         let _ = graft.Topics.publish("posted", graft.event("posted", line))
@@ -44,6 +45,7 @@ priv layer Board.Session(user: str): Board, graft.EventFeed needs { Store, graft
 - Build topic names from trusted values, such as the caller's tenant.
 - Publish after a write is committed. An event published inside a transaction is sent even if the transaction rolls back.
 - Provide `graft.Topics.Memory(graft.TopicLimits {})` once and share it between all requests.
+- Every subscriber gets a copy of the event. `TopicLimits.waiting` limits how many may wait for one subscriber, and `waiting_bytes` how much memory they use. If clients choose the content, publish an id and let a resolver read the rest.
 
 ## 3. Send them to clients
 

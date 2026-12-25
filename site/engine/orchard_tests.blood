@@ -136,3 +136,27 @@ test "fog clears around the cursor and closes again" {
     }
     for i in 0..n { assert std.f32.is_finite(now[i]) && now[i] < 0.02 }
 }
+
+test "the halftone goes on below any height" {
+    let bright = false
+    for y in 1800..2000 { if halftone(0, y, 1.0) > 100 && y >= 1878 { bright = true } }
+    assert bright && halftone(0, 1000000, 1.0) >= 9
+}
+
+test "a depth with no height grows nothing" {
+    let tones: Vec<u8> = []
+    let z: Vec<f32> = []
+    let light: Vec<f32> = []
+    wood(1, 1, mut tones, mut z, mut light)
+    assert tones.is_empty()
+}
+
+test "fog stays inside a very wide window" {
+    let w: u64 = 32770
+    let was = Vec.filled<f32>(w * 2 * 3, 0.0)
+    // Air that comes from beyond the right edge.
+    for i in w * 2..w * 4 { was[i] = -40.0 }
+    let now = was.clone()
+    waft(was, mut now, w, 0.0, 0.0, 0.0, 0.0, 0.0, 0.03)
+    assert now[w * 2 - 1] == 0.0
+}

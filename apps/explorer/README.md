@@ -48,7 +48,9 @@ So far this has only been built and run on Linux with Wayland.
 
 - Subscriptions can be written, but not run.
 - History is kept until the window closes.
-- The builder shows up to 600 rows.
+- The builder shows up to 600 rows, and follows a query down to 200 levels. Deeper text can still be edited and run.
+- A ticked field fills in at most 200 members of its required input objects. You add the rest.
+- A schema with a name that GraphQL does not allow, or with one field name twice in a type, is refused.
 - `GRAFT_TOKEN` and Headers apply to every request, including the one that reads the schema.
 
 The tree drawing is adapted from the Graft website and from [Blood](https://github.com/anomalyco/blood), under the MIT license in [licenses](../../pkg/graft_explorer/licenses/).

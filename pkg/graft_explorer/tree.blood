@@ -46,6 +46,12 @@ pub struct Grove {
     pub hidden: u64 = 0,
 }
 
+// The path of a member, or something shorter that is just as unique. Every
+// branch holds its whole path, so long keys would add up.
+priv fn branch_path(path: str, step: str, parent: u64, i: u64) -> str {
+    if path.len() + step.len() < 200 { "$path.$step" } else { "$parent.$i" }
+}
+
 priv fn sprout(v: std.json.Value, path: str, label: str, from: Option<u64>, depth: u64, mut out: Grove, mut leaves: u64) {
     let at = out.branches.len()
     out.branches.push(Branch { path: path.clone(), label: label.clone(), from, depth })
@@ -53,11 +59,11 @@ priv fn sprout(v: std.json.Value, path: str, label: str, from: Option<u64>, dept
     match v {
         .Object { keys, values } => for i in 0..keys.len() {
             if leaves >= MAX_LEAVES { out.hidden += 1; continue }
-            sprout(values[i], "$path.${keys[i]}", keys[i], .Some(at), depth + 1, mut out, mut leaves)
+            sprout(values[i], branch_path(path, keys[i], at, i), keys[i], .Some(at), depth + 1, mut out, mut leaves)
         },
         .List { items } => for i in 0..items.len() {
             if leaves >= MAX_LEAVES { out.hidden += 1; continue }
-            sprout(items[i], "$path.$i", "$i", .Some(at), depth + 1, mut out, mut leaves)
+            sprout(items[i], branch_path(path, "$i", at, i), "$i", .Some(at), depth + 1, mut out, mut leaves)
         },
         _ => {},
     }
@@ -99,7 +105,7 @@ pub fn schema_grove(b: Book, d: Draft, keyword: str, perch: str, w: f32, h: f32,
     let room = std.num.min(MAX_LEAVES, std.num.max(4, (h / 19.0).to_u64() * 2))
     // Show the second level only if every field of every bough fits.
     let whole: u64 = 0
-    for s in first { whole += if s.deep { std.num.max(1, shoots(b, b.type_at(keyword, joined(perch, s.step)) ?? "").len()) } else { 1 } }
+    for s in first { if whole > room { break }; whole += if s.deep { std.num.max(1, shoots(b, b.type_at(keyword, joined(perch, s.step)) ?? "").len()) } else { 1 } }
     let two = whole <= room
     out.branches.push(Branch { path: "$keyword:$perch", label: owner.clone(), kind: .Trunk })
     let total: u64 = 0

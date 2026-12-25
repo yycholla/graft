@@ -171,6 +171,50 @@ priv fn register_meta(mut r: Registry, inputs: Vec<InputObject>) {
     }
     for name in names { let _ = r.known_types.insert(name.clone()) }
     r.type_names = move names
+    prepare_lists(mut r)
+}
+
+// Many fields can lead to the same type. Prepare what would cost more to find
+// than the size of the answer.
+priv fn prepare_lists(mut r: Registry) {
+    let current: Map<str, std.json.Value> = Map.new()
+    let defaults: Map<str, str> = Map.new()
+    for name in r.objects.keys_view() {
+        let .Some(obj) = r.objects.get_view(name) else { continue }
+        if obj.fields.any({ f => f.deprecated.is_some() }) { current.insert(name.clone(), meta_fields(name, obj, false)) }
+        for i in 0..obj.fields.len() {
+            let f = obj.fields[i]
+            if f.args.is_empty() { continue }
+            prepare_inputs(r, "$name.${f.name}", "field", name, i, f.args, mut current, mut defaults)
+        }
+    }
+    for name in r.inputs.keys_view() {
+        let .Some(obj) = r.inputs.get_view(name) else { continue }
+        prepare_inputs(r, name, "type", name, 0, obj.fields, mut current, mut defaults)
+    }
+    for i in 0..r.all_directives.len() {
+        let def = r.all_directives[i]
+        prepare_inputs(r, "@${def.name}", "directive", "", i, def.args, mut current, mut defaults)
+    }
+    for name in r.enums.keys_view() {
+        let .Some(def) = r.enums.get_view(name) else { continue }
+        if def.notes.any({ n => n.deprecated.is_some() }) { current.insert(name.clone(), meta_enum(def, false)) }
+    }
+    r.current = move current
+    r.defaults = move defaults
+}
+
+priv fn prepare_inputs(r: Registry, place: str, kind: str, owner: str, at: u64, defs: Vec<Input>, mut current: Map<str, std.json.Value>, mut defaults: Map<str, str>) {
+    if defs.any({ d => d.deprecated.is_some() }) { current.insert(place.clone(), meta_inputs(kind, owner, at, defs, false)) }
+    for d in defs {
+        if d.fallback is .Some(v) && r.inputs.contains(d.ty.name) { defaults.insert("$place.${d.name}", constant_sdl(r, d.ty, v)) }
+    }
+}
+
+// `.None` when nothing is left out.
+priv fn current_list(r: Registry, place: str, all: bool) -> Option<std.json.Value> {
+    if all { return .None }
+    r.current.get_cloned(place)
 }
 
 priv fn meta_string(s: str) -> std.json.Value {
@@ -304,16 +348,16 @@ priv fn meta_type(r: Registry, field: str, name: str, all: bool) -> std.json.Val
     if r.objects.get_view(name) is .Some(obj) {
         let union = r.unions.contains(name)
         if field == "description" { return meta_optional(obj.description) }
-        if field == "fields" && !union { return meta_fields(name, obj, all) }
+        if field == "fields" && !union { return current_list(r, name, all) ?? meta_fields(name, obj, true) }
         if field == "interfaces" && !union { return meta_names(r, obj.interfaces) }
         if field == "possibleTypes" && r.possible_types.contains(name) { return meta_names(r, possible(r, name)) }
     } else if r.inputs.get_view(name) is .Some(input) {
         if field == "description" { return meta_optional(input.description) }
-        if field == "inputFields" { return meta_inputs("type", name, 0, input.fields, all) }
+        if field == "inputFields" { return current_list(r, name, all) ?? meta_inputs("type", name, 0, input.fields, true) }
         if field == "isOneOf" { return .Bool { value: input.one_of } }
     } else if r.enums.get_view(name) is .Some(def) {
         if field == "description" { return meta_optional(def.description) }
-        if field == "enumValues" { return meta_enum(def, all) }
+        if field == "enumValues" { return current_list(r, name, all) ?? meta_enum(def, true) }
     } else if r.codecs.get_view(name) is .Some(codec) {
         if field == "description" { return meta_optional(codec.description) }
         if field == "specifiedByURL" { return meta_optional(codec.specified_by_url) }
@@ -321,11 +365,12 @@ priv fn meta_type(r: Registry, field: str, name: str, all: bool) -> std.json.Val
     .Null
 }
 
-priv fn meta_input(r: Registry, field: str, d: Input) -> std.json.Value {
+// `place` is where the input is declared, as in `Registry.defaults`.
+priv fn meta_input(r: Registry, field: str, place: str, d: Input) -> std.json.Value {
     if field == "type" { return meta_ref(r, d.ty) }
     if field == "defaultValue" {
         let .Some(v) = d.fallback else { return .Null }
-        return meta_string(constant_sdl(r, d.ty, v))
+        return meta_string(r.defaults.get_cloned("$place.${d.name}") ?? constant_sdl(r, d.ty, v))
     }
     meta_note(field, d.description, d.deprecated)
 }
@@ -365,15 +410,15 @@ priv fn meta_value(r: Registry, owner: str, field: str, args: std.json.Value, pa
         if at >= obj.fields.len() { return .Null }
         let f = obj.fields[at]
         if field == "type" { return meta_ref(r, f.ty) }
-        if field == "args" { return meta_inputs("field", home, at, f.args, all) }
+        if field == "args" { return current_list(r, "$home.${f.name}", all) ?? meta_inputs("field", home, at, f.args, true) }
         return meta_note(field, f.description, f.deprecated)
     }
     if owner == "__InputValue" {
         let i = handle_index(parent, "input")
         let kind = handle_text(parent, "in")
-        if kind == "type" && r.inputs.get_view(home) is .Some(obj) { return meta_input(r, field, obj.fields[i]) }
-        if kind == "field" && r.objects.get_view(home) is .Some(obj) { return meta_input(r, field, obj.fields[at].args[i]) }
-        if kind == "directive" { return meta_input(r, field, r.all_directives[at].args[i]) }
+        if kind == "type" && r.inputs.get_view(home) is .Some(obj) { return meta_input(r, field, home, obj.fields[i]) }
+        if kind == "field" && r.objects.get_view(home) is .Some(obj) { return meta_input(r, field, "$home.${obj.fields[at].name}", obj.fields[at].args[i]) }
+        if kind == "directive" { return meta_input(r, field, "@${r.all_directives[at].name}", r.all_directives[at].args[i]) }
         return .Null
     }
     if owner == "__EnumValue" {
@@ -384,7 +429,7 @@ priv fn meta_value(r: Registry, owner: str, field: str, args: std.json.Value, pa
     if owner == "__Directive" && at < r.all_directives.len() {
         let def = r.all_directives[at]
         if field == "isRepeatable" { return .Bool { value: def.repeatable } }
-        if field == "args" { return meta_inputs("directive", "", at, def.args, all) }
+        if field == "args" { return current_list(r, "@${def.name}", all) ?? meta_inputs("directive", "", at, def.args, true) }
         if field == "locations" {
             let items = std.buf.new<std.json.Value>()
             for place in def.locations { items.push(meta_string(place)) }

@@ -20,10 +20,11 @@ Subscribing first means that a change between the two steps arrives as an event.
 
 [`graft.Topics`](../../pkg/graft/topics.blood) keeps events in memory:
 
-- A subscriber may have 100 events waiting. One that falls further behind gets those events, and then its stream fails.
+- A subscriber may have 100 events or 1 MiB waiting. One that falls further behind gets those events, and then its stream fails.
 - `Topics.interrupt()` ends every stream as `Interrupted`. Call it when events may have been missed. Over HTTP the stream then ends without `complete`, so the client subscribes again.
 - Events do not reach other server processes and are lost on a restart.
-- `TopicLimits` allows 256 subscribers and 100 waiting events by default.
+- `TopicLimits` allows 256 subscribers by default, each with `waiting: 100` events and `waiting_bytes: 1048576`. The size is an estimate of the memory: 64 bytes for each JSON value and key, plus their text.
+- An event larger than `waiting_bytes` is delivered if nothing else waits for that subscriber.
 
 ## Changes in PostgreSQL
 

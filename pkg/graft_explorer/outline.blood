@@ -127,6 +127,9 @@ pub struct Outline {
     pub picks: Vec<Pick> = [],
 }
 
+// Selection sets inside one another that an outline follows. Graft's own limit is lower.
+priv const MAX_DEPTH: u64 = 200
+
 priv struct Walk { priv source: str, priv tokens: Vec<Token>, priv i: u64 = 0, priv out: Outline = Outline {} }
 
 priv fn is_mark(w: Walk, c: u8) -> bool {
@@ -186,10 +189,22 @@ priv fn skip_directives(mut w: Walk) {
     }
 }
 
-priv fn read_body(mut w: Walk, block: u64, parent: Option<u64>, path: str) -> Option<Span> {
+// Stops at the brace that closes the set.
+priv fn skip_set(mut w: Walk) {
+    let open: u64 = 1
+    while w.i < w.tokens.len() {
+        if is_mark(w, '{') { open += 1 }
+        if is_mark(w, '}') { open -= 1 }
+        if open == 0 { return }
+        w.i += 1
+    }
+}
+
+priv fn read_body(mut w: Walk, block: u64, parent: Option<u64>, path: str, depth: u64) -> Option<Span> {
     if !is_mark(w, '{') { return .None }
     w.i += 1
     let at = behind(w)
+    if depth == MAX_DEPTH { skip_set(mut w) }
     while w.i < w.tokens.len() && !is_mark(w, '}') {
         let from = here(w)
         if is_kind(w, .Spread) {
@@ -209,7 +224,7 @@ priv fn read_body(mut w: Walk, block: u64, parent: Option<u64>, path: str) -> Op
             // Without a type, the fragment keeps the enclosing one.
             let step = if target.is_empty() { "$path" } else { joined(path, "<$target>") }
             w.out.picks.push(Pick { path: step.clone(), name: "<$target>", span: named, name_span: named, head_end: behind(w), operation: block, parent })
-            let body = read_body(mut w, block, .Some(index), step)
+            let body = read_body(mut w, block, .Some(index), step, depth + 1)
             w.out.picks[index].body = body
             if body is .Some(b) { w.out.picks[index].span.end = std.num.max(b.end, behind(w)) }
             continue
@@ -228,7 +243,7 @@ priv fn read_body(mut w: Walk, block: u64, parent: Option<u64>, path: str) -> Op
         let step = joined(path, name)
         let reach = if arguments is .Some(list) { std.num.max(list.end, behind(w)) } else { behind(w) }
         w.out.picks.push(Pick { path: step.clone(), name, span: Span { at: from, end: reach }, name_span, head_end: behind(w), arguments, args, operation: block, parent })
-        let body = read_body(mut w, block, .Some(index), step)
+        let body = read_body(mut w, block, .Some(index), step, depth + 1)
         w.out.picks[index].body = body
         if body is .Some(b) { w.out.picks[index].span.end = std.num.max(b.end, behind(w)) }
     }
@@ -265,7 +280,7 @@ pub fn outline(source: str) -> Outline {
                     let name = token_text(w)
                     w.i += 1
                     // A default may hold braces, but the next definition starts with `$`.
-                    while w.i < w.tokens.len() && !is_kind(w, .Variable) && !is_mark(w, ')') {
+                    while w.i < w.tokens.len() && !is_kind(w, .Variable) && !is_mark(w, ')') && !is_mark(w, '}') {
                         if is_mark(w, '{') && w.source.byte(w.tokens[w.i - 1].at) != '=' { break }
                         skip_value(mut w)
                     }
@@ -280,7 +295,7 @@ pub fn outline(source: str) -> Outline {
         w.out.blocks.push(block)
         // Paths in a fragment start at its own type, so they never match an operation.
         let base = if w.out.blocks[index].keyword == "fragment" { "?${w.out.blocks[index].name}" } else { "" }
-        let body = read_body(mut w, index, .None, base)
+        let body = read_body(mut w, index, .None, base, 0)
         w.out.blocks[index].body = body
         w.out.blocks[index].span.end = std.num.max(behind(w), from)
     }

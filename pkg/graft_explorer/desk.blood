@@ -117,6 +117,8 @@ pub struct Desk {
     priv next: u64 = 1,
     priv undo: Vec<Snapshot> = [],
     priv redo: Vec<Snapshot> = [],
+    // The operation that `problems` is about.
+    priv checked: Option<str> = .None,
     // A run of typing is one step to undo.
     priv typing: bool = false,
 }
@@ -189,16 +191,21 @@ priv fn Desk.adopt(mut s: Desk, d: Draft) {
 // Brings everything that depends on the text or the caret up to date.
 priv fn Desk.look(mut s: Desk) {
     let .Some(book) = s.book else { return }
-    let d = s.draft()
-    let operation = s.operation().1
-    s.problems = problems(book, d, operation)
-    s.sight = sight(book, d.query, d.caret)
+    s.check(book, s.operation().1)
+    s.sight = sight(book, s.query.text, s.query.caret)
     if s.sight.offers.is_empty() { s.offering = false }
     s.offer = 0
 }
 
+priv fn Desk.check(mut s: Desk, book: Book, operation: Option<str>) {
+    s.problems = problems(book, s.draft(), operation)
+    s.checked = operation.clone()
+}
+
 priv fn Desk.look_here(mut s: Desk) {
     let .Some(book) = s.book else { return }
+    let operation = s.operation().1
+    if operation != s.checked { s.check(book, operation) }
     s.sight = sight(book, s.query.text, s.query.caret)
     s.offering = false
     s.offer = 0
@@ -427,7 +434,8 @@ pub fn Desk.update(mut s: Desk, move act: Act) {
         .Paste { pane } => s.outbox.push(.Paste { pane }),
         .Pasted { pane, text } => {
             let p = s.pane(pane)
-            p.paste(text)
+            // Lines end in one way only, so that positions agree with the server's.
+            p.paste(text.replace("\r\n", "\n").replace("\r", "\n"))
             s.edited(pane, p, false)
         },
         .ToggleField { path } => if s.book is .Some(b) {

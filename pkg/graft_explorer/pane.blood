@@ -258,6 +258,7 @@ pub fn Pane.pick_word(mut p: Pane, at: u64) {
 }
 
 pub fn Pane.pick_line(mut p: Pane, at: u64) {
-    p.anchor = line_start(p.text, at)
-    p.caret = std.num.min(p.text.len(), line_end(p.text, at) + 1)
+    let from = std.num.min(at, p.text.len())
+    p.anchor = line_start(p.text, from)
+    p.caret = std.num.min(p.text.len(), line_end(p.text, from) + 1)
 }

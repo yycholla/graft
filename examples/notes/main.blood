@@ -116,12 +116,12 @@ priv fn answer(registry: graft.Registry, meta: http.RequestMeta, req: http.Reque
     let .Ok(session) = try sign_in(token) else { return .Reply(no_database()) }
     let .Some(me) = session else { return .Reply(unauthorized()) }
     // Each operation of a batch has its own limits, statement budget and transaction.
-    let answers = graft.http.batch(req, graft.http.BatchConfig {}, { one => match graft.http.expand(registry, one, me.id) {
+    let answers = graft.http.batch(req, graft.http.BatchConfig {}, { one => match graft.http.look_up(one, me.id) {
         .Ok(ready) => execute(registry, me, ready),
         .Err(refusal) => refusal,
     } })
     if answers is .Some(response) { return .Reply(response) }
-    let ready = match graft.http.expand(registry, req, me.id) {
+    let ready = match graft.http.look_up(req, me.id) {
         .Ok(value) => value,
         .Err(refusal) => return .Reply(refusal),
     }
@@ -131,9 +131,10 @@ priv fn answer(registry: graft.Registry, meta: http.RequestMeta, req: http.Reque
 
 // Run one operation inside the member's limits.
 priv fn execute(registry: graft.Registry, me: Viewer, ready: http.Request) -> http.Response
-    needs { sql.Db, graft.Observation, graft.http.UserQuota }
+    needs { sql.Db, graft.Observation, graft.http.UserQuota, graft.http.Documents }
 {
     graft.http.limited(me.id) {
+        graft.http.remember(registry, ready, me.id)
         provide { MemberPolicy(me), sql.QueryBudget(STATEMENTS), graphed.SqlTransaction, NotesGraph.Routes, graphed.PgResolver, graft.ObservedResolver } {
             graft.http.respond_atomic(registry, ready)
         }
@@ -168,7 +169,7 @@ priv const RECHECK_NS: u64 = 5_000_000_000
 /// `complete` event when the session ends or changes. The client then connects
 /// again and gets the new policy or 401.
 priv fn watch(registry: graft.Registry, req: http.Request, out: graft.http.EventStream)
-    needs { sql.Db, graft.Observation, graft.Topics, graft.http.Streams, graft.http.UserQuota, std.sys.Clock }
+    needs { sql.Db, graft.Observation, graft.Topics, graft.http.Streams, graft.http.UserQuota, graft.http.Documents, std.sys.Clock }
 {
     let token = req.bearer() ?? ""
     let .Ok(session) = try sign_in(token) else {
@@ -180,6 +181,7 @@ priv fn watch(registry: graft.Registry, req: http.Request, out: graft.http.Event
         return
     }
     graft.http.limited_stream(me.id, out) {
+        graft.http.remember(registry, req, me.id)
         let checked = std.sys.Clock.now()
         provide { MemberPolicy(me), NotesGraph.Streams } {
             graft.http.stream_with(registry, req, out, { mut s => {

@@ -26,12 +26,24 @@ priv fn token_color(kind: graft.explorer.TokenKind, text: str, tongue: Tongue, b
 
 priv fn pane_style(mut v: ui.View<Msg>) -> ui.StyleId { v.style(ui.Style { bg: .Some(grey(12)), clip_children: true }) }
 
-// `w` is the pane's width. Rows outside the visible height are not drawn.
-priv fn commas(mut v: ui.View<Msg>, text: str, start: u64, at: u64, end: u64, left: f32, y: f32, cell: f32, f: ui.Font) {
+// Walks along one row and only counts what is new, so a long row costs one pass.
+@derive(Copy)
+priv struct Pen { priv at: u64, priv column: u64 = 0, priv left: f32, priv cell: f32 }
+
+// Moves to a byte offset and returns its x.
+priv fn Pen.move_to(mut p: Pen, text: str, at: u64) -> f32 {
+    if at > p.at { p.column += columns(text, p.at, at); p.at = at }
+    p.left + p.column.to_f32() * p.cell
+}
+
+// Draws the commas between two tokens. `w` is the pane's width.
+priv fn commas(mut v: ui.View<Msg>, text: str, mut pen: Pen, at: u64, end: u64, w: f32, y: f32, f: ui.Font) {
     let i = at
     while i < end {
         if text.byte(i) == ',' {
-            let _ = v.paint_text(",", ui.PaintText { at: ui.Rect { x: left + columns(text, start, i).to_f32() * cell, y, w: 20.0, h: graft.explorer.LINE }, color: grey(140), font: f })
+            let x = pen.move_to(text, i)
+            if x >= w { return }
+            let _ = v.paint_text(",", ui.PaintText { at: ui.Rect { x, y, w: 20.0, h: graft.explorer.LINE }, color: grey(140), font: f })
         }
         i += 1
     }
@@ -63,7 +75,10 @@ priv fn code_pane(mut v: ui.View<Msg>, s: Stage, which: graft.explorer.Box, key:
             let end = start
             while end < p.text.len() && p.text.byte(end) != '\n' { end += 1 }
             let y = TOP + row.to_f32() * line - p.top
-            if row >= first && row <= last {
+            // Rows outside the visible height are not drawn, nor is what is right of the pane.
+            let shows = row >= first && row <= last
+            let pen = Pen { at: start, left, cell }
+            if shows {
                 if chosen.at < chosen.end && chosen.at <= end && chosen.end > start {
                     let a = columns(p.text, start, std.num.max(start, chosen.at))
                     let b = columns(p.text, start, std.num.min(end, chosen.end)) + (if chosen.end > end { 1 } else { 0 })
@@ -77,21 +92,21 @@ priv fn code_pane(mut v: ui.View<Msg>, s: Stage, which: graft.explorer.Box, key:
                 let t = all[next]
                 let from = std.num.max(t.at, start)
                 let to = std.num.min(t.end, end)
-                if row >= first && row <= last { commas(mut v, p.text, start, bare, from, left, y, cell, f) }
+                if shows { commas(mut v, p.text, mut pen, bare, from, w, y, f) }
                 bare = std.num.max(bare, to)
-                if row >= first && row <= last && from < to {
+                if shows && from < to {
                     let color = token_color(t.kind, p.text[t.at..t.end], tongue, before)
                     // A name before a colon is a key in JSON.
                     if tongue is .Json && t.kind is .Text && t.end < p.text.len() && p.text.byte(t.end) == ':' { color = grey(214) }
-                    let x = left + columns(p.text, start, from).to_f32() * cell
-                    if x < w { let _ = v.paint_text(p.text[from..to], ui.PaintText { at: ui.Rect { x, y, w: std.num.max(4000.0, w), h: line }, color, font: f }) }
+                    let x = pen.move_to(p.text, from)
+                    if x >= w { shows = false } else { let _ = v.paint_text(p.text[from..to], ui.PaintText { at: ui.Rect { x, y, w: std.num.max(4000.0, w), h: line }, color, font: f }) }
                 }
                 if t.end > end { break }
                 before = p.text[t.at..t.end].clone()
                 if before == "[" { before = ":" }
                 next += 1
             }
-            if row >= first && row <= last { commas(mut v, p.text, start, bare, end, left, y, cell, f) }
+            if shows { commas(mut v, p.text, mut pen, bare, end, w, y, f) }
             if row >= last || end >= p.text.len() { break }
             start = end + 1
             row += 1

@@ -34,12 +34,16 @@ Provide `graft.http.UserQuota.Memory(graft.http.UserLimits {})` once, before the
 | `UserLimits` | Default | Limits |
 |---|---|---|
 | `running` | 4 | Requests of one user that run at once. Keep it below the number of workers. |
-| `streams` | 8 | Open subscriptions of one user |
+| `streams` | 8 | Open subscriptions of one user. Each one holds a worker until its source has opened. |
 | `per_minute` | 600 | Requests and new subscriptions per minute, on average. 0 turns this off. |
 | `burst` | 60 | How many of those may come at once after a pause |
 | `users` | 10,000 | Users remembered at a time, which bounds the memory |
 
+**If opening a subscription can take long**, for example because of a database lookup, keep `running` and `streams` together below the number of workers. Otherwise one user can take every worker for that time.
+
 A user over a limit gets `429` with `Retry-After` and the code `RATE_LIMITED`.
+
+With automatic [persisted queries](use-persisted-queries.md#with-limits-for-each-user), store new documents inside these limits too.
 
 ## What this does not limit
 

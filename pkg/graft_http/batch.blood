@@ -10,7 +10,7 @@ pub struct BatchConfig {
 
 /// Answer a request whose body is a JSON array, by calling `run` for each
 /// operation in it, one after another. `.None` means that the request is not a
-/// batch, so go on as usual. Call this after signing in and before `expand`,
+/// batch, so go on as usual. Call this after signing in and before `look_up`,
 /// `start` and `limited`, and do the rest inside `run`, so that each operation
 /// counts by itself.
 ///

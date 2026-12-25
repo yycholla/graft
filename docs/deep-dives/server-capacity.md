@@ -28,8 +28,10 @@ A worker is busy from the first to the last statement of a request. If requests 
 
 **Each open subscription holds a thread**, so this suits hundreds, not thousands. `serve_streams` refuses to start with more threads than Blood allows, which was about 190 for workers and streams together on a 16-core computer.
 
-- Open subscriptions never hold a query worker.
+- A subscription holds a query worker until its source has opened, or until it is refused. After that it holds none.
 - Each event costs every subscriber at least one query if the event is read from the database. Give streams a pool of their own, so that a busy topic cannot take the connections of requests.
+- Waiting events take up to `subscribers` × `waiting_bytes` of `graft.TopicLimits`, which is 256 MiB by default. If one event is larger than `waiting_bytes`, count its size instead. Each open stream also holds the event that it is sending and its response.
+- One `Streams.Threads` serves until `serve_streams` returns. Provide a new one to serve again.
 - For your own `http.Exchange`, forward `pull` and `on_close` as `StreamEndpoint` does.
 
 ## Users
@@ -41,15 +43,15 @@ A worker is busy from the first to the last statement of a request. If requests 
 - After a client leaves, its subscription counts until the source notices, usually within a second.
 - `users` bounds the memory of the quota itself.
 
-Keep `running` below the number of workers. With 8 workers and a limit of 4, one user can take at most half of them.
+Keep `running` below the number of workers. With 8 workers and a limit of 4, the queries and mutations of one user can take at most half of them. Subscriptions that are opening take more, up to `streams`. If your sources open slowly, keep `running` and `streams` together below the number of workers.
 
 ## Stored queries
 
 The [store for persisted queries](../how-to/use-persisted-queries.md) is in memory too.
 
-- When the store is full, the user with the most documents loses the one that was unused for longest. Documents that two users have used are kept over others until they fill three quarters. So one user cannot push out the documents of others. **Someone with two accounts can**, and so can anyone if you leave out `user`. The cost is one more round trip for each lost document.
-- `expand` runs before `limited`, so storing does not count towards the [limits for each user](../how-to/limit-each-user.md). Parsing and validating took 7 to 15 microseconds for queries of 158 and 275 bytes, so parsed documents are not cached.
-- `expand` copies the request, including its credentials, and the copy is not wiped.
+- When the store is full, the user with the most documents loses the one that was unused for longest. Documents that two users have used are kept over others until they fill three quarters. A document that needs more than a quarter of `bytes` is never stored. So one user cannot push out the documents of others. **Someone with two accounts can**, and so can anyone if you leave out `user`. The cost is one more round trip for each lost document.
+- `expand` checks each new document before it stores it, and runs before `limited`. With [limits for each user](../how-to/limit-each-user.md), use [`look_up` and `remember`](../how-to/use-persisted-queries.md#with-limits-for-each-user), so that a user over a limit cannot cause that work. Parsing and validating took 7 to 15 microseconds for queries of 158 and 275 bytes, so parsed documents are not cached.
+- `expand` and `look_up` copy the request, including its credentials, and the copy is not wiped.
 - Each server process has its own store, unless you add `SharedDocuments`.
 
 ## Several processes

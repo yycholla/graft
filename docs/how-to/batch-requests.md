@@ -5,7 +5,7 @@ Apollo's `BatchHttpLink` and similar clients put several operations into one POS
 Call it after signing in, and do everything that belongs to one operation inside the closure:
 
 ```blood
-let answers = graft.http.batch(req, graft.http.BatchConfig {}, { one => match graft.http.expand(registry, one, user) {
+let answers = graft.http.batch(req, graft.http.BatchConfig {}, { one => match graft.http.look_up(one, user) {
     .Ok(ready) => execute(registry, user, ready),
     .Err(refusal) => refusal,
 } })
@@ -13,7 +13,7 @@ if answers is .Some(response) { return .Reply(response) }
 // An ordinary request goes on as before.
 ```
 
-`execute` stands for your own function around `limited` and `respond`. Leave out `expand` if you do not use [persisted queries](use-persisted-queries.md).
+`execute` stands for your own function around `limited`, `remember` and `respond`. Leave out `look_up` and `remember` if you do not use [persisted queries](use-persisted-queries.md).
 
 ## Good to know
 

@@ -1,5 +1,5 @@
 import {access, batching, chips, examples, mutation, snoop, type Example} from "./demos"
-import {Engine, type Found, type Json, type Viewer} from "./engine"
+import {Engine, type Body, type Found, type Json, type Viewer} from "./engine"
 import {highlight, type Lang} from "./highlight"
 import {stamp} from "./limb"
 import {night} from "./night"
@@ -47,18 +47,24 @@ function hero(engine: Engine) {
     ink.innerHTML = highlight(box.value, "graphql") + "\n"
     box.style.height = "0"
     box.style.height = `${box.scrollHeight}px`
-    const {body} = engine.run(box.value)
+    try { draw(engine.run(box.value).body) }
+    catch (error) {
+      console.error(error)
+      say("This answer is too large to draw.")
+    }
+  }
+  const draw = (body: Body) => {
     notes.innerHTML = problems(body)
     json.innerHTML = response(body)
     box.setAttribute("aria-invalid", String(!body.data))
-    // A refused request has no data, so only the stump is left.
-    tree.show(body.data ?? null)
-    say(body.data ? "Click a fruit to cut that field." : "Refused before any resolver ran. Fix the query to regrow the tree.")
     const all = fields(box.value), host = all.find(f => f.name === "trees")
     for (const chip of bar.querySelectorAll<HTMLButtonElement>("button")) {
       chip.disabled = !host
       chip.setAttribute("aria-pressed", String(!!host && all.some(f => f.path === `${host.path}.${chip.dataset.field}`)))
     }
+    // A refused request has no data, so only the stump is left.
+    tree.show(body.data ?? null)
+    say(body.data ? "Click a fruit to cut that field." : "Refused before any resolver ran. Fix the query to regrow the tree.")
   }
   const picker = tabs($("#examples"), name => { box.value = examples[name as Example]; update() })
   tabs($("#views"), name => { $("#tree").hidden = name !== "tree"; json.hidden = name !== "json" })

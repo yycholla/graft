@@ -176,3 +176,21 @@ priv struct KeylessWatch {
 test "a watched model needs a key" {
     assert (try KeylessWatch.pg_schema()) is .Err(.InvalidRoute { owner: "Subscription", field: "writerChanged" })
 }
+
+// Hands out ids from the whole range, such as random ones.
+priv layer WideTopics: graft.Topics {
+    let closed: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn publish(topic: str, value: std.json.Value) -> u64 { closed.load(.Relaxed) }
+    fn listen(topic: str) -> Option<u64> { .Some(std.u64.MAX) }
+    fn next(stream: u64) -> graft.SourceEvent { .Done }
+    fn close(stream: u64) { closed.store(stream, .Relaxed) }
+    fn interrupt() {}
+}
+
+test "a stream id that leaves no room for the field is refused" {
+    provide { TenantSeven(true), WideTopics } {
+        assert open_watch<MemoRow>(0, 1) == .Ok(std.u64.MAX)
+        assert open_watch<MemoRow>(0, 2) is .Err(_)
+        assert graft.Topics.publish("", .Null) == std.u64.MAX
+    }
+}

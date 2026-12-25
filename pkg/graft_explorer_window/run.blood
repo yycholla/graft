@@ -84,7 +84,7 @@ priv fn settle(mut s: Stage, window: ui.Window) needs { graft.explorer.Endpoint,
         match effect {
             .Send { call } => if graft.explorer.Endpoint.send(call) is .Some(answer) { s.desk.update(.Ready { answer }) },
             .Copy { text } => { let _ = window.clipboard_write(text) },
-            .Paste { pane } => if window.clipboard_read() is .Some(text) { s.desk.update(.Pasted { pane, text: text.replace("\r\n", "\n") }) },
+            .Paste { pane } => if window.clipboard_read() is .Some(text) { s.desk.update(.Pasted { pane, text }) },
         }
     }
 }

@@ -37,6 +37,11 @@ priv fn change_type(route: PgRoute) -> Option<graft.ObjectType> {
 pub fn open_watch<T: graft.Object>(index: u64, total: u64) -> Result<u64, graft.Fault> needs { SqlWatch, graft.Topics } {
     let .Some(topic) = SqlWatch.topic(graft.Object.description<T>().name) else { return .Err(graft.fault(graft.FORBIDDEN, "Forbidden")) }
     let .Some(id) = graft.Topics.listen(topic) else { return .Err(graft.fault(graft.UNAVAILABLE, "Too many subscribers")) }
+    // An application's own Topics may use the whole range of ids.
+    if id > (std.u64.MAX - index) / total {
+        graft.Topics.close(id)
+        return .Err(graft.fault(graft.INTERNAL, "The stream id is too large"))
+    }
     .Ok(id * total + index)
 }
 
@@ -100,7 +105,7 @@ priv fn read_change<T: PgModel + sql.Row + std.Json + graft.Object>(notice: std.
     // The row changed again or is out of scope. A later change has its own notification.
     if rows.is_empty() { return .None }
     if rows.len() > 1 { fail .Usage }
-    let row = pg_json(rows[0])?
+    let row = pg_row(rows[0])?
     if !graft.Access.visible(model, row) { return .None }
     let change = std.json.object()
     change.push("action", graft.string_value(action))

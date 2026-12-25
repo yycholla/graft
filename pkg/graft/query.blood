@@ -66,8 +66,9 @@ pub fn query_bind<A: Arguments>(args: std.json.Value) -> Option<A> {
     try A.bind(args)
 }
 
-pub fn query_result<T: QueryOutput>(value: T) -> Vec<Result<std.json.Value, Fault>> {
-    [T.output(value)]
+/// Root fields do not depend on their parent, so every parent gets the same result.
+pub fn query_result<T: QueryOutput>(parents: Vec<std.json.Value>, value: T) -> Vec<Result<std.json.Value, Fault>> {
+    Vec.filled<Result<std.json.Value, Fault>>(parents.len(), T.output(value))
 }
 
 pub fn batch_error<E: Failure>(parents: Vec<std.json.Value>, error: E) -> Vec<Result<std.json.Value, Fault>> {
@@ -259,7 +260,7 @@ priv fn query_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
             open = quote { if $owner == $name { $opened } else { $open } }
             continue
         }
-        let result: std.meta.Expr = quote { $(s.uses[5])($call) }
+        let result: std.meta.Expr = quote { $(s.uses[5])($parents, $call) }
         if nested {
             let .Some(key) = std.meta.instance_item(s, sig.params[0].ty, "std.Vec") else {
                 return .Refuse { field: sig.name.clone(), reason: "object fields take Vec<ParentKey> first" }

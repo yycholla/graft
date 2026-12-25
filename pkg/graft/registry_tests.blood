@@ -72,3 +72,17 @@ test "fragment work is bounded across distinct response parents" {
     r.validate(q)?
     assert (try r.prepare(q, "{}")) is .Err(.Limit)
 }
+
+priv fn number_like(text: str) -> std.json.Value { .Number { value: std.json.Number { text: text.clone() } } }
+
+test "defaults that are not JSON are refused" {
+    let names = std.buf.new<str>()
+    names.push("a")
+    let torn: std.json.Value = .Object { keys: names, values: std.buf.new<std.json.Value>() }
+    for (ty, value) in [("Int", number_like("1é")), ("Int", number_like("")), ("ID", number_like("-")), ("Text", torn.clone()), ("Filter", torn)] {
+        let arg = Input { name: "a", ty: TypeRef { name: ty.clone() }, fallback: .Some(value.clone()) }
+        let filter = InputObject { name: "Filter", fields: [Input { name: "a", ty: TypeRef { name: "Int" } }] }
+        let root = ObjectType { name: "Query", fields: [Field { name: "q", ty: TypeRef { name: "Int" }, args: [arg] }] }
+        assert (try Registry.with_inputs([root], ["Text"], [filter])) is .Err(.InvalidDefault { .. })
+    }
+}

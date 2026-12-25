@@ -4,6 +4,7 @@ namespace graft.observe
 pub struct MetricsConfig {
     /// Operation names that get a label of their own. Clients choose the names
     /// they send, so every other name is counted as `other`.
+    /// Names are cut to `graft.MAX_NAME` bytes first, so list only shorter ones.
     pub operations: Vec<str> = [],
 }
 

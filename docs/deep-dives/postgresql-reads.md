@@ -41,15 +41,17 @@ A filter that follows a relationship [asks `queryable`](access-control.md#ways-a
 |---|---|---|
 | Root list or page | 100 rows | 1,000 rows |
 | Relationship with `page` | 100 rows for each parent | 1,000 rows for each parent |
-| Relationship without `page` | **Every row** | 1,000 rows for each parent if `limit` is given |
+| Relationship without `page` | **Every row**, up to the limit below | 1,000 rows for each parent if `limit` is given |
 
-A paged field, including a list given `limit` or `offset`, reads at most 100,000 rows for all parents together. Beyond that it reports `Too many rows. Ask for smaller pages`.
+A relationship returns at most 100,000 rows for all parents together, with or without `page`. Parents can share a key, and then its rows count for each of them. Beyond that the field reports `Too many rows. Ask for smaller pages`. It never returns a shortened list.
 
 ### Cursors
 
 - The model needs a `key: true` column. Generated orders end with the key, so pages neither repeat nor skip rows that stay unchanged.
 - A cursor belongs to one `orderBy`, and any other refuses it. It encodes the order values of its row, and clients can decode them. Do not sort by a secret column.
 - `totalCount` runs its own query only if it is selected.
+- A cursor has at most 520,000 characters, which is about 390 KB of order values. A row with longer values has no cursor, so asking for it is an error. Limit the length of a text column that clients can sort by. A lower `variable_bytes` in [the limits](request-limits.md) can refuse a cursor earlier.
+- A JSON `null` in a `jsonb` order column counts as a missing value, and the next page may be empty. Do not order by such a column.
 - `hasPreviousPage` with `first`, and `hasNextPage` with `last`, only tell whether a cursor was given.
 
 A cursor page starts at a value in an index, while `offset` makes PostgreSQL read and discard every row before the page.

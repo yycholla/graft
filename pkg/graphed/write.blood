@@ -294,5 +294,5 @@ pub fn write_route<T: PgModel + sql.Row + std.Json + graft.Object>(spec: PgGraph
     }
     if rows.len() > 1 { return [.Err(graft.fault(graft.INTERNAL, "Row key matched more than one row"))] }
     if rows.is_empty() { return [.Err(if action == .Create { graft.fault(graft.FORBIDDEN, "Forbidden") } else { graft.fault(graft.NOT_FOUND, "Not found") })] }
-    [.Ok(pg_json(rows[0])?)]
+    [.Ok(pg_row(rows[0])?)]
 }

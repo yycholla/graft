@@ -108,6 +108,63 @@ priv struct Work {
     priv steps: Vec<Step> = [Step {}],
     // Selections by parent, in document order.
     priv children: Vec<Vec<u64>> = [],
+    // Selections with the same number here share a response key.
+    priv keys: Vec<u64> = [],
+    // By selection and concrete type. Equal numbers mean the same field with
+    // equal arguments. The empty name stands for every type that is not listed.
+    priv calls: Vec<Map<str, u64>> = [],
+}
+
+priv fn index_selections(mut work: Work, fields: Vec<Selection>) {
+    let keys: Vec<str> = []
+    for f in fields { keys.push(f.key.clone()) }
+    work.children = child_lists(fields)
+    work.keys = number_texts(keys)
+    work.calls = number_calls(fields)
+}
+
+// Arguments can be large, so they are written once here and not for every
+// group of rows.
+priv fn number_calls(fields: Vec<Selection>) -> Vec<Map<str, u64>> {
+    let texts: Vec<str> = []
+    let places: Vec<(u64, str)> = []
+    let calls: Vec<Map<str, u64>> = []
+    for i in 0..fields.len() {
+        let f = fields[i]
+        texts.push("${f.name}:${std.json.encode(f.args)}")
+        places.push((i, ""))
+        for owner in f.concrete_args.keys_view() {
+            texts.push("${f.name}:${std.json.encode(arguments_of(f, owner))}")
+            places.push((i, owner.clone()))
+        }
+        calls.push(Map.new())
+    }
+    let numbers = number_texts(texts)
+    for n in 0..places.len() {
+        let (i, owner) = places[n]
+        calls[i].insert(owner.clone(), numbers[n])
+    }
+    calls
+}
+
+// Equal texts get equal numbers. Clients choose these texts and could make them
+// collide in a `Map`, so sort them.
+priv fn number_texts(texts: Vec<str>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..texts.len() { order.push(i) }
+    order.sort_by({ a, b => texts[a].cmp(texts[b]) })
+    let numbers = Vec.filled<u64>(texts.len(), 0)
+    let last: u64 = 0
+    for n in 1..order.len() {
+        if texts[order[n]] != texts[order[n - 1]] { last += 1 }
+        numbers[order[n]] = last
+    }
+    numbers
+}
+
+// Like `Selection.arguments_for`, without a copy.
+priv fn arguments_of(f: Selection, owner: str) -> view std.json.Value from { f } {
+    f.concrete_args.get_view(owner) ?? f.args
 }
 
 priv fn child_lists(fields: Vec<Selection>) -> Vec<Vec<u64>> {
@@ -124,10 +181,12 @@ priv const ENVELOPE: u64 = 9
 priv const ERRORS_FRAME: u64 = 11
 
 priv fn start_work(r: Registry, plan: Plan) -> Work {
-    Work {
+    let work = Work {
         serial: plan.kind == .Mutation, remaining: r.limits.results, metadata: metadata_allowance(r, plan.fields),
-        room: std.u64.saturating_sub(r.limits.response_bytes, ENVELOPE), children: child_lists(plan.fields),
+        room: std.u64.saturating_sub(r.limits.response_bytes, ENVELOPE),
     }
+    index_selections(mut work, plan.fields)
+    work
 }
 
 // The full introspection query of common tools reads at most 13 values for each
@@ -286,12 +345,12 @@ priv fn collect_sets(fields: Vec<Selection>, indices: Vec<u64>, owner: str, work
     }
     if indices.len() > 1 { found.sort() }
     let sets: Vec<FieldSet> = []
-    let known: Map<str, u64> = Map.new()
+    let known: Map<u64, u64> = Map.new()
     for i in found {
-        if known.lookup(fields[i].key) is .Some(at) {
+        if known.lookup(work.keys[i]) is .Some(at) {
             sets[at].members.push(i)
         } else {
-            known.insert(fields[i].key.clone(), sets.len())
+            known.insert(work.keys[i], sets.len())
             sets.push(FieldSet { members: [i] })
         }
     }
@@ -535,13 +594,13 @@ priv fn complete_values(r: Registry, fields: Vec<Selection>, set: FieldSet, ty: 
 
 // Aliases with equal arguments share one backend call. Different aliases of a
 // serial field are independent writes even with identical inputs.
-priv fn call_keys(fields: Vec<Selection>, sets: Vec<FieldSet>, owner: str, serial: bool) -> Vec<str> {
-    let keys: Vec<str> = []
+priv fn call_numbers(sets: Vec<FieldSet>, owner: str, serial: bool, work: Work) -> Vec<u64> {
+    let numbers: Vec<u64> = []
     for i in 0..sets.len() {
-        let f = fields[sets[i].members[0]]
-        keys.push(if serial { "$i" } else { "${f.name}:${std.json.encode(f.arguments_for(owner))}" })
+        let calls = work.calls[sets[i].members[0]]
+        numbers.push(if serial { i } else { calls.lookup(owner) ?? calls.lookup("") ?? 0 })
     }
-    keys
+    numbers
 }
 
 // What the response reads of one backend call, which can serve several aliases.
@@ -573,14 +632,14 @@ priv fn run_fields(r: Registry, fields: Vec<Selection>, sets: Vec<FieldSet>, own
     // Complete each mutation response key before starting the next.
     let top = !sets.is_empty() && fields[sets[0].members[0]].parent == 0
     let serial = work.serial && top
-    let calls = call_keys(fields, sets, owner, serial)
-    let uses: Map<str, u64> = Map.new()
-    let sharing: Map<str, Vec<u64>> = Map.new()
+    let calls = call_numbers(sets, owner, serial, work)
+    let uses: Map<u64, u64> = Map.new()
+    let sharing: Map<u64, Vec<u64>> = Map.new()
     for s in 0..calls.len() {
-        uses.insert(calls[s].clone(), (uses.lookup(calls[s]) ?? 0) + 1)
-        sharing.push_entry(calls[s].clone(), s)
+        uses.insert(calls[s], (uses.lookup(calls[s]) ?? 0) + 1)
+        sharing.push_entry(calls[s], s)
     }
-    let cache: Map<str, Vec<Result<std.json.Value, Fault>>> = Map.new()
+    let cache: Map<u64, Vec<Result<std.json.Value, Fault>>> = Map.new()
     // Fields that finished must not be lost because a later one has no room to
     // report the limit. Hold that room. Reads give it up when it is a large part
     // of the budget, but writes that ran must always be reported, so refuse the
@@ -626,11 +685,11 @@ priv fn run_fields(r: Registry, fields: Vec<Selection>, sets: Vec<FieldSet>, own
             if cache.remove(calls[s]) is .Some(found) { stored = move found } else {
                 let selected: Vec<str> = []
                 if !introspects(owner, f.name) && sharing.get_view(calls[s]) is .Some(shared) { selected = selected_below(fields, sets, shared.view_of(), work) }
-                stored = fetch_batch(r, owner, f.name, f.arguments_for(owner), parents, selected, mut work)?
+                stored = fetch_batch(r, owner, f.name, arguments_of(f, owner), parents, selected, mut work)?
             }
             // Keep results only as long as a later alias needs them.
-            uses.insert(calls[s].clone(), left - 1)
-            if left > 1 && !work.lost { cache.insert(calls[s].clone(), stored.clone()) }
+            uses.insert(calls[s], left - 1)
+            if left > 1 && !work.lost { cache.insert(calls[s], stored.clone()) }
             if !work.lost { cells = complete_results(r, fields, set, ty, move stored, cell_paths, mut work)? }
             if !work.lost { work.room += own }
         }
@@ -687,7 +746,7 @@ priv fn complete_results(r: Registry, fields: Vec<Selection>, set: FieldSet, ty:
 /// before application data, so an exceeded limit is a request error.
 /// `_paths` is always the root.
 priv fn resolve_columns(r: Registry, fields: Vec<Selection>, indices: Vec<u64>, owner: str, parents: Vec<std.json.Value>, _paths: Vec<str>, meta_only: bool, mut work: Work) -> Vec<Column> needs { Resolver, Access } fails { QueryError } {
-    work.children = child_lists(fields)
+    index_selections(mut work, fields)
     work.remaining = r.limits.results
     work.metadata = metadata_allowance(r, fields)
     work.room = r.limits.response_bytes
@@ -815,14 +874,18 @@ priv fn end_operation(move result: Result<str, QueryError>) -> str needs { Resol
     }
 }
 
-// Ordinary fields can return the mutation root when the schema allows root
-// references, so a query is not enough to rule out writes.
 priv fn check_reads(r: Registry, plan: Plan) fails { QueryError } {
-    if plan.kind != .Query { fail .MutationNotAllowed }
-    let .Some(root) = r.mutation_root else { return }
-    for f in plan.fields {
-        if f.owner == root || f.on_types.contains(root) { fail .MutationNotAllowed }
+    if plan.kind != .Query || reaches_mutation(r, plan.fields) { fail .MutationNotAllowed }
+}
+
+// Ordinary fields can return the mutation root when the schema allows root
+// references, so the kind of an operation is not enough to rule out writes.
+priv fn reaches_mutation(r: Registry, fields: Vec<Selection>) -> bool {
+    let .Some(root) = r.mutation_root else { return false }
+    for f in fields {
+        if f.owner == root || f.on_types.contains(root) { return true }
     }
+    false
 }
 
 /// A request-local plan bound to its schema. Loaders inspect a copy so they

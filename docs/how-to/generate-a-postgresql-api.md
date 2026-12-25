@@ -34,7 +34,8 @@ pub struct BookRow {
 
 - Every field is read from the database, so keep the row narrow. Only fields opted into `Object` appear in GraphQL. Here `shelfId` stays hidden and serves as a join key.
 - Column names default to Blood field names. Use `column` for others.
-- `format` casts to text, uppercase text or UTC timestamps.
+- `format` casts to text, uppercase text or UTC timestamps. An infinite timestamp is the text `infinity` or `-infinity`, which a [scalar codec](add-scalars-and-enums.md) can refuse.
+- NaN and infinity in a float column are errors of that field, also for an `Option`.
 - `@PgModel(deleted: "deleted_at", ...)` hides soft-deleted rows from root and relationship reads.
 
 ## 3. Declare the graph
@@ -78,6 +79,8 @@ Registration checks owners, projected keys, key types, identifiers and field col
 
 ## All declarations
 
+One graph can have about 500 fields. The compiler refuses a larger one.
+
 | Declaration | Behavior |
 |---|---|
 | No `owner` | Query root returning a list. Accepts `limit` and `offset`. |
@@ -91,7 +94,7 @@ Registration checks owners, projected keys, key types, identifiers and field col
 | `order` | Comma-separated target SQL columns, default `id`. Prefix a descending column with `-`. |
 | `aggregate: true` | Return counts, sums and other [aggregates](aggregate-rows.md) instead of rows. |
 | `filterable: true` | Let filters on the owner follow this relationship. See [Filters on related rows](filter-sort-and-page.md#filter-by-related-rows). |
-| `filter`, `column` | Generate one optional Boolean filter on a root. The SQL column need not be part of the projection. Cannot be combined with other filters on the same model. |
+| `filter`, `column` | Generate one optional Boolean filter on a root. The SQL column need not be part of the projection. `SqlAccess.queryable` is asked for the field that reads this column, or for the name of the filter if no field does. Cannot be combined with other filters on the same model. |
 
 ## Next
 

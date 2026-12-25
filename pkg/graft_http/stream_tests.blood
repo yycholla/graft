@@ -369,3 +369,133 @@ test "a stream ends only when its seat is free" {
     assert admit(mut s, 8, http.RequestMeta {}, request()) != 0
     assert leave_seat(mut s, 7).is_none()
 }
+
+priv fn linked_roots() -> graft.Registry fails { graft.SchemaError } {
+    graft.Registry.build(graft.Schema {
+        mutation: .Some("Mutation"), subscription: .Some("Subscription"), allow_root_references: true,
+        objects: [
+            graft.ObjectType { name: "Query", fields: [graft.describe_field("ok", "Boolean", false)] },
+            graft.ObjectType { name: "Mutation", fields: [graft.describe_field("wipe", "Boolean", false)] },
+            graft.ObjectType { name: "Tick", fields: [graft.describe_field("root", "Mutation", false)] },
+            graft.ObjectType { name: "Subscription", fields: [graft.describe_field("tick", "Tick", false)] },
+        ],
+    })?
+}
+
+priv layer Silence: graft.EventSource {
+    fn open(field: str, args: std.json.Value) -> Result<u64, graft.Fault> { .Ok(1) }
+    fn next(stream: u64) -> graft.SourceEvent { .Done }
+    fn close(stream: u64) {}
+}
+
+// Notes what happens to each stream, and ends it as soon as it opens.
+priv layer Notebook: Streams {
+    let log: std.sync.Mutex<str> = std.sync.Mutex.new<str>("")
+    fn count() -> u64 { 1 }
+    fn start(meta: http.RequestMeta, req: http.Request) -> http.Outcome {
+        .Reply(http.Response.text(200, log.with { s => s.clone() }))
+    }
+    fn take(index: u64) -> Option<StreamJob> { .None }
+    fn refuse(out: EventStream, move response: http.Response) { log.with { mut s => s.push("refused ${response.status};") } }
+    fn open(out: EventStream) -> bool {
+        log.with { mut s => s.push("open;") }
+        false
+    }
+    fn send(out: EventStream, text: str) -> bool { false }
+    fn alive(out: EventStream) -> bool { false }
+    fn finish(out: EventStream) {}
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep { .Done }
+    fn closed(meta: http.RequestMeta) {}
+    fn watch(handle: http.ServerHandle, sockets: std.sys.Waker) {}
+    fn stop() {}
+}
+
+// Runs streams at once and answers with the notes.
+priv layer Linked(r: graft.Registry): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { routes(mut b, "/graphql", 0, 1)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        provide { graft.Unrestricted, Silence, Unresolved, Notebook } {
+            stream(r, req, EventStream { id: 1 })
+            if Streams.start(http.RequestMeta {}, req) is .Reply(notes) { notes } else { http.Response.status(500) }
+        }
+    }
+}
+
+priv layer Unresolved: graft.Resolver {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, graft.Fault>> { [] }
+}
+
+test "a subscription over GET cannot reach the mutation root" {
+    provide { Linked(linked_roots()?) } {
+        let read = http.call(.Get, "/graphql?query=subscription%7Btick%7B__typename%7D%7D", "")
+        assert read.body is .Text(notes) && notes == "open;"
+        let write = http.call(.Get, "/graphql?query=subscription%7Btick%7Broot%7Bwipe%7D%7D%7D", "")
+        assert write.body is .Text(notes) && notes == "refused 405;"
+        let posted = http.call(.Post, "/graphql", "Content-Type: application/json\r\n", r#"{"query":"subscription{tick{root{wipe}}}"}"#)
+        assert posted.body is .Text(notes) && notes == "open;"
+    }
+}
+
+test "the listener for new events never loses a ring" {
+    let bell = std.sync.Semaphore.new(0)
+    let calls = std.sync.Atomic.new<u64>(0)
+    let heard = std.sync.Atomic.new<u64>(0)
+    let done = std.sync.WaitFlag.new()
+    defer done.close()
+    let rounds: u64 = 500
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let listener = fork {
+                while !done.is_set() {
+                    if rung(bell, std.time.nanos(0)) { let _ = heard.fetch_add(1, .SeqCst) }
+                    let _ = calls.fetch_add(1, .SeqCst)
+                }
+            }
+            for _ in 0..rounds {
+                bell.release(1)
+                // The second call from here on began after the release.
+                let wanted = calls.load(.SeqCst) + 2
+                while calls.load(.SeqCst) < wanted {}
+            }
+            done.notify_all()
+            std.tasks.Task.join_ok(move listener)
+        }
+    }
+    assert heard.load(.SeqCst) == rounds
+}
+
+// Opens a stream that the event loop never collects.
+priv fn open_uncollected() -> EventStream needs { Streams, std.tasks.Tasks } {
+    scope {
+        let asking = fork { Streams.start(http.RequestMeta {}, request()) is .Pull { .. } }
+        let .Some(job) = Streams.take(0) else { assert false }
+        assert Streams.open(job.out)
+        assert std.tasks.Task.join_ok(move asking)
+        job.out
+    }
+}
+
+test "a stream that nobody collected does not delay the stop" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, Streams.Threads(StreamConfig { streams: 1 }) } {
+        let out = open_uncollected()
+        let began = now_ms()
+        Streams.stop()
+        Streams.finish(out)
+        assert now_ms() - began < PICKUP_MS
+    }
+}
+
+test "places are kept only for as many streams as there can be threads" {
+    let config = StreamConfig { streams: MAX_PLACES + 1000 }
+    let made = signals(config)
+    assert made.work.len() == MAX_PLACES && made.answer.len() == MAX_PLACES && made.room.len() == MAX_PLACES
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, Streams.Threads(config) } {
+        // `serve_streams` compares this with the limit.
+        assert Streams.count() == MAX_PLACES + 1000
+        let out = open_uncollected()
+        assert Streams.send(out, "x")
+        let text = std.bytes.Bytes.new()
+        assert Streams.pull(http.RequestMeta {}, http.FlightId.new(out.id), mut text) == .More
+        Streams.finish(out)
+    }
+}

@@ -4,12 +4,13 @@ namespace server
 priv struct Message { pub text: str }
 
 @derive(Copy)
-priv enum BoardError { Empty, Full }
+priv enum BoardError { Empty, Long, Full }
 
 impl graft.Failure for BoardError {
     fn fault(error: BoardError) -> graft.Fault {
         match error {
             .Empty => graft.fault(graft.BAD_USER_INPUT, "text is empty"),
+            .Long => graft.fault(graft.BAD_USER_INPUT, "text is too long"),
             .Full => graft.fault(graft.UNAVAILABLE, "Too many subscribers"),
         }
     }
@@ -25,6 +26,10 @@ priv service Board {
     fn watch() -> Result<graft.Stream<str>, BoardError>
 }
 
+// Bytes in one message, and messages on the board. Older ones are dropped.
+priv const LONGEST: u64 = 1000
+priv const KEPT: u64 = 100
+
 // The messages, shared by all threads.
 priv shareable service Store {
     fn all() -> Vec<str>
@@ -34,7 +39,12 @@ priv shareable service Store {
 priv layer Store.Memory: Store {
     let lines: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
     fn all() -> Vec<str> { lines.with { ls => ls.clone() } }
-    fn add(line: str) { lines.with { mut ls => ls.push(line.clone()) } }
+    fn add(line: str) {
+        lines.with { mut ls => {
+            ls.push(line.clone())
+            if ls.len() > KEPT { let _ = ls.try_remove(0) }
+        } }
+    }
 }
 
 // One request's view of the shared board. The user comes from authentication.
@@ -43,6 +53,7 @@ priv layer Board.Session(user: str): Board, graft.EventFeed needs { Store, graft
     fn messages() -> Vec<str> { Store.all() }
     fn post(input: Message) -> Result<Option<str>, BoardError> {
         if input.text.is_empty() { return .Err(.Empty) }
+        if input.text.len() > LONGEST { return .Err(.Long) }
         let line = "$user: ${input.text}"
         Store.add(line)
         let _ = graft.Topics.publish("posted", graft.event("posted", line))
@@ -161,5 +172,15 @@ test "server authenticates before running GraphQL" {
         assert http.call(.Post, "/graphql", "${signed}Accept: text/event-stream\r\n", watch).status == 503
         assert http.call(.Delete, "/graphql").status == 405
         assert http.call(.Get, "/other").status == 404
+    }
+}
+
+test "the board keeps a bounded number of short messages" {
+    provide { Store.Memory, graft.Topics.Memory(graft.TopicLimits {}), Board.Session("ada") } {
+        assert Board.post(Message { text: "x".repeat(LONGEST + 1) }) is .Err(.Long)
+        for i in 0..KEPT + 2 { assert Board.post(Message { text: "$i" }).is_ok() }
+        let kept = Board.messages()
+        assert kept.len() == KEPT
+        assert kept[0] == "ada: 2" && kept[KEPT - 1] == "ada: ${KEPT + 1}"
     }
 }

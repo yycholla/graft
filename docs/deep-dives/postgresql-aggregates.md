@@ -27,7 +27,7 @@
 ## Groups
 
 - Sort by `count`, `key` or any aggregate. Groups sort by their keys last, so the order is total. Nulls sort [as in lists](postgresql-reads.md#filters).
-- All parents of a field together get at most 100,000 groups, and more report `LIMIT_EXCEEDED`.
+- All parents of a field together get at most 100,000 groups, and more report `LIMIT_EXCEEDED`. Groups of a key that several parents share count for each of them.
 - Each field runs one statement, also for all parents of a relationship and for aliases with equal arguments. The statement computes only the values that the query selects. An unknown time zone takes a second statement to report.
 
 ## Periods

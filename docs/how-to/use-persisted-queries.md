@@ -26,6 +26,25 @@ fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBod
 
 `StreamHandler.stream` receives the expanded request and needs no change. Add `graft.http.Documents` to the `needs` of the layer.
 
+### With limits for each user
+
+`expand` also validates and stores new documents. Use [`limited`](limit-each-user.md) to keep that work inside the limits of the user. Call `look_up` in place of `expand`, and `remember` inside the limits:
+
+```blood
+let ready = match graft.http.look_up(req, user) {
+    .Ok(value) => value,
+    .Err(refusal) => return .Reply(refusal),
+}
+if graft.http.start(registry, meta, ready) is .Some(outcome) { return outcome }
+let answer = graft.http.limited(user) {
+    graft.http.remember(registry, ready, user)
+    provide { graft.Unrestricted, Board.Session(user), Board.Routes } { graft.http.respond(registry, ready) }
+}
+.Reply(answer)
+```
+
+In `stream`, call `graft.http.remember(registry, req, user)` first inside `limited_stream`. **Without `remember` nothing is stored.** The [notes server](../../examples/notes/main.blood) does both.
+
 ## 2a. Store what clients send
 
 Provide this once, before the handler:
@@ -58,6 +77,6 @@ Then provide `graft.http.Documents.Memory(graft.http.DocumentConfig { strict: tr
 | `DocumentConfig` | Default | Limits |
 |---|---|---|
 | `entries` | 1,000 | Documents stored for clients. 0 stores none. |
-| `bytes` | 8 MiB | Their text, plus 512 bytes for each |
+| `bytes` | 8 MiB | Their text, plus 512 bytes for each. A document that needs more than a quarter of this is never stored. |
 
 [Server capacity](../deep-dives/server-capacity.md#stored-queries) explains which documents are dropped when the store is full. Several processes can [share one store](share-limits-between-servers.md).

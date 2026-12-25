@@ -70,6 +70,26 @@ jobs:
       - run: bun run build
       - run: bun run check
       - run: bun test
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        if: github.ref == 'refs/heads/master'
+        with: {path: site/dist}
+
+  # Publishes the files that the site job built and tested.
+  deploy:
+    name: Publish website
+    if: github.ref == 'refs/heads/master'
+    needs: [verify, site]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        id: pages
 
   explorer:
     name: Desktop explorer

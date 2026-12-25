@@ -11,6 +11,8 @@ bun run build         # writes dist/, ready for any static host
 bun run check && bun test
 ```
 
+Every push to `master` publishes the site once the `Verify and ratchet` and `Website` jobs of [CI](../.github/workflows/ci.yml) pass. To publish again without a change, run that workflow by hand on `master`.
+
 You need Blood on `PATH`, plus Clang and `wasm-ld`. `bun build.ts --page` reuses the last engine. Run a build before `bun test`, which tests that engine.
 
 | Path | Purpose |

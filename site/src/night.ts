@@ -12,6 +12,8 @@ const fragment = `#version 300 es
 #define PAIRS ${PAIRS}
 #define BRUSH 1.4
 #define NIGHT .45
+#define GLOOM .24
+#define HAZE .72
 precision highp float;
 uniform vec2 size, look;
 uniform float time, dusk, lift;
@@ -51,13 +53,14 @@ void roll(inout vec3 light, vec3 glow, float amount) {
   light = mix(light, glow, clamp(amount, 0., 1.));
 }
 
-// Something watches from hollows in the brush, but only where the fog has gone.
+// Something watches from hollows in the brush, and shuts its eyes when the light comes near.
 // The spots come from the page, which knows where the leaves are thick.
 // They move with the brush, which is farther away than the bare trees.
 vec2 spot(int i) {
   vec2 at = (spots[i] - vec2(0, lift * .05 * BRUSH) - look * .012 * BRUSH - .5) / (1. - .035 * BRUSH) + .5;
   return floor(at * size);
 }
+float reach() { return min(size.y, size.x * 1.6) * .2; }
 float unit() { return clamp(size.y / 900., .8, 1.5); }
 float hollow(vec2 p) {
   float dark = 0., fray = 2. * cloud(p * .9) - 1.;
@@ -75,7 +78,10 @@ float eyes(vec2 p) {
   for (int i = 0; i < PAIRS; i++) {
     if (spots[i].x < 0.) continue;
     float n = float(i);
-    float lid = smoothstep(.55, .95, texture(air, spot(i) / size).r) * smoothstep(0., .02, abs(fract(time * .07 + n * .37) - .5));
+    float dark = mix(1., smoothstep(1.15, 1.6, length(spot(i) - lamp.xy) / reach()), min(1., lamp.z * 2.));
+    // Each pair comes and goes on its own, and blinks while it is there.
+    float awake = smoothstep(-.15, .1, sin(time * (.13 + .02 * n) + n * 2.4));
+    float lid = dark * awake * smoothstep(0., .02, abs(fract(time * .07 + n * .37) - .5));
     vec2 q = p - spot(i);
     q.x = abs(q.x) - GAP * unit();
     q.y /= max(lid * .75, .05);
@@ -89,24 +95,23 @@ vec3 scene(vec2 p) {
   vec2 uv = p / size;
   float h = size.y, wide = size.x / h;
   vec2 q = p / h;
-  // The reader's flashlight: a hot middle and a soft edge.
-  float ring = length(p - lamp.xy) / (min(size.y, size.x * 1.6) * .155);
-  float beam = lamp.z * (.65 * exp(-ring * ring * 2.2) + .35 * smoothstep(1.05, .75, ring));
+  // The reader's flashlight: an uneven bright disc with an edge, inside a wide
+  // faint spill. Things farther away catch less of it.
+  float ring = length(p - lamp.xy) / reach();
+  float disc = smoothstep(1.08, .84, ring + (noise(q * 9.) - .5) * .1) * mix(1., .5, smoothstep(.1, 1., ring));
+  float spill = smoothstep(2.1, .9, ring);
+  float beam = lamp.z * (.86 * disc + .15 * spill * spill);
 
-  // The fog thins out through drifting strands instead of fading evenly. Thick
-  // strands give way last, so a few still hang in the light.
   vec2 curl = vec2(noise(q * 7. + time * .11), noise(q * 7. + 23. - time * .09)) - .5;
-  // The light bends the fog: barely at its rim, then harder and harder, until
-  // the middle is wound up and torn.
-  float pull = lamp.z * exp(-ring * ring * .8);
-  pull *= pull;
-  float wind = 2.1 * pull + curl.x * 5. * pull;
-  vec2 hand = lamp.xy / h, arm = (q - hand) * mat2(cos(wind), -sin(wind), sin(wind), cos(wind));
-  vec2 bent = hand + arm * (1. + .9 * pull) + curl * .42 * pull;
-  // A strand is a crease in the noise: thin, long and never quite straight.
-  vec2 flow = vec2(bent.x * 7. - time * .4, bent.y * 17. + time * .14) + curl * vec2(5., 8.);
-  float crease = 1. - abs(noise(flow) * .85 + noise(flow * 2.5 + 26.) * .15 - .5) * 2.;
-  float thick = smoothstep(.6, .98, crease);
+  // The light stirs the fog: barely at its rim, then more and more. The pushes
+  // stay smaller than the shapes they move, or the smoke folds into knots.
+  float pull = lamp.z * exp(-ring * ring * 1.1);
+  vec2 eddy = vec2(noise(q * 24. + time * .3), noise(q * 24. + 31. - time * .26)) - .5;
+  vec2 bent = q + (curl * .07 + eddy * .025) * pull;
+  // Fine smoke, warped once by itself so that it curls at the edges.
+  vec2 smoke = vec2(bent.x * 12. - time * .45, bent.y * 19. + time * .3);
+  smoke += (vec2(noise(smoke * .7 + 5.), noise(smoke * .7 + 37.)) - .5) * 2.2;
+  float thick = smoothstep(.3, .74, cloud(smoke));
   float raw = texture(air, uv + curl * vec2(.07 / wide, .07)).r;
   float open = smoothstep(thick * .62, thick * .62 + .38, raw) * (1. - .55 * thick * thick);
 
@@ -127,25 +132,33 @@ vec3 scene(vec2 p) {
   vec2 a = bank(vec2(bent.x * 5.2 - time * .13, bent.y * 9.5), moonward);
   vec2 b = bank(vec2(bent.x * 3.7 - time * .2, bent.y * 6.8 + 7.), moonward);
   vec2 c = bank(vec2(bent.x * 2.6 - time * .3, bent.y * 4.7 + 19.), moonward);
-  vec3 mist = mix(vec3(.33, .305, .3), vec3(.68, .13, .17), halo * .8) * (NIGHT + (.25 + .95 * thick) * beam);
+  // The moon tints the fog red, but the flashlight is white.
+  vec3 mist = mix(vec3(.33, .305, .3), vec3(.68, .13, .17), halo * .8) * GLOOM + vec3(.2, .19, .18) * (.5 + .7 * thick) * beam;
+  a.y = mix(a.y, .9, disc * lamp.z * .6);
+  b.y = mix(b.y, .9, disc * lamp.z * .6);
+  c.y = mix(c.y, .9, disc * lamp.z * .6);
   // In the light, the haze between the strands turns clear.
-  float shut = (1. - open * .96) * mix(1., .06 + .95 * thick, min(1., beam * 1.5));
+  // Outside the beam the fog is thin. The light first thickens it, then burns it off.
+  float shut = (1. - open * .96) * mix(1., .16 + .5 * thick, min(1., disc * lamp.z * 1.2));
+  shut *= mix(HAZE, 1., min(1., spill * lamp.z)) * (1. - .6 * pull * pull);
   // The moon burns through whatever drifts across it.
   float veil = shut * mix(1., .5, smoothstep(1.5, .7, d));
 
   roll(light, mist * a.y * .9, a.x * .62 * veil);
-  stand(light, tone(far, uv, 1.), BARK, .16, beam);
+  stand(light, tone(far, uv, 1.), BARK, .16, beam * .4);
   roll(light, mist * a.y, (low * .5 + a.x * .55 - .1) * veil);
-  stand(light, tone(brush, uv, BRUSH), BARK, .2, beam);
-  light *= 1. - .97 * hollow(p) * open;
+  stand(light, tone(brush, uv, BRUSH), BARK, .2, beam * .7);
+  light *= 1. - .97 * hollow(p);
   roll(light, mist * b.y, low * .3 * veil);
   stand(light, tone(mid, uv, 2.2), BARK, .3, beam);
   // One tree bleeds.
   stand(light, tone(heart, uv, 2.2), HEART, .8, beam);
   roll(light, mist * b.y * 1.15, (low * .45 + b.x * .75 - .2) * veil);
   stand(light, hedge(uv), BARK, .07, beam);
-  stand(light, tone(near, uv, 3.2), BARK, .34, beam);
+  stand(light, tone(near, uv, 3.2), BARK, .34, beam * 1.3);
   roll(light, mist * c.y * 1.2, (low * .5 + c.x * .7 - .3) * veil);
+  // Lit air, so that the disc shows even where there is nothing to hit.
+  light += vec3(.1, .094, .086) * (.55 + .9 * thick) * disc * lamp.z;
   return light;
 }
 
@@ -281,7 +294,7 @@ export function night(engine: Engine, canvas: HTMLCanvasElement, button: HTMLBut
     const cell = ROWS / h, to: Point = [goal[0] * cell, goal[1] * cell]
     // The wanderer fades in where it is, rather than cutting a path from the cursor.
     const from = last && Math.hypot(to[0] - last[0], to[1] - last[1]) < ROWS * .7 ? last : to
-    const radius = ROWS * Math.min(.075, w / h * .12)
+    const radius = ROWS * Math.min(.1, w / h * .15)
     if (still) {
       fog.fill(0)
       engine.waft(fog, cols, to, to, radius * 1.15, .001)

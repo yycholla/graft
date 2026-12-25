@@ -8,6 +8,7 @@ Graft is a GraphQL library for Blood 0.0.22. It implements queries, mutations an
 | [pkg/graphed](pkg/graphed/) | SQL adapters, PostgreSQL graph generation and two-model example |
 | [pkg/graphed_pg](pkg/graphed_pg/) | PostgreSQL `LISTEN` connection that feeds subscriptions |
 | [pkg/graft_http](pkg/graft_http/) | GraphQL over HTTP endpoint for Blood's `http` server |
+| [pkg/graft_observe](pkg/graft_observe/) | Slow log and Prometheus metrics |
 | [pkg/graft_explorer](pkg/graft_explorer/) | The explorer's logic, with its [HTTP client](pkg/graft_explorer_remote/) and [window](pkg/graft_explorer_window/) in packages of their own |
 | [apps/explorer](apps/explorer/) | A desktop window for browsing a schema, building requests and running them |
 | [examples/server](examples/server/main.blood) | A runnable authenticated HTTP server |
@@ -132,11 +133,15 @@ Every error in a GraphQL response has a code in `extensions.code`. Clients shoul
 | `OPERATION_RESOLUTION_FAILURE` | `OPERATION_FAILED` | No operation could be selected, or this kind cannot run here |
 | `BAD_USER_INPUT` | `BAD_USER_INPUT` | A variable, filter, cursor or page size cannot be used |
 | `BAD_REQUEST` | `BAD_REQUEST` | The endpoint could not read the HTTP request |
+| `PERSISTED_QUERY_NOT_FOUND` | `PERSISTED_QUERY_NOT_FOUND` | The server does not know this hash. Send the text with it |
+| `PERSISTED_QUERY_NOT_SUPPORTED` | `PERSISTED_QUERY_NOT_SUPPORTED` | The endpoint does not look up [persisted queries](#persisted-queries) |
+| `PERSISTED_QUERY_NOT_IN_LIST` | `PERSISTED_QUERY_NOT_IN_LIST` | The endpoint runs only listed documents |
 | `FORBIDDEN` | `FORBIDDEN` | An access policy refused |
 | `NOT_FOUND` | `NOT_FOUND` | No such row, or none that the caller may change |
 | `CONFLICT` | `CONFLICT` | A database constraint refused the write |
 | `LIMIT_EXCEEDED` | `LIMIT_EXCEEDED` | The request is too large or too expensive |
-| `UNAVAILABLE` | `UNAVAILABLE` | Too many subscriptions at the moment |
+| `RATE_LIMITED` | `RATE_LIMITED` | This user has too many requests or subscriptions |
+| `UNAVAILABLE` | `UNAVAILABLE` | Too many subscriptions or users at the moment |
 | `DATABASE_ERROR` | `DATABASE_ERROR` | A database statement failed |
 | `TRANSACTION_FAILED` | `TRANSACTION_FAILED` | The transaction failed, and the writes may or may not be stored |
 | `INTERNAL_SERVER_ERROR` | `INTERNAL` | A defect in the server, such as a null for a non-null field |
@@ -625,10 +630,10 @@ layer Api(registry: graft.Registry): http.App {
 
 | Status | Meaning |
 |---|---|
-| 200 | Complete result, or a partial result for a client that accepts only `application/json` |
+| 200 | Complete result, or a partial result for a client that accepts only `application/json`. Also an unknown hash of a [persisted query](#persisted-queries) |
 | 294 | Result with field errors, as the draft recommends for the GraphQL media type |
 | 400 | Invalid JSON, Unicode, query string or GraphQL syntax |
-| 403 | Refused by `Access.select_field` |
+| 403 | Refused by `Access.select_field`, or not in the list of [persisted queries](#persisted-queries) |
 | 405, 406, 415 | Wrong method, response type or request type |
 | 422 | Malformed parameters, failed validation, operation selection or variable coercion, a limit reached before execution, or a subscription without an event stream |
 | 500 | Failed transaction or inconsistent schema. After a failed commit the write may still have been applied |
@@ -636,7 +641,7 @@ layer Api(registry: graft.Registry): http.App {
 - Refused requests list every problem as `{"errors":[{"message":"...","locations":[...],"extensions":{"code":"..."}}]}`, with the [codes above](#error-codes). Messages come from `QueryError.message` and name only client input and schema elements. Blood's HTTP server answers damaged, oversized and excess requests itself, in plain text.
 - Requiring JSON makes browsers send a CORS preflight before a cross-site POST. The endpoint adds no CORS headers. Use `http.Request.cors_preflight` and `apply_cors` if browsers on other origins need access.
 - Responses carry `Cache-Control: no-store` because they depend on the caller.
-- The HTTP server limits bodies to 1 MiB by default. Graft's limits on documents, variables and execution still apply. Add rate limits and resolver timeouts in your application.
+- The HTTP server limits bodies to 1 MiB by default. Graft's limits on documents, variables and execution still apply. Add [limits for each user](#limits-for-each-user), and resolver timeouts in your application.
 - `http.serve` binds to loopback. Blood's TLS is unaudited, so terminate HTTPS in a reverse proxy.
 
 ### Parallel requests
@@ -657,10 +662,10 @@ layer Worker(pool: sql.pg.Pool): http.WorkerHandler
 Provide it with `std.tasks.PoolTasks` and `graft.http.WorkerEndpoint("/graphql")`, open the signals, bind an `http.BoundServer` and call `serve(move server, workers, signals)`. The [notes server](examples/notes/main.blood) shows the complete setup.
 
 - `http.WorkerConfig.workers` sets the number of threads. `offload.max_in_flight` limits running and waiting requests together. Any more get `503` with `Retry-After` at once, with a plain text body.
-- Requests share only what the layer captures, and Blood refuses to compile a capture that is unsafe to share. A `graft.Registry` is refused because its codecs hold function pointers. Build it inside `handle`, and once at startup to report a schema error early. The notes schema takes about 14 microseconds. The cost grows with the schema.
+- Requests share only what the layer captures, and Blood refuses to compile a capture that is unsafe to share. A `graft.Registry` is refused because its codecs hold function pointers. Build it inside `handle`, and once at startup to report a schema error early. The notes schema takes about 80 microseconds. The cost grows with the schema.
 - On a signal the server stops accepting connections and gives open requests `drain_ms` to finish.
 - To serve other paths too, write your own `http.Exchange` and register GraphQL with `worker_routes`.
-- Workers are shared by all callers, so one caller's slow queries can occupy all of them. Add per-user limits in your application.
+- Workers are shared by all callers, so one caller's slow queries can occupy all of them unless you set [limits for each user](#limits-for-each-user).
 
 [Tests](pkg/graft_http/endpoint_tests.blood) cover the protocol rules and check that damaged requests always get a response. A [socket test](pkg/graft_http/serve_tests.blood) covers slow requests, overload and shutdown.
 
@@ -715,6 +720,148 @@ Provide `graft.http.Streams.Threads(graft.http.StreamConfig {})` before it, and 
 
 [Socket tests](pkg/graft_http/stream_tests.blood) cover the protocol, slow clients and shutdown. `python3 tools/check-streams.py` drives the example server with thousands of clients that leave at awkward moments.
 
+### Limits for each user
+
+[`graft.http.UserQuota`](pkg/graft_http/quota.blood) keeps one user from taking every worker, stream or statement. Wrap the work of a signed-in user in `limited`, and in `limited_stream` for subscriptions:
+
+```blood
+fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+    let .Some(user) = sign_in(req, token) else { return .Reply(unauthorized()) }
+    let .Ok(registry) = try Board.schema() else { return .Reply(http.Response.status(500)) }
+    if graft.http.start(registry, meta, req) is .Some(outcome) { return outcome }
+    let answer = graft.http.limited(user) {
+        provide { graft.Unrestricted, Board.Session(user), Board.Routes } { graft.http.respond(registry, req) }
+    }
+    .Reply(answer)
+}
+
+fn stream(meta: http.RequestMeta, req: http.Request, out: graft.http.EventStream) {
+    // Sign in as before.
+    graft.http.limited_stream(user, out) {
+        provide { graft.Unrestricted, Board.Session(user), Board.Routes, Board.Streams } { graft.http.stream(registry, req, out) }
+    }
+}
+```
+
+Provide `graft.http.UserQuota.Memory(graft.http.UserLimits {})` once, before the handler.
+
+| `UserLimits` | Default | Limits |
+|---|---|---|
+| `running` | 4 | Requests of one user that run at once. Keep it below the number of workers. |
+| `streams` | 8 | Open subscriptions of one user |
+| `per_minute` | 600 | Requests and new subscriptions per minute, on average. 0 turns this off. |
+| `burst` | 60 | How many of those may come at once after a pause |
+| `users` | 10,000 | Users remembered at a time, which bounds the memory |
+
+- A user over a limit gets `429` with `Retry-After` and the code `RATE_LIMITED`. Refused requests do not count towards the rate.
+- Requests are refused, not queued, because a waiting request would hold a worker.
+- The user is any text that identifies the caller. Use the account and not the token, or a second session doubles the limits.
+- Signing in happens before the limits apply. Limit failed sign-ins in your reverse proxy.
+- One request can still be expensive. `graft.Limits` bounds that.
+- After a client leaves, its subscription counts until the source notices, usually within a second.
+- **Each server process counts for itself.** Implement `UserQuota` over a shared store for limits across processes.
+
+[Tests](pkg/graft_http/quota_tests.blood) cover the counting. [check-server.py](tools/check-server.py) checks that one member of the [notes server](#postgresql-example-server) cannot hold up another.
+
+### Persisted queries
+
+A client can send the SHA-256 of a document instead of its text. [`graft.http.expand`](pkg/graft_http/persisted.blood) looks up the text and returns an ordinary request for `start` and `respond`. Call it after signing in, and use only the request that it returns:
+
+```blood
+fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+    let .Some(user) = sign_in(req, token) else { return .Reply(unauthorized()) }
+    let .Ok(registry) = try Board.schema() else { return .Reply(http.Response.status(500)) }
+    let ready = match graft.http.expand(registry, req, user) {
+        .Ok(value) => value,
+        .Err(refusal) => return .Reply(refusal),
+    }
+    if graft.http.start(registry, meta, ready) is .Some(outcome) { return outcome }
+    provide { graft.Unrestricted, Board.Session(user), Board.Routes } { .Reply(graft.http.respond(registry, ready)) }
+}
+```
+
+`StreamHandler.stream` receives the expanded request and needs no change. Add `graft.http.Documents` to the `needs` of the layer, and provide `graft.http.Documents.Memory(config, trusted)` once, before the handler. It has two modes:
+
+- **Automatic persisted queries**, the default, work with Apollo Client's `createPersistedQueryLink`. A client sends `"extensions":{"persistedQuery":{"version":1,"sha256Hash":"..."}}` by POST or GET. An unknown hash gets `PersistedQueryNotFound`, and the client repeats the request with the text, which is then stored. This saves bandwidth and restricts nobody.
+- **An allowlist** with `DocumentConfig { strict: true }`. Only the documents in `trusted` run, sent by hash or as exactly the same text. Any other text gets 403, and introspection does too unless it is listed.
+
+Use `graft.http.TrustedDocuments.none()` if there are none. Otherwise load them at startup from a JSON object of the form `{"<sha256>": "<document>"}`. Every hash and document is checked, and `problems` lists everything that is wrong:
+
+```blood
+let trusted = graft.http.load_documents(registry, manifest) catch {
+    graft.http.ManifestError { problems } => {
+        for problem in problems { std.sys.Stdio.eprintln(problem) }
+        return 1
+    },
+}
+```
+
+`jq '.operations | map({(.id): .body}) | add'` converts the manifest of Apollo's `generate-persisted-query-manifest`.
+
+| `DocumentConfig` | Default | Limits |
+|---|---|---|
+| `entries` | 1,000 | Documents stored for clients. 0 stores none. |
+| `bytes` | 8 MiB | Their text, plus 512 bytes for each |
+
+- Unknown hashes and endpoints without `expand` answer with status 200, as Apollo Server does. A hash that does not match its text, or a malformed `persistedQuery`, gets 400. A client that accepts only events gets the 200 answers as an event.
+- Hashes are 64 lower-case hexadecimal digits. Only documents that pass validation are stored. Trusted documents are never dropped and do not count towards the limits.
+- Everything else stays the same. Mutations by hash over GET get 405, `Access` is asked for every request, and `graft.Limits` applies to the text.
+- When the store is full, the user with the most documents loses the one that was unused for longest. Documents that two users have used are kept over others until they fill three quarters. So one user cannot push out the documents of others. **Someone with two accounts can**, and so can anyone if you leave out `user`. The cost is one more round trip for each lost document.
+- `expand` runs before `limited`, so storing does not count towards the [limits for each user](#limits-for-each-user). Parsing and validating took 7 to 15 microseconds for queries of 158 and 275 bytes, so parsed documents are not cached.
+- `expand` copies the request, including its credentials, and the copy is not wiped.
+- Each server process has its own store. Implement `graft.http.Documents` over a shared one if clients often meet a different process.
+- `documentId` from the [persisted documents proposal](https://github.com/graphql/graphql-over-http/pull/264) is not read. In December 2026 it was still an open draft whose text could change.
+
+[Tests](pkg/graft_http/persisted_tests.blood) cover the handshake, both modes, eviction and subscriptions over sockets.
+
+## Finding slow and failing operations
+
+Graft can report every operation, resolver batch, SQL statement, HTTP response and subscription. Nothing is reported unless you provide the layers, and existing applications need no change.
+
+[`graft.observe`](pkg/graft_observe/) has two consumers. `SlowLog` writes a line to `std.Log` for each slow operation. `Metrics.Memory` counts in memory. Provide them once, around the server:
+
+```blood
+provide {
+    std.Log.Null, log.Stderr(log.Stderr.Config { format: .Json }),
+    graft.observe.Timer,
+    graft.observe.Metrics.Memory(graft.observe.MetricsConfig { operations: ["TeamPage"] }),
+    graft.observe.SlowLog(graft.observe.SlowLogConfig { threshold_ms: 200 }),
+    graft.http.Streams.Threads(graft.http.StreamConfig {}), graft.http.ObservedStreams,
+    Worker(pool), graft.http.StreamEndpoint("/graphql"), graft.http.ObservedExchange,
+} { .. }
+```
+
+Then connect each request, or each event of a subscription:
+
+```blood
+provide {
+    sql.pg.Pooled(pool), graft.Observation.Request, graphed.ObservedDb,
+    MemberPolicy(me), graphed.SqlTransaction, NotesGraph.Routes, graphed.PgResolver, graft.ObservedResolver,
+} { graft.http.respond_atomic(registry, req) }
+```
+
+- Your worker or app layer must declare `graft.Observer` in its `needs`.
+- The order matters, because each layer wraps the ones before it. Put `ObservedDb` directly above the connection, and `ObservedResolver` after all resolver layers.
+- A slow log line has the kind, name, outcome and duration of the operation, its error codes, its SQL time and its slowest fields: `Note.length us=240 parents=2 errors=0 sql_us=223/2`. Times are in microseconds, and 2 is the number of statements.
+- `graft.observe.Metrics.prometheus()` returns the metrics as text. Serve it from your own `http.Exchange` or `http.App` with the content type `graft.observe.PROMETHEUS`, and keep it from the public. The [notes server](examples/notes/main.blood) serves it at `/metrics` to whoever has a token.
+- `ObservedExchange` sees every response, including 429 and the 503 of a full server. Use `ObservedApp` with `http.serve`. `ObservedStreams` reports subscriptions that open, close or are refused.
+- Reports never hold arguments, variables, SQL text, SQL parameters or error messages. For the text of slow statements, add `sql.SlowLog`.
+- Clients choose operation names. A metric label uses only the names listed in `operations`, and counts all others as `other`. The slow log prints a name only if it is a GraphQL name, and at most 64 bytes of it.
+- For your own consumer, such as an OpenTelemetry exporter, implement [`graft.Observer`](pkg/graft/observe.blood). Wrap another observer and forward the rest with `..`. It runs on the thread of the request, so it must be quick and safe to share.
+
+A query with 200 fields took 1% more CPU instructions than before without the layers, and 7% more with metrics and the slow log. The smallest possible query took 10% more with both.
+
+Limits:
+
+- A batch report covers only the resolver call. Introspection runs no resolver. Errors that Graft adds, such as for denied rows, count for the operation and not for the field.
+- A request that `subscribe` refuses is no operation. It shows as a refused subscription.
+- SQL that runs outside of a resolver, such as the commit of a transaction, has no field.
+- `graphed.execute_for` runs its own resolver, so only its SQL is reported.
+- A layer of your own that wraps `ObservedResolver` must forward the other functions of `Resolver` with `..`.
+- **Each server process counts for itself**, and a restart begins at zero.
+
+Tests cover [operations and batches](pkg/graft/observe_tests.blood), [HTTP](pkg/graft_http/observe_tests.blood), [SQL](pkg/graphed/observe_tests.blood) and the [consumers](pkg/graft_observe/observe_tests.blood).
+
 ## Generated PostgreSQL graphs
 
 [`@derive(PgGraph)`](pkg/graphed/pg_graph.blood) emits a schema constructor and a Blood service layer. Declare one field per root or relationship. Its type is the target row model, which derives `PgModel`, `sql.Row`, `std.Json` and `Object`. The graph struct is only a declaration and never needs to be instantiated.
@@ -759,10 +906,11 @@ The [notes server](examples/notes/main.blood) is a complete example with its row
 | `kind` | Defaults to `uuid`. Use `text` for text columns or `integer` for i32/i64 keys. Optional keys are supported. |
 | `through`, `via`, `target` | Join a schema-qualified bridge table on its `via` column and the target table's `target` column (default `id`). Mark the bridge result key with `@PgModel(joined: true, column: "book_id")`. |
 | `order` | Comma-separated target SQL columns, default `id`. Prefix a descending column with `-`. |
+| `aggregate: true` | Return counts, sums and other [aggregates](#aggregates) instead of rows. |
 | `filterable: true` | Let filters on the owner follow this relationship. See [Filters on related rows](#filters-on-related-rows). |
 | `filter`, `column` | Generate one optional Boolean filter on a root. The SQL column need not be part of the projection. Cannot be combined with other filters on the same model. |
 
-Set `@PgModel(deleted: "deleted_at", ...)` on a row to exclude soft-deleted targets on both root and relationship reads. Registration checks owners, projected keys, key types, identifiers and field collisions before database access. It cannot verify physical database columns, foreign keys or access policies.
+Set `@PgModel(deleted: "deleted_at", ...)` on a row to exclude soft-deleted targets on both root and relationship reads. Registration checks owners, projected keys, key types, identifiers and field collisions before database access. It does not know the database itself, which [`pg_check`](#checking-the-database-at-startup) compares.
 
 ### Filters, sorting and cursors
 
@@ -861,6 +1009,55 @@ pub memberNotes: NoteRow,
 
 [Offline tests](pkg/graphed/arrange_tests.blood) check the generated SQL and refusals, also for [relationship pages](pkg/graphed/related_pages_tests.blood) and [relationship filters](pkg/graphed/related_filter_tests.blood). The [live tests](tools/queries.blood.in) page through every order in both directions, across nulls and ties, and compare the results with plain SQL. They compare filters on related rows in the same way, with and without a policy that hides some of them. They run with [check-writes.sh](#behavior).
 
+### Aggregates
+
+`aggregate: true` on a graph field counts and summarizes rows instead of returning them. It works on a root and on a relationship:
+
+```blood
+@graft.Object(expose: true) @PgModel(aggregate: true) pub words: i32,
+@graft.Object(scalar: "UUID") @PgModel(column: "author_id", format: "text", group: true) pub authorId: str,
+
+@PgGraph(aggregate: true) pub noteStats: NoteRow,
+@PgGraph(owner: "MemberRow", parent: "id", result: "authorId", aggregate: true, name: "noteStats") pub memberStats: NoteRow,
+```
+
+```graphql
+{
+  noteStats(filter: { title: { contains: "plan" } }, groupBy: [authorId], orderBy: [{ sum: { words: DESC } }], limit: 10) {
+    key { authorId }
+    count
+    sum { words }
+    avg { words }
+    max { words }
+  }
+  members { name noteStats { count sum { words } } }
+}
+```
+
+Without `groupBy` the list has one row for everything that matches, also if nothing does. Columns opt in one by one, and a model without any can still be counted.
+
+| Value | Type |
+|---|---|
+| `count` | `Int`, so more than 2,147,483,647 rows are an error |
+| `sum` of integers | `String` with exact decimal digits, because sums can exceed 64 bits |
+| `sum` of floats, and every `avg` | `Float` |
+| `min`, `max` and `key` | The type of the column, with its enum, custom scalar and format |
+
+- `sum` and `avg` exist for integer and float columns, and `min` and `max` also for text. `Boolean` columns can only be grouped. A `numeric` column that the model reads as text has no `sum`.
+- Nulls do not count towards a column's values. `sum`, `avg`, `min` and `max` of nothing are null, and `count` is 0. Rows with a null key form a group of their own.
+- **Aggregates reveal values.** `min`, `max` and a group of one row show a stored value as it is, and comparing totals under different filters can do the same. `SqlAccess.rows` and soft deletes apply as for reads. `SqlAccess.queryable` is asked for every column that is filtered, grouped, sorted or aggregated. It allows opted-in columns by default, and `read_field` is not asked for the model's columns.
+- A refused column in an argument fails the field before any SQL. A refused column among the values is left out of the statement, and reports `Forbidden` only where a query selects it.
+- A group shows only the keys in `groupBy`. Selecting another one is an error, so that it cannot be mistaken for null.
+- Sort by `count`, `key` or any aggregate. Groups sort by their keys last, so the order is total. Nulls sort as in [filters and sorting](#filters-sorting-and-cursors).
+- `limit` is 100 groups by default and at most 1,000, for each parent. Continue with `offset`. All parents of a field together get at most 100,000 groups, and more report `LIMIT_EXCEEDED`.
+- Each field runs one statement, also for all parents of a relationship. Resolvers do not learn what a query selects, so **the statement computes every opted-in column that the caller may use**, not only the selected ones. Opt in what you need.
+- NaN and infinity are field errors. A float sum beyond the range of `Float` fails the whole field with `Database read failed`. So does a column type without `min` in PostgreSQL, such as `uuid` in version 17. Use `group` alone for those.
+- Every matching row is read. Index the filter and relationship keys, and set a statement timeout.
+- Timestamps group by their exact value. For days or months, add a generated column to the table and group by that.
+- `Access` sees the generated types by name: `NoteRowAggregate`, and `NoteRowKey`, `NoteRowSum`, `NoteRowAvg`, `NoteRowMin` and `NoteRowMax`.
+
+[Offline tests](pkg/graphed/aggregate_tests.blood) check the SQL, types and refusals. The [live tests](tools/queries.blood.in) compare the results with plain SQL.
+
 ## Generated PostgreSQL writes
 
 A write needs three separate opt-ins: a column allowlist on the model, a write field on the graph and a `SqlWrite` policy at request time. Leaving out any one of them prevents the write.
@@ -932,9 +1129,47 @@ provide { MemberReads, TenantWrites(tenant), SqlTransaction, NoteGraph.Routes, P
 - Update and delete also apply `SqlAccess` and skip soft-deleted rows. A missing row and a row outside the scope both report `Not found`.
 - The policy does not check rows referenced by a foreign key. Validate those in the predicate or with a composite foreign key.
 
+### Many rows and upserts
+
+Four more kinds of write change several rows, or either create or update one row. Each is one statement that changes everything or nothing.
+
+```blood
+@PgGraph(write: "createMany") pub createNotes: NoteRow,
+@PgGraph(write: "updateMany", limit: 200) pub updateNotes: NoteRow,
+@PgGraph(write: "deleteMany") pub deleteNotes: NoteRow,
+@PgGraph(write: "upsert", conflict: "tenantId,slug") pub saveNote: NoteRow,
+```
+
+```graphql
+createNotes(input: [NoteRowCreateInput!]!): [NoteRow!]
+updateNotes(filter: NoteRowFilter!, input: NoteRowUpdateInput!): NoteRowBatch
+deleteNotes(filter: NoteRowFilter!): NoteRowBatch
+saveNote(input: NoteRowCreateInput!): NoteRow
+
+type NoteRowBatch { count: Int!  items: [NoteRow!]! }
+```
+
+The policy must also allow the kind. The default is no, so a policy from before these writes refuses them with `FORBIDDEN`.
+
+```blood
+fn broad(model: str, write: BroadWrite) -> bool { model == "NoteRow" && write != .DeleteMany }
+```
+
+- `write_rows` then runs once per statement, with `.Create`, `.Update` or `.Delete`. An upsert asks for both `.Create` and `.Update` and needs both. Check that your policy understands `args`: `input` is a list for `createMany`, and a `filter` replaces the row keys. A predicate that counts stored rows does not see the other rows of the same statement.
+- `assign` also runs once per statement. Only `key` columns of `createMany` get a value for each row.
+- One write changes at most 1,000 rows. Set `limit` from 1 to 10,000 to change that. More rows report `LIMIT_EXCEEDED` and change nothing. The [request limits](#request-limits) apply as well.
+- `createMany` returns rows in input order and needs PostgreSQL 17 or later. All rows must give the same fields, because an omitted field takes the database default. One refused row refuses all of them.
+- `updateMany` and `deleteMany` need a column with `filter: true` or a `filterable` relationship. `SqlAccess.queryable` applies to the [filter](#filters-sorting-and-cursors) as it does for reads. Rows outside the read or write scope do not match and are not counted. If the change would move any row out of the write scope, nothing changes and the write reports `Forbidden`.
+- A filter that matches every row by its form, such as `{}` or `{not: {or: []}}`, reports `BAD_USER_INPUT`. Graft does not recognize every such condition, for example `{or: [{points: {gt: 0}}, {points: {lte: 0}}]}`. The limit still applies.
+- `conflict` names the Blood fields of a unique index. Each must be required and set on create. With `deleted` set, the index may cover only live rows (`WHERE deleted_at IS NULL`), so that a deleted row does not block a new one. An upsert never restores a deleted row.
+- On a conflict, an upsert changes the given fields that have `update: true`, and the columns assigned on update. Other given fields only apply to a new row.
+- The stored row must be readable and inside the update scope. Otherwise the upsert reports `Forbidden`, without saying whether the row belongs to someone else, is deleted or was refused. The caller can still conclude that the value is taken. Put the tenant column into the unique index to prevent that. A conflict with any other unique index reports `CONFLICT`.
+
+[Offline tests](pkg/graphed/broad_tests.blood) and the [live check](tools/writes.blood.in) cover two tenants, rollback, order, limits and races.
+
 ### Behavior
 
-- Each write is one statement with a single bound JSON object for input values. PostgreSQL casts them to the table's column types. Other SQL text comes from validated identifiers and trusted predicates.
+- Each write is one statement with a single bound JSON object for input values, or a list of them for `createMany`. An upsert binds a second object with its changes. PostgreSQL casts them to the table's column types. Other SQL text comes from validated identifiers and trusted predicates.
 - Writes return the stored row through `RETURNING`, and selections can include relationships.
 - With `deleted` set, delete stores `now()` in that column. Otherwise it removes the row.
 - Failures are nullable field errors: `Constraint violation` with the code `CONFLICT` for unique, foreign key and check failures, and `Database write failed` with `DATABASE_ERROR` for other database errors. A write that matches no permitted row reports `Not found` with `NOT_FOUND`. Use `execute_atomic` to roll back the whole operation on any error.
@@ -944,6 +1179,46 @@ provide { MemberReads, TenantWrites(tenant), SqlTransaction, NoteGraph.Routes, P
 ```sh
 tools/check-writes.sh
 ```
+
+## Checking the database at startup
+
+[`pg_check`](pkg/graphed/verify.blood) compares a graph with the connected database. A mistyped column is then reported before the server takes requests, instead of as `Database read failed` in a query. Run it after migrations, with the role that serves requests:
+
+```blood
+provide { sql.pg.Pooled(pool), sql.ReadOnly } {
+    let problems = graphed.pg_check<NotesGraph>()?
+    for problem in problems { std.sys.Stdio.eprintln(problem.text()) }
+    if graphed.has_errors(problems) { return 1 }
+}
+```
+
+```text
+error: NoteRow.title: public.notes.titel does not exist
+error: Mutation.deleteNote: the role needs UPDATE on public.notes.deleted_at, because this delete is soft
+warning: MemberRow.notes: no index starts with public.notes.author_id, so this relationship scans the whole table
+```
+
+Each `PgProblem` has a `severity`, the `owner` and `field` in the graph, and a `message`. Messages name tables and columns, so keep them from clients.
+
+| Severity | Reported |
+|---|---|
+| Error | Missing tables, bridge tables and columns, including those in `order`, `column`, `deleted`, `via` and `target`. |
+| Error | Columns that the Blood type or `format` cannot read, and nullable columns behind a non-`Option` field. |
+| Error | Keys, filters and orders that PostgreSQL cannot compare without a cast. |
+| Error | Creates that leave out a `NOT NULL` column without a default, and writes to generated columns or read-only views. |
+| Error | Missing `USAGE`, `SELECT`, `INSERT`, `UPDATE` or `DELETE`, for the table or for each column. |
+| Error | Filters, cursors, writes and watches on a table with a `NOT NULL` domain that they leave out. PostgreSQL refuses the partial rows they are built from, even with a default. |
+| Warning | A `key` without a unique index, and relationship keys that no index starts with. |
+| Warning | Types that only fit some values, such as `bigint` read as `i32`. |
+
+- It also checks that `createMany` has PostgreSQL 17, that the `conflict` columns of an upsert have a unique index, and that aggregated types have a `min` and `max`.
+- It runs at most six read-only statements, however large the graph is. It fails with a `sql.Error` if the database does not answer. A catalog that the role cannot read gives a warning.
+- PostgreSQL does not say which columns of a view can be null, so those are not compared. Views are not checked for indexes either.
+- A `BEFORE INSERT` trigger may fill in a missing column, so on such a table that is only a warning.
+- Fields whose type has its own `sql.FromVal` are not checked for their column type.
+- It cannot see row-level security, privileges on sequences, the labels of enums, or anything that your access policies and own SQL refer to.
+
+[Offline tests](pkg/graphed/verify_tests.blood) check the rules. The [live test](tools/schema.blood.in) also compares them with what PostgreSQL and the driver really accept. It runs with [check-writes.sh](#behavior).
 
 ## Live PostgreSQL updates
 
@@ -984,7 +1259,8 @@ type NoteRowChange {
 
 1. Hash the bearer token and look up an unexpired session. A missing or unknown session gets `401`. A database failure gets `503`.
 2. Build `MemberPolicy` from that session. One layer implements `graft.Access`, `graphed.SqlAccess` and `graphed.SqlWrite`.
-3. Run `respond_atomic` inside `SqlTransaction`, so a mutation commits completely or not at all.
+3. Look up a [persisted query](#persisted-queries) if the client sent a hash.
+4. Run `respond_atomic` inside `SqlTransaction`, so a mutation commits completely or not at all.
 
 Members read their own tenant and change only their own notes. Administrators can edit or delete any note in the tenant. Email addresses are visible to their owner and to administrators.
 
@@ -1003,13 +1279,18 @@ DATABASE_URL='postgres://notes_app:choose-one@127.0.0.1/app?sslmode=disable' blo
 `PORT` defaults to 8080. Issue sessions from your own sign-in flow.
 
 - Eight workers with one pooled connection each run requests in [parallel](#parallel-requests), and 56 more can wait. Each statement ends after five seconds, so a blocked query cannot hold a worker for long.
+- Each member has [limits](#limits-for-each-user): four requests at once, 8 subscriptions and 600 requests per minute. Set `USER_RUNNING`, `USER_STREAMS` and `USER_PER_MINUTE` to change them.
+- At startup the server [compares its graph with the database](#checking-the-database-at-startup), and stops if a column or privilege is missing. Apply migrations first.
+- `TRUSTED_QUERIES` names a JSON file with the [only queries](#persisted-queries) that may run. Without it, any query may run, and clients can send hashes to save bandwidth.
+- Operations that take 500 ms or longer are [logged with their slowest fields](#finding-slow-and-failing-operations). Set `SLOW_MS` to change that. With `METRICS_TOKEN` set, `/metrics` answers requests that send it as a bearer token. Without it there is no such page.
+- `noteStats` [counts notes](#aggregates), optionally by author, inside the caller's tenant.
 - The pool probes idle connections before reuse, so requests recover after PostgreSQL restarts.
 - Notes use [cursor pages](#filters-sorting-and-cursors) and can be filtered and sorted. Notes can be filtered by their author, and members by their notes. Members can be found by email only by administrators.
 - `subscription { noteChanged { action id row { title } } }` sends [live updates](#live-postgresql-updates) of the tenant's notes, from every server process. Up to 64 streams share four more connections, so they cannot take those of requests. One more connection listens.
 - A stream looks its session up again every five seconds. It ends if the session was revoked or the member's role changed.
 - The session [assigns](#write-permissions) the tenant and author of each new note. Clients cannot send either one.
 
-[Offline tests](examples/notes/main_tests.blood) cover sign-in, email filters and policy denials. The [live check](tools/check-server.py) starts the server against a temporary database and role in the [disposable PostgreSQL](#live-postgresql-checks). It covers cross-tenant access, cursor pages, rollback, concurrent requests, blocked queries, overload, dropped connections and shutdown. The [live update check](tools/check-live.py) runs two server processes and covers policies per subscriber, rollback, forged notifications, revoked sessions, 64 streams, and lost and silent connections.
+[Offline tests](examples/notes/main_tests.blood) cover sign-in, email filters and policy denials. The [live check](tools/check-server.py) starts the server against a temporary database and role in the [disposable PostgreSQL](#live-postgresql-checks). It covers cross-tenant access, cursor pages, aggregates, persisted queries, startup with a wrong database, metrics and the slow log, rollback, concurrent requests, limits per member, blocked queries, overload, dropped connections and shutdown. The [live update check](tools/check-live.py) runs two server processes and covers policies per subscriber, rollback, forged notifications, revoked sessions, 64 streams, and lost and silent connections.
 
 ```sh
 python3 tools/check-server.py

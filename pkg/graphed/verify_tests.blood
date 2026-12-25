@@ -1,0 +1,231 @@
+namespace graphed
+
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(schema: "app", table: "crates", deleted: "gone_at")
+priv struct CrateRow {
+    @graft.Object(id: true) @PgModel(key: true) pub id: i64,
+    @graft.Object(expose: true) @PgModel(create: true, filter: true) pub label: str,
+    @PgModel(column: "shelf_id") pub shelfId: Option<i64>,
+}
+
+@derive(PgGraph)
+priv struct CrateGraph {
+    pub crates: CrateRow,
+    @PgGraph(owner: "CrateRow", parent: "id", result: "shelfId", kind: "integer", many: true, filterable: true) pub inner: CrateRow,
+    @PgGraph(write: "create") pub createCrate: CrateRow,
+    @PgGraph(write: "delete") pub deleteCrate: CrateRow,
+}
+
+priv const CRATES: str = "app.crates"
+
+priv fn live_table() -> LiveTable {
+    LiveTable { id: CRATES.clone(), usable: true, kind: "r", accepts: 28, deletable: false, readable: true, triggered: false }
+}
+
+priv fn live(name: str, shown: str, oid: i64, required: bool) -> LiveColumn {
+    LiveColumn {
+        id: CRATES.clone(), name: name.clone(), shown: shown.clone(), oid, builtin: true, texty: oid == TEXT, strict: false,
+        required, filled: false, fixed: false, readable: true, insertable: true, updatable: true,
+    }
+}
+
+// The table that CrateGraph describes. The database numbers the crates.
+priv fn crate_columns() -> Vec<LiveColumn> {
+    let id = live("id", "bigint", INT8, true)
+    id.filled = true
+    [id, live("label", "text", TEXT, true), live("shelf_id", "bigint", INT8, false), live("gone_at", "timestamp with time zone", TIMESTAMPTZ, false)]
+}
+
+priv fn index(names: str, single: bool) -> LiveIndex {
+    LiveIndex { id: CRATES.clone(), single, partial: false, names: names.clone() }
+}
+
+priv fn crate_indexes() -> Vec<LiveIndex> { [index(r#"["id"]"#, true), index(r#"["shelf_id","label"]"#, false)] }
+
+priv fn table_rows(tables: Vec<LiveTable>) -> sql.Rows {
+    let items: Vec<sql.Record> = []
+    for t in tables {
+        items.push(sql.Record { vals: [.Text(t.id.clone()), .Bool(t.usable), .Text(t.kind.clone()), .Int(t.accepts), .Bool(t.deletable), .Bool(t.readable), .Bool(t.triggered)] })
+    }
+    sql.Rows { columns: sql.Row.columns<LiveTable>(), items }
+}
+
+priv fn column_rows(columns: Vec<LiveColumn>) -> sql.Rows {
+    let items: Vec<sql.Record> = []
+    for c in columns {
+        items.push(sql.Record { vals: [
+            .Text(c.id.clone()), .Text(c.name.clone()), .Text(c.shown.clone()), .Int(c.oid), .Bool(c.builtin), .Bool(c.texty), .Bool(c.strict),
+            .Bool(c.required), .Bool(c.filled), .Bool(c.fixed), .Bool(c.readable), .Bool(c.insertable), .Bool(c.updatable),
+        ] })
+    }
+    sql.Rows { columns: sql.Row.columns<LiveColumn>(), items }
+}
+
+priv fn index_rows(indexes: Vec<LiveIndex>) -> sql.Rows {
+    let items: Vec<sql.Record> = []
+    for i in indexes { items.push(sql.Record { vals: [.Text(i.id.clone()), .Bool(i.single), .Bool(i.partial), .Text(i.names.clone())] }) }
+    sql.Rows { columns: sql.Row.columns<LiveIndex>(), items }
+}
+
+priv fn pair_rows(pairs: Vec<TypePair>) -> sql.Rows {
+    let items: Vec<sql.Record> = []
+    for p in pairs { items.push(sql.Record { vals: [.Int(p.a), .Int(p.b)] }) }
+    sql.Rows { columns: ["a", "b"], items }
+}
+
+priv fn crate_problems(table: LiveTable, columns: Vec<LiveColumn>, indexes: Vec<LiveIndex>, bad: Vec<TypePair>) -> Vec<str> fails { sql.Error } {
+    provide { sql.Recorder(.Postgres) } {
+        sql.RecorderCtrl.push_rows(table_rows([table.clone()]))
+        sql.RecorderCtrl.push_rows(column_rows(columns))
+        sql.RecorderCtrl.push_rows(index_rows(indexes))
+        sql.RecorderCtrl.push_rows(pair_rows(bad))
+        let out: Vec<str> = []
+        for p in pg_check<CrateGraph>()? { out.push(p.text()) }
+        out
+    }
+}
+
+test "a matching database gives no problems in four bound statements" {
+    assert crate_problems(live_table(), crate_columns(), crate_indexes(), [])?.is_empty()
+    provide { sql.Recorder(.Postgres) } {
+        sql.RecorderCtrl.push_rows(table_rows([live_table()]))
+        sql.RecorderCtrl.push_rows(column_rows(crate_columns()))
+        sql.RecorderCtrl.push_rows(index_rows(crate_indexes()))
+        sql.RecorderCtrl.push_rows(pair_rows([]))
+        assert !has_errors(pg_check<CrateGraph>()?)
+        let bound: Vec<str> = []
+        for call in sql.RecorderCtrl.calls() {
+            if call is .Query { sql, params } {
+                assert !sql.contains("crates")
+                for value in params { bound.push((value.as_str() ?? "").to_owned()) }
+            }
+        }
+        let names = r#"[{"schema":"app","relation":"crates"}]"#
+        // Each pair of types is asked for once.
+        assert bound == [names.clone(), names.clone(), names, r#"[{"a":25,"b":25},{"a":20,"b":20}]"#]
+    }
+}
+
+test "a missing table is reported once and hides nothing else" {
+    provide { sql.Recorder(.Postgres) } {
+        for _ in 0..3 { sql.RecorderCtrl.push_rows(table_rows([])) }
+        let problems = pg_check<CrateGraph>()?
+        assert has_errors(problems)
+        assert problems == [PgProblem { severity: .Error, owner: "CrateRow", field: "", message: "table app.crates does not exist" }]
+    }
+}
+
+test "columns are compared with fields and writes" {
+    let columns = crate_columns()
+    columns[1].name = "labels"
+    columns[2] = live("shelf_id", "uuid", UUID, false)
+    columns[3].required = true
+    assert crate_problems(live_table(), columns, crate_indexes(), [TypePair { a: UUID, b: INT8 }])? == [
+        "error: CrateRow.label: app.crates.label does not exist",
+        "error: CrateRow.shelfId: app.crates.shelf_id has type uuid, which cannot be read as i64",
+        "error: CrateRow: app.crates.gone_at is never null, so `deleted` hides every row",
+        "error: Mutation.createCrate: this create never writes columns of app.crates that are NOT NULL without a default (labels, gone_at)",
+        "error: CrateRow.inner: PostgreSQL cannot compare app.crates.shelf_id (uuid) with integer keys without a cast. Check `kind`",
+        "error: CrateRow.inner: PostgreSQL cannot compare app.crates.shelf_id (uuid) with app.crates.id (bigint) without a cast, so filters on this relationship fail",
+    ]
+}
+
+test "a trigger may supply what a create omits" {
+    let table = live_table()
+    let columns = crate_columns()
+    columns.push(live("owner", "text", TEXT, true))
+    let found = crate_problems(table, columns, crate_indexes(), [])?
+    assert found.len() == 1 && found[0].starts_with("error: Mutation.createCrate: this create never writes")
+    table.triggered = true
+    found = crate_problems(table, columns, crate_indexes(), [])?
+    assert found.len() == 1 && found[0].starts_with("warning: Mutation.createCrate: this create never writes")
+}
+
+test "a not-null domain breaks filters and writes that leave it out" {
+    let columns = crate_columns()
+    let code = live("code", "app.code", TEXT, true)
+    code.strict = true
+    code.filled = true
+    columns.push(code)
+    let tail = "Put NOT NULL on the column instead"
+    assert crate_problems(live_table(), columns, crate_indexes(), [])? == [
+        "error: CrateRow.label: app.crates.code has the NOT NULL domain app.code, so this filter fails. $tail",
+        "error: Mutation.createCrate: app.crates.code has the NOT NULL domain app.code, so this write fails. $tail",
+        "error: Mutation.deleteCrate: app.crates.code has the NOT NULL domain app.code, so this write fails. $tail",
+    ]
+}
+
+test "views have no indexes or not-null columns to compare" {
+    let table = live_table()
+    let columns = crate_columns()
+    for i in 0..columns.len() { columns[i].required = false }
+    let found = crate_problems(table, columns, [], [])?
+    assert found.contains("error: CrateRow.label: app.crates.label can be null, but the field is not an Option")
+    assert found.contains("warning: CrateRow.inner: no index starts with app.crates.shelf_id, so this relationship scans the whole table")
+    assert found.contains("warning: CrateRow: no unique index covers the key (id) of app.crates, so a write or cursor may meet several rows")
+    table.kind = "v"
+    assert crate_problems(table, columns, [], [])?.is_empty()
+    table.accepts = 0
+    let refused = crate_problems(table, columns, [], [])?
+    assert refused.len() == 2 && refused[0].contains("does not accept INSERT") && refused[1].contains("does not accept UPDATE")
+}
+
+test "a wider unique index does not make the key unique" {
+    let wide = index(r#"["id","label"]"#, true)
+    let partial = index(r#"["id"]"#, true)
+    partial.partial = true
+    let by_shelf = index(r#"["shelf_id"]"#, false)
+    assert crate_problems(live_table(), crate_columns(), [wide, by_shelf.clone()], [])?.len() == 1
+    // It may cover exactly the rows that are not deleted.
+    assert crate_problems(live_table(), crate_columns(), [partial, by_shelf.clone()], [])?.is_empty()
+    assert crate_problems(live_table(), crate_columns(), [index(r#"["","id"]"#, true), by_shelf], [])?.len() == 1
+}
+
+test "missing privileges name the columns" {
+    let columns = crate_columns()
+    for i in 0..columns.len() {
+        columns[i].readable = i == 0
+        columns[i].insertable = false
+        columns[i].updatable = false
+    }
+    let table = live_table()
+    table.usable = false
+    // A soft delete never needs DELETE.
+    assert crate_problems(table, columns, crate_indexes(), [])? == [
+        "error: CrateRow: the role needs USAGE on schema app",
+        "error: Mutation.createCrate: the role needs INSERT on app.crates (label)",
+        "error: Mutation.deleteCrate: the role needs UPDATE on app.crates.gone_at, because this delete is soft",
+        "error: CrateRow: the role needs SELECT on app.crates (label, shelf_id, gone_at)",
+    ]
+}
+
+test "an unreadable catalog warns, and a lost connection fails" {
+    provide { sql.Recorder(.Postgres) } {
+        sql.RecorderCtrl.push_rows_err(.Internal)
+        let problems = pg_check<CrateGraph>()?
+        assert problems.len() == 1 && problems[0].severity == .Warning
+        sql.RecorderCtrl.push_rows_err(.Connection)
+        assert (try pg_check<CrateGraph>()) is .Err(.Connection)
+
+        sql.RecorderCtrl.push_rows(table_rows([live_table()]))
+        sql.RecorderCtrl.push_rows(column_rows(crate_columns()))
+        sql.RecorderCtrl.push_rows_err(.Internal)
+        sql.RecorderCtrl.push_rows_err(.Internal)
+        let partial = pg_check<CrateGraph>()?
+        assert partial.len() == 2 && !has_errors(partial)
+    }
+    provide { sql.Recorder(.Sqlite) } { assert (try pg_check<CrateGraph>()) is .Err(.Usage) }
+}
+
+test "types that convert themselves are left alone" {
+    let own = PgShape { name: "x", kind: "" }
+    assert decode_problem(own, live("x", "bytea", BYTEA, true)).is_none()
+    let clock = PgShape { name: "x", kind: "str", format: "utc" }
+    let odd = live("x", "ext_time", 90000, true)
+    odd.builtin = false
+    assert decode_problem(clock, odd).is_none()
+    assert decode_problem(clock, live("x", "text", TEXT, true)) is .Some((.Error, _))
+    let small = PgShape { name: "x", kind: "i32" }
+    assert decode_problem(small, live("x", "bigint", INT8, true)) is .Some((.Warning, _))
+    assert decode_problem(small, live("x", "smallint", INT2, true)).is_none()
+}

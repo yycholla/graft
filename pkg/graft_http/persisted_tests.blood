@@ -1,0 +1,487 @@
+namespace graft.http
+
+@derive(graft.Query)
+priv service Kiosk {
+    fn hello(input: Item) -> str
+    fn broken() -> Result<Option<str>, str>
+    @graft.mutation
+    fn add(input: Item) -> str
+}
+
+priv layer Kiosk.Fixed: Kiosk {
+    fn hello(input: Item) -> str { "hi ${input.name}" }
+    fn broken() -> Result<Option<str>, str> { .Err("Out of stock") }
+    fn add(input: Item) -> str { input.name.clone() }
+}
+
+priv layer Kiosk.Untouched: Kiosk {
+    fn hello(input: Item) -> str { assert false; "" }
+    fn broken() -> Result<Option<str>, str> { assert false; .Ok(.None) }
+    fn add(input: Item) -> str { assert false; "" }
+}
+
+priv layer Closed: graft.Access {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { false }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { false }
+    fn visible(model: str, row: std.json.Value) -> bool { false }
+}
+
+// An application that does not use persisted queries.
+priv layer Plain(r: graft.Registry): http.App needs { graft.Access, Kiosk } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { routes(mut b, "/graphql", 0, 1)? }
+    fn handle(mut req: http.Request) -> http.Response { provide { Kiosk.Routes } { respond(r, req) } }
+}
+
+// Answers for the user in the bearer token.
+priv layer Persisted(r: graft.Registry): http.App needs { graft.Access, Kiosk, Documents } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { routes(mut b, "/graphql", 0, 1)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        match expand(r, req, req.bearer() ?? "") {
+            .Ok(ready) => { provide { Kiosk.Routes } { respond(r, ready) } },
+            .Err(refusal) => refusal.clone(),
+        }
+    }
+}
+
+priv const HASHED: str = r"query A($n:String!){hello(name:$n)}"
+
+priv fn extension(hash: str) -> str { "{\"persistedQuery\":{\"version\":1,\"sha256Hash\":\"$hash\"}}" }
+
+priv fn by_hash(hash: str, rest: str = "") -> str { "{\"extensions\":${extension(hash)}$rest}" }
+
+priv fn both(text: str, hash: str) -> str { by_hash(hash, ",\"query\":${std.json.encode(text)}") }
+
+priv fn as_target(params: Vec<(str, str)>) -> str {
+    let out = "/graphql"
+    for i in 0..params.len() {
+        let (key, value) = params[i]
+        out.push("${if i == 0 { "?" } else { "&" }}$key=")
+        std.enc.push_percent(mut out, value, .Component)
+    }
+    out
+}
+
+priv fn get_with(params: Vec<(str, str)>) -> http.Response needs { http.App } { http.call(.Get, as_target(params)) }
+
+priv const NOT_FOUND_BODY: str = r#"{"errors":[{"message":"PersistedQueryNotFound","extensions":{"code":"PERSISTED_QUERY_NOT_FOUND"}}]}"#
+
+test "documents have the published SHA-256 hash" {
+    // The example in Apollo's documentation.
+    assert document_hash("{__typename}") == "ecf4edb46db40b5132295c0291d62fb65d6759a9eedfa4d5d612dd5ec54a6b38"
+}
+
+test "the handshake stores a document over POST" {
+    provide { graft.Unrestricted, Kiosk.Fixed, std.sys.Random.Fixed, Documents.Memory(DocumentConfig {}, TrustedDocuments {}), Persisted(Kiosk.schema()?) } {
+        let hash = document_hash(HASHED)
+        let vars = r#","operationName":"A","variables":{"n":"A \"é\" \\ b"}"#
+        let miss = post(by_hash(hash, vars))
+        // Apollo Server answers 200, and a cache must not keep the answer.
+        assert miss.status == 200
+        assert miss.header("Cache-Control") == .Some("no-store")
+        assert text(miss) == NOT_FOUND_BODY
+        let hello = r#"{"data":{"hello":"hi A \"é\" \\ b"}}"#
+        assert text(post(by_hash(hash, "$vars,\"query\":${std.json.encode(HASHED)}"))) == hello
+        assert text(post(by_hash(hash, vars))) == hello
+        assert text(post(by_hash(hash, "$vars,\"query\":null"))) == hello
+        // The stored document has GET rules too.
+        assert text(get_with([("extensions", extension(hash)), ("variables", r#"{"n":"&=+ %"}"#)])) == r#"{"data":{"hello":"hi &=+ %"}}"#
+        // Ordinary requests go on as before.
+        assert text(post("{\"query\":${std.json.encode(HASHED)},\"variables\":{\"n\":\"B\"}}")) == r#"{"data":{"hello":"hi B"}}"#
+    }
+}
+
+test "the handshake works over GET, and mutations stay refused there" {
+    provide { graft.Unrestricted, Kiosk.Fixed, std.sys.Random.Fixed, Documents.Memory(DocumentConfig {}, TrustedDocuments {}), Persisted(Kiosk.schema()?) } {
+        let hash = document_hash(HASHED)
+        let vars = r#"{"n":"é&b"}"#
+        let miss = get_with([("variables", vars.clone()), ("extensions", extension(hash))])
+        assert miss.status == 200
+        assert text(miss) == NOT_FOUND_BODY
+        assert text(get_with([("query", HASHED), ("variables", vars.clone()), ("extensions", extension(hash))])) == r#"{"data":{"hello":"hi é&b"}}"#
+        assert text(get_with([("variables", vars.clone()), ("extensions", extension(hash))])) == r#"{"data":{"hello":"hi é&b"}}"#
+
+        let write = r#"mutation{add(name:"x")}"#
+        let write_hash = document_hash(write)
+        assert get_with([("query", write.clone()), ("extensions", extension(write_hash))]).status == 405
+        assert text(post(both(write, write_hash))) == r#"{"data":{"add":"x"}}"#
+        let denied = get_with([("extensions", extension(write_hash))])
+        assert denied.status == 405
+        assert denied.header("Allow") == .Some("GET, HEAD, POST")
+    }
+}
+
+test "a client that wants plain JSON or events gets the miss in that form" {
+    provide { graft.Unrestricted, Kiosk.Untouched, std.sys.Random.Fixed, Documents.Memory(DocumentConfig {}, TrustedDocuments {}), Persisted(Kiosk.schema()?) } {
+        let ask_for = by_hash(document_hash(HASHED))
+        assert http.call(.Post, "/graphql", "${TYPE}Accept: application/json\r\n", ask_for).content_type == "application/json; charset=utf-8"
+        let events = http.call(.Post, "/graphql", "${TYPE}Accept: text/event-stream\r\n", ask_for)
+        assert events.content_type == "text/event-stream; charset=utf-8"
+        assert text(events) == "event: next\ndata: $NOT_FOUND_BODY\n\n$COMPLETE"
+    }
+}
+
+test "a wrong hash or a damaged extension is refused and stores nothing" {
+    provide { graft.Unrestricted, Kiosk.Untouched, std.sys.Random.Fixed, Documents.Memory(DocumentConfig {}, TrustedDocuments {}), Persisted(Kiosk.schema()?) } {
+        let hash = document_hash("{broken}")
+        let wrong = post(both(HASHED, hash))
+        assert wrong.status == 400
+        assert text(wrong) == r#"{"errors":[{"message":"provided sha does not match query","extensions":{"code":"BAD_REQUEST"}}]}"#
+        assert text(post(by_hash(hash))) == NOT_FOUND_BODY
+        assert text(post(by_hash(document_hash(HASHED)))) == NOT_FOUND_BODY
+        let upper = std.text.ascii_upper_str(hash)
+        for value in [
+            "1", "[]", "{}", r#"{"version":1}"#, "{\"sha256Hash\":\"$hash\"}", "{\"version\":2,\"sha256Hash\":\"$hash\"}",
+            "{\"version\":\"1\",\"sha256Hash\":\"$hash\"}", r#"{"version":1,"sha256Hash":7}"#, r#"{"version":1,"sha256Hash":""}"#,
+            "{\"version\":1,\"sha256Hash\":\"$upper\"}", "{\"version\":1,\"sha256Hash\":\"${hash}0\"}", "{\"version\":1,\"sha256Hash\":\"${hash[1..64]}g\"}",
+            "{\"version\":99999999999999999999,\"sha256Hash\":\"$hash\"}", "{\"version\":1,\"sha256Hash\":\"$hash\",\"sha256Hash\":\"$hash\"}",
+        ] {
+            for query in ["", r#","query":"{broken}""#] {
+                let r = post("{\"extensions\":{\"persistedQuery\":$value}$query}")
+                assert r.status == 400
+                assert text(r).contains(r#""code":"BAD_REQUEST""#)
+            }
+            assert get_with([("extensions", "{\"persistedQuery\":$value}")]).status == 400
+        }
+        let twice = extension(hash)[1..extension(hash).len() - 1].clone()
+        assert post("{\"extensions\":{$twice,$twice}}").status == 400
+        // Without a hash these are ordinary requests that lack a query.
+        for body in [r#"{"extensions":{"persistedQuery":null}}"#, r#"{"extensions":{}}"#, r#"{"extensions":[]}"#] { assert post(body).status == 422 }
+        assert text(post(by_hash(hash))) == NOT_FOUND_BODY
+    }
+}
+
+test "only documents that fit the schema and its limits are stored" {
+    let r = Kiosk.schema()?.with_limits(graft.Limits { document_bytes: 40 })
+    provide { graft.Unrestricted, Kiosk.Untouched, std.sys.Random.Fixed, Documents.Memory(DocumentConfig {}, TrustedDocuments {}), Persisted(r) } {
+        for (query, code) in [("{", "GRAPHQL_PARSE_FAILED"), ("{missing}", "GRAPHQL_VALIDATION_FAILED"), ("{broken broken broken broken broken broken}", "LIMIT_EXCEEDED")] {
+            assert text(post(both(query, document_hash(query)))).contains(code)
+            assert text(post(by_hash(document_hash(query)))) == NOT_FOUND_BODY
+        }
+    }
+}
+
+test "the access policy is asked for stored documents" {
+    let first = Kiosk.schema()?
+    let trusted = load_documents(first, "{\"${document_hash("{broken}")}\":\"{broken}\"}")?
+    provide { Closed, Kiosk.Untouched, std.sys.Random.Fixed, Documents.Memory(DocumentConfig {}, trusted), Persisted(first) } {
+        assert post(by_hash(document_hash("{broken}"))).status == 403
+    }
+}
+
+test "an endpoint without the feature says so and still runs texts" {
+    provide { graft.Unrestricted, Kiosk.Fixed, Plain(Kiosk.schema()?) } {
+        let hash = document_hash("{hello(name:\"a\")}")
+        let off = r#"{"errors":[{"message":"PersistedQueryNotSupported","extensions":{"code":"PERSISTED_QUERY_NOT_SUPPORTED"}}]}"#
+        let r = post(by_hash(hash))
+        assert r.status == 200
+        assert text(r) == off
+        assert text(get_with([("extensions", extension(hash))])) == off
+        assert text(post(both("{hello(name:\"a\")}", hash))) == r#"{"data":{"hello":"hi a"}}"#
+    }
+}
+
+test "strict mode runs only listed documents" {
+    let r = Kiosk.schema()?
+    let hash = document_hash(HASHED)
+    let trusted = load_documents(r, "{\"$hash\":${std.json.encode(HASHED)}}")?
+    assert trusted.count() == 1
+    provide { graft.Unrestricted, Kiosk.Fixed, std.sys.Random.Fixed, Documents.Memory(DocumentConfig { strict: true }, trusted), Persisted(r) } {
+        let vars = r#","variables":{"n":"a"}"#
+        let hello = r#"{"data":{"hello":"hi a"}}"#
+        assert text(post(by_hash(hash, vars))) == hello
+        assert text(post(by_hash(hash, "$vars,\"query\":${std.json.encode(HASHED)}"))) == hello
+        assert text(post("{\"query\":${std.json.encode(HASHED)}$vars}")) == hello
+        assert text(get_with([("extensions", extension(hash)), ("variables", r#"{"n":"a"}"#)])) == hello
+        for body in [r#"{"query":"{broken}"}"#, both("{broken}", document_hash("{broken}")), "{\"query\":${std.json.encode("$HASHED ")}$vars}"] {
+            let refused = post(body)
+            assert refused.status == 403
+            assert text(refused) == r#"{"errors":[{"message":"Only listed documents can run here","extensions":{"code":"PERSISTED_QUERY_NOT_IN_LIST"}}]}"#
+        }
+        assert get_with([("query", "{broken}")]).status == 403
+        assert post(both("{broken}", hash)).status == 400
+        assert text(post(by_hash(document_hash("{broken}")))) == NOT_FOUND_BODY
+    }
+}
+
+priv fn problems_of(r: graft.Registry, manifest: str) -> Vec<str> {
+    match (try load_documents(r, manifest)) {
+        .Ok(_) => [],
+        .Err(error) => error.problems.clone(),
+    }
+}
+
+test "a manifest reports every problem" {
+    let r = Kiosk.schema()?
+    assert load_documents(r, "{}")?.count() == 0
+    assert problems_of(r, "{") == ["The manifest is not valid JSON"]
+    assert problems_of(r, "[]") == ["The manifest must be a JSON object"]
+    let good = document_hash("{broken}")
+    let bad = document_hash("{missing other}")
+    let found = problems_of(r, "{\"$good\":\"{broken}\",\"$good\":\"{broken}\",\"$bad\":\"{missing other}\",\"abc\":\"{broken}\",\"${"0".repeat(64)}\":\"{broken}\",\"n\":1}")
+    assert found == [
+        "$good: listed twice", "$bad: Unknown field missing at line 1, column 2", "$bad: Unknown field other at line 1, column 10",
+        "abc: not 64 lower-case hexadecimal digits", "${"0".repeat(64)}: the document has the hash $good", "n: the document must be a string",
+    ]
+}
+
+// Which of the documents "0", "1" and so on are stored, without counting as a use.
+priv fn held(s: Archive, n: u64) -> str {
+    let out = ""
+    for i in 0..n { if s.all.contains_str("$i") { out.push("$i ") } }
+    out.trim()
+}
+
+priv fn empty_archive() -> Archive {
+    let key = std.crypto.SipKey.from_bytes([0; 16])
+    Archive { all: std.SecureMap.with_key<str, Stored>(key), shares: std.SecureMap.with_key<str, Share>(key) }
+}
+
+test "the document that was unused for longest goes first" {
+    let s = empty_archive()
+    let config = DocumentConfig { entries: 3 }
+    for i in 0..3 { put_up(mut s, config, "$i", "text", "") }
+    assert take_down(mut s, "0", "") == .Some("text")
+    put_up(mut s, config, "3", "text", "")
+    assert held(s, 9) == "0 2 3"
+    // A second store of the same document changes nothing.
+    put_up(mut s, config, "2", "text", "")
+    assert s.total.entries == 3
+    let none = empty_archive()
+    put_up(mut none, DocumentConfig { entries: 0 }, "0", "text", "")
+    assert none.all.is_empty()
+}
+
+test "text and overhead count towards the bytes" {
+    let s = empty_archive()
+    let config = DocumentConfig { bytes: 3 * OVERHEAD + 300 }
+    for i in 0..3 { put_up(mut s, config, "$i", "x".repeat(100), "") }
+    assert held(s, 9) == "0 1 2"
+    // One byte more than one place, so two must go.
+    put_up(mut s, config, "3", "x".repeat(101), "")
+    assert held(s, 9) == "2 3"
+    put_up(mut s, config, "4", "x".repeat(700), "")
+    assert held(s, 9) == "3 4"
+    assert s.total.bytes <= config.bytes
+    // Larger than everything, so it must not empty the store.
+    let before = s.total.entries
+    put_up(mut s, config, "5", "x".repeat(5000), "")
+    assert s.total.entries == before && !s.all.contains_str("5")
+}
+
+test "one user cannot push out the documents of others" {
+    let s = empty_archive()
+    let config = DocumentConfig { entries: 8 }
+    put_up(mut s, config, "0", "text", "ada")
+    put_up(mut s, config, "1", "text", "lin")
+    for i in 2..100 { put_up(mut s, config, "$i", "text", "eve") }
+    assert held(s, 100) == "0 1 94 95 96 97 98 99"
+    // By size as well.
+    let small = DocumentConfig { bytes: 4 * (OVERHEAD + 100) }
+    let t = empty_archive()
+    put_up(mut t, small, "0", "x".repeat(100), "ada")
+    for i in 1..50 { put_up(mut t, small, "$i", "x".repeat(300), "eve") }
+    assert t.all.contains_str("0")
+}
+
+test "documents that two users have used are kept over those of one" {
+    let s = empty_archive()
+    let config = DocumentConfig { entries: 8 }
+    // Everything of one application, stored by whoever came first.
+    for i in 0..4 {
+        put_up(mut s, config, "$i", "text", "ada")
+        assert take_down(mut s, "$i", "lin") == .Some("text")
+    }
+    for i in 4..100 { put_up(mut s, config, "$i", "text", "eve") }
+    assert held(s, 100) == "0 1 2 3 96 97 98 99"
+    // Common documents cannot keep new ones out for good.
+    for i in 100..200 {
+        put_up(mut s, config, "$i", "text", "ada")
+        assert take_down(mut s, "$i", "lin") == .Some("text")
+    }
+    assert !s.all.contains_str("0") && s.all.contains_str("199")
+    assert s.total.entries == 8
+}
+
+// The tallies decide who loses a document, so they must never drift.
+test "tallies match the stored documents and stay inside the limits" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let s = empty_archive()
+    let config = DocumentConfig { entries: 1 + rng.below(12), bytes: 600 + rng.below(8000) }
+    for _ in 0..200 {
+        let hash = "${rng.below(30)}"
+        let user = ["", "ada", "lin", "eve"][rng.below(4)]
+        if take_down(mut s, hash, user) is .None { put_up(mut s, config, hash, "x".repeat(rng.below(900)), user) }
+        assert s.total.entries <= config.entries && s.total.bytes <= config.bytes
+        let found: Map<str, Share> = Map.new()
+        s.all.for_each { _hash, entry => {
+            let share = found.get_cloned(entry.owner) ?? Share {}
+            found.insert(entry.owner.clone(), Share { entries: share.entries + 1, bytes: share.bytes + cost(entry.text) })
+        } }
+        let sum = Share {}
+        assert found.len() == s.shares.len()
+        for owner in found.keys() {
+            let share = found.get_cloned(owner) ?? Share {}
+            let kept = s.shares.get_cloned_str(owner) ?? Share {}
+            assert kept.entries == share.entries && kept.bytes == share.bytes
+            sum = Share { entries: sum.entries + share.entries, bytes: sum.bytes + share.bytes }
+        }
+        assert sum.entries == s.total.entries && sum.bytes == s.total.bytes && s.all.len() == sum.entries
+    }
+}
+
+// Every worker stores and reads the same few documents. Returns how many answers were wrong.
+priv fn hammer(index: u64) -> u64 needs { Documents } {
+    let wrong: u64 = 0
+    for i in 0..400 {
+        let query = "{q${(i + index) % 24}}"
+        let hash = document_hash(query)
+        match Documents.find(hash, "user$index") {
+            .Some(found) => { if found != query { wrong += 1 } },
+            .None => Documents.store(hash, query, "user$index"),
+        }
+    }
+    wrong
+}
+
+test "workers share one store" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Random.Fixed, Documents.Memory(DocumentConfig { entries: 16 }, TrustedDocuments {}) } {
+        let wrong = scope {
+            let a = fork { hammer(0) }
+            let b = fork { hammer(1) }
+            let c = fork { hammer(2) }
+            std.tasks.Task.join_ok(move a) + std.tasks.Task.join_ok(move b) + std.tasks.Task.join_ok(move c)
+        }
+        assert wrong == 0
+        let held: u64 = 0
+        for i in 0..24 { if Documents.find(document_hash("{q$i}"), "") is .Some(_) { held += 1 } }
+        assert held > 0 && held <= 16
+    }
+}
+
+@derive(graft.Query)
+priv service Band {
+    fn ok() -> str
+    @graft.mutation
+    fn say(input: Line) -> Option<i32>
+    @graft.subscription(name: "said")
+    fn listen(input: Room) -> Result<graft.Stream<str>, str>
+}
+
+priv layer Band.Live: Band, graft.EventFeed needs { graft.Topics } {
+    fn ok() -> str { "ok" }
+    fn say(input: Line) -> Option<i32> { .Some(graft.Topics.publish(input.room, graft.event("said", input.text)).to_i32()) }
+    fn listen(input: Room) -> Result<graft.Stream<str>, str> {
+        let .Some(id) = graft.Topics.listen(input.room) else { return .Err("The room is full") }
+        .Ok(graft.Stream { id })
+    }
+    fn next(stream: u64) -> graft.SourceEvent { graft.Topics.next(stream) }
+    fn close(stream: u64) { graft.Topics.close(stream) }
+}
+
+priv layer PersistedStation: http.WorkerHandler, StreamHandler needs { graft.Topics, Streams, Documents } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let .Ok(r) = try Band.schema() else { return .Abort }
+        if !signed_in(req) { return .Reply(http.Response.status(401)) }
+        let ready = match expand(r, req, "ada") {
+            .Ok(value) => value,
+            .Err(refusal) => return .Reply(refusal),
+        }
+        if start(r, meta, ready) is .Some(outcome) { return outcome }
+        provide { graft.Unrestricted, Band.Live, Band.Routes } { .Reply(respond(r, ready)) }
+    }
+    // Gets the request that `expand` returned.
+    fn stream(meta: http.RequestMeta, req: http.Request, out: EventStream) {
+        let .Ok(r) = try Band.schema() else { return }
+        if !signed_in(req) {
+            Streams.refuse(out, move http.Response.status(401))
+            return
+        }
+        provide { graft.Unrestricted, Band.Live, Band.Streams, Band.Routes } { stream(r, req, out) }
+    }
+}
+
+priv fn subscribe_by_hash(port: u16) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let query = "subscription{said(room:\"a\")}"
+    let hash = document_hash(query)
+    if !reply(call_on(port, EVENTS, by_hash(hash))?)?.contains("PersistedQueryNotFound") { return "miss" }
+    let a = call_on(port, EVENTS, both(query, hash))?
+    defer std.sys.Net.close_quiet(move a)
+    let heard = std.bytes.Bytes.new()
+    if !hear(a, mut heard, "\r\n\r\n")? || !holds(heard, 0, "HTTP/1.1 200") { return "with text" }
+    // The same document by its hash alone, once in each way to send it.
+    let b = call_on(port, EVENTS, by_hash(hash))?
+    defer std.sys.Net.close_quiet(move b)
+    let b_heard = std.bytes.Bytes.new()
+    if !hear(b, mut b_heard, "\r\n\r\n")? || !holds(b_heard, 0, "text/event-stream") { return "by hash over POST" }
+    let c = ask(port, "GET ${as_target([("extensions", extension(hash))])}", "", "Accept: $EVENTS\r\nAuthorization: Bearer key\r\n")?
+    defer std.sys.Net.close_quiet(move c)
+    let c_heard = std.bytes.Bytes.new()
+    if !hear(c, mut c_heard, "\r\n\r\n")? || !holds(c_heard, 0, "text/event-stream") { return "by hash over GET" }
+    if say(port, "a", "one")? != reached(3) { return "three subscribers" }
+    let event = "event: next\ndata: {\"data\":{\"said\":\"one\"}}\n\n"
+    if !hear(a, mut heard, event)? || !hear(b, mut b_heard, event)? || !hear(c, mut c_heard, event)? { return "event" }
+    // Without an event stream the stored subscription is refused as before.
+    if !reply(call_on(port, JSON, by_hash(hash))?)?.starts_with("HTTP/1.1 422") { return "as JSON" }
+    if !reply(call_on(port, JSON, both("{ok}", document_hash("{ok}")))?)?.ends_with(r#"{"data":{"ok":"ok"}}"#) { return "query" }
+    if !reply(call_on(port, JSON, by_hash(document_hash("{ok}")))?)?.ends_with(r#"{"data":{"ok":"ok"}}"#) { return "query by hash" }
+    "ok"
+}
+
+test "subscriptions and queries run by hash over sockets" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test, std.sys.Random.Live,
+        Documents.Memory(DocumentConfig {}, TrustedDocuments {}),
+        graft.Topics.Memory(graft.TopicLimits { wait_ms: 20 }), Streams.Threads(StreamConfig { streams: 4 }), PersistedStation, StreamEndpoint("/graphql"),
+    } {
+        let signals = std.sys.Signals.open([.Term])?
+        defer signals.close() ?? ()
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 5000 })?
+        defer handle.release()
+        let port = handle.port()
+        let workers = http.WorkerConfig { workers: 2, offload: http.OffloadOptions { max_in_flight: 8 } }
+        let outcome = scope {
+            let client = fork {
+                let said = try { subscribe_by_hash(port)? } catch {
+                    std.sys.IoError { kind, .. } => "client failed: $kind",
+                    std.Malformed { .. } => "reply is not UTF-8",
+                }
+                handle.shutdown()
+                said
+            }
+            let served: Option<()> = try serve_streams(move server, workers, signals)
+            let said = std.tasks.Task.join_ok(move client)
+            if served.is_some() { said } else { "server failed" }
+        }
+        assert outcome == "ok"
+    }
+}
+
+// A trap would end the server process, so damaged input must always get an answer.
+test "damaged persisted requests always get a response" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    provide { graft.Unrestricted, Kiosk.Fixed, std.sys.Random.Fixed, Documents.Memory(DocumentConfig { entries: 2 }, TrustedDocuments {}), Persisted(Kiosk.schema()?) } {
+        let hash = document_hash("{broken}")
+        assert post(both("{broken}", hash)).status == 294
+        let target = as_target([("extensions", extension(hash))])
+        for _ in 0..40 {
+            let body = by_hash(hash, r#","variables":{"n":"\ud83d\ude00"},"operationName":null"#)
+            let over_get = rng.below(2) == 0
+            let bytes = std.bytes.of_str(if over_get { target } else { body })
+            for _ in 0..rng.below(3) {
+                let at = rng.below(bytes.len())
+                bytes[at] = rng.below(256).to_u8()
+            }
+            let wire = std.bytes.Bytes.new()
+            if over_get {
+                wire.push_str("GET ")
+                wire.push_bytes(bytes)
+                wire.push_str(" HTTP/1.1\r\nHost: x\r\n\r\n")
+            } else {
+                wire.push_str("POST /graphql HTTP/1.1\r\nHost: x\r\n${TYPE}Content-Length: ${bytes.len()}\r\n\r\n")
+                wire.push_bytes(bytes)
+            }
+            let r = http.call_raw(wire, http.Config {})
+            assert r.status >= 200 && r.status < 500
+        }
+    }
+}

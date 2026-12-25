@@ -30,6 +30,25 @@ Lock {
       caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     }
     LockedDep {
+      name: "log"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.22"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:47920a4ab76fc8713ce51a747bd8d65b5ee8ea0b4627be97a7538aaae741ea76"
+      path: "pkg/log"
+      caps: [.Clock, .Env, .Fs, .Stdio]
+    }
+    LockedDep {
+      name: "metrics"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.22"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:10a32afa576cdccde2dcfec7d8d0c7a07238d8f023c373e51098518d934a0fc3"
+      path: "pkg/metrics"
+    }
+    LockedDep {
       name: "pg"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

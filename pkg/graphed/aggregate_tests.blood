@@ -1,0 +1,272 @@
+namespace graphed
+
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(table: "sales", deleted: "deleted_at")
+pub struct SaleRow {
+    @graft.Object(id: true) @PgModel(key: true, filter: true) pub id: i64,
+    @graft.Object(expose: true) @PgModel(column: "sales_place", filter: true, group: true, aggregate: true) pub place: str,
+    @graft.Object(scalar: "Level") @PgModel(filter: true, group: true, aggregate: true, format: "text") pub level: Option<str>,
+    @graft.Object(scalar: "Money") @PgModel(aggregate: true) pub amount: Option<i64>,
+    @graft.Object(expose: true) @PgModel(filter: true, aggregate: true) pub units: i32,
+    @graft.Object(expose: true) @PgModel(filter: true, aggregate: true, group: true) pub price: Option<f64>,
+    @graft.Object(scalar: "DateTime") @PgModel(aggregate: true, group: true, format: "utc") pub sold: Option<str>,
+    @graft.Object(expose: true) @PgModel(group: true) pub paid: bool,
+    @PgModel(aggregate: true, group: true, filter: true) pub margin: Option<i32>,
+    @PgModel(column: "shop_id") pub shopId: Option<i64>,
+}
+
+@derive(Copy, PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(table: "sales", deleted: "deleted_at")
+pub struct PickRow {
+    @graft.Object(id: true) pub id: i64,
+    @graft.Object(expose: true) @PgModel(aggregate: true) pub units: i32,
+    @PgModel(joined: true, column: "shop_id") pub shopId: i64,
+}
+
+@derive(Copy, PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(table: "shops")
+pub struct ShopRow {
+    @graft.Object(id: true) pub id: i64,
+    @PgModel(column: "main_id") pub mainId: Option<i64>,
+}
+
+@derive(PgGraph)
+pub struct SaleGraph {
+    pub sales: SaleRow,
+    @PgGraph(order: "id") pub shops: ShopRow,
+    @PgGraph(aggregate: true, name: "saleStats") pub saleStats: SaleRow,
+    @PgGraph(aggregate: true) pub shopStats: ShopRow,
+    @PgGraph(owner: "ShopRow", parent: "id", result: "shopId", kind: "integer", aggregate: true, name: "stats") pub stats: SaleRow,
+    @PgGraph(owner: "ShopRow", parent: "mainId", result: "shopId", kind: "integer", aggregate: true) pub mainStats: SaleRow,
+    @PgGraph(owner: "ShopRow", parent: "id", result: "shopId", kind: "integer", aggregate: true,
+        through: "public.picks", via: "sale_id", target: "id")
+    pub pickStats: PickRow,
+}
+
+// Members see their tenant. Only an owner may use the margin.
+priv layer Seller(tenant: i64, owner: bool): graft.Access, SqlAccess {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+    fn rows(model: str) -> RowScope {
+        if model == "ShopRow" { return .All }
+        .Where { predicate: sql"t.tenant_id = $tenant" }
+    }
+    fn queryable(model: str, field: str) -> bool { owner || field != "margin" }
+}
+
+priv fn money(v: std.json.Value) -> Option<std.json.Value> from {} {
+    let .Number { value } = v else { return .None }
+    .Some(.Str { value: "$$${value.text}" })
+}
+
+priv fn sale_schema() -> graft.Registry fails { graft.SchemaError } {
+    let codec = graft.ScalarCodec { name: "Money", parse: money, serialize: money }
+    SaleGraph.pg_schema_with([codec, graft.ScalarCodec.string("DateTime")], [graft.EnumType { name: "Level", values: ["LOW", "HIGH"] }])?
+}
+
+priv fn records(rows: Vec<Vec<sql.Val>>) -> sql.Rows {
+    let items: Vec<sql.Record> = []
+    for vals in rows { items.push(sql.Record { vals: vals.clone() }) }
+    // Aggregates read by position.
+    sql.Rows { columns: ["id", "mainId"], items }
+}
+
+// The values of one result without the margin: the count, the sums, the
+// averages, the least and the greatest values.
+priv fn sale_values(count: i64, price: sql.Val) -> Vec<sql.Val> {
+    [
+        .Int(count), .Text("18446744073709551614"), .Text("7"), .Real(1.5), .Real(2.5), .Real(3.5), .Null,
+        .Text("east"), .Text("LOW"), .Int(std.i64.MAX), .Int(3), .Real(0.5), .Null,
+        .Text("west"), .Text("HIGH"), .Null, .Int(4), price.clone(), .Text("2026-01-01T00:00:00.000000+00:00"),
+    ]
+}
+
+test "aggregates describe only columns that opted in" {
+    let sdl = sale_schema()?.sdl()
+    let args = "filter: SaleRowFilter, groupBy: [SaleRowGroupColumn!], orderBy: [SaleRowAggregateOrder!], limit: Int, offset: Int"
+    assert sdl.contains("saleStats($args): [SaleRowAggregate!]!")
+    assert sdl.contains("stats($args): [SaleRowAggregate!]!")
+    assert sdl.split("type SaleRowAggregate ").len() == 2
+    for (name, fields) in [
+        ("type SaleRowKey ", "place: String, level: Level, price: Float, sold: DateTime, paid: Boolean, margin: Int"),
+        ("type SaleRowSum ", "amount: String, units: String, price: Float, margin: String"),
+        ("type SaleRowAvg ", "amount: Float, units: Float, price: Float, margin: Float"),
+        ("type SaleRowMin ", "place: String, level: Level, amount: Money, units: Int, price: Float, sold: DateTime, margin: Int"),
+        ("type SaleRowMax ", "place: String, level: Level, amount: Money, units: Int, price: Float, sold: DateTime, margin: Int"),
+    ] {
+        let body = sdl.split(name)[1].split("}")[0]
+        for field in fields.split(", ") { assert body.contains("$field\n") }
+        assert body.split(": ").len() == fields.split(": ").len()
+    }
+    // A model without opted-in columns can only be counted.
+    assert sdl.contains("shopStats: [ShopRowAggregate!]!")
+    assert sdl.split("type ShopRowAggregate ")[1].split("}")[0].split(": ").len() == 2
+    assert !book_schema()?.sdl().contains("Aggregate")
+}
+
+test "a total binds its filter and applies the policy and soft delete" {
+    let r = sale_schema()?
+    provide { sql.Recorder(.Postgres), Seller(7, false), SaleGraph.Routes, PgResolver } {
+        sql.RecorderCtrl.push_rows(records([sale_values(3, .Real(9.5))]))
+        let answer = r.execute(r#"{saleStats(filter:{place:{ne:"x' --"}}){count sum{amount units price} avg{amount units} min{level amount sold} max{place price sold}}}"#, "{}")?
+        assert answer == r#"{"data":{"saleStats":[{"count":3,"sum":{"amount":"18446744073709551614","units":"7","price":1.5},"avg":{"amount":2.5,"units":3.5},"min":{"level":"LOW","amount":"$9223372036854775807","sold":null},"max":{"place":"west","price":9.5,"sold":"2026-01-01T00:00:00.000000+00:00"}}]}}"#
+        let (text, params) = last_statement()
+        assert statements().len() == 1
+        assert text.starts_with("SELECT count(*) AS ") && !text.contains("GROUP BY") && !text.contains("ORDER BY")
+        assert text.contains(r#"sum(t."amount")::text"#) && text.contains(r#"avg(t."units")::float8"#) && text.contains(r#"sum(t."price")::float8"#)
+        assert text.contains(r#"min(t."level")::text"#) && text.contains(r#"to_char(max(t."sold") AT TIME ZONE 'UTC'"#)
+        assert text.contains(r#"t."deleted_at" IS NULL"#) && text.contains("AND (t.tenant_id = ")
+        assert !text.contains("margin") && !text.contains("x'")
+        assert params == [.Text(r#"{"sales_place":"x' --"}"#), .Int(7), .Int(100), .Int(0)]
+    }
+}
+
+test "a refused column fails only where a query selects it" {
+    let r = sale_schema()?
+    provide { sql.Recorder(.Postgres), Seller(7, false), SaleGraph.Routes, PgResolver } {
+        sql.RecorderCtrl.push_rows(records([sale_values(3, .Null)]))
+        let answer = r.execute("{saleStats{count sum{units margin} key{place}}}", "{}")?
+        assert answer.contains(r#""data":{"saleStats":[{"count":3,"sum":{"units":"7","margin":null},"key":{"place":null}}]}"#)
+        assert answer.contains(r#""message":"Forbidden""#) && answer.contains(r#""path":["saleStats",0,"sum","margin"]"#)
+        assert answer.contains(r#""message":"place is not in groupBy""#)
+        assert !last_statement().0.contains("margin")
+    }
+    provide { sql.Recorder(.Postgres), Seller(7, true), SaleGraph.Routes, PgResolver } {
+        let _ = r.execute("{saleStats(groupBy:[margin]){count}}", "{}")?
+        assert last_statement().0.contains(r#"GROUP BY t."margin" ORDER BY t."margin" ASC"#)
+    }
+}
+
+test "numbers that JSON cannot hold are field errors" {
+    let r = sale_schema()?
+    provide { sql.Recorder(.Postgres), Seller(7, false), SaleGraph.Routes, PgResolver } {
+        let zero: f64 = 0.0
+        let one: f64 = 1.0
+        for bad in [zero / zero, one / zero, -one / zero] {
+            sql.RecorderCtrl.push_rows(records([sale_values(1, .Real(bad))]))
+            let answer = r.execute("{saleStats{count max{price units}}}", "{}")?
+            assert answer.contains(r#""data":{"saleStats":[{"count":1,"max":{"price":null,"units":4}}]}"#)
+            assert answer.contains("Float cannot represent a non-finite number") && answer.contains(r#""path":["saleStats",0,"max","price"]"#)
+        }
+    }
+}
+
+test "groups have a total order and a limited number" {
+    let r = sale_schema()?
+    provide { sql.Recorder(.Postgres), Seller(7, false), SaleGraph.Routes, PgResolver } {
+        let row = sale_values(2, .Null)
+        let values: Vec<sql.Val> = [row[0].clone(), .Text("east"), .Null]
+        for i in 1..row.len() { values.push(row[i].clone()) }
+        sql.RecorderCtrl.push_rows(records([values]))
+        // Repeated columns count once, and the result keeps the order of the model.
+        let answer = r.execute("{saleStats(groupBy:[level,place,level],limit:5000,offset:2,orderBy:[{sum:{units:DESC}},{count:DESC},{key:{place:DESC}},{count:ASC}]){key{place level} count}}", "{}")?
+        assert answer == r#"{"data":{"saleStats":[{"key":{"place":"east","level":null},"count":2}]}}"#
+        let (text, params) = last_statement()
+        assert text.contains(r#"GROUP BY t."level", t."sales_place" ORDER BY sum(t."units") DESC, count(*) DESC, t."sales_place" DESC, t."level" ASC LIMIT"#)
+        assert params == [.Int(7), .Int(1000), .Int(2)]
+    }
+}
+
+test "refused aggregates never reach SQL" {
+    let r = sale_schema()?
+    provide { sql.Recorder(.Postgres), Seller(7, false), SaleGraph.Routes, PgResolver } {
+        for (args, message) in [
+            ("groupBy:[margin]", "Forbidden"),
+            ("groupBy:[place,margin]", "Forbidden"),
+            ("orderBy:[{sum:{margin:ASC}}]", "Forbidden"),
+            ("orderBy:[{key:{margin:ASC}}]", "Forbidden"),
+            ("filter:{margin:{gt:1}}", "Forbidden"),
+            ("filter:{not:null}", "A filter cannot be null"),
+            ("groupBy:[place],orderBy:[{key:{level:ASC}}]", "level is not in groupBy"),
+            ("limit:-1", "limit cannot be negative"),
+            ("offset:-1", "offset cannot be negative"),
+        ] {
+            let answer = r.execute("{saleStats($args){count} __typename}", "{}")?
+            assert answer.contains("\"message\":\"$message\"") && answer.contains("\"code\":\"${refused_code(message)}\"")
+        }
+        assert statements().is_empty()
+        // Columns that did not opt in are not part of the schema.
+        for args in ["groupBy:[units]", "groupBy:[shopId]", "orderBy:[{sum:{place:ASC}}]", "orderBy:[{min:{paid:ASC}}]", "orderBy:[{count:ASC,sum:{units:ASC}}]"] {
+            assert (try r.execute("{saleStats($args){count}}", "{}")).is_err()
+        }
+        for field in ["sum{place}", "avg{level}", "max{paid}", "min{id}", "key{units}"] {
+            assert (try r.execute("{saleStats{$field}}", "{}")).is_err()
+        }
+    }
+}
+
+test "a denied model has nothing to count" {
+    let r = sale_schema()?
+    provide { sql.Recorder(.Postgres), Shelves(0), SaleGraph.Routes, PgResolver } {
+        let _ = r.execute("{saleStats{count}}", "{}")?
+        assert last_statement().0.contains("AND FALSE")
+    }
+}
+
+test "one statement serves every parent" {
+    let r = sale_schema()?
+    provide { sql.Recorder(.Postgres), Seller(7, false), SaleGraph.Routes, PgResolver } {
+        sql.RecorderCtrl.push_rows(records([[.Int(1), .Int(9)], [.Int(2), .Null], [.Int(3), .Int(9)]]))
+        let values: Vec<sql.Val> = [.Int(1), .Int(5), .Int(1)]
+        let row = sale_values(5, .Null)
+        for i in 1..row.len() { values.push(row[i].clone()) }
+        sql.RecorderCtrl.push_rows(records([values]))
+        // A shop without a key has no sales, which is still a count.
+        let answer = r.execute("{shops{mainStats(filter:{units:{gt:2}}){count sum{units}}}}", "{}")?
+        let five = r#"{"mainStats":[{"count":5,"sum":{"units":"7"}}]}"#
+        assert answer == "{\"data\":{\"shops\":[$five,{\"mainStats\":[{\"count\":0,\"sum\":{\"units\":null}}]},$five]}}"
+        assert statements().len() == 2
+        let (text, params) = last_statement()
+        assert text.starts_with("SELECT k.n, p.* FROM jsonb_array_elements_text(") && text.contains("CROSS JOIN LATERAL (SELECT count(*)")
+        assert text.contains(r#"t."shop_id" = k.v::bigint"#) && text.contains("AND (t.tenant_id = ") && text.contains(r#"t."deleted_at" IS NULL"#)
+        assert text.contains(r##"ORDER BY k.n, p."#rank""##)
+        assert params.contains(.Text(r#"["9"]"#)) && params.contains(.Int(ROWS_MOST.to_i64() + 1))
+
+        // Without a key and with groups there is nothing.
+        sql.RecorderCtrl.push_rows(records([[.Int(2), .Null]]))
+        assert r.execute("{shops{mainStats(groupBy:[place]){count}}}", "{}")? == r#"{"data":{"shops":[{"mainStats":[]}]}}"#
+        assert statements().len() == 3
+
+        sql.RecorderCtrl.push_rows(records([[.Int(1), .Null]]))
+        let _ = r.execute("{shops{pickStats{count}}}", "{}")?
+        let (bridge, _) = last_statement()
+        assert bridge.contains(r#"JOIN "public"."picks" j ON j."sale_id" = t."id" WHERE"#) && bridge.contains(r#"j."shop_id" = k.v::bigint"#)
+    }
+}
+
+test "all parents together read a bounded number of groups" {
+    let r = sale_schema()?
+    provide { sql.Recorder(.Postgres), Seller(7, false), SaleGraph.Routes, PgResolver } {
+        sql.RecorderCtrl.push_rows(records([[.Int(1), .Null]]))
+        let row: Vec<sql.Val> = [.Int(1), .Int(1), .Int(1), .Bool(true)]
+        for value in sale_values(1, .Null).slice(1, 19) { row.push(value.clone()) }
+        sql.RecorderCtrl.push_rows(records(Vec.filled<Vec<sql.Val>>(ROWS_MOST + 1, row)))
+        let answer = r.execute("{shops{stats(groupBy:[paid]){count}}}", "{}")?
+        assert answer.contains("Too many groups") && answer.contains("LIMIT_EXCEEDED")
+    }
+}
+
+@derive(PgGraph)
+priv struct UnknownKeyStats {
+    pub shops: ShopRow,
+    @PgGraph(owner: "ShopRow", parent: "missing", result: "shopId", kind: "integer", aggregate: true) pub stats: SaleRow,
+}
+
+@derive(Copy, PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(table: "clash")
+priv struct ShopRowAggregate {
+    @graft.Object(id: true) pub id: i64,
+}
+
+@derive(Copy, PgGraph)
+priv struct ClashingName {
+    @PgGraph(aggregate: true) pub shopStats: ShopRow,
+    pub clash: ShopRowAggregate,
+}
+
+test "registration checks aggregate keys and names" {
+    assert (try UnknownKeyStats.pg_schema_with([graft.ScalarCodec.string("DateTime"), graft.ScalarCodec.string("Money")], [graft.EnumType { name: "Level", values: ["LOW"] }]))
+        is .Err(.InvalidRoute { owner: "ShopRow", field: "stats" })
+    assert (try ClashingName.pg_schema()).is_err()
+}

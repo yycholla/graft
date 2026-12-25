@@ -63,3 +63,203 @@ test "live generated writes" {
         }
     }
 }
+
+priv fn tally(rows: sql.Query) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM $rows".scalar<i64>()? }
+
+test "live generated bulk creates keep their order and write all or nothing" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        let tasks = TaskGraph.pg_schema()?
+        let labels = LabelGraph.pg_schema()?
+        provide { sql.pg.Pooled(pool), TaskReads } {
+            provide { TaskWrites(11), TaskGraph.Routes, PgResolver } {
+                // The database makes the keys and fills in the points.
+                let add = r#"mutation {createTasks(input:[{slug:"c",title:"C'"},{slug:"a",title:"A"},{slug:"b",title:"A"}]){slug title points editor}}"#
+                assert tasks.execute(add, "{}")? == r#"{"data":{"createTasks":[{"slug":"c","title":"C'","points":7,"editor":"new"},{"slug":"a","title":"A","points":7,"editor":"new"},{"slug":"b","title":"A","points":7,"editor":"new"}]}}"#
+                // A late conflict or failed check keeps the first row out.
+                assert refuses(tasks.execute(r#"mutation {createTasks(input:[{slug:"d",title:"D"},{slug:"a",title:"A"}]){id}}"#, "{}")?, "Constraint violation", "CONFLICT")
+                assert refuses(tasks.execute(r#"mutation {createTasks(input:[{slug:"d",title:"D"},{slug:"e",title:"bad"}]){id}}"#, "{}")?, "Constraint violation", "CONFLICT")
+                assert tally(sql"tasks WHERE tenant_id = 11")? == 3
+            }
+            provide { TaskWrites(11), LabelGraph.Routes, PgResolver } {
+                // The second row belongs to another tenant.
+                assert refuses(labels.execute(r#"mutation {createLabels(input:[{name:"m1",tenantId:"11"},{name:"m2",tenantId:"12"}]){id}}"#, "{}")?, "Forbidden", "FORBIDDEN")
+                assert tally(sql"labels WHERE name IN ('m1', 'm2')")? == 0
+                let rows: Vec<str> = []
+                let names: Vec<str> = []
+                for i in 0..1000 {
+                    rows.push("{\"tenantId\":\"11\",\"name\":\"bulk${i * 389 % 1000}\"}")
+                    names.push("{\"name\":\"bulk${i * 389 % 1000}\"}")
+                }
+                let q = r#"mutation($rows:[LabelRowCreateInput!]!){createLabels(input:$rows){name}}"#
+                assert labels.execute(q, "{\"rows\":[${std.text.join(rows, ",")},{\"tenantId\":\"11\",\"name\":\"more\"}]}")?.contains("LIMIT_EXCEEDED")
+                assert tally(sql"labels WHERE name LIKE 'bulk%'")? == 0
+                assert labels.execute(q, "{\"rows\":[${std.text.join(rows, ",")}]}")? == "{\"data\":{\"createLabels\":[${std.text.join(names, ",")}]}}"
+            }
+            // An error in a later field takes the bulk write back.
+            provide { TaskWrites(11), SqlTransaction, TaskGraph.Routes, PgResolver } {
+                let both = r#"mutation {a:createTasks(input:[{slug:"x",title:"X"},{slug:"y",title:"Y"}]){id} b:createTasks(input:[{slug:"x",title:"X"}]){id}}"#
+                assert tasks.execute_atomic(both, .None, "{}")?.contains("CONFLICT")
+            }
+            assert tally(sql"tasks WHERE tenant_id = 11")? == 3
+        }
+    }
+}
+
+test "live generated writes by filter stay in scope and under the limit" {
+    provide { std.sys.Host } {
+        let r = TaskGraph.pg_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), TaskReads, TaskWrites(21), TaskGraph.Routes, PgResolver } {
+            // Tenant 21 owns s1 to s5. s6 is hidden, s7 is deleted and s8 belongs to tenant 22.
+            let _ = sql"INSERT INTO tasks (id, tenant_id, slug, title, points, parent_id, deleted_at) SELECT 2100 + n, CASE WHEN n = 8 THEN 22 ELSE 21 END, 's' || n, CASE WHEN n > 3 AND n < 6 THEN 'two' ELSE 'one' END, CASE WHEN n = 6 THEN -1 ELSE n END, CASE WHEN n = 2 THEN 2101 END, CASE WHEN n = 7 THEN now() END FROM generate_series(1, 8) n".exec()?
+            let edit = r#"mutation {updateTasks(filter:{title:{eq:"one"}},input:{points:50}){count items{slug points editor}}}"#
+            assert r.execute(edit, "{}")? == r#"{"data":{"updateTasks":{"count":3,"items":[{"slug":"s1","points":50,"editor":"old"},{"slug":"s2","points":50,"editor":"old"},{"slug":"s3","points":50,"editor":"old"}]}}}"#
+            assert tally(sql"tasks WHERE points = 50")? == 3
+            // Five rows match, and three may change.
+            let wide = r#"mutation {updateTasks(filter:{points:{gt:0}},input:{points:60}){count}}"#
+            assert refuses(r.execute(wide, "{}")?, "One write can change at most 3 rows", "LIMIT_EXCEEDED")
+            assert tally(sql"tasks WHERE points = 60")? == 0
+            // One failed check undoes the whole statement.
+            assert refuses(r.execute(r#"mutation {updateTasks(filter:{title:{eq:"one"}},input:{title:"bad"}){count}}"#, "{}")?, "Constraint violation", "CONFLICT")
+            assert r.execute(r#"mutation {updateTasks(filter:{parent:{slug:{eq:"s1"}}},input:{title:"child"}){count items{slug}}}"#, "{}")? == r#"{"data":{"updateTasks":{"count":1,"items":[{"slug":"s2"}]}}}"#
+            assert r.execute(r#"mutation {deleteTasks(filter:{slug:{in:["s4","s5","s6","s7","s8"]}}){count items{slug}}}"#, "{}")? == r#"{"data":{"deleteTasks":{"count":2,"items":[{"slug":"s4"},{"slug":"s5"}]}}}"#
+            assert r.execute(r#"mutation {deleteTasks(filter:{slug:{eq:"s4"}}){count items{slug}}}"#, "{}")? == r#"{"data":{"deleteTasks":{"count":0,"items":[]}}}"#
+            assert tally(sql"tasks WHERE id > 2100 AND id < 2109 AND deleted_at IS NULL")? == 5
+        }
+        // Moving any row to another tenant refuses all of them.
+        let labels = LabelGraph.pg_schema()?
+        provide { sql.pg.Pooled(pool), TaskReadsAll, TaskWrites(21), LabelGraph.Routes, PgResolver } {
+            let _ = sql"INSERT INTO labels (tenant_id, name) VALUES (21, 'f1'), (21, 'f2'), (22, 'f3')".exec()?
+            assert refuses(labels.execute(r#"mutation {updateLabels(filter:{name:{startsWith:"f"}},input:{tenantId:"22"}){count}}"#, "{}")?, "Forbidden", "FORBIDDEN")
+            assert tally(sql"labels WHERE name LIKE 'f_' AND tenant_id = 21")? == 2
+            assert labels.execute(r#"mutation {updateLabels(filter:{name:{startsWith:"f"}},input:{color:"red"}){count items{name}}}"#, "{}")? == r#"{"data":{"updateLabels":{"count":2,"items":[{"name":"f1"},{"name":"f2"}]}}}"#
+        }
+    }
+}
+
+test "live generated upserts create or update and hide other rows" {
+    provide { std.sys.Host } {
+        let r = TaskGraph.pg_schema()?
+        let labels = LabelGraph.pg_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), TaskReads, TaskWrites(31), TaskGraph.Routes, PgResolver } {
+            let _ = sql"INSERT INTO tasks (id, tenant_id, slug, title) VALUES (3101, 31, 'root', 'Root'), (3201, 32, 'a', 'Theirs')".exec()?
+            let save = r#"mutation Save($in:TaskRowCreateInput!){saveTask(input:$in){slug title points editor parent{slug}}}"#
+            // Another tenant uses the same slug.
+            assert r.execute(save, r#"{"in":{"slug":"a","title":"One","points":3}}"#)? == r#"{"data":{"saveTask":{"slug":"a","title":"One","points":3,"editor":"new","parent":null}}}"#
+            // Omitted fields stay, and the parent can only be set for a new row.
+            assert r.execute(save, r#"{"in":{"slug":"a","title":"Two","parentId":"3101"}}"#)? == r#"{"data":{"saveTask":{"slug":"a","title":"Two","points":3,"editor":"old","parent":null}}}"#
+            assert tally(sql"tasks WHERE slug = 'a' AND tenant_id IN (31, 32) AND title IN ('Two', 'Theirs')")? == 2
+            // The unique index ignores deleted rows, so the slug is free again.
+            assert r.execute(r#"mutation {deleteTasks(filter:{slug:{eq:"a"}}){count}}"#, "{}")?.contains(r#""count":1"#)
+            assert r.execute(save, r#"{"in":{"slug":"a","title":"Three"}}"#)?.contains(r#""points":7,"editor":"new""#)
+            assert tally(sql"tasks WHERE slug = 'a' AND tenant_id = 31")? == 2
+            // A row that the caller cannot read stays as it is.
+            let _ = sql"UPDATE tasks SET points = -1 WHERE slug = 'a' AND tenant_id = 31 AND deleted_at IS NULL".exec()?
+            assert refuses(r.execute(save, r#"{"in":{"slug":"a","title":"Four"}}"#)?, "Forbidden", "FORBIDDEN")
+        }
+        provide { sql.pg.Pooled(pool), TaskReadsAll, TaskWrites(31), LabelGraph.Routes, PgResolver } {
+            let _ = sql"INSERT INTO labels (tenant_id, name, color, deleted_at) VALUES (32, 'theirs', 'red', NULL), (31, 'gone', 'red', now()), (31, 'mine', 'red', NULL)".exec()?
+            let save = r#"mutation Save($n:String!,$t:ID!){saveLabel(input:{name:$n,tenantId:$t,color:"blue"}){name color}}"#
+            // Another tenant's row, an own deleted row and a new row for another
+            // tenant get the same answer.
+            let hidden = labels.execute(save, r#"{"n":"theirs","t":"31"}"#)?
+            assert refuses(hidden, "Forbidden", "FORBIDDEN")
+            assert labels.execute(save, r#"{"n":"gone","t":"31"}"#)? == hidden
+            assert labels.execute(save, r#"{"n":"fresh","t":"32"}"#)? == hidden
+            assert labels.execute(save, r#"{"n":"theirs","t":"32"}"#)? == hidden
+            // An own row cannot move to another tenant either.
+            assert labels.execute(save, r#"{"n":"mine","t":"32"}"#)? == hidden
+            assert tally(sql"labels WHERE name IN ('theirs', 'gone', 'mine') AND color = 'red'")? == 3
+            assert tally(sql"labels WHERE name = 'fresh'")? == 0
+            assert labels.execute(save, r#"{"n":"mine","t":"31"}"#)? == r#"{"data":{"saveLabel":{"name":"mine","color":"blue"}}}"#
+        }
+        let tags = TagGraph.pg_schema()?
+        provide { sql.pg.Pooled(pool), TaskReadsAll, TaskWrites(31), TagGraph.Routes, PgResolver } {
+            // Nothing can change, so the second call returns the stored row.
+            let ensure = r#"mutation {ensureTag(input:{name:"tag"}){id name}}"#
+            let first = tags.execute(ensure, "{}")?
+            assert first.contains(r#""name":"tag""#) && tags.execute(ensure, "{}")? == first
+            assert tags.execute(r#"mutation {deleteTags(filter:{name:{in:["tag","theirs"]}}){count items{name}}}"#, "{}")? == r#"{"data":{"deleteTags":{"count":1,"items":[{"name":"tag"}]}}}"#
+            assert tally(sql"labels WHERE name IN ('tag', 'theirs')")? == 1
+        }
+    }
+}
+
+/// Like `TaskReads`, for models without points.
+priv layer TaskReadsAll: graft.Access, SqlAccess {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+    fn rows(model: str) -> RowScope { .All }
+}
+
+// A registry cannot move between threads, so each task builds its own.
+priv fn answer(labels: bool, document: str) -> str needs { graft.Access, graft.Resolver } {
+    let .Ok(r) = (if labels { try LabelGraph.pg_schema() } else { try TaskGraph.pg_schema() }) else { return "no schema" }
+    let .Ok(text) = try r.execute(document, "{}") else { return "refused" }
+    text
+}
+
+// Whether another connection waits for a lock within ten seconds.
+priv fn someone_waits() -> bool needs { sql.Db } {
+    for _ in 0..500 {
+        let found = try sql"SELECT count(*) FROM pg_stat_activity, pg_sleep(0.02) WHERE datname = current_database() AND wait_event_type = 'Lock'".scalar<i64>()
+        if found is .Ok(count) && count > 0 { return true }
+    }
+    false
+}
+
+// Runs the document while an open transaction holds `first`, which then commits.
+priv fn overtaken(labels: bool, first: sql.Query, document: str) -> str needs { sql.Db, graft.Access, graft.Resolver, std.tasks.Tasks } fails { sql.Error } {
+    let id = sql.Db.begin(.Deferred)?
+    provide { sql.InTx(id) } { let _ = first.exec()? }
+    scope {
+        let late = fork { answer(labels, document) }
+        let waited = someone_waits()
+        let committed = (try sql.Db.commit(id)).is_ok()
+        let said = std.tasks.Task.join_ok(move late)
+        if waited && committed { said } else { "no race" }
+    }
+}
+
+test "live generated writes survive races" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), TaskReadsAll, TaskWrites(41), TaskGraph.Routes, PgResolver } {
+            // The row appears while the upsert runs, so the upsert updates it.
+            let save = r#"mutation {saveTask(input:{slug:"r",title:"Late"}){title points editor}}"#
+            assert overtaken(false, sql"INSERT INTO tasks (id, tenant_id, slug, title, points) VALUES (4101, 41, 'r', 'First', 5)", save)? == r#"{"data":{"saveTask":{"title":"Late","points":5,"editor":"old"}}}"#
+            // The row leaves the tenant or the filter before it can change.
+            let edit = r#"mutation {updateTasks(filter:{title:{eq:"Late"}},input:{points:9}){count}}"#
+            assert overtaken(false, sql"UPDATE tasks SET title = 'Other' WHERE id = 4101", edit)? == r#"{"data":{"updateTasks":{"count":0}}}"#
+            assert overtaken(false, sql"UPDATE tasks SET tenant_id = 42 WHERE id = 4101", r#"mutation {deleteTasks(filter:{title:{eq:"Other"}}){count}}"#)? == r#"{"data":{"deleteTasks":{"count":0}}}"#
+            // A change elsewhere in the row does not lose the write.
+            let _ = sql"UPDATE tasks SET tenant_id = 41, title = 'Late' WHERE id = 4101".exec()?
+            assert overtaken(false, sql"UPDATE tasks SET secret = 'x' WHERE id = 4101", edit)? == r#"{"data":{"updateTasks":{"count":1}}}"#
+            assert tally(sql"tasks WHERE id = 4101 AND secret = 'x' AND points = 9")? == 1
+            // Many upserts of one new row leave one row.
+            let race = r#"mutation {saveTask(input:{slug:"many",title:"M"}){title}}"#
+            let all = scope {
+                let a = fork { answer(false, race) }
+                let b = fork { answer(false, race) }
+                let c = fork { answer(false, race) }
+                let d = fork { answer(false, race) }
+                [std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b), std.tasks.Task.join_ok(move c), std.tasks.Task.join_ok(move d)]
+            }
+            for said in all { assert said == r#"{"data":{"saveTask":{"title":"M"}}}"# }
+            assert tally(sql"tasks WHERE tenant_id = 41 AND slug = 'many'")? == 1
+        }
+        provide { sql.pg.Pooled(pool), TaskReadsAll, TaskWrites(41), LabelGraph.Routes, PgResolver } {
+            // Another tenant takes the name first.
+            let save = r#"mutation {saveLabel(input:{name:"race",tenantId:"41",color:"blue"}){name}}"#
+            assert refuses(overtaken(true, sql"INSERT INTO labels (tenant_id, name, color) VALUES (42, 'race', 'red')", save)?, "Forbidden", "FORBIDDEN")
+            assert tally(sql"labels WHERE name = 'race' AND color = 'red'")? == 1
+        }
+    }
+}

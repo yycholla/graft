@@ -260,7 +260,9 @@ with tempfile.TemporaryDirectory() as folder:
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", 0))
                 ports.append(probe.getsockname()[1])
-            env = dict(os.environ, PORT=str(ports[-1]), DATABASE_URL=f"postgres://{ROLE}:local-check@127.0.0.1:{via}/{DB}?sslmode=disable")
+            # One member opens most of the streams here.
+            env = dict(os.environ, PORT=str(ports[-1]), USER_RUNNING="1000", USER_STREAMS="1000", USER_PER_MINUTE="0",
+                       DATABASE_URL=f"postgres://{ROLE}:local-check@127.0.0.1:{via}/{DB}?sslmode=disable")
             servers.append(subprocess.Popen([binary], env=env))
         for port in ports:
             def up():

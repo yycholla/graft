@@ -105,11 +105,179 @@ def failure(query, field, message, start=None):
                                          "extensions": {"code": CODES[message]}}]}
 
 
+LOCKED = ("SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation "
+          "WHERE c.relname = 'notes' AND l.mode = 'AccessExclusiveLock' AND l.granted")
 BLOCKED = f"SELECT count(*) FROM pg_stat_activity WHERE usename = '{ROLE}' AND wait_event_type = 'Lock'"
 ADD = "mutation($t:String!) { createNote(input:{title:$t}) { title author { name } } }"
 
 
+def listen(token):
+    """Open a subscription. Returns its socket and the status."""
+    s = socket.create_connection(("127.0.0.1", port), 10)
+    s.sendall(f"GET /graphql?query=subscription%7BnoteChanged%7Bid%7D%7D HTTP/1.1\r\nHost: local\r\n"
+              f"Accept: text/event-stream\r\nAuthorization: Bearer {token}\r\n\r\n".encode())
+    return s, int(s.recv(4096).split()[1])
+
+
+def limits(server):
+    """This server has the default limits for each user, except for a lower rate."""
+    with ThreadPoolExecutor(20) as pool:
+        lock = pool.submit(psql, "BEGIN; LOCK TABLE notes; SELECT pg_sleep(1.5); COMMIT;", DB)
+        wait_for("table lock", LOCKED, 1)
+        slow = [pool.submit(status, "{notes{totalCount}}") for _ in range(12)]
+        wait_for("busy workers", BLOCKED, 4)
+        began = time.monotonic()
+        check("another user gets an answer", (send("{members{name}}", token="eve-token")[0], time.monotonic() - began < 1), (200, True))
+        check("one user holds only half of the workers", sorted(f.result() for f in slow), [200] * 4 + [429] * 8)
+        lock.result()
+
+    streams = [listen("ada-token") for _ in range(9)]
+    check("subscriptions per user", [code for _, code in streams], [200] * 8 + [429])
+    streams.append(listen("eve-token"))
+    check("another user subscribes", streams[-1][1], 200)
+    streams[0][0].close()
+    limit = time.monotonic() + 5
+    streams.append(listen("ada-token"))
+    while streams[-1][1] == 429 and time.monotonic() < limit:
+        time.sleep(0.2)
+        streams.append(listen("ada-token"))
+    check("a closed subscription frees its place", streams[-1][1], 200)
+    for s, _ in streams:
+        s.close()
+
+    answers = [send("{__typename}", token="lin-token") for _ in range(70)]
+    check("a burst and then the rate", [code for code, _ in answers[:60]] + [answers[-1][0]], [200] * 60 + [429])
+    check("rate error", answers[-1][1], {"errors": [{"message": "Too many requests", "extensions": {"code": "RATE_LIMITED"}}]})
+    try:
+        urlopen(Request(URL + "?query=%7B__typename%7D", headers={"Authorization": "Bearer lin-token"}), timeout=10)
+        wait = 0
+    except HTTPError as error:
+        wait = int(error.headers["Retry-After"])
+    check("Retry-After", wait, 1)
+    time.sleep(wait)
+    check("the user returns after Retry-After", send("{__typename}", token="lin-token")[0], 200)
+    check("other users keep their rate", send("{__typename}", token="eve-token")[0], 200)
+    server.send_signal(signal.SIGTERM)
+    check("clean shutdown", server.wait(10), 0)
+
+
+def environment(**settings):
+    return dict(os.environ, PORT=str(port),
+                DATABASE_URL=f"postgres://{ROLE}:local-check@127.0.0.1:15434/{DB}?sslmode=disable", **settings)
+
+
+def start(binary, stderr=None, **settings):
+    server = subprocess.Popen([binary], env=environment(**settings), stderr=stderr)
+    for _ in range(50):
+        try:
+            socket.create_connection(("127.0.0.1", port), 1).close()
+            break
+        except OSError:
+            time.sleep(0.1)
+    return server
+
+
+def refuses(binary, name, breaks, repair, expected, **settings):
+    """The server must stop by itself with an error that names the problem."""
+    if breaks:
+        psql(breaks, DB)
+    try:
+        done = subprocess.run([binary], env=environment(**settings), text=True, stderr=subprocess.PIPE, timeout=20)
+    except subprocess.TimeoutExpired:
+        raise SystemExit(f"FAIL {name}: the server kept running")
+    finally:
+        if repair:
+            psql(repair, DB)
+    check(name, (done.returncode, all(part in done.stderr for part in expected) or done.stderr), (1, True))
+
+
+def post(token="ada-token", **body):
+    request = Request(URL, json.dumps(body).encode(), {"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    try:
+        with urlopen(request, timeout=20) as response:
+            return response.status, json.load(response)
+    except HTTPError as error:
+        return error.code, json.load(error)
+
+
+def persisted(text):
+    return {"persistedQuery": {"version": 1, "sha256Hash": hashlib.sha256(text.encode()).hexdigest()}}
+
+
+def code_of(answer):
+    return answer[0], answer[1]["errors"][0]["extensions"]["code"]
+
+
+def startup(binary):
+    refuses(binary, "a renamed column stops the server", "ALTER TABLE notes RENAME COLUMN body TO content",
+            "ALTER TABLE notes RENAME COLUMN content TO body", ["body"])
+    refuses(binary, "a missing privilege stops the server", f"REVOKE UPDATE (deleted_at) ON notes FROM {ROLE}",
+            f"GRANT UPDATE (deleted_at) ON notes TO {ROLE}", ["deleted_at", "UPDATE"])
+
+
+def trusted(binary, folder):
+    """Only listed queries run, with or without their text."""
+    listed, other = "{members{name}}", "{members{id}}"
+    path = Path(folder) / "queries.json"
+    path.write_text(json.dumps({hashlib.sha256(listed.encode()).hexdigest(): "{members{nme}}"}))
+    refuses(binary, "a wrong list stops the server", None, None, ["hash"], TRUSTED_QUERIES=str(path))
+    path.write_text(json.dumps({hashlib.sha256(listed.encode()).hexdigest(): listed}))
+    server = start(binary, TRUSTED_QUERIES=str(path))
+    try:
+        people = {"data": {"members": [{"name": "Ada"}, {"name": "Lin"}, {"name": "Zoe"}]}}
+        check("listed query by hash", post(extensions=persisted(listed)), (200, people))
+        check("listed query by text", post(query=listed), (200, people))
+        check("unlisted query", code_of(post(query=other)), (403, "PERSISTED_QUERY_NOT_IN_LIST"))
+        check("unlisted query with its hash", code_of(post(query=other, extensions=persisted(other))),
+              (403, "PERSISTED_QUERY_NOT_IN_LIST"))
+        check("a list does not replace signing in", post("nope", extensions=persisted(listed))[0], 401)
+        server.send_signal(signal.SIGTERM)
+        check("clean shutdown", server.wait(10), 0)
+    finally:
+        if server.poll() is None:
+            server.kill()
+            server.wait()
+
+
+def metrics(token):
+    request = Request(URL.replace("/graphql", "/metrics"), headers={"Authorization": "Bearer " + token})
+    try:
+        with urlopen(request, timeout=20) as response:
+            return response.status, response.read().decode()
+    except HTTPError as error:
+        return error.code, ""
+
+
+def observed(binary, folder):
+    """Metrics and the slow log show where time goes, and nothing about the data."""
+    path = Path(folder) / "log"
+    with open(path, "w") as log:
+        server = start(binary, stderr=log, SLOW_MS="0", METRICS_TOKEN="watcher")
+        try:
+            secret = 'query Find{notes(filter:{title:{eq:"Secret title"}}){totalCount}}'
+            check("a query to observe", send(secret)[0], 200)
+            check("a refusal to observe", send("{members{name}}", token="nope")[0], 401)
+            stream, code = listen("ada-token")
+            check("a subscription to observe", code, 200)
+            check("metrics need their own token", metrics("ada-token")[0], 401)
+            code, text = metrics("watcher")
+            lines = text.splitlines()
+            for line in ('graft_operations_total{kind="query",operation="",outcome="complete"} 1',
+                         'graft_sql_duration_seconds_count{type="Query",field="notes",kind="query"} 1',
+                         'graft_http_responses_total{status="401"} 2', "graft_streams_open 1"):
+                check("metric " + line.split("{")[0].split()[0], line if line in lines else text, line)
+            stream.close()
+        finally:
+            server.send_signal(signal.SIGTERM)
+            check("clean shutdown", server.wait(10), 0)
+    written = path.read_text()
+    slow = [json.loads(line) for line in written.splitlines() if "graft.slow" in line]
+    check("slow log", (len(slow), "Find" in str(slow), "Query.notes" in str(slow)), (1, True, True))
+    check("neither shows data", [word for word in ("Secret", "ada", "title", "watcher") if word in written + text], [])
+
+
 def scenarios(server):
+    check("no metrics without a token", metrics("")[0], 404)
     check("no token", send("{members{name}}", token=None)[0], 401)
     check("unknown token", send("{members{name}}", token="nope")[0], 401)
     check("expired token", send("{members{name}}", token="old-token")[0], 401)
@@ -147,6 +315,29 @@ def scenarios(server):
     check("edit across tenants", send(edit, {"id": first}, "eve-token"), failure(edit, "updateNote", "Not found"))
     check("member delete", send(drop, {"id": first}), failure(drop, "deleteNote", "Forbidden"))
     check("admin edit", send(edit, {"id": first}, "root-token"), (200, {"data": {"updateNote": {"body": "x"}}}))
+
+    # Deleted notes and those of other tenants do not count.
+    psql(f"INSERT INTO notes (tenant_id, author_id, title, deleted_at) VALUES (1, '{ADA}', 'Gone', now()), "
+         f"(1, '{LIN}', 'By Lin', NULL), (2, '{EVE}', 'By Eve', NULL)", DB)
+    stats = "{noteStats(groupBy:[authorId],orderBy:[{key:{authorId:ASC}}]){key{authorId} count}}"
+    check("stats per author", send(stats)[1]["data"],
+          {"noteStats": [{"key": {"authorId": who}, "count": 1} for who in (ADA, LIN)]})
+    check("stats of another tenant", send(stats, token="eve-token")[1]["data"],
+          {"noteStats": [{"key": {"authorId": EVE}, "count": 1}]})
+    newest = "SELECT to_char(max(created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS') FROM notes WHERE tenant_id = 1 AND deleted_at IS NULL"
+    total = send("{noteStats{count max{createdAt}}}")[1]["data"]["noteStats"]
+    check("stats without groups", [(row["count"], row["max"]["createdAt"][:19]) for row in total], [(2, psql(newest, DB))])
+    psql("DELETE FROM notes WHERE title IN ('Gone', 'By Lin', 'By Eve')", DB)
+
+    # A client sends the hash first, and the text only if the server asks.
+    text = "{members{name role:__typename}}"
+    check("unknown hash", code_of(post(extensions=persisted(text))), (200, "PERSISTED_QUERY_NOT_FOUND"))
+    sent = post(query=text, extensions=persisted(text))
+    check("text with its hash", sent[0], 200)
+    check("the hash is enough now", post(extensions=persisted(text)), sent)
+    check("the same hash shows another tenant its own rows", post("eve-token", extensions=persisted(text)),
+          (200, {"data": {"members": [{"name": "Eve", "role": "MemberRow"}]}}))
+    check("a stored query still needs a session", post("nope", extensions=persisted(text))[0], 401)
 
     # This number once overflowed while the server read it, which stopped the process.
     check("extreme number", send_raw('{"query":"query($n:Int){members(limit:$n){id}}","variables":{"n":10e9223372036854775807}}'), 422)
@@ -190,8 +381,7 @@ def scenarios(server):
     # workers wait for the lock, other requests still finish quickly.
     with ThreadPoolExecutor(8) as pool:
         lock = pool.submit(psql, "BEGIN; LOCK TABLE notes; SELECT pg_sleep(7); COMMIT;", DB)
-        wait_for("table lock", "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation "
-                 "WHERE c.relname = 'notes' AND l.mode = 'AccessExclusiveLock' AND l.granted", 1)
+        wait_for("table lock", LOCKED, 1)
         began = time.monotonic()
         slow = [pool.submit(send, "{notes{totalCount}}") for _ in range(7)]
         wait_for("blocked queries", BLOCKED, 7)
@@ -224,8 +414,7 @@ def scenarios(server):
     # once, and shutdown must still answer everything that was accepted.
     with ThreadPoolExecutor(81) as pool:
         lock = pool.submit(psql, "BEGIN; LOCK TABLE notes; SELECT pg_sleep(3); COMMIT;", DB)
-        wait_for("table lock", "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation "
-                 "WHERE c.relname = 'notes' AND l.mode = 'AccessExclusiveLock' AND l.granted", 1)
+        wait_for("table lock", LOCKED, 1)
         flood = [pool.submit(status, "{notes{totalCount}}") for _ in range(80)]
         wait_for("busy workers", BLOCKED, 8)
         limit = time.monotonic() + 2
@@ -260,15 +449,13 @@ with tempfile.TemporaryDirectory() as folder:
             digest = hashlib.sha256(token.encode()).hexdigest()
             seed += f"INSERT INTO sessions VALUES ('{digest}', '{member}', now() + interval '{life}');"
         psql(seed, DB)
-        env = dict(os.environ, PORT=str(port),
-                   DATABASE_URL=f"postgres://{ROLE}:local-check@127.0.0.1:15434/{DB}?sslmode=disable")
-        server = subprocess.Popen([binary], env=env)
-        for _ in range(50):
-            try:
-                socket.create_connection(("127.0.0.1", port), 1).close()
-                break
-            except OSError:
-                time.sleep(0.1)
+        startup(binary)
+        trusted(binary, folder)
+        observed(binary, folder)
+        server = start(binary, USER_PER_MINUTE="60")
+        limits(server)
+        # The rest overloads the whole server with the requests of one member.
+        server = start(binary, USER_RUNNING="1000", USER_PER_MINUTE="0")
         scenarios(server)
     finally:
         if server and server.poll() is None:

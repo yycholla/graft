@@ -1,0 +1,98 @@
+namespace graft.http
+
+// How many of `n` new requests are admitted. They stay open.
+priv fn admitted(user: str, usage: Usage, n: u64) -> u64 needs { UserQuota } {
+    let count: u64 = 0
+    for _ in 0..n { if UserQuota.enter(user, usage) is .None { count += 1 } }
+    count
+}
+
+priv fn denied(user: str, usage: Usage) -> str needs { UserQuota } {
+    match UserQuota.enter(user, usage) {
+        .Some(denial) => "${denial.fault.code} ${denial.fault.message} ${denial.retry_after_s}",
+        .None => "admitted",
+    }
+}
+
+test "running requests and streams count separately for each user" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, UserQuota.Memory(UserLimits { running: 2, streams: 3 }) } {
+        assert admitted("ada", .Request, 5) == 2
+        assert admitted("ada", .Stream, 5) == 3
+        assert denied("ada", .Request) == "RATE_LIMITED Too many requests at once 1"
+        assert denied("ada", .Stream) == "RATE_LIMITED Too many open subscriptions for one user 5"
+        assert admitted("lin", .Request, 5) == 2
+        UserQuota.leave("ada", .Request)
+        assert admitted("ada", .Request, 5) == 1
+        UserQuota.leave("ada", .Stream)
+        assert admitted("ada", .Stream, 5) == 1
+        // Nobody entered, so nothing is given back.
+        UserQuota.leave("eve", .Request)
+        assert admitted("eve", .Request, 5) == 2
+    }
+}
+
+test "a burst is followed by the average rate" {
+    // One request every two seconds.
+    let limits = UserLimits { running: 1000, streams: 1000, per_minute: 30, burst: 5 }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, UserQuota.Memory(limits) } {
+        // Refused requests cost nothing, or a client that retries would never get in.
+        assert admitted("ada", .Request, 100) == 5
+        assert denied("ada", .Stream) == "RATE_LIMITED Too many requests 2"
+        assert admitted("lin", .Request, 100) == 5
+        std.sys.Clock.Test.advance(std.time.millis(1500))
+        assert denied("ada", .Request) == "RATE_LIMITED Too many requests 1"
+        std.sys.Clock.Test.advance(std.time.millis(500))
+        assert admitted("ada", .Request, 100) == 1
+        std.sys.Clock.Test.advance(std.time.millis(6000))
+        assert admitted("ada", .Request, 100) == 3
+        std.sys.Clock.Test.advance(std.time.millis(3600000))
+        assert admitted("ada", .Request, 100) == 5
+    }
+}
+
+test "extreme limits neither trap nor let everything through" {
+    let cases: Vec<(UserLimits, u64)> = [
+        (UserLimits { running: 0, streams: 0 }, 0),
+        (UserLimits { running: 9, per_minute: 0, burst: 0 }, 9),
+        (UserLimits { running: 9, per_minute: 1, burst: 0 }, 1),
+        (UserLimits { running: 9, per_minute: 1, burst: std.u64.MAX }, 9),
+        (UserLimits { running: 9, per_minute: std.u64.MAX }, 9),
+        (UserLimits { users: 0 }, 0),
+    ]
+    for (limits, wanted) in cases {
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, UserQuota.Memory(limits) } {
+            assert admitted("ada", .Request, 20) == wanted
+        }
+    }
+}
+
+test "only idle users are forgotten when all places are taken" {
+    let limits = UserLimits { running: 1, per_minute: 60, burst: 2, users: 3 }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, UserQuota.Memory(limits) } {
+        assert admitted("ada", .Request, 1) == 1
+        assert admitted("lin", .Stream, 1) == 1
+        assert admitted("eve", .Request, 1) == 1
+        UserQuota.leave("eve", .Request)
+        // Eve is done, but part of the burst is still used.
+        assert denied("zoe", .Request) == "UNAVAILABLE Too many users 1"
+        assert admitted("lin", .Request, 1) == 1
+        std.sys.Clock.Test.advance(std.time.millis(60000))
+        assert admitted("zoe", .Request, 1) == 1
+        assert denied("ada", .Request) == "RATE_LIMITED Too many requests at once 1"
+        assert denied("bob", .Request) == "UNAVAILABLE Too many users 1"
+    }
+}
+
+test "a refusal is a GraphQL error and the place is free after the answer" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, UserQuota.Memory(UserLimits { running: 1 }) } {
+        let answer = limited("ada") {
+            let inner = limited("ada") { http.Response.status(200) }
+            assert inner.status == 429
+            assert inner.body == .Text(r#"{"errors":[{"message":"Too many requests at once","extensions":{"code":"RATE_LIMITED"}}]}"#)
+            assert limited("lin", { => http.Response.status(200) }).status == 200
+            http.Response.status(204)
+        }
+        assert answer.status == 204
+        assert limited("ada", { => http.Response.status(200) }).status == 200
+    }
+}

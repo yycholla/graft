@@ -1,0 +1,182 @@
+namespace graft.observe
+
+priv fn done(name: str, ms: u64) -> graft.OperationReport {
+    graft.OperationReport { kind: .Some(.Query), name: name.clone(), duration: ms * 1_000_000 }
+}
+
+priv fn count(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+
+test "metrics render every report as Prometheus text" {
+    provide { std.sys.Clock.Test, Timer, Metrics.Memory(MetricsConfig { operations: ["Team"] }) } {
+        graft.Observer.operation_started()
+        graft.Observer.operation_started()
+        let report = done("Team", 30)
+        report.outcome = .Partial
+        report.errors = [graft.ErrorCount { code: "NOT_FOUND", count: 3 }]
+        graft.Observer.operation_finished(report)
+        graft.Observer.batch_finished(graft.BatchReport { owner: "Query", field: "people", parents: 4, errors: 2, duration: 2_000_000 })
+        graft.Observer.statement_finished(graft.StatementReport { owner: "Query", field: "people", kind: "query", rows: 7, duration: 700_000 })
+        graft.Observer.statement_finished(graft.StatementReport { kind: "commit", error: "busy", duration: 60_000_000_000 })
+        graft.Observer.request_finished(graft.RequestReport { status: 429, duration: 100 })
+        graft.Observer.stream_changed(.Opened)
+        graft.Observer.stream_changed(.Opened)
+        graft.Observer.stream_changed(.Closed { duration: 90_000_000_000 })
+        graft.Observer.stream_changed(.Refused { status: 503 })
+        let text = Metrics.prometheus()
+        let wanted: Vec<str> = [
+            "# TYPE graft_operation_duration_seconds histogram",
+            r#"graft_operations_total{kind="query",operation="Team",outcome="partial"} 1"#,
+            r#"graft_operation_duration_seconds_bucket{kind="query",operation="Team",le="0.025"} 0"#,
+            r#"graft_operation_duration_seconds_bucket{kind="query",operation="Team",le="0.05"} 1"#,
+            "graft_operations_running 1",
+            r#"graft_errors_total{code="NOT_FOUND"} 3"#,
+            r#"graft_field_duration_seconds_count{type="Query",field="people"} 1"#,
+            r#"graft_field_parents_total{type="Query",field="people"} 4"#,
+            r#"graft_field_errors_total{type="Query",field="people"} 2"#,
+            r#"graft_sql_duration_seconds_bucket{type="Query",field="people",kind="query",le="0.001"} 1"#,
+            r#"graft_sql_duration_seconds_bucket{type="",field="",kind="commit",le="10"} 0"#,
+            r#"graft_sql_duration_seconds_sum{type="",field="",kind="commit"} 60"#,
+            r#"graft_sql_rows_total{type="Query",field="people"} 7"#,
+            r#"graft_sql_errors_total{type="",field="",reason="busy"} 1"#,
+            r#"graft_http_responses_total{status="429"} 1"#,
+            "graft_http_duration_seconds_count 1",
+            "graft_streams_open 1",
+            r#"graft_streams_refused_total{status="503"} 1"#,
+            r#"graft_stream_duration_seconds_bucket{le="600"} 1"#,
+        ]
+        let missing = wanted.filter { line => !text.contains("$line\n") }
+        assert std.text.join(missing, "\n") == ""
+    }
+}
+
+test "names and codes that clients can influence never add more than a fixed number of series" {
+    provide { std.sys.Clock.Test, Timer, Metrics.Memory(MetricsConfig { operations: ["Known"] }) } {
+        for i in 0..500 {
+            graft.Observer.operation_started()
+            let report = done("Attack$i", 1)
+            report.errors = [graft.ErrorCount { code: "CODE_$i", count: 1 }]
+            graft.Observer.operation_finished(report)
+        }
+        graft.Observer.operation_started()
+        graft.Observer.operation_finished(done("Known", 1))
+        let text = Metrics.prometheus()
+        assert !text.contains("Attack")
+        assert count(text, "graft_operations_total{") == 2
+        assert text.contains(r#"graft_operations_total{kind="query",operation="other",outcome="complete"} 500"#)
+        assert count(text, "graft_errors_total{") == MAX_CODES + 1
+        assert text.contains("graft_errors_total{code=\"other\"} ${500 - MAX_CODES}\n")
+    }
+    provide { std.sys.Clock.Test, Timer, Metrics.Memory(MetricsConfig {}) } {
+        for i in 0..500 { graft.Observer.operation_finished(done("Attack$i", 1)) }
+        let text = Metrics.prometheus()
+        assert !text.contains("Attack") && !text.contains("other")
+        assert count(text, "graft_operations_total{") == 1
+    }
+}
+
+test "codes cannot break the metrics format" {
+    provide { std.sys.Clock.Test, Timer, Metrics.Memory(MetricsConfig {}) } {
+        let report = done("", 1)
+        report.errors = [graft.ErrorCount { code: "A\"} 1\nforged 1\\", count: 1 }]
+        graft.Observer.operation_finished(report)
+        let text = Metrics.prometheus()
+        assert text.contains(r#"graft_errors_total{code="A\"} 1\nforged 1\\"} 1"#)
+        assert !text.contains("\nforged")
+    }
+}
+
+priv fn hammer(n: u64) needs { graft.Observer } {
+    for i in 0..n {
+        graft.Observer.operation_started()
+        graft.Observer.batch_finished(graft.BatchReport { owner: "Query", field: "f${i % 7}", parents: 2, errors: 1, duration: 1_000_000 })
+        graft.Observer.statement_finished(graft.StatementReport { owner: "Query", field: "f", kind: "query", rows: 3, duration: 1000 })
+        let report = done("X", 1)
+        report.errors = [graft.ErrorCount { code: "CODE_${i % 100}", count: 1 }]
+        graft.Observer.operation_finished(report)
+        graft.Observer.request_finished(graft.RequestReport { status: 200 })
+    }
+}
+
+test "nothing is lost when several threads record at once" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, Timer, Metrics.Memory(MetricsConfig {}) } {
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..4 {
+                let task = fork { hammer(1000) }
+                tasks.push_linear(move task)
+            }
+            for task in move tasks { std.tasks.Task.join_ok(move task) }
+        }
+        let text = Metrics.prometheus()
+        assert text.contains(r#"graft_operations_total{kind="query",operation="",outcome="complete"} 4000"#)
+        assert text.contains("graft_operations_running 0\n")
+        assert text.contains("graft_sql_rows_total{type=\"Query\",field=\"f\"} 12000\n")
+        assert text.contains("graft_http_responses_total{status=\"200\"} 4000\n")
+        assert count(text, "graft_errors_total{") == MAX_CODES + 1
+        let batches: u64 = 0
+        for line in text.lines() {
+            if line.starts_with("graft_field_parents_total{") { batches += std.num.parse_u64(line[line.find("} ")? + 2..])? }
+        }
+        assert batches == 8000
+    }
+}
+
+// The lines that a sink would print.
+priv fn lines(buffer: log.Ring.Buffer) -> Vec<str> {
+    let out: Vec<str> = []
+    for record in buffer.drain() {
+        let text = std.bytes.Bytes.new()
+        log.push_text(mut text, record, false)
+        out.push(text.to_str() ?? "")
+        assert log.format_jsonl(record).lines().len() == 1
+    }
+    out
+}
+
+test "the slow log prints one line for each slow operation with its slowest fields" {
+    let buffer = log.Ring.Buffer.new(10)
+    defer buffer.close()
+    provide { std.sys.Clock.Test, std.Log.Null, log.Ring(buffer), Timer, SlowLog(SlowLogConfig { threshold_ms: 100, fields: 2 }) } {
+        let report = done("Team", 99)
+        graft.Observer.operation_finished(report)
+        assert buffer.len() == 0
+        report.duration = 120_000_000
+        report.prepare = 1_000_000
+        report.outcome = .Partial
+        report.batches = 3
+        report.statements = 2
+        report.sql_duration = 90_000_000
+        report.errors = [graft.ErrorCount { code: "TEST", count: 2 }, graft.ErrorCount { code: "a\nlevel=ERROR b", count: 1 }]
+        report.slowest = [
+            graft.BatchReport { owner: "Person", field: "reports", parents: 5, errors: 1, duration: 80_000_000, statements: 2, sql_duration: 70_000_000 },
+            graft.BatchReport { owner: "Query", field: "people", parents: 1, duration: 20_000_000 },
+            graft.BatchReport { owner: "Person", field: "name", parents: 5, duration: 1000 },
+        ]
+        graft.Observer.operation_finished(report)
+        let printed = lines(buffer)
+        assert printed.len() == 1
+        assert count(printed[0], "\n") == 1
+        for part in [
+            "graft.slow", "slow operation", "Team", "120000", "TEST=2, a_level_ERROR_b=1",
+            "Person.reports us=80000 parents=5 errors=1 sql_us=70000/2, Query.people us=20000 parents=1 errors=0 sql_us=0/0",
+        ] {
+            if !printed[0].contains(part) { assert printed[0] == part }
+        }
+        assert !printed[0].contains("Person.name")
+    }
+}
+
+test "both consumers hear the same reports" {
+    let buffer = log.Ring.Buffer.new(10)
+    defer buffer.close()
+    provide { std.sys.Clock.Test, std.Log.Null, log.Ring(buffer), Timer, Metrics.Memory(MetricsConfig {}), SlowLog(SlowLogConfig { threshold_ms: 0 }) } {
+        graft.Observer.operation_started()
+        graft.Observer.batch_finished(graft.BatchReport { owner: "Query", field: "people", parents: 4 })
+        graft.Observer.stream_changed(.Opened)
+        graft.Observer.operation_finished(done("", 1))
+        assert buffer.len() == 1
+        let text = Metrics.prometheus()
+        assert text.contains("graft_streams_open 1\n") && text.contains("graft_operations_running 0\n")
+        assert text.contains(r#"graft_field_parents_total{type="Query",field="people"} 4"#)
+    }
+}

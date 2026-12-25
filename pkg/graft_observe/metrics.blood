@@ -1,0 +1,187 @@
+// Ready-made observers. They need no HTTP server and no database.
+namespace graft.observe
+
+pub struct MetricsConfig {
+    /// Operation names that get a label of their own. Clients choose the names
+    /// they send, so every other name is counted as `other`.
+    pub operations: Vec<str> = [],
+}
+
+pub shareable service Metrics {
+    /// Everything recorded so far, in the Prometheus text format. Serve it with
+    /// the content type `PROMETHEUS`. It shows how the service is used, so keep it
+    /// from the public.
+    fn prometheus() -> str
+}
+
+/// The content type of `Metrics.prometheus`.
+pub const PROMETHEUS: str = metrics.CONTENT_TYPE_PROMETHEUS
+
+// Seconds. Subscriptions last much longer than operations.
+priv const LATENCY: [f64; 14] = [0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]
+priv const LIFETIME: [f64; 7] = [1.0, 10.0, 60.0, 600.0, 3600.0, 21600.0, 86400.0]
+
+// Applications choose their error codes. More than these are counted as `other`.
+priv const MAX_CODES: u64 = 64
+
+priv const OTHER: str = "other"
+
+// A registry refuses only invalid or repeated names. The names here are fixed,
+// so a refusal is a defect that any test finds.
+priv fn made<T: ?Discard>(move result: Result<T, metrics.Error>) -> T {
+    match move result {
+        .Ok(value) => move value,
+        .Err(error) => {
+            assert false
+            // Never runs, but gives this branch its type.
+            made<T>(.Err(error))
+        },
+    }
+}
+
+priv fn counters(r: metrics.Registry, name: str, help: str, labels: [str]) -> metrics.CounterVec { made(try r.counter_vec(name, help, labels)) }
+
+priv fn histograms(r: metrics.Registry, name: str, help: str, labels: [str], buckets: [f64]) -> metrics.HistogramVec {
+    made(try r.histogram_vec(name, help, labels, buckets))
+}
+
+priv fn gauge(r: metrics.Registry, name: str, help: str) -> metrics.Gauge { made(try r.gauge(name, help)) }
+
+priv fn histogram(r: metrics.Registry, name: str, help: str, buckets: [f64]) -> metrics.Histogram { made(try r.histogram(name, help, buckets)) }
+
+priv struct Meters {
+    priv registry: metrics.Registry,
+    priv operations: metrics.CounterVec,
+    priv operation_time: metrics.HistogramVec,
+    priv running: metrics.Gauge,
+    priv errors: metrics.CounterVec,
+    priv field_time: metrics.HistogramVec,
+    priv field_parents: metrics.CounterVec,
+    priv field_errors: metrics.CounterVec,
+    priv sql_time: metrics.HistogramVec,
+    priv sql_rows: metrics.CounterVec,
+    priv sql_errors: metrics.CounterVec,
+    priv responses: metrics.CounterVec,
+    priv response_time: metrics.Histogram,
+    priv streams_open: metrics.Gauge,
+    priv streams_refused: metrics.CounterVec,
+    priv stream_time: metrics.Histogram,
+}
+
+priv fn open_meters() -> Meters {
+    let r = metrics.Registry.new()
+    Meters {
+        operations: counters(r, "graft_operations_total", "Finished GraphQL operations.", ["kind", "operation", "outcome"]),
+        operation_time: histograms(r, "graft_operation_duration_seconds", "Time from the request text to the response text.", ["kind", "operation"], LATENCY),
+        running: gauge(r, "graft_operations_running", "Operations that have not finished."),
+        errors: counters(r, "graft_errors_total", "Errors in responses by code.", ["code"]),
+        field_time: histograms(r, "graft_field_duration_seconds", "Time of one resolver batch, without the fields below it.", ["type", "field"], LATENCY),
+        field_parents: counters(r, "graft_field_parents_total", "Parents that resolver batches were called with.", ["type", "field"]),
+        field_errors: counters(r, "graft_field_errors_total", "Rows and items that resolvers failed.", ["type", "field"]),
+        sql_time: histograms(r, "graft_sql_duration_seconds", "Time of one database call.", ["type", "field", "kind"], LATENCY),
+        sql_rows: counters(r, "graft_sql_rows_total", "Rows returned or changed.", ["type", "field"]),
+        sql_errors: counters(r, "graft_sql_errors_total", "Database calls that failed.", ["type", "field", "reason"]),
+        responses: counters(r, "graft_http_responses_total", "HTTP responses by status.", ["status"]),
+        response_time: histogram(r, "graft_http_duration_seconds", "Time from request headers to response headers.", LATENCY),
+        streams_open: gauge(r, "graft_streams_open", "Open subscriptions."),
+        streams_refused: counters(r, "graft_streams_refused_total", "Subscriptions refused by HTTP status.", ["status"]),
+        stream_time: histogram(r, "graft_stream_duration_seconds", "How long closed subscriptions were open.", LIFETIME),
+        registry: move r,
+    }
+}
+
+priv fn close_meters(move m: Meters) {
+    let Meters { registry, operations, operation_time, running, errors, field_time, field_parents, field_errors, sql_time, sql_rows, sql_errors, responses, response_time, streams_open, streams_refused, stream_time } = move m
+    operations.close()
+    operation_time.close()
+    running.close()
+    errors.close()
+    field_time.close()
+    field_parents.close()
+    field_errors.close()
+    sql_time.close()
+    sql_rows.close()
+    sql_errors.close()
+    responses.close()
+    response_time.close()
+    streams_open.close()
+    streams_refused.close()
+    stream_time.close()
+    registry.close()
+}
+
+/// Counts in the memory of one server process. The labels are schema names,
+/// fixed words, HTTP statuses, `config.operations` and at most 64 error codes, so
+/// clients cannot make the memory grow.
+///
+/// Provide it once, before the threads start.
+pub layer Metrics.Memory(config: MetricsConfig): graft.Observer, Metrics needs { graft.Observer } {
+    let m: Meters = open_meters()
+    defer close_meters(move m)
+    let codes: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+
+    fn now() -> u64 { graft.Observer.now() }
+    fn prometheus() -> str { m.registry.export_prometheus() }
+
+    fn operation_started() {
+        m.running.inc()
+        graft.Observer.operation_started()
+    }
+    fn operation_finished(report: graft.OperationReport) {
+        m.running.dec()
+        let kind = if report.kind is .Some(known) { known.name() } else { "unknown" }
+        let name = operation_label(config, report.name)
+        let outcome = report.outcome.name()
+        m.operations.inc([kind.clone(), name.clone(), outcome]) ?? ()
+        m.operation_time.observe([kind, name], seconds(report.duration)) ?? ()
+        for entry in report.errors {
+            let code = codes.with { mut seen => code_label(mut seen, entry.code) }
+            m.errors.add([code], entry.count) ?? ()
+        }
+        graft.Observer.operation_finished(report)
+    }
+    fn batch_finished(report: graft.BatchReport) {
+        let labels: [str; 2] = [report.owner.clone(), report.field.clone()]
+        m.field_time.observe(labels, seconds(report.duration)) ?? ()
+        m.field_parents.add(labels, report.parents) ?? ()
+        if report.errors > 0 { m.field_errors.add(labels, report.errors) ?? () }
+        graft.Observer.batch_finished(report)
+    }
+    fn statement_finished(report: graft.StatementReport) {
+        m.sql_time.observe([report.owner.clone(), report.field.clone(), report.kind.clone()], seconds(report.duration)) ?? ()
+        if report.rows > 0 { m.sql_rows.add([report.owner.clone(), report.field.clone()], report.rows) ?? () }
+        if report.error != "" { m.sql_errors.inc([report.owner.clone(), report.field.clone(), report.error.clone()]) ?? () }
+        graft.Observer.statement_finished(report)
+    }
+    fn request_finished(report: graft.RequestReport) {
+        m.responses.inc(["${report.status}"]) ?? ()
+        m.response_time.observe(seconds(report.duration))
+        graft.Observer.request_finished(report)
+    }
+    fn stream_changed(report: graft.StreamReport) {
+        match report {
+            .Opened => m.streams_open.inc(),
+            .Refused { status } => m.streams_refused.inc(["$status"]) ?? (),
+            .Closed { duration } => {
+                m.streams_open.dec()
+                m.stream_time.observe(seconds(duration))
+            },
+        }
+        graft.Observer.stream_changed(report)
+    }
+}
+
+priv fn seconds(ns: u64) -> f64 { ns.to_f64() / 1000000000.0 }
+
+// Prometheus treats an empty label as a missing one.
+priv fn operation_label(config: MetricsConfig, name: str) -> str {
+    if config.operations.is_empty() { return "" }
+    if config.operations.contains(name) { name.clone() } else { OTHER.clone() }
+}
+
+priv fn code_label(mut seen: Vec<str>, code: str) -> str {
+    if seen.contains(code) { return code.clone() }
+    if seen.len() >= MAX_CODES || code.len() > graft.MAX_NAME { return OTHER.clone() }
+    seen.push(code.clone())
+    code.clone()
+}

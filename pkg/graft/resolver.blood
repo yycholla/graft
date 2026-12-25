@@ -11,6 +11,16 @@ pub service Resolver {
     }
 
     fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> from {}
+
+    /// The engine announces each operation here. `ObservedResolver` listens, and
+    /// other layers need none of these. A layer that wraps a resolver above
+    /// `ObservedResolver` must forward them with `..`.
+    fn operation_started(requested: Option<str>) from {} {}
+    fn operation_planned(kind: OperationKind, name: str) from {} {}
+    /// The codes of all errors in a response, when it has any.
+    fn operation_errors(codes: Vec<str>) from {} {}
+    /// `refusal` is the code of a request error, or empty. Every start has a finish.
+    fn operation_finished(refusal: str) from {} {}
 }
 
 /// Explicit fallback for ordinary JSON-backed fields on trusted records.
@@ -76,6 +86,8 @@ priv struct Work {
     // Only mutation operations run their root fields one after another.
     priv serial: bool = false,
     priv errors: Vec<str> = [],
+    // The code of each entry in `errors`.
+    priv codes: Vec<str> = [],
     // Fields and list items that may still be resolved.
     priv remaining: u64 = 0,
     // The same for introspection, which has its own allowance.
@@ -233,6 +245,7 @@ priv fn report(fields: Vec<Selection>, mut work: Work, path: u64, place: str, er
     let grown = (text.len() - error.message.len()) + (extra.len() - EXTENSIONS_FRAME - error.code.len())
     if !pay(mut work, size + grown) { return }
     work.errors.push("{\"message\":$text,\"locations\":$place,\"path\":[${path_json(fields, work, path)}],$extra}")
+    work.codes.push(error.code.clone())
 }
 
 priv fn limit_size(fields: Vec<Selection>, work: Work, path: u64, place: str) -> u64 {
@@ -594,6 +607,7 @@ priv fn run_fields(r: Registry, fields: Vec<Selection>, sets: Vec<FieldSet>, own
             work.lost = false
             work.room = room + own
             work.errors.truncate(known)
+            work.codes.truncate(known)
             report(fields, mut work, cell_paths[0], set.place, Failure.fault(QueryError.Limit))
             if !pay(mut work, NULL_SIZE) { return [] }
             cells = ["null"]
@@ -717,17 +731,55 @@ pub fn Registry.execute(r: Registry, source: str, variables_json: str) -> str ne
 }
 
 pub fn Registry.execute_operation(r: Registry, source: str, operation_name: Option<str>, variables_json: str) -> str needs { Resolver, Access } fails { QueryError } {
-    let plan = executable(r, source, operation_name, variables_json)?
-    execute_plan(r, plan, false)?
+    let plan = begin_request(r, source, operation_name, variables_json)?
+    end_operation(try execute_plan(r, plan, false))?
 }
 
 /// Refuse a selected mutation, and a query that reaches the mutation root through
 /// other types, before access checks or resolvers run. Use this for transports
 /// whose requests must be free of side effects, such as HTTP GET.
 pub fn Registry.execute_query(r: Registry, source: str, operation_name: Option<str>, variables_json: str) -> str needs { Resolver, Access } fails { QueryError } {
-    let plan = executable(r, source, operation_name, variables_json)?
+    let plan = begin_request(r, source, operation_name, variables_json)?
+    end_operation(try execute_read(r, plan, false))?
+}
+
+priv fn execute_read(r: Registry, plan: Plan, strict_access: bool) -> str needs { Resolver, Access } fails { QueryError } {
     check_reads(r, plan)?
-    execute_plan(r, plan, false)?
+    execute_plan(r, plan, strict_access)?
+}
+
+// Announces an operation that starts from its text. `end_operation` must follow.
+priv fn begin_request(r: Registry, source: str, operation_name: Option<str>, json: str) -> Plan needs { Resolver } fails { QueryError } {
+    Resolver.operation_started(operation_name)
+    let problem = match plan_request(r, source, operation_name, json, true) {
+        .Ok(plan) => {
+            Resolver.operation_planned(plan.kind, plan.name)
+            if plan.kind != .Subscription { return move plan }
+            RequestError { error: .SubscriptionNotAllowed }
+        },
+        .Err(problems) => problems[0].clone(),
+    }
+    Resolver.operation_finished(problem.code())
+    fail problem.error.clone()
+}
+
+// Announces an operation that was planned before.
+priv fn begin_plan(plan: Plan) needs { Resolver } {
+    Resolver.operation_started(.None)
+    Resolver.operation_planned(plan.kind, plan.name)
+}
+
+priv fn end_operation(move result: Result<str, QueryError>) -> str needs { Resolver } fails { QueryError } {
+    match move result {
+        .Ok(response) => {
+            Resolver.operation_finished("")
+            response
+        },
+        .Err(error) => {
+            Resolver.operation_finished(error.code())
+            fail error
+        },
+    }
 }
 
 // Ordinary fields can return the mutation root when the schema allows root
@@ -759,15 +811,16 @@ pub fn Execution.selections(e: Execution) -> Vec<Selection> {
 
 /// Use normal GraphQL partial responses for denied field reads.
 pub fn Execution.execute(e: Execution) -> str needs { Resolver, Access } fails { QueryError } {
-    execute_plan(e.registry, e.plan, false)?
+    begin_plan(e.plan)
+    end_operation(try execute_plan(e.registry, e.plan, false))?
 }
 
 /// Keep typed access failures for adapters that require all-or-nothing reads.
 /// Reauthorize under the active layer even if the caller changed providers.
 /// Only reads are allowed: a refusal after a write would hide that it ran.
 pub fn Execution.execute_strict(e: Execution) -> str needs { Resolver, Access } fails { QueryError } {
-    check_reads(e.registry, e.plan)?
-    execute_plan(e.registry, e.plan, true)?
+    begin_plan(e.plan)
+    end_operation(try execute_read(e.registry, e.plan, true))?
 }
 
 priv fn execute_plan(r: Registry, plan: Plan, strict_access: bool) -> str needs { Resolver, Access } fails { QueryError } {
@@ -791,7 +844,11 @@ priv fn complete_operation(r: Registry, plan: Plan, root: std.json.Value, mut wo
     let trial = work.clone()
     if !admit(plan.fields, sets, owner, 1, mut trial) { fail .Limit }
     let rows = resolve_objects(r, plan.fields, FieldSet { members: [0] }, owner, [root.clone()], [0], mut work)?
-    if work.lost { return limit_only(mut work) }
+    if work.lost {
+        Resolver.operation_errors([LIMIT_EXCEEDED])
+        return limit_only(mut work)
+    }
+    if !work.codes.is_empty() { Resolver.operation_errors(work.codes) }
     if work.errors.is_empty() { return "{\"data\":${rows[0]}}" }
     let data = if work.atomic { "null" } else { std.mem.take(mut rows[0]) }
     "{\"data\":$data,\"errors\":[${std.text.join(work.errors, ",")}]}"

@@ -15,6 +15,10 @@ pub struct PgColumn {
     pub assign_update: bool = false,
     pub filter: bool = false,
     pub sort: bool = false,
+    pub aggregate: bool = false,
+    pub group: bool = false,
+    /// The output format of PgAttrs.
+    pub format: str = "",
 }
 
 @derive(Copy, Eq)
@@ -33,12 +37,21 @@ pub service SqlWrite {
 
     /// Supply an `assign` column, named by its Blood field. The row predicate
     /// also checks this value. None cancels the write before any SQL.
+    /// Once per statement, except that a bulk create asks for each row's keys.
     fn assign(model: str, action: WriteAction, field: str) -> Option<std.json.Value> from {} { .None }
+
+    /// Whether this policy also covers a write of many rows or an upsert. If so,
+    /// `write_rows` is asked as well, and `args` then has another shape: `input`
+    /// is a list for `CreateMany`, and a `filter` replaces the row keys. An
+    /// upsert asks for both Create and Update. Policies that do not know these
+    /// writes refuse them.
+    fn broad(model: str, write: BroadWrite) -> bool from {} { false }
 }
 
 /// Explicit opt-in for trusted tools and test fixtures.
 pub layer UnrestrictedWrites: SqlWrite {
     fn write_rows(model: str, action: WriteAction, args: std.json.Value) -> RowScope { .All }
+    fn broad(model: str, write: BroadWrite) -> bool { true }
 }
 
 priv fn write_action(name: str) -> Option<WriteAction> {
@@ -81,31 +94,40 @@ priv fn write_input(model: graft.ObjectType, c: PgColumn, required: bool) -> Opt
     .Some(graft.Input { name: c.name.clone(), ty: graft.TypeRef { name: c.scalar.clone(), required } })
 }
 
+// Declares the input object for one action. The registry refuses two different
+// inputs with one name.
+priv fn write_object(route: PgRoute, action: WriteAction, mut inputs: Vec<graft.InputObject>) -> Option<graft.TypeRef> {
+    let members: Vec<graft.Input> = []
+    for c in route.columns {
+        if !writes_column(c, action) { continue }
+        let .Some(input) = write_input(route.model, c, action == .Create && c.required && !c.optional) else { return .None }
+        members.push(move input)
+    }
+    if members.is_empty() { return .None }
+    let suffix = if action == .Create { "Create" } else { "Update" }
+    let name = "${route.model.name}${suffix}Input"
+    let known = false
+    for input in inputs {
+        if input.name == name { known = true }
+    }
+    if !known { inputs.push(graft.InputObject { name: name.clone(), fields: members }) }
+    .Some(graft.TypeRef { name, required: true })
+}
+
 priv fn write_field(route: PgRoute, action: WriteAction, mut inputs: Vec<graft.InputObject>) -> Option<graft.Field> {
     let model = route.model
     let args: Vec<graft.Input> = []
-    let members: Vec<graft.Input> = []
-    for c in route.columns {
-        if c.key && action != .Create {
+    if action != .Create {
+        for c in route.columns {
+            if !c.key { continue }
             let .Some(input) = write_input(model, c, true) else { return .None }
             args.push(move input)
         }
-        if writes_column(c, action) {
-            let .Some(input) = write_input(model, c, action == .Create && c.required && !c.optional) else { return .None }
-            members.push(move input)
-        }
+        if args.is_empty() { return .None }
     }
-    if action != .Create && args.is_empty() { return .None }
     if action != .Delete {
-        if members.is_empty() { return .None }
-        let suffix = if action == .Create { "Create" } else { "Update" }
-        let name = "${model.name}${suffix}Input"
-        let known = false
-        for input in inputs {
-            if input.name == name { known = true }
-        }
-        if !known { inputs.push(graft.InputObject { name: name.clone(), fields: members }) }
-        args.push(graft.Input { name: "input", ty: graft.TypeRef { name, required: true } })
+        let .Some(ty) = write_object(route, action, mut inputs) else { return .None }
+        args.push(graft.Input { name: "input", ty })
     }
     .Some(graft.Field { name: route.spec.name.clone(), ty: graft.TypeRef { name: model.name.clone() }, args })
 }
@@ -118,37 +140,66 @@ priv struct WritePlan {
 
 priv fn bad_input(message: str) -> graft.Fault { graft.fault(graft.BAD_USER_INPUT, message) }
 
-// The allowlist decides which columns appear in SQL. Values travel in one
-// bound JSON object keyed by database column.
-priv fn write_plan(model: str, columns: Vec<PgColumn>, action: WriteAction, args: std.json.Value) -> Result<WritePlan, graft.Fault> needs { SqlWrite } {
-    let plan = WritePlan {}
+priv struct Cell {
+    priv column: str,
+    priv value: std.json.Value,
+}
+
+// The columns that one row writes, in the order of the model. `known` holds
+// assigned values that the policy already gave for this statement.
+priv fn row_cells(model: str, columns: Vec<PgColumn>, action: WriteAction, input: std.json.Value, known: Vec<Cell>) -> Result<Vec<Cell>, graft.Fault> needs { SqlWrite } {
+    let cells: Vec<Cell> = []
     let supplied = false
-    let payload = std.json.object()
-    let input = args.get("input") ?? .Null
     for c in columns {
-        if c.key && action != .Create {
-            let value = args.get(c.name) ?? .Null
-            if value == .Null { return .Err(bad_input("${c.name} is required")) }
-            plan.keys.push("t.\"${c.column}\" = n.\"${c.column}\"")
-            payload.push(c.column, value)
-        }
         if assigns_column(c, action) {
+            let given: Option<std.json.Value> = .None
+            for cell in known {
+                if cell.column == c.column { given = .Some(cell.value.clone()) }
+            }
+            if given.is_none() { given = SqlWrite.assign(model, action, c.name) }
             // A missing value is a policy defect, so keep the column private.
-            let .Some(value) = SqlWrite.assign(model, action, c.name) else { return .Err(graft.fault(graft.INTERNAL, "Database write failed")) }
+            let .Some(value) = given else { return .Err(graft.fault(graft.INTERNAL, "Database write failed")) }
             if value == .Null && c.required { return .Err(graft.fault(graft.INTERNAL, "Database write failed")) }
-            plan.columns.push(c.column.clone())
-            payload.push(c.column, value)
+            cells.push(Cell { column: c.column.clone(), value: value.clone() })
             continue
         }
         if !writes_column(c, action) { continue }
         let .Ok(value) = try input.get(c.name) else { continue }
         if value == .Null && c.required { return .Err(bad_input("${c.name} cannot be null")) }
         supplied = true
-        plan.columns.push(c.column.clone())
-        payload.push(c.column, value)
+        cells.push(Cell { column: c.column.clone(), value })
     }
     if action != .Delete && !supplied { return .Err(bad_input("No fields to write")) }
+    .Ok(cells)
+}
+
+priv fn cell_columns(cells: Vec<Cell>) -> Vec<str> {
+    let out: Vec<str> = []
+    for cell in cells { out.push(cell.column.clone()) }
+    out
+}
+
+// The allowlist decides which columns appear in SQL. Values travel in one
+// bound JSON object keyed by database column.
+priv fn write_plan(model: str, columns: Vec<PgColumn>, action: WriteAction, args: std.json.Value) -> Result<WritePlan, graft.Fault> needs { SqlWrite } {
+    let plan = WritePlan {}
+    let payload = std.json.object()
+    if action != .Create {
+        for c in columns {
+            if !c.key { continue }
+            let value = args.get(c.name) ?? .Null
+            if value == .Null { return .Err(bad_input("${c.name} is required")) }
+            plan.keys.push("t.\"${c.column}\" = n.\"${c.column}\"")
+            payload.push(c.column, value)
+        }
+    }
+    let cells = match row_cells(model, columns, action, args.get("input") ?? .Null, []) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error.clone()),
+    }
+    for cell in cells { payload.push(cell.column, cell.value) }
     if action != .Create && plan.keys.is_empty() { return .Err(graft.fault(graft.INTERNAL, "Missing row key")) }
+    plan.columns = cell_columns(cells)
     plan.payload = std.json.encode(payload.finish())
     .Ok(plan)
 }
@@ -157,6 +208,29 @@ priv fn quoted(columns: Vec<str>, prefix: str) -> sql.Query {
     let parts: Vec<str> = []
     for name in columns { parts.push("$prefix\"$name\"") }
     sql.frag(std.text.join(parts, ", "))
+}
+
+// The rows that an update or delete may touch: readable, not soft-deleted and
+// inside the write policy.
+priv fn stored_where(rows: sql.Query, deleted: str, visible: RowScope, allowed: RowScope) -> sql.Query fails { sql.Error } {
+    let live = sql"TRUE"
+    if deleted != "" { live = sql"t.${sql.ident(deleted)} IS NULL" }
+    let readable = scoped_where(sql"$rows AND $live", visible)?
+    match allowed {
+        .Where { predicate } => {
+            if predicate.is_empty() || !predicate.is_ok() { fail .Usage }
+            sql"$readable AND ($predicate)"
+        },
+        .All => readable.clone(),
+        .Deny => sql"$readable AND FALSE",
+    }
+}
+
+// Overlay the changes on the stored row and require the policy to hold again.
+// Otherwise an update could move a row into another scope.
+priv fn proposed_check(payload: str, allowed: RowScope) -> sql.Query fails { sql.Error } {
+    let check = scoped_where(sql"TRUE", allowed)?
+    sql"EXISTS (SELECT 1 FROM jsonb_populate_record(t.*, $payload::jsonb) AS t $check)"
 }
 
 // jsonb_populate_record casts each value to the table's own column type, so
@@ -170,19 +244,8 @@ priv fn write_query<T: PgModel>(plan: WritePlan, action: WriteAction, visible: R
         let check = scoped_where(sql"TRUE", allowed)?
         return sql"INSERT INTO $relation AS t (${quoted(plan.columns, "")}) SELECT ${quoted(plan.columns, "t.")} FROM $row AS t $check $returning"
     }
-    let live = sql"TRUE"
     let deleted = PgModel.pg_deleted<T>()
-    if deleted != "" { live = sql"t.${sql.ident(deleted)} IS NULL" }
-    let keys = sql.frag(std.text.join(plan.keys, " AND "))
-    let readable = scoped_where(sql"$keys AND $live", visible)?
-    let stored = match allowed {
-        .Where { predicate } => {
-            if predicate.is_empty() || !predicate.is_ok() { fail .Usage }
-            sql"$readable AND ($predicate)"
-        },
-        .All => readable.clone(),
-        .Deny => sql"$readable AND FALSE",
-    }
+    let stored = stored_where(sql.frag(std.text.join(plan.keys, " AND ")), deleted, visible, allowed)?
     if action == .Delete {
         if deleted == "" { return sql"DELETE FROM $relation AS t USING $row AS n $stored $returning" }
         return sql"UPDATE $relation AS t SET ${sql.ident(deleted)} = now() FROM $row AS n $stored $returning"
@@ -190,13 +253,8 @@ priv fn write_query<T: PgModel>(plan: WritePlan, action: WriteAction, visible: R
     let sets: Vec<str> = []
     for name in plan.columns { sets.push("\"$name\" = n.\"$name\"") }
     let assign = sql.frag(std.text.join(sets, ", "))
-    // Overlay the changes on the stored row and require the policy to hold
-    // again. Otherwise an update could move a row into another scope.
     let proposed = sql""
-    if allowed is .Where { .. } {
-        let check = scoped_where(sql"TRUE", allowed)?
-        proposed = sql"AND EXISTS (SELECT 1 FROM jsonb_populate_record(t.*, $payload::jsonb) AS t $check)"
-    }
+    if allowed is .Where { .. } { proposed = sql"AND ${proposed_check(payload, allowed)?}" }
     sql"UPDATE $relation AS t SET $assign FROM $row AS n $stored $proposed $returning"
 }
 

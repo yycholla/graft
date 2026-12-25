@@ -1,0 +1,347 @@
+// Generated counts, sums, averages and extremes over the rows that a read would
+// return. The model opts in every column, and SqlAccess can refuse each one.
+namespace graphed
+
+priv const PARTS: Vec<str> = ["key", "sum", "avg", "min", "max"]
+
+// One value of a result row, such as `sum.words`.
+priv struct AggregateCell {
+    priv part: str,
+    priv name: str,
+    // The Blood type of the value, by its GraphQL name.
+    priv kind: str,
+    priv text: str,
+    // Why the statement leaves this value out. It is public, and only reported
+    // if a query selects the value.
+    priv missing: Option<graft.Fault> = .None,
+}
+
+priv struct Grouping {
+    // Database expressions of the key, without output format.
+    priv keys: Vec<str>,
+    priv cells: Vec<AggregateCell>,
+    priv order: Vec<str>,
+    priv filter: sql.Query,
+    priv limit: u64,
+    priv offset: u64,
+}
+
+priv fn aggregates(c: PgColumn, part: str) -> bool {
+    match part {
+        "key" => c.group,
+        "sum" | "avg" => c.aggregate && c.scalar != "String",
+        _ => c.aggregate,
+    }
+}
+
+// Integers add up beyond 64 bits, and JSON numbers lose digits long before that.
+priv fn aggregate_output(model: graft.ObjectType, c: PgColumn, part: str) -> Option<graft.Field> {
+    if part == "avg" || (part == "sum" && c.scalar == "Float") { return .Some(graft.describe_field(c.name, "Float", false)) }
+    if part == "sum" {
+        let field = graft.describe_field(c.name, "String", false)
+        field.description = .Some("An exact integer in decimal digits")
+        return .Some(move field)
+    }
+    let .Some(input) = write_input(model, c, false) else { return .None }
+    .Some(graft.Field { name: c.name.clone(), ty: input.ty.clone(), variants: input.variants.clone() })
+}
+
+// "Key" for "key".
+priv fn part_name(part: str) -> str {
+    match part { "key" => "Key", "sum" => "Sum", "avg" => "Avg", "min" => "Min", _ => "Max" }.clone()
+}
+
+// The registry refuses two different types with one name.
+priv fn add_same(mut types: Vec<graft.ObjectType>, move ty: graft.ObjectType) {
+    for known in types {
+        if known.name == ty.name && shape(known) == shape(ty) { return }
+    }
+    types.push(move ty)
+}
+
+priv fn direction(name: str) -> graft.Input {
+    graft.Input { name: name.clone(), ty: graft.TypeRef { name: "SortDirection" }, variants: ["ASC", "DESC"] }
+}
+
+// Describes a field with `aggregate: true` and the types it needs.
+priv fn aggregate_field(route: PgRoute, routes: Vec<PgRoute>, mut types: Vec<graft.ObjectType>, mut inputs: Vec<graft.InputObject>) -> graft.Field {
+    let model = route.model.name
+    let row = "${model}Aggregate"
+    let result = graft.ObjectType { name: row.clone(), fields: [graft.describe_field("count", "Int", true)] }
+    let orders: Vec<graft.Input> = [direction("count")]
+    let names: Vec<str> = []
+    for c in route.columns {
+        if c.group { names.push(c.name.clone()) }
+    }
+    for part in PARTS {
+        let fields: Vec<graft.Field> = []
+        let sorts: Vec<graft.Input> = []
+        for c in route.columns {
+            if !aggregates(c, part) { continue }
+            let .Some(field) = aggregate_output(route.model, c, part) else { continue }
+            fields.push(move field)
+            sorts.push(direction(c.name))
+        }
+        if fields.is_empty() { continue }
+        let name = "$model${part_name(part)}"
+        add_same(mut types, graft.ObjectType { name: name.clone(), fields })
+        result.fields.push(graft.describe_field(part, name, true))
+        // Without groups there is nothing to sort.
+        if names.is_empty() { continue }
+        add_input(mut inputs, graft.InputObject { name: "${name}Order", one_of: true, fields: sorts })
+        orders.push(graft.Input { name: part.clone(), ty: graft.TypeRef { name: "${name}Order" } })
+    }
+    add_same(mut types, move result)
+    let field = graft.Field { name: route.spec.name.clone(), ty: graft.TypeRef { name: row.clone(), required: true }.list(true) }
+    filter_arg(route, routes, mut field, mut inputs)
+    if names.is_empty() { return field }
+    field.args.push(graft.Input { name: "groupBy", ty: graft.TypeRef { name: "${model}GroupColumn", required: true }.list(false), variants: names })
+    add_input(mut inputs, graft.InputObject { name: "${row}Order", one_of: true, fields: orders })
+    field.args.push(graft.Input { name: "orderBy", ty: graft.TypeRef { name: "${row}Order", required: true }.list(false) })
+    for arg in page_args(false) { field.args.push(arg.clone()) }
+    field
+}
+
+priv fn aggregate_column(t: Target, name: str, part: str) -> PgColumn needs { SqlAccess } fails { BadArguments } {
+    for c in t.columns {
+        if c.name != name || !aggregates(c, part) { continue }
+        if !SqlAccess.queryable(t.model, name) { fail .Refused { fault: graft.fault(graft.FORBIDDEN, "Forbidden") } }
+        return c.clone()
+    }
+    fail .Refused { fault: bad_input("Unknown column $name") }
+}
+
+// The database value to sort by. Column names passed `pg_ident` in the derive.
+priv fn aggregate_sql(c: PgColumn, part: str) -> str {
+    let column = "t.\"${c.column}\""
+    if part == "key" { column } else { "$part($column)" }
+}
+
+// The value to return. A key or an extreme looks as it does in a row.
+priv fn aggregate_cell(c: PgColumn, part: str) -> AggregateCell {
+    let plain = aggregate_sql(c, part)
+    let cell = AggregateCell { part: part.clone(), name: c.name.clone(), kind: c.scalar.clone(), text: "" }
+    if part == "avg" || (part == "sum" && c.scalar == "Float") {
+        cell.kind = "Float"
+        cell.text = "$plain::float8"
+    } else if part == "sum" {
+        cell.kind = "String"
+        cell.text = "$plain::text"
+    } else {
+        // The derive refused unknown formats.
+        cell.text = pg_format(plain, c.format) ?? plain
+    }
+    cell
+}
+
+priv fn group_columns(t: Target, value: std.json.Value) -> Vec<PgColumn> needs { SqlAccess } fails { BadArguments } {
+    let out: Vec<PgColumn> = []
+    let .List { items } = value else { return out }
+    for i in 0..items.len() {
+        let .Str { value: name } = items.get(i) else { fail .Refused { fault: bad_input("Invalid groupBy") } }
+        // Repeating a column does not change the groups.
+        if grouped(out, name) { continue }
+        out.push(aggregate_column(t, name, "key")?)
+    }
+    out
+}
+
+priv fn grouped(groups: Vec<PgColumn>, name: str) -> bool {
+    for c in groups {
+        if c.name == name { return true }
+    }
+    false
+}
+
+// The caller's terms come first. The whole key makes the order total.
+priv fn aggregate_order(t: Target, groups: Vec<PgColumn>, value: std.json.Value) -> Vec<str> needs { SqlAccess } fails { BadArguments } {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    if value is .List { items } {
+        for i in 0..items.len() {
+            let .Object { keys, values } = items.get(i) else { fail .Refused { fault: bad_input("Invalid order") } }
+            for k in 0..keys.len() {
+                let (text, desc) = order_term(t, groups, keys.get(k), values.get(k))?
+                if seen.insert(text.clone()) { out.push("$text ${if desc { "DESC" } else { "ASC" }}") }
+            }
+        }
+    }
+    for c in groups {
+        let text = aggregate_sql(c, "key")
+        if seen.insert(text.clone()) { out.push("$text ASC") }
+    }
+    out
+}
+
+priv fn order_term(t: Target, groups: Vec<PgColumn>, part: str, value: std.json.Value) -> (str, bool) needs { SqlAccess } fails { BadArguments } {
+    if part == "count" { return ("count(*)", value == .Str { value: "DESC" }) }
+    let .Object { keys, values } = value else { fail .Refused { fault: bad_input("$part cannot be null") } }
+    if keys.len() != 1 || !PARTS.contains(part) { fail .Refused { fault: bad_input("Invalid order") } }
+    let name = keys.get(0)
+    let column = aggregate_column(t, name, part)?
+    if part == "key" && !grouped(groups, name) { fail .Refused { fault: not_grouped(name) } }
+    (aggregate_sql(column, part), values.get(0) == .Str { value: "DESC" })
+}
+
+priv fn not_grouped(name: str) -> graft.Fault { bad_input("$name is not in groupBy") }
+
+priv fn result_cells(t: Target, groups: Vec<PgColumn>) -> Vec<AggregateCell> needs { SqlAccess } {
+    let out: Vec<AggregateCell> = []
+    for part in PARTS {
+        for c in t.columns {
+            if !aggregates(c, part) { continue }
+            let cell = aggregate_cell(c, part)
+            if part == "key" {
+                // `groupBy` already asked the policy.
+                if !grouped(groups, c.name) { cell.missing = .Some(not_grouped(c.name)) }
+            } else if !SqlAccess.queryable(t.model, c.name) {
+                cell.missing = .Some(graft.fault(graft.FORBIDDEN, "Forbidden"))
+            }
+            out.push(move cell)
+        }
+    }
+    out
+}
+
+priv fn read_grouping(t: Target, edges: Vec<PgEdge>, args: std.json.Value) -> Grouping needs { SqlAccess } fails { BadArguments } {
+    let filter = args.get("filter") ?? .Null
+    let left = Budget {}
+    let clause = if filter == .Null { sql"TRUE" } else { filter_sql(t, edges, filter, mut left)? }
+    let groups = group_columns(t, args.get("groupBy") ?? .Null)?
+    let order = aggregate_order(t, groups, args.get("orderBy") ?? .Null)?
+    let limit = match page_size(args, "limit") { .Ok(size) => size, .Err(error) => fail .Refused { fault: error.clone() } }
+    let .Ok(offset) = try page_number(args, "offset", 0) else { fail .Refused { fault: bad_input("offset cannot be negative") } }
+    let keys: Vec<str> = []
+    for c in groups { keys.push(aggregate_sql(c, "key")) }
+    Grouping { keys, cells: result_cells(t, groups), order, filter: clause, limit: limit ?? PAGE_DEFAULT, offset }
+}
+
+// `rank` keeps the order of the groups when a join could lose it. Clients choose
+// the columns, so `unsafe_raw` keeps the text out of the statement cache. Every
+// name in it comes from the model.
+priv fn aggregate_query(g: Grouping, table: str, join: sql.Query, scoped: sql.Query, ranked: bool) -> sql.Query {
+    let columns: Vec<str> = ["count(*) AS \"#count\""]
+    let order = if g.order.is_empty() { "" } else { "ORDER BY ${std.text.join(g.order, ", ")}" }
+    if ranked { columns.push("row_number() OVER ($order) AS \"#rank\"") }
+    for i in 0..g.cells.len() {
+        if g.cells[i].missing.is_none() { columns.push("${g.cells[i].text} AS \"#$i\"") }
+    }
+    let group = if g.keys.is_empty() { "" } else { "GROUP BY ${std.text.join(g.keys, ", ")}" }
+    sql"SELECT ${sql.unsafe_raw(std.text.join(columns, ", "))} FROM ${sql.frag(table)} $join $scoped ${sql.unsafe_raw(group)} ${sql.unsafe_raw(order)} LIMIT ${g.limit} OFFSET ${g.offset}"
+}
+
+// The columns depend on the request, so no `sql.Row` can describe them.
+priv fn aggregate_rows(q: sql.Query, width: u64) -> Vec<sql.Record> needs { sql.Db } fails { sql.Error } {
+    let (text, params) = q.build(sql.Db.dialect())?
+    let .Rows(rows) = sql.Db.run(.Auto, .Query, text, params, 0)? else { fail .Decode }
+    for row in rows.items {
+        if row.vals.len() != width { fail .Decode }
+    }
+    rows.items.clone()
+}
+
+priv fn cell_value(kind: str, value: sql.Val) -> std.json.Value fails { sql.Error } {
+    match value {
+        .Null => .Null,
+        .Text(text) if kind == "String" => graft.string_value(text),
+        .Bool(flag) if kind == "Boolean" => .Bool { value: flag },
+        .Int(n) if kind == "Int" || kind == "ID" || kind == "Float" => pg_json(n)?,
+        // JSON has no NaN and no infinity.
+        .Real(n) if kind == "Float" => if std.f64.is_finite(n) { pg_json(n)? } else {
+            graft.failed(graft.fault(graft.INTERNAL, "Float cannot represent a non-finite number"))
+        },
+        _ => fail .Decode,
+    }
+}
+
+// `values` starts with the count. The other values follow the cells that the
+// statement computed.
+priv fn aggregate_row(cells: Vec<AggregateCell>, values: [sql.Val]) -> std.json.Value fails { sql.Error } {
+    let .Int(count) = values[0] else { fail .Decode }
+    let row = std.json.object()
+    row.push("count", pg_json(count)?)
+    let at: u64 = 1
+    for part in PARTS {
+        let object = std.json.object()
+        let used = false
+        for cell in cells {
+            if cell.part != part { continue }
+            used = true
+            if cell.missing is .Some(fault) {
+                object.push(cell.name, graft.failed(fault))
+                continue
+            }
+            object.push(cell.name, cell_value(cell.kind, values[at])?)
+            at += 1
+        }
+        if used { row.push(part, object.finish()) }
+    }
+    row.finish()
+}
+
+priv fn json_list(rows: Vec<std.json.Value>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for row in rows { items.push(row.clone()) }
+    .List { items }
+}
+
+/// Serves a field with `aggregate: true` in one statement, also for all parents
+/// of a relationship together. Resolvers do not learn which fields a query
+/// selects, so the statement computes every permitted column of the model.
+pub fn aggregate_route<T: PgModel + graft.Object + sql.Row, G: PgGraph>(spec: PgGraphAttrs, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, graft.Fault>> needs { sql.Db, SqlAccess } fails { sql.Error } {
+    let root = spec.owner == spec.query
+    let count = if root { 1 } else { parents.len() }
+    if count == 0 { return [] }
+    let t = arranged<T>()
+    let edges: Vec<PgEdge> = if (args.get("filter") ?? .Null) == .Null { [] } else { PgGraph.pg_edges<G>() }
+    let g = match (try read_grouping(t, edges, args)) {
+        .Ok(value) => value,
+        .Err(.Refused { fault }) => return Vec.filled<Result<std.json.Value, graft.Fault>>(count, .Err(fault.clone())),
+        .Err(.InvalidGraph) => fail .Usage,
+    }
+    let live = if t.deleted == "" { sql"TRUE" } else { sql"t.${sql.ident(t.deleted)} IS NULL" }
+    let mine = sql"$live AND (${g.filter})"
+    let access = SqlAccess.rows(t.model)
+    let width: u64 = 1
+    for cell in g.cells {
+        if cell.missing.is_none() { width += 1 }
+    }
+    if root {
+        let rows: Vec<std.json.Value> = []
+        let query = aggregate_query(g, t.table, sql.frag(""), scoped_where(mine, access)?, false)
+        for record in aggregate_rows(query, width)? { rows.push(aggregate_row(g.cells, record.vals)?) }
+        return [.Ok(json_list(rows))]
+    }
+    let column = PgModel.pg_column<T>(spec.result)
+    if column == "" { fail .Usage }
+    let keys = parent_keys(parents, spec.parent, edge_kind(spec)?)?
+    let groups: Vec<Vec<std.json.Value>> = [[]]
+    for _ in 0..keys.count { groups.push([]) }
+    // Without groups an empty set still has a count, also for a missing key.
+    if g.keys.is_empty() && g.limit > 0 && g.offset == 0 {
+        let blank = Vec.filled<sql.Val>(width, .Null)
+        blank[0] = .Int(0)
+        groups[0].push(aggregate_row(g.cells, blank)?)
+    }
+    if keys.count > 0 && g.limit > 0 {
+        let scoped = scoped_where(sql"$mine AND ${sql.frag(column)} = ${keys.value}", access)?
+        let each = aggregate_query(g, t.table, edge_join(spec)?, scoped, true)
+        let most = ROWS_MOST + 1
+        let query = sql"SELECT k.n, p.* FROM ${keys.table} CROSS JOIN LATERAL ($each) AS p ORDER BY k.n, p.${sql.frag("\"#rank\"")} LIMIT $most"
+        let records = aggregate_rows(query, width + 2)?
+        if records.len() > ROWS_MOST {
+            return Vec.filled<Result<std.json.Value, graft.Fault>>(count, .Err(graft.fault(graft.LIMIT_EXCEEDED, "Too many groups. Ask for fewer")))
+        }
+        for record in records {
+            let .Int(parent) = record.vals[0] else { fail .Decode }
+            if parent < 1 || parent.to_u64() > keys.count { fail .Decode }
+            // Drops the rank after the count.
+            let values: Vec<sql.Val> = [record.vals[1].clone()]
+            for i in 3..record.vals.len() { values.push(record.vals[i].clone()) }
+            groups[parent.to_u64()].push(aggregate_row(g.cells, values)?)
+        }
+    }
+    let out: Vec<Result<std.json.Value, graft.Fault>> = []
+    for at in keys.at { out.push(.Ok(json_list(groups[at]))) }
+    out
+}

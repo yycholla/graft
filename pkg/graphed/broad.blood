@@ -1,0 +1,447 @@
+// Generated writes that change many rows, and upserts. Each one is a single
+// statement, so it changes either every row or none.
+namespace graphed
+
+/// Asked with `SqlWrite.broad`. These are not new cases of `WriteAction`, so
+/// that every existing policy still compiles and refuses them.
+@derive(Copy, Eq)
+pub enum BroadWrite {
+    CreateMany,
+    UpdateMany,
+    DeleteMany,
+    Upsert,
+}
+
+// Most rows that one write changes, unless the graph sets another `limit`.
+priv const BROAD_ROWS: u64 = 1000
+priv const BROAD_MOST: i64 = 10000
+
+priv fn broad_write(name: str) -> Option<BroadWrite> {
+    match name {
+        "createMany" => .Some(.CreateMany),
+        "updateMany" => .Some(.UpdateMany),
+        "deleteMany" => .Some(.DeleteMany),
+        "upsert" => .Some(.Upsert),
+        _ => .None,
+    }
+}
+
+// Why a write field cannot be derived.
+priv fn broad_refusal(write: str, attrs: Vec<std.meta.AttrArg>) -> Option<str> fails { std.meta.Refused } {
+    let broad = broad_write(write)
+    if broad.is_none() && write_action(write).is_none() {
+        return .Some("expected write: create, update, delete, createMany, updateMany, deleteMany or upsert")
+    }
+    let upsert = broad == .Some(.Upsert)
+    for attr in attrs {
+        if attr.key == "write" || attr.key == "name" { continue }
+        if attr.key == "conflict" && upsert { continue }
+        if attr.key == "limit" && broad.is_some() && !upsert { continue }
+        return .Some("a write accepts only name, an upsert also conflict, and a write of many rows also limit")
+    }
+    if upsert && std.meta.attr_str(attrs, "conflict", "")? == "" { return .Some("an upsert needs conflict: the fields of a unique index") }
+    let limit = std.meta.attr_int(attrs, "limit", 1)?
+    if limit < 1 || limit > BROAD_MOST { return .Some("expected a limit from 1 to 10000") }
+    .None
+}
+
+// The database columns that decide whether a row exists. Null never conflicts and
+// a database default is unknown, so both could insert a duplicate unnoticed.
+priv fn conflict_columns(columns: Vec<PgColumn>, conflict: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    for name in conflict.split(",") {
+        let found = false
+        for c in columns {
+            if c.name != name || !c.required || c.optional || !(c.create || c.assign_create) || out.contains(c.column) { continue }
+            found = true
+            out.push(c.column.clone())
+        }
+        if !found { return .None }
+    }
+    .Some(out)
+}
+
+// The result of a write by filter.
+priv fn batch_type(model: str, mut types: Vec<graft.ObjectType>) -> graft.TypeRef {
+    let name = "${model}Batch"
+    let ty = graft.ObjectType { name: name.clone(), fields: [
+        graft.describe_field("count", "Int", true),
+        graft.Field { name: "items", ty: graft.TypeRef { name: model.clone(), required: true }.list(true) },
+    ] }
+    let known = false
+    for other in types {
+        if other.name == name && shape(other) == shape(ty) { known = true }
+    }
+    if !known { types.push(move ty) }
+    graft.TypeRef { name }
+}
+
+priv fn broad_field(route: PgRoute, routes: Vec<PgRoute>, mut types: Vec<graft.ObjectType>, mut inputs: Vec<graft.InputObject>) -> Option<graft.Field> {
+    let .Some(kind) = broad_write(route.spec.write) else { return .None }
+    let model = route.model.name
+    let args: Vec<graft.Input> = []
+    let ty = graft.TypeRef { name: model.clone() }
+    if kind == .CreateMany || kind == .Upsert {
+        let .Some(input) = write_object(route, .Create, mut inputs) else { return .None }
+        if kind == .CreateMany {
+            input = input.list(true)
+            ty = graft.TypeRef { name: model.clone(), required: true }.list(false)
+        } else if conflict_columns(route.columns, route.spec.conflict).is_none() { return .None }
+        args.push(graft.Input { name: "input", ty: input })
+    } else {
+        if !filterable(route.model, route.columns, routes) { return .None }
+        let seen: Set<str> = Set.new()
+        let filter = filter_input(route.model, route.columns, routes, mut seen, mut inputs)
+        filter.required = true
+        args.push(graft.Input { name: "filter", ty: filter })
+        if kind == .UpdateMany {
+            let .Some(input) = write_object(route, .Update, mut inputs) else { return .None }
+            args.push(graft.Input { name: "input", ty: input })
+        }
+        ty = batch_type(model, mut types)
+    }
+    .Some(graft.Field { name: route.spec.name.clone(), ty, args })
+}
+
+priv fn forbidden() -> graft.Fault { graft.fault(graft.FORBIDDEN, "Forbidden") }
+
+priv fn over_limit(most: u64) -> graft.Fault { graft.fault(graft.LIMIT_EXCEEDED, "One write can change at most $most rows") }
+
+/// Run one write of many rows, or an upsert.
+pub fn broad_route<T: PgModel + sql.Row + std.Json + graft.Object, G: PgGraph>(spec: PgGraphAttrs, args: std.json.Value) -> Vec<Result<std.json.Value, graft.Fault>> needs { sql.Db, SqlAccess, SqlWrite } fails { sql.Error } {
+    let .Some(kind) = broad_write(spec.write) else { fail .Usage }
+    let t = arranged<T>()
+    if !SqlWrite.broad(t.model, kind) { return [.Err(forbidden())] }
+    [match kind {
+        .CreateMany => create_many<T>(t, spec, args)?,
+        .Upsert => upsert<T>(t, spec, args)?,
+        .UpdateMany => change_many<T>(t, PgGraph.pg_edges<G>(), spec, .Update, args)?,
+        .DeleteMany => change_many<T>(t, PgGraph.pg_edges<G>(), spec, .Delete, args)?,
+    }]
+}
+
+priv struct NewRows {
+    priv columns: Vec<str> = [],
+    priv payload: str = "",
+}
+
+priv fn cells_json(cells: Vec<Cell>) -> std.json.Value {
+    let out = std.json.object()
+    for cell in cells { out.push(cell.column, cell.value) }
+    out.finish()
+}
+
+// Every row must give the same fields. INSERT has one column list, so a field
+// that only some rows leave out would become null instead of its default.
+priv fn new_rows(t: Target, items: std.json.Value) -> Result<NewRows, graft.Fault> needs { SqlWrite } {
+    let out = NewRows {}
+    let known: Vec<Cell> = []
+    let rows = std.buf.new<std.json.Value>()
+    let .List { items: inputs } = items else { return .Err(bad_input("input needs a list")) }
+    for i in 0..inputs.len() {
+        let cells = match row_cells(t.model, t.columns, .Create, inputs.get(i), known) {
+            .Ok(value) => value,
+            .Err(error) => {
+                if error.code != graft.BAD_USER_INPUT { return .Err(error.clone()) }
+                return .Err(bad_input("Row ${i + 1}: ${error.message}"))
+            },
+        }
+        let columns = cell_columns(cells)
+        if i == 0 {
+            out.columns = columns.clone()
+            known = shared_cells(t.columns, cells)
+        }
+        if columns != out.columns { return .Err(bad_input("Row ${i + 1}: every row must give the same fields")) }
+        rows.push(cells_json(cells))
+    }
+    out.payload = std.json.encode(std.json.Value.List { items: rows })
+    .Ok(out)
+}
+
+// Assigned values that hold for the whole statement. A row key cannot repeat, so
+// the policy gives one for each row.
+priv fn shared_cells(columns: Vec<PgColumn>, cells: Vec<Cell>) -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    for c in columns {
+        if c.key || !c.assign_create { continue }
+        for cell in cells {
+            if cell.column == c.column { out.push(Cell { column: cell.column.clone(), value: cell.value.clone() }) }
+        }
+    }
+    out
+}
+
+priv fn returned_names<T: sql.Row>() -> sql.Query { quoted(sql.Row.columns<T>(), "d.") }
+
+// RETURNING promises no order. Only MERGE can return the input position next to
+// the stored row, since a key made by the database is not known before.
+priv fn create_many_query<T: PgModel + sql.Row>(rows: NewRows, allowed: RowScope) -> sql.Query fails { sql.Error } {
+    let relation = sql.frag(PgModel.pg_relation<T>())
+    let payload = rows.payload
+    let check = match allowed {
+        .Where { predicate } => {
+            if predicate.is_empty() || !predicate.is_ok() { fail .Usage }
+            sql"($predicate) IS TRUE"
+        },
+        .All => sql"TRUE",
+        .Deny => sql"FALSE",
+    }
+    let names = quoted(rows.columns, "")
+    let proposed = sql"SELECT i.\"#n\", $check AS \"#ok\", ${quoted(rows.columns, "t.")} FROM jsonb_array_elements($payload::jsonb) WITH ORDINALITY AS i(\"#item\", \"#n\") CROSS JOIN LATERAL jsonb_populate_record(NULL::$relation, i.\"#item\") AS t"
+    // One refused row leaves nothing to insert.
+    let source = sql"SELECT * FROM \"#rows\" WHERE (SELECT bool_and(\"#ok\") FROM \"#rows\")"
+    let merge = sql"MERGE INTO $relation AS t USING ($source) AS n ON FALSE WHEN NOT MATCHED THEN INSERT ($names) VALUES (${quoted(rows.columns, "n.")}) RETURNING n.\"#n\", ${sql.frag(PgModel.pg_projection<T>())}"
+    sql"WITH \"#rows\" AS MATERIALIZED ($proposed), \"#done\" AS ($merge) SELECT ${returned_names<T>()} FROM \"#done\" AS d ORDER BY d.\"#n\""
+}
+
+priv fn create_many<T: PgModel + sql.Row + std.Json>(t: Target, spec: PgGraphAttrs, args: std.json.Value) -> Result<std.json.Value, graft.Fault> needs { sql.Db, SqlWrite } fails { sql.Error } {
+    let allowed = SqlWrite.write_rows(t.model, .Create, args)
+    if allowed is .Deny { return .Err(forbidden()) }
+    let input = args.get("input") ?? .Null
+    let count: u64 = if input is .List { items } { items.len() } else { 0 }
+    if count > spec.limit { return .Err(over_limit(spec.limit)) }
+    if count == 0 { return .Ok(.List { items: std.buf.new<std.json.Value>() }) }
+    let rows = match new_rows(t, input) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error.clone()),
+    }
+    let stored = match try create_many_query<T>(rows, allowed)?.returning_all<T>() {
+        .Ok(value) => value,
+        .Err(error) => return .Err(write_error(error)),
+    }
+    if stored.is_empty() { return .Err(forbidden()) }
+    // Only a trigger can drop single rows.
+    if stored.len() != count { return .Err(graft.fault(graft.INTERNAL, "The database skipped some rows")) }
+    .Ok(pg_json(stored)?)
+}
+
+// A conflicting row changes only if the caller could also update it. In all
+// other cases the statement returns nothing, whatever the reason was.
+priv fn upsert_query<T: PgModel>(target: Vec<str>, created: Vec<Cell>, changed: Vec<Cell>, visible: RowScope, creates: RowScope, updates: RowScope) -> sql.Query fails { sql.Error } {
+    let relation = sql.frag(PgModel.pg_relation<T>())
+    let payload = std.json.encode(cells_json(created))
+    let changes = std.json.encode(cells_json(changed))
+    let columns = cell_columns(created)
+    let deleted = PgModel.pg_deleted<T>()
+    // Also matches a unique index that covers only live rows.
+    let live = if deleted == "" { sql"" } else { sql" WHERE ${sql.ident(deleted)} IS NULL" }
+    // Without a change, writing back a stored value still locks and returns the row.
+    let set = sql"${sql.ident(target[0])} = t.${sql.ident(target[0])}"
+    if !changed.is_empty() {
+        let names = cell_columns(changed)
+        set = sql"(${quoted(names, "")}) = (SELECT ${quoted(names, "n.")} FROM jsonb_populate_record(NULL::$relation, $changes::jsonb) AS n)"
+    }
+    let stored = stored_where(sql"TRUE", deleted, visible, updates)?
+    if updates is .Where { .. } { stored = sql"$stored AND ${proposed_check(changes, updates)?}" }
+    let insert = sql"INSERT INTO $relation AS t (${quoted(columns, "")}) SELECT ${quoted(columns, "t.")} FROM jsonb_populate_record(NULL::$relation, $payload::jsonb) AS t ${scoped_where(sql"TRUE", creates)?}"
+    sql"$insert ON CONFLICT (${quoted(target, "")})$live DO UPDATE SET $set $stored RETURNING ${sql.frag(PgModel.pg_projection<T>())}"
+}
+
+// What an upsert changes in an existing row: the client's values for columns
+// that accept updates, and the values that the policy assigns on update.
+priv fn upsert_changes(t: Target, target: Vec<str>, created: Vec<Cell>) -> Result<Vec<Cell>, graft.Fault> needs { SqlWrite } {
+    let out: Vec<Cell> = []
+    for c in t.columns {
+        if c.assign_update {
+            let value = SqlWrite.assign(t.model, .Update, c.name) ?? .Null
+            if value == .Null && c.required { return .Err(graft.fault(graft.INTERNAL, "Database write failed")) }
+            out.push(Cell { column: c.column.clone(), value })
+            continue
+        }
+        if !c.create || !c.update || target.contains(c.column) { continue }
+        for cell in created {
+            if cell.column == c.column { out.push(Cell { column: cell.column.clone(), value: cell.value.clone() }) }
+        }
+    }
+    .Ok(out)
+}
+
+priv fn upsert<T: PgModel + sql.Row + std.Json>(t: Target, spec: PgGraphAttrs, args: std.json.Value) -> Result<std.json.Value, graft.Fault> needs { sql.Db, SqlAccess, SqlWrite } fails { sql.Error } {
+    let .Some(target) = conflict_columns(t.columns, spec.conflict) else { fail .Usage }
+    let creates = SqlWrite.write_rows(t.model, .Create, args)
+    let updates = SqlWrite.write_rows(t.model, .Update, args)
+    if creates is .Deny || updates is .Deny { return .Err(forbidden()) }
+    let created = match row_cells(t.model, t.columns, .Create, args.get("input") ?? .Null, []) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error.clone()),
+    }
+    let changed = match upsert_changes(t, target, created) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error.clone()),
+    }
+    let query = upsert_query<T>(target, created, changed, SqlAccess.rows(t.model), creates, updates)?
+    let rows = match try query.returning_all<T>() {
+        .Ok(value) => value,
+        .Err(error) => return .Err(write_error(error)),
+    }
+    // One answer for a refused new row, another tenant's row, a hidden row and a
+    // soft-deleted row.
+    if rows.is_empty() { return .Err(forbidden()) }
+    .Ok(pg_json(rows[0])?)
+}
+
+// One changed row next to the summary of the whole statement. Without changed
+// rows the summary comes alone.
+@derive(Copy)
+priv struct Changed<T> {
+    priv matched: i64,
+    priv kept: bool,
+    priv row: Option<T>,
+}
+
+impl<T: sql.Row> sql.Row for Changed<T> {
+    fn columns() -> Vec<str> {
+        let out = T.columns()
+        for name in ["#n", "#ok", "#hit"] { out.push(name.clone()) }
+        out
+    }
+    fn from_indexed(r: sql.Record, map: [u32]) -> Changed<T> fails { sql.Error } {
+        if map.len < 3 { fail .Decode }
+        let own = map.len - 3
+        for i in own..map.len {
+            if map[i].to_u64() >= r.vals.len() { fail .Decode }
+        }
+        let .Int(matched) = r.vals[map[own].to_u64()] else { fail .Decode }
+        let .Bool(kept) = r.vals[map[own + 1].to_u64()] else { fail .Decode }
+        let .Bool(hit) = r.vals[map[own + 2].to_u64()] else { fail .Decode }
+        Changed { matched, kept, row: if hit { .Some(T.from_indexed(r, map[0..own])?) } else { .None } }
+    }
+}
+
+// The first part counts the rows and checks them after the change. The second
+// part changes them only if all is well. Both see the same snapshot, so rows that
+// others add meanwhile cannot exceed the limit. The second part repeats the
+// conditions, and PostgreSQL checks them again on a row that changed meanwhile.
+priv fn change_many_query<T: PgModel + sql.Row>(t: Target, action: WriteAction, filter: sql.Query, cells: Vec<Cell>, most: u64, visible: RowScope, allowed: RowScope) -> sql.Query fails { sql.Error } {
+    let relation = sql.frag(t.relation)
+    let payload = std.json.encode(cells_json(cells))
+    let matched = stored_where(sql"($filter)", t.deleted, visible, allowed)?
+    let kept = if action == .Update && allowed is .Where { .. } { proposed_check(payload, allowed)? } else { sql"TRUE" }
+    let probe = most + 1
+    let summary = sql"SELECT count(*) AS \"#n\", coalesce(bool_and(m.\"#ok\"), TRUE) AS \"#ok\" FROM (SELECT $kept AS \"#ok\" FROM $relation AS t $matched LIMIT $probe) AS m"
+    let guard = sql"$kept AND (SELECT s.\"#n\" <= $most AND s.\"#ok\" FROM \"#sum\" AS s)"
+    let change = if action == .Update {
+        let sets: Vec<str> = []
+        for cell in cells { sets.push("\"${cell.column}\" = n.\"${cell.column}\"") }
+        sql"UPDATE $relation AS t SET ${sql.frag(std.text.join(sets, ", "))} FROM jsonb_populate_record(NULL::$relation, $payload::jsonb) AS n"
+    } else if t.deleted != "" {
+        sql"UPDATE $relation AS t SET ${sql.ident(t.deleted)} = now()"
+    } else { sql"DELETE FROM $relation AS t" }
+    let keys: Vec<str> = []
+    let order: Vec<str> = []
+    for c in t.columns {
+        if !c.key { continue }
+        order.push("d.\"#k${keys.len()}\"")
+        keys.push(", t.\"${c.column}\" AS \"#k${keys.len()}\"")
+    }
+    let sorted = if order.is_empty() { sql"" } else { sql.frag("ORDER BY ${std.text.join(order, ", ")}") }
+    let returning = sql.frag("RETURNING TRUE AS \"#hit\"${std.text.join(keys, "")}, ${PgModel.pg_projection<T>()}")
+    sql"WITH \"#sum\" AS MATERIALIZED ($summary), \"#done\" AS ($change $matched AND $guard $returning) SELECT ${returned_names<T>()}, s.\"#n\", s.\"#ok\", d.\"#hit\" IS NOT NULL AS \"#hit\" FROM \"#sum\" AS s LEFT JOIN \"#done\" AS d ON TRUE $sorted"
+}
+
+priv fn change_many<T: PgModel + sql.Row + std.Json>(t: Target, edges: Vec<PgEdge>, spec: PgGraphAttrs, action: WriteAction, args: std.json.Value) -> Result<std.json.Value, graft.Fault> needs { sql.Db, SqlAccess, SqlWrite } fails { sql.Error } {
+    let allowed = SqlWrite.write_rows(t.model, action, args)
+    if allowed is .Deny { return .Err(forbidden()) }
+    let filter = args.get("filter") ?? .Null
+    let left = Budget {}
+    let clause = match try filter_sql(t, edges, filter, mut left) {
+        .Ok(value) => value,
+        .Err(.Refused { fault }) => return .Err(fault.clone()),
+        .Err(.InvalidGraph) => fail .Usage,
+    }
+    if foregone(t, edges, filter) == .Some(true) { return .Err(bad_input("The filter would match every row")) }
+    let cells: Vec<Cell> = []
+    if action == .Update {
+        match row_cells(t.model, t.columns, action, args.get("input") ?? .Null, []) {
+            .Ok(value) => { cells = value.clone() },
+            .Err(error) => return .Err(error.clone()),
+        }
+    }
+    let query = change_many_query<T>(t, action, clause, cells, spec.limit, SqlAccess.rows(t.model), allowed)?
+    let rows = match try query.returning_all<Changed<T>>() {
+        .Ok(value) => value,
+        .Err(error) => return .Err(write_error(error)),
+    }
+    if rows.is_empty() { fail .Decode }
+    if rows[0].matched > spec.limit.to_i64() { return .Err(over_limit(spec.limit)) }
+    // The change would move a row out of the caller's scope.
+    if !rows[0].kept { return .Err(forbidden()) }
+    let items = std.buf.new<std.json.Value>()
+    for row in rows {
+        if row.row is .Some(value) { items.push(pg_json(value)?) }
+    }
+    let out = std.json.object()
+    out.push("count", graft.int_value(items.len().to_i32()))
+    out.push("items", .List { items })
+    .Ok(out.finish())
+}
+
+// What a filter says about every row without reading any. Such a filter often
+// comes from a program that left out a condition.
+priv fn foregone(t: Target, edges: Vec<PgEdge>, filter: std.json.Value) -> Option<bool> {
+    let .Object { keys, values } = filter else { return .None }
+    let parts: Vec<Option<bool>> = []
+    for i in 0..keys.len() {
+        let name = keys.get(i)
+        let value = values.get(i)
+        if name == "and" || name == "or" {
+            let .List { items } = value else { return .None }
+            let inner: Vec<Option<bool>> = []
+            for k in 0..items.len() { inner.push(foregone(t, edges, items.get(k))) }
+            parts.push(settled(inner, name == "and"))
+        } else if name == "not" {
+            parts.push(if foregone(t, edges, value) is .Some(holds) { .Some(!holds) } else { .None })
+        } else if edge_at(t, edges, name) is .Some(at) {
+            parts.push(foregone_edge(edges, at, value))
+        } else { parts.push(foregone_column(t, name, value)) }
+    }
+    settled(parts, true)
+}
+
+// Joins conditions with AND if `all` is set, otherwise with OR.
+priv fn settled(parts: Vec<Option<bool>>, all: bool) -> Option<bool> {
+    let open = false
+    for part in parts {
+        if part == .Some(!all) { return part }
+        if part.is_none() { open = true }
+    }
+    if open { .None } else { .Some(all) }
+}
+
+// Whether related rows exist is unknown, but some conditions do not depend on it.
+priv fn foregone_edge(edges: Vec<PgEdge>, at: u64, value: std.json.Value) -> Option<bool> {
+    let target = edges[at].target
+    if !edges[at].spec.many {
+        return if foregone(target, edges, value) == .Some(false) { .Some(false) } else { .None }
+    }
+    let .Object { keys, values } = value else { return .None }
+    let parts: Vec<Option<bool>> = []
+    for i in 0..keys.len() {
+        let inner = foregone(target, edges, values.get(i))
+        parts.push(match keys.get(i) {
+            "some" => if inner == .Some(false) { .Some(false) } else { .None },
+            "none" => if inner == .Some(false) { .Some(true) } else { .None },
+            _ => if inner == .Some(true) { .Some(true) } else { .None },
+        })
+    }
+    settled(parts, true)
+}
+
+priv fn foregone_column(t: Target, name: str, value: std.json.Value) -> Option<bool> {
+    let .Object { keys, values } = value else { return .None }
+    let required = false
+    for c in t.columns {
+        if c.name == name { required = c.required }
+    }
+    let parts: Vec<Option<bool>> = []
+    for i in 0..keys.len() {
+        let op = keys.get(i)
+        parts.push(match values.get(i) {
+            .List { items } if op == "in" && items.len() == 0 => .Some(false),
+            .Bool { value: null } if op == "isNull" && required => .Some(!null),
+            .Str { value: text } if text_operators().contains(op) && text.is_empty() && required => .Some(true),
+            _ => .None,
+        })
+    }
+    settled(parts, true)
+}

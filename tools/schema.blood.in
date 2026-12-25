@@ -1,0 +1,442 @@
+namespace graphed
+
+// Runs against the scratch database created by tools/check-writes.sh. The
+// schema `verify` holds one set of correct tables and one set with mistakes.
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(schema: "verify", table: "writers")
+priv struct GoodWriter {
+    @graft.Object(scalar: "UUID") @PgModel(key: true, format: "text") pub id: str,
+    @graft.Object(expose: true) @PgModel(filter: true, sort: true) pub name: str,
+}
+
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(schema: "verify", table: "novels", deleted: "deleted_at")
+priv struct GoodNovel {
+    @graft.Object(id: true) @PgModel(key: true) pub id: i64,
+    @PgModel(column: "writer_id", format: "text", create: true) pub writerId: str,
+    @graft.Object(expose: true) @PgModel(create: true, update: true, sort: true) pub title: str,
+    @graft.Object(expose: true) @PgModel(create: true, update: true, optional: true) pub pages: i32,
+    // An enum without a format arrives as text.
+    @graft.Object(expose: true) @PgModel(filter: true) pub level: Option<str>,
+    @graft.Object(expose: true) @PgModel(format: "utc") pub added: str,
+    @graft.Object(expose: true) @PgModel(format: "text") pub price: Option<str>,
+    @graft.Object(expose: true) pub rating: Option<f64>,
+    @graft.Object(expose: true) pub code: str,
+    // Not null only through a check.
+    @graft.Object(expose: true) pub note: str,
+}
+
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(schema: "verify", table: "labels")
+priv struct GoodLabel {
+    @graft.Object(expose: true) pub id: i32,
+    // Not null only through its domain.
+    @graft.Object(expose: true) pub label: str,
+    @PgModel(column: "novel_id", joined: true) pub novelId: i64,
+}
+
+// A view never says that a column is not null.
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(schema: "verify", table: "shelf")
+priv struct GoodShelf {
+    @graft.Object(id: true) @PgModel(key: true) pub id: i64,
+    @graft.Object(expose: true) @PgModel(update: true) pub title: str,
+}
+
+// Partitioned.
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(schema: "verify", table: "visits")
+priv struct GoodVisit {
+    @graft.Object(id: true) @PgModel(key: true) pub id: i64,
+    @PgModel(column: "novel_id") pub novelId: i64,
+}
+
+@derive(PgGraph)
+priv struct GoodGraph {
+    @PgGraph(order: "name,id") pub writers: GoodWriter,
+    @PgGraph(page: "NovelPage", cursors: true, order: "-added,id") pub novels: GoodNovel,
+    @PgGraph(filter: "tall", column: "tall") pub shelf: GoodShelf,
+    @PgGraph(owner: "GoodNovel", parent: "writerId", filterable: true) pub writer: GoodWriter,
+    @PgGraph(owner: "GoodWriter", parent: "id", result: "writerId", many: true, name: "novels", filterable: true) pub writerNovels: GoodNovel,
+    @PgGraph(owner: "GoodNovel", parent: "id", result: "novelId", kind: "integer", many: true, through: "verify.novel_labels", via: "label_id", order: "-position") pub labels: GoodLabel,
+    @PgGraph(owner: "GoodNovel", parent: "id", result: "novelId", kind: "integer", many: true) pub visits: GoodVisit,
+    @PgGraph(write: "create") pub createNovel: GoodNovel,
+    @PgGraph(write: "update") pub updateNovel: GoodNovel,
+    @PgGraph(write: "delete") pub deleteNovel: GoodNovel,
+    @PgGraph(write: "update") pub updateShelf: GoodShelf,
+    @PgGraph(watch: true) pub novelChanged: GoodNovel,
+}
+
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(schema: "verify", table: "bad", deleted: "removed_at")
+priv struct BadRow {
+    @graft.Object(id: true) @PgModel(key: true) pub id: i64,
+    @graft.Object(expose: true) @PgModel(column: "titel", create: true) pub title: str,
+    @graft.Object(expose: true) pub token: i32,
+    pub uid: i64,
+    @graft.Object(expose: true) pub price: f64,
+    @graft.Object(expose: true) pub active: str,
+    @graft.Object(expose: true) @PgModel(format: "utc") pub local: str,
+    @graft.Object(expose: true) @PgModel(format: "utc") pub clock: str,
+    @graft.Object(expose: true) @PgModel(filter: true) pub doc: Option<str>,
+    @graft.Object(expose: true) pub maybe: str,
+    @graft.Object(expose: true) @PgModel(create: true, optional: true) pub needed: str,
+    @graft.Object(expose: true) @PgModel(create: true) pub loose: Option<str>,
+    @graft.Object(expose: true) @PgModel(create: true) pub fixed: Option<i32>,
+    @PgModel(column: "owner_ref") pub ownerRef: Option<str>,
+}
+
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(schema: "verify", table: "absent")
+priv struct AbsentRow {
+    @graft.Object(id: true) pub id: i64,
+}
+
+// Deletes a time that is a boolean, from a table without a unique key.
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(schema: "verify", table: "flags", deleted: "gone")
+priv struct FlagRow {
+    @graft.Object(id: true) @PgModel(key: true) pub id: i64,
+}
+
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(schema: "verify", table: "counted")
+priv struct CountedRow {
+    @graft.Object(id: true) @PgModel(key: true) pub id: i64,
+}
+
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(schema: "verify", table: "labels")
+priv struct BadLabel {
+    @graft.Object(expose: true) pub id: i32,
+    @PgModel(column: "novel_ref", joined: true) pub novelId: i64,
+}
+
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(schema: "verify", table: "parcels")
+priv struct ParcelRow {
+    @graft.Object(id: true) @PgModel(key: true, create: true) pub id: i64,
+    @graft.Object(expose: true) @PgModel(create: true, update: true, filter: true) pub title: str,
+}
+
+@derive(PgGraph)
+priv struct ParcelGraph {
+    @PgGraph(page: "ParcelPage", cursors: true) pub parcels: ParcelRow,
+    @PgGraph(write: "create") pub createParcel: ParcelRow,
+    @PgGraph(write: "update") pub updateParcel: ParcelRow,
+    @PgGraph(write: "delete") pub deleteParcel: ParcelRow,
+    @PgGraph(watch: true) pub parcelChanged: ParcelRow,
+}
+
+@derive(PgGraph)
+priv struct BadGraph {
+    @PgGraph(order: "-created,id", filter: "live", column: "token") pub bads: FlagRow,
+    @PgGraph(order: "doc") pub docs: BadRow,
+    pub gone: AbsentRow,
+    @PgGraph(filter: "live", column: "missing") pub counted: CountedRow,
+    @PgGraph(owner: "BadRow", parent: "ownerRef", filterable: true) pub writer: GoodWriter,
+    @PgGraph(owner: "GoodWriter", parent: "id", result: "ownerRef", many: true) pub owned: BadRow,
+    @PgGraph(owner: "BadRow", parent: "id", result: "novelId", kind: "integer", many: true, through: "verify.nowhere", via: "label_id") pub lost: BadLabel,
+    @PgGraph(owner: "BadRow", parent: "id", result: "novelId", kind: "integer", many: true, through: "verify.novel_labels", via: "labl_id", target: "ident") pub labels: BadLabel,
+    @PgGraph(owner: "BadRow", parent: "id", result: "novelId", kind: "integer", many: true, through: "verify.novel_labels", via: "remark") pub remarks: BadLabel,
+    @PgGraph(write: "create") pub createBad: BadRow,
+    @PgGraph(write: "delete") pub deleteFlag: FlagRow,
+    @PgGraph(write: "delete") pub deleteCounted: CountedRow,
+}
+
+priv fn problems_of<G: PgGraph>(url: str) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error }
+{
+    let pool = sql.pg.Pool.open_url(url)?
+    defer pool.close()
+    let lines: Vec<str> = []
+    provide { sql.pg.Pooled(pool), sql.ReadOnly, sql.QueryBudget(6) } {
+        for p in pg_check<G>()? { lines.push(p.text()) }
+    }
+    lines.sort()
+    std.text.join(lines, "\n")
+}
+
+test "live generated schema check accepts a correct graph" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("GRAPHED_WRITE_URL") ?? ""
+        assert GoodGraph.pg_schema()?.sdl().contains("novelChanged")
+        assert problems_of<GoodGraph>(url)? == ""
+        assert problems_of<NoteGraph>(url)? == ""
+        assert problems_of<EntryGraph>(url)? == ""
+        // These relationships keep the default order, but the table has no `id`.
+        assert problems_of<BookGraph>(url)? == """
+            error: BookRow.next: public.books.id does not exist, which `order` names
+            error: SequelRow.book: public.books.id does not exist, which `order` names
+            warning: BookRow.siblings: no index starts with public.books.shelf, so this relationship scans the whole table
+            """
+        let pool = sql.pg.Pool.open_url(url)?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), Unrestricted, BookGraph.Routes, PgResolver } {
+            assert book_schema()?.execute("{books(first:1){items{next{id}}}}", "{}")?.contains("Database read failed")
+        }
+    }
+}
+
+test "live generated schema check reports each mistake" {
+    provide { std.sys.Host } {
+        assert problems_of<BadGraph>(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")? == """
+            error: AbsentRow: table verify.absent does not exist
+            error: BadLabel.novelId: verify.novel_labels.novel_ref does not exist
+            error: BadRow.active: verify.bad.active has type boolean, which cannot be read as str. Add `format: "text"`
+            error: BadRow.clock: verify.bad.clock has type time without time zone, but `format: "utc"` needs timestamptz
+            error: BadRow.doc: PostgreSQL cannot compare values of type json, so this column cannot be filtered, sorted or grouped
+            error: BadRow.labels: verify.labels.ident does not exist, which `target` names
+            error: BadRow.labels: verify.novel_labels.labl_id does not exist, which `via` names
+            error: BadRow.lost: table verify.nowhere does not exist
+            error: BadRow.maybe: verify.bad.maybe can be null, but the field is not an Option
+            error: BadRow.price: verify.bad.price has type numeric, which cannot be read as f64
+            error: BadRow.remarks: PostgreSQL cannot compare verify.novel_labels.remark (text) with verify.labels.id (integer) without a cast
+            error: BadRow.title: verify.bad.titel does not exist
+            error: BadRow.uid: verify.bad.uid has type uuid, which cannot be read as i64
+            error: BadRow.writer: PostgreSQL cannot compare verify.writers.id (uuid) with verify.bad.owner_ref (text) without a cast, so filters on this relationship fail
+            error: BadRow: verify.bad.removed_at does not exist, which `deleted` names
+            error: GoodWriter.owned: PostgreSQL cannot compare verify.bad.owner_ref (text) with uuid keys without a cast. Check `kind`
+            error: Mutation.createBad: this create never writes columns of verify.bad that are NOT NULL without a default (id, title, token, uid, price, active, local, clock)
+            error: Mutation.createBad: verify.bad.fixed is generated by PostgreSQL and cannot be written
+            error: Mutation.createBad: verify.bad.needed is NOT NULL without a default, so `optional` lets clients omit a needed value
+            error: Mutation.deleteCounted: PostgreSQL does not accept DELETE on verify.counted, because it is a view or foreign table without support for it
+            error: Mutation.deleteFlag: a soft delete stores now(), but verify.flags.gone has type boolean
+            error: Query.bads: `filter` needs a boolean column, but verify.flags.token has type integer
+            error: Query.bads: verify.flags.created does not exist, which `order` names
+            error: Query.counted: verify.counted.missing does not exist, which `column` names
+            error: Query.docs: `order` names verify.bad.doc, but PostgreSQL cannot sort values of type json
+            warning: BadRow.local: verify.bad.local has type timestamp without time zone, which `format: "utc"` only reads correctly if the session's TimeZone is UTC
+            warning: BadRow.token: verify.bad.token has type bigint, and larger values do not fit into i32
+            warning: BadRow.writer: verify.bad.owner_ref (text) is cast to uuid, so one malformed value fails the whole read
+            warning: FlagRow: no unique index covers the key (id) of verify.flags, so a write or cursor may meet several rows
+            warning: GoodWriter.owned: no index starts with verify.bad.owner_ref, so this relationship scans the whole table
+            warning: Mutation.createBad: verify.bad.loose is NOT NULL without a default, but the input accepts null
+            """
+    }
+}
+
+test "live generated schema check knows what a not-null domain breaks" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("GRAPHED_WRITE_URL") ?? ""
+        let why = "verify.parcels.code has the NOT NULL domain verify.code, so"
+        let fix = "fails. Put NOT NULL on the column instead"
+        assert problems_of<ParcelGraph>(url)? == """
+            error: Mutation.createParcel: $why this write $fix
+            error: Mutation.deleteParcel: $why this write $fix
+            error: Mutation.updateParcel: $why this write $fix
+            error: ParcelRow.title: $why this filter $fix
+            error: Query.parcels: $why a page after or before a cursor $fix
+            error: Subscription.parcelChanged: $why reading a changed row $fix
+            """
+        let r = ParcelGraph.pg_schema()?
+        let pool = sql.pg.Pool.open_url(url)?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), Unrestricted, UnrestrictedWrites, ParcelGraph.Routes, PgResolver } {
+            let page = r.execute("{parcels{items{title} pageInfo{endCursor}}}", "{}")?
+            assert page.contains(r#""title":"A""#)
+            let cursor = std.json.decode<std.json.Value>(page)?.get("data")?.get("parcels")?.get("pageInfo")?.get("endCursor")?.as_str() ?? ""
+            for query in [
+                r#"{parcels(filter:{title:{eq:"A"}}){items{id}}}"#,
+                "{parcels(after:\"$cursor\"){items{id}}}",
+                r#"mutation {createParcel(input:{id:"2",title:"B"}){id}}"#,
+                r#"mutation {updateParcel(id:"1",input:{title:"B"}){id}}"#,
+                r#"mutation {deleteParcel(id:"1"){id}}"#,
+            ] {
+                assert !r.execute(query, "{}")?.contains(r#""data":{"parcels":{"items":["#)
+                assert r.execute(query, "{}")?.contains(r#""errors":[{"message":""#)
+            }
+            provide { sql.ReadOnly } {
+                let notice = std.json.decode<std.json.Value>(r#"{"action":"UPDATED","key":{"id":1}}"#)?
+                assert (try read_change<ParcelRow>(notice)).is_err()
+            }
+        }
+    }
+}
+
+// The role is one of PostgreSQL's own, so nothing outlives the scratch database.
+test "live generated schema check knows privileges" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("GRAPHED_WRITE_URL") ?? ""
+        let limited = "$url&options=-c%20role%3Dpg_checkpoint"
+        let pool = sql.pg.Pool.open_url(url)?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.Db.exec_script("GRANT SELECT (id) ON verify.writers TO pg_checkpoint")?
+        }
+        assert problems_of<GoodGraph>(limited)? == """
+            error: GoodLabel: the role needs SELECT on verify.labels (id, label, position)
+            error: GoodLabel: the role needs SELECT on verify.novel_labels (novel_id, label_id)
+            error: GoodNovel: the role needs SELECT on verify.novels (id, writer_id, title, pages, level, added, price, rating, code, note, deleted_at)
+            error: GoodShelf: the role needs SELECT on verify.shelf (id, title, tall)
+            error: GoodVisit: the role needs SELECT on verify.visits (id, novel_id)
+            error: GoodWriter: the role needs SELECT on verify.writers (name)
+            error: GoodWriter: the role needs USAGE on schema verify
+            error: Mutation.createNovel: the role needs INSERT on verify.novels (writer_id, title, pages)
+            error: Mutation.deleteNovel: the role needs UPDATE on verify.novels.deleted_at, because this delete is soft
+            error: Mutation.updateNovel: the role needs UPDATE on verify.novels (title, pages)
+            error: Mutation.updateShelf: the role needs UPDATE on verify.shelf (title)
+            warning: Mutation.updateNovel: the role cannot SELECT every column of verify.novels, which a SqlWrite policy with a Where predicate needs
+            warning: Mutation.updateShelf: the role cannot SELECT every column of verify.shelf, which a SqlWrite policy with a Where predicate needs
+            """
+        // Exactly the columns that the graph uses.
+        provide { sql.pg.Pooled(pool) } {
+            sql.Db.exec_script("""
+                GRANT USAGE ON SCHEMA verify TO pg_checkpoint;
+                GRANT SELECT ON verify.writers, verify.shelf, verify.visits TO pg_checkpoint;
+                GRANT SELECT (id, label, position) ON verify.labels TO pg_checkpoint;
+                GRANT SELECT (novel_id, label_id) ON verify.novel_labels TO pg_checkpoint;
+                GRANT SELECT (id, writer_id, title, pages, level, added, price, rating, code, note, deleted_at) ON verify.novels TO pg_checkpoint;
+                GRANT INSERT (writer_id, title, pages), UPDATE (title, pages, deleted_at) ON verify.novels TO pg_checkpoint;
+                GRANT UPDATE (title) ON verify.shelf TO pg_checkpoint;
+                INSERT INTO verify.writers VALUES ('00000000-0000-0000-0000-000000000001', 'Ada');
+                """)?
+        }
+        assert problems_of<GoodGraph>(limited)? == "warning: Mutation.updateNovel: the role cannot SELECT every column of verify.novels, which a SqlWrite policy with a Where predicate needs"
+        // The graph works with these grants, and the warning is true.
+        let r = GoodGraph.pg_schema()?
+        let small = sql.pg.Pool.open_url(limited)?
+        defer small.close()
+        provide { sql.pg.Pooled(small), Unrestricted } {
+            let edit = "mutation {updateNovel(id:1,input:{title:\"B\"}){title}}"
+            provide { UnrestrictedWrites, GoodGraph.Routes, PgResolver } {
+                let add = r#"mutation {createNovel(input:{writerId:"00000000-0000-0000-0000-000000000001",title:"A"}){id code}}"#
+                assert r.execute(add, "{}")? == r#"{"data":{"createNovel":{"id":"1","code":"x"}}}"#
+                assert r.execute(edit, "{}")? == r#"{"data":{"updateNovel":{"title":"B"}}}"#
+                let all = "{writers{novels{title}} shelf(filter:{tall:false}){title} novels{totalCount items{pages writer{name} labels{label} visits{id}}}}"
+                assert r.execute(all, "{}")? == r#"{"data":{"writers":[{"novels":[{"title":"B"}]}],"shelf":[{"title":"B"}],"novels":{"totalCount":1,"items":[{"pages":1,"writer":{"name":"Ada"},"labels":[],"visits":[]}]}}}"#
+            }
+            provide { TitleWrites, GoodGraph.Routes, PgResolver } {
+                assert r.execute(edit, "{}")?.contains("Database write failed")
+            }
+            provide { UnrestrictedWrites, GoodGraph.Routes, PgResolver } {
+                assert r.execute("mutation {deleteNovel(id:1){title}}", "{}")? == r#"{"data":{"deleteNovel":{"title":"B"}}}"#
+            }
+        }
+    }
+}
+
+priv layer TitleWrites: SqlWrite {
+    fn write_rows(model: str, action: WriteAction, args: std.json.Value) -> RowScope { .Where { predicate: sql"t.title <> ''" } }
+}
+
+// The rules for types come from asking PostgreSQL and sql.pg themselves.
+test "live generated schema check decodes like the driver" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let catalog = read_catalog(r#"[{"schema":"verify","relation":"samples"}]"#)?
+            let count: u64 = 0
+            for key in catalog.columns.keys_view() {
+                let .Some(live) = catalog.columns.lookup(key) else { continue }
+                if live.id != "verify.samples" || live.fixed { continue }
+                for kind in ["str", "bool", "i32", "i64", "f64"] {
+                    for format in ["", "text", "upper", "utc"] {
+                        let shape = PgShape { name: "x", kind: kind.clone(), format: format.clone() }
+                        let refused = decode_problem(shape, live) is .Some((.Error, _))
+                        let column = "\"${live.name}\""
+                        let expr = match format {
+                            "text" => "$column::text",
+                            "upper" => "upper($column::text)",
+                            "utc" => "to_char($column AT TIME ZONE 'UTC', 'YYYY')",
+                            _ => column.clone(),
+                        }
+                        let query = sql"SELECT ${sql.unsafe_raw(expr)} FROM verify.samples"
+                        let failed = match kind {
+                            "str" => (try query.scalar<str>()).is_err(),
+                            "bool" => (try query.scalar<bool>()).is_err(),
+                            "i32" => (try query.scalar<i32>()).is_err(),
+                            "i64" => (try query.scalar<i64>()).is_err(),
+                            _ => (try query.scalar<f64>()).is_err(),
+                        }
+                        if refused != failed { std.sys.Stdio.eprintln("${live.shown} as $kind with '$format': refused $refused, failed $failed") }
+                        assert refused == failed
+                        count += 1
+                    }
+                }
+            }
+            assert count >= 300
+        }
+    }
+}
+
+test "live generated schema check compares types like PostgreSQL" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let catalog = read_catalog(r#"[{"schema":"verify","relation":"samples"}]"#)?
+            let columns: Vec<LiveColumn> = []
+            let pairs: Vec<TypePair> = []
+            for key in catalog.columns.keys_view() {
+                let .Some(live) = catalog.columns.lookup(key) else { continue }
+                if live.fixed { continue }
+                for other in columns { pairs.push(TypePair { a: live.oid, b: other.oid }) }
+                pairs.push(TypePair { a: live.oid, b: live.oid })
+                columns.push(live.clone())
+            }
+            let bad = incomparable(pairs)?
+            for i in 0..columns.len() {
+                for k in 0..i + 1 {
+                    let a = columns[i]
+                    let b = columns[k]
+                    let refused = bad.contains(TypePair { a: a.oid, b: b.oid })
+                    let query = sql"SELECT count(*) FROM verify.samples x, verify.samples y WHERE x.${sql.ident(a.name)} = y.${sql.ident(b.name)}"
+                    let failed = (try query.scalar<i64>()).is_err()
+                    if refused != failed { std.sys.Stdio.eprintln("${a.shown} = ${b.shown}: refused $refused, failed $failed") }
+                    assert refused == failed
+                }
+            }
+        }
+    }
+}
+
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(table: "tasks", deleted: "deleted_at")
+priv struct CheckedTask {
+    @graft.Object(id: true) @PgModel(key: true, aggregate: true) pub id: i64,
+    @PgModel(column: "tenant_id", assign: "create", group: true) pub tenantId: i64,
+    @graft.Object(expose: true) @PgModel(create: true, filter: true, group: true) pub slug: str,
+    @graft.Object(expose: true) @PgModel(create: true, update: true, aggregate: true) pub title: str,
+}
+
+@derive(PgGraph)
+priv struct CheckedTasks {
+    pub tasks: CheckedTask,
+    @PgGraph(aggregate: true) pub taskStats: CheckedTask,
+    @PgGraph(write: "createMany") pub createTasks: CheckedTask,
+    @PgGraph(write: "updateMany") pub updateTasks: CheckedTask,
+    @PgGraph(write: "deleteMany") pub deleteTasks: CheckedTask,
+    @PgGraph(write: "upsert", conflict: "slug,tenantId") pub saveTask: CheckedTask,
+}
+
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(table: "entries")
+priv struct CheckedEntry {
+    @graft.Object(scalar: "UUID") @PgModel(key: true, format: "text", create: true, aggregate: true) pub id: str,
+    @graft.Object(expose: true) @PgModel(create: true, update: true) pub label: str,
+}
+
+@derive(PgGraph)
+priv struct CheckedEntries {
+    pub entries: CheckedEntry,
+    @PgGraph(aggregate: true) pub entryStats: CheckedEntry,
+    @PgGraph(write: "createMany") pub createEntries: CheckedEntry,
+    @PgGraph(write: "upsert", conflict: "label") pub saveEntry: CheckedEntry,
+    @PgGraph(write: "upsert", conflict: "id") pub saveById: CheckedEntry,
+}
+
+test "live generated schema check covers bulk writes, upserts and aggregates" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("GRAPHED_WRITE_URL") ?? ""
+        assert problems_of<CheckedTasks>(url)? == ""
+        assert problems_of<CheckedEntries>(url)? == """
+            error: CheckedEntry.id: PostgreSQL has no min and max for type uuid, so every aggregate of this model fails. Use `group` alone
+            error: Mutation.createEntries: this create never writes columns of public.entries that are NOT NULL without a default (owner_id)
+            error: Mutation.saveById: this create never writes columns of public.entries that are NOT NULL without a default (owner_id)
+            error: Mutation.saveEntry: no unique index has exactly the columns of `conflict` (label) on public.entries
+            error: Mutation.saveEntry: this create never writes columns of public.entries that are NOT NULL without a default (owner_id)
+            """
+    }
+}

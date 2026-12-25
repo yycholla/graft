@@ -25,12 +25,13 @@ pub struct DocumentConfig {
     /// Most documents stored for clients. Trusted ones do not count. 0 stores none.
     pub entries: u64 = 1000,
     /// Most memory for stored documents, counting 512 bytes for each beside its text.
+    /// A document that needs more than a quarter of this is never stored.
     pub bytes: u64 = 8_388_608,
 }
 
-/// Finds documents by hash for `expand`, which checks every hash and document
-/// before it calls `store`. To share documents between servers, implement this
-/// over a store that all of them reach.
+/// Finds documents by hash for `expand`, `look_up` and `remember`, which check
+/// every hash and document before they call `store`. To share documents between
+/// servers, implement this over a store that all of them reach.
 pub shareable service Documents {
     /// Whether to refuse every document that `find` does not return.
     fn strict() -> bool
@@ -83,20 +84,51 @@ priv fn describe(problem: graft.RequestError) -> str {
 ///
 /// `user` is any text that identifies the caller, as for `limited`. With it, one
 /// user cannot push out the documents of others.
+///
+/// This checks each new document before it stores it. With limits for each user,
+/// call `look_up` and `remember` instead, so that the limits cover that work.
 pub fn expand(r: graft.Registry, req: http.Request, user: str = "") -> Result<http.Request, http.Response> needs { Documents } {
     let call = match read_parameters(req) {
         .Ok(value) => value,
         .Err(refusal) => return .Err(refuse(refusal)),
     }
-    match find_document(r, call, user) {
+    let ready = fill_in(req, call, user)
+    if ready.is_ok() { keep(r, call, user) }
+    ready
+}
+
+/// Like `expand`, but only look the document up. Call `remember` later to store a new one.
+pub fn look_up(req: http.Request, user: str = "") -> Result<http.Request, http.Response> needs { Documents } {
+    match read_parameters(req) {
+        .Ok(call) => fill_in(req, call, user),
+        .Err(refusal) => .Err(refuse(refusal)),
+    }
+}
+
+/// Store the document of a request that `look_up` returned, if the client sent
+/// its hash too. Call this inside `limited` and `limited_stream`.
+pub fn remember(r: graft.Registry, req: http.Request, user: str = "") needs { Documents } {
+    if read_parameters(req) is .Ok(call) { keep(r, call, user) }
+}
+
+priv fn fill_in(req: http.Request, call: Call, user: str) -> Result<http.Request, http.Response> needs { Documents } {
+    match find_document(call, user) {
         .Ok(.Some(text)) => .Ok(with_text(req, call, text)),
         .Ok(.None) => .Ok(copy_request(req)),
         .Err(refusal) => .Err(refuse(refusal)),
     }
 }
 
+priv fn keep(r: graft.Registry, call: Call, user: str) needs { Documents } {
+    if call.extensions == .Null || call.hash_only || Documents.strict() { return }
+    let .Ok(hash) = read_hash(call.extensions) else { return }
+    if document_hash(call.query) != hash || Documents.find(hash, user).is_some() { return }
+    // `respond` explains what is wrong with a document that does not pass.
+    if r.check(call.query).is_empty() { Documents.store(hash, call.query, user) }
+}
+
 // The text to add to the request, or `.None` when it already has its own.
-priv fn find_document(r: graft.Registry, call: Call, user: str) -> Result<Option<str>, Refusal> needs { Documents } {
+priv fn find_document(call: Call, user: str) -> Result<Option<str>, Refusal> needs { Documents } {
     let strict = Documents.strict()
     if call.extensions == .Null {
         if strict && Documents.find(document_hash(call.query), user).is_none() { return .Err(not_listed()) }
@@ -107,16 +139,12 @@ priv fn find_document(r: graft.Registry, call: Call, user: str) -> Result<Option
         .Err(refusal) => return .Err(refusal.clone()),
     }
     if !call.hash_only && document_hash(call.query) != hash { return mismatch("provided sha does not match query") }
-    let known = Documents.find(hash, user)
     if call.hash_only {
+        let known = Documents.find(hash, user)
         if known is .None { return .Err(hash_refusal(call, "PersistedQueryNotFound", graft.PERSISTED_QUERY_NOT_FOUND)) }
         return .Ok(known)
     }
-    if known is .None {
-        if strict { return .Err(not_listed()) }
-        // `respond` explains what is wrong with a document that does not pass.
-        if r.check(call.query).is_empty() { Documents.store(hash, call.query, user) }
-    }
+    if strict && Documents.find(hash, user).is_none() { return .Err(not_listed()) }
     .Ok(.None)
 }
 
@@ -279,7 +307,7 @@ priv fn take_down(mut s: Archive, hash: str, user: str) -> Option<str> {
 priv fn put_up(mut s: Archive, config: DocumentConfig, hash: str, text: str, owner: str) {
     let bytes = cost(text)
     // Another worker can have stored it since `find`.
-    if config.entries == 0 || bytes > config.bytes || s.all.contains_str(hash) { return }
+    if config.entries == 0 || bytes > config.bytes / 4 || s.all.contains_str(hash) { return }
     while s.total.entries >= config.entries { remove_one(mut s, owner, 1, config.entries, { share => share.entries }) }
     while s.total.bytes > config.bytes - bytes { remove_one(mut s, owner, bytes, config.bytes, { share => share.bytes }) }
     s.uses += 1
@@ -292,7 +320,7 @@ priv fn put_up(mut s: Archive, config: DocumentConfig, hash: str, text: str, own
 // quarters, which leaves room for new ones to prove themselves.
 priv fn remove_one(mut s: Archive, newcomer: str, size: u64, limit: u64, measure: |Share| -> u64) {
     let owner = ""
-    if measure(s.shares.get_cloned_str("") ?? Share {}) <= limit / 4 * 3 {
+    if measure(s.shares.get_cloned_str("") ?? Share {}) <= limit / 4 * 3 + limit % 4 * 3 / 4 {
         let most: u64 = 0
         s.shares.for_each { name, share => {
             let held = measure(share) + (if name == newcomer { size } else { 0 })

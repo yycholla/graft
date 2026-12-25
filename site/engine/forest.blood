@@ -177,7 +177,7 @@ priv fn hill(depth: u64, x: f32, w: f32, h: f32) -> f32 {
 /// Writes one tone per pixel. Zero is empty sky.
 priv fn wood(depth: u64, w: u64, mut tones: [u8], mut z: [f32], mut light: [f32]) {
     let cells = tones.len()
-    if w == 0 || cells % w != 0 || z.len() != cells || light.len() != cells { return }
+    if w == 0 || cells == 0 || cells % w != 0 || z.len() != cells || light.len() != cells { return }
     let h = cells / w
     for d in mut z { d = -1.0 }
     for l in mut light { l = 0.0 }
@@ -201,8 +201,9 @@ priv fn wood(depth: u64, w: u64, mut tones: [u8], mut z: [f32], mut light: [f32]
 priv fn sample(field: [f32], w: u64, h: u64, x: f32, y: f32) -> f32 {
     let px = std.num.clamp(x, 0.0, (w - 1).to_f32() - 0.001)
     let py = std.num.clamp(y, 0.0, (h - 1).to_f32() - 0.001)
-    let i = px.to_u64()
-    let j = py.to_u64()
+    // In a very wide grid, f32 is too coarse for the 0.001 above.
+    let i = std.num.min(px.to_u64(), w - 2)
+    let j = std.num.min(py.to_u64(), h - 2)
     let u = px - i.to_f32()
     let v = py - j.to_f32()
     let k = j * w + i

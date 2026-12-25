@@ -160,6 +160,56 @@ test "only documents that fit the schema and its limits are stored" {
     }
 }
 
+// Keeps storing inside the limits of each user.
+priv layer Metered(r: graft.Registry): http.App needs { graft.Access, Kiosk, Documents, UserQuota } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { routes(mut b, "/graphql", 0, 1)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let ready = match look_up(req, "ada") {
+            .Ok(value) => value,
+            .Err(refusal) => return refusal,
+        }
+        limited("ada") {
+            remember(r, ready, "ada")
+            provide { Kiosk.Routes } { respond(r, ready) }
+        }
+    }
+}
+
+test "a user over the limit cannot make the server check and store documents" {
+    let limits = UserLimits { per_minute: 60, burst: 2 }
+    provide {
+        std.sys.Clock.Test, graft.Unrestricted, Kiosk.Fixed, std.sys.Random.Fixed, UserQuota.Memory(limits),
+        Documents.Memory(DocumentConfig {}, TrustedDocuments {}), Metered(Kiosk.schema()?),
+    } {
+        let hash = document_hash("{broken}")
+        // Only documents that fit the schema are stored, and each request costs one permit.
+        assert post(both("{missing}", document_hash("{missing}"))).status == 422
+        assert post(both("{broken}", hash)).status == 294
+        let late = "{again:broken}"
+        assert post(both(late, document_hash(late))).status == 429
+        assert Documents.find(document_hash("{missing}"), "ada").is_none()
+        assert Documents.find(document_hash(late), "ada").is_none()
+        std.sys.Clock.Test.advance(std.time.millis(1000))
+        assert post(by_hash(hash)).status == 294
+        assert post(by_hash(hash)).status == 429
+        assert text(post(both(late, hash))).contains("provided sha does not match query")
+        // A request can come here without `look_up`, so the hash is checked again.
+        let wire = std.bytes.Bytes.new()
+        let forged = both(late, hash)
+        wire.push_str("POST /graphql HTTP/1.1\r\nHost: x\r\n${TYPE}Content-Length: ${forged.len()}\r\n\r\n$forged")
+        provide { Forgetful(Kiosk.schema()?) } { assert http.call_raw(wire, http.Config {}).status == 204 }
+        assert Documents.find(document_hash(late), "ada").is_none()
+    }
+}
+
+priv layer Forgetful(r: graft.Registry): http.App needs { Documents } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { routes(mut b, "/graphql", 0, 1)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        remember(r, req, "ada")
+        http.Response.status(204)
+    }
+}
+
 test "the access policy is asked for stored documents" {
     let first = Kiosk.schema()?
     let trusted = load_documents(first, "{\"${document_hash("{broken}")}\":\"{broken}\"}")?
@@ -253,19 +303,19 @@ test "the document that was unused for longest goes first" {
 
 test "text and overhead count towards the bytes" {
     let s = empty_archive()
-    let config = DocumentConfig { bytes: 3 * OVERHEAD + 300 }
-    for i in 0..3 { put_up(mut s, config, "$i", "x".repeat(100), "") }
-    assert held(s, 9) == "0 1 2"
+    let config = DocumentConfig { bytes: 5 * (OVERHEAD + 100) }
+    for i in 0..5 { put_up(mut s, config, "$i", "x".repeat(100), "") }
+    assert held(s, 9) == "0 1 2 3 4"
     // One byte more than one place, so two must go.
-    put_up(mut s, config, "3", "x".repeat(101), "")
-    assert held(s, 9) == "2 3"
-    put_up(mut s, config, "4", "x".repeat(700), "")
-    assert held(s, 9) == "3 4"
+    put_up(mut s, config, "5", "x".repeat(101), "")
+    assert held(s, 9) == "2 3 4 5"
+    // The largest that is stored takes a quarter.
+    let most = config.bytes / 4 - OVERHEAD
+    put_up(mut s, config, "6", "x".repeat(most), "")
+    assert held(s, 9) == "3 4 5 6"
     assert s.total.bytes <= config.bytes
-    // Larger than everything, so it must not empty the store.
-    let before = s.total.entries
-    put_up(mut s, config, "5", "x".repeat(5000), "")
-    assert s.total.entries == before && !s.all.contains_str("5")
+    for size in [most + 1, 5000] { put_up(mut s, config, "7", "x".repeat(size), "") }
+    assert held(s, 9) == "3 4 5 6"
 }
 
 test "one user cannot push out the documents of others" {
@@ -276,11 +326,22 @@ test "one user cannot push out the documents of others" {
     for i in 2..100 { put_up(mut s, config, "$i", "text", "eve") }
     assert held(s, 100) == "0 1 94 95 96 97 98 99"
     // By size as well.
-    let small = DocumentConfig { bytes: 4 * (OVERHEAD + 100) }
+    let small = DocumentConfig { bytes: 4 * (OVERHEAD + 300) }
     let t = empty_archive()
     put_up(mut t, small, "0", "x".repeat(100), "ada")
     for i in 1..50 { put_up(mut t, small, "$i", "x".repeat(300), "eve") }
-    assert t.all.contains_str("0")
+    assert held(t, 50) == "0 47 48 49"
+}
+
+test "one large document of a new user leaves most others in place" {
+    let s = empty_archive()
+    let config = DocumentConfig { bytes: 40 * (OVERHEAD + 8) }
+    for i in 0..40 { put_up(mut s, config, "$i", "x".repeat(8), "ada") }
+    for i in 0..20 { assert take_down(mut s, "$i", "lin").is_some() }
+    let sizes: Vec<u64> = [config.bytes - OVERHEAD, config.bytes / 4 - OVERHEAD]
+    for i in 0..2 { put_up(mut s, config, "9$i", "x".repeat(sizes[i]), "eve") }
+    for i in 0..20 { assert s.all.contains_str("$i") }
+    assert s.total.entries == 31
 }
 
 test "documents that two users have used are kept over those of one" {
@@ -293,6 +354,15 @@ test "documents that two users have used are kept over those of one" {
     }
     for i in 4..100 { put_up(mut s, config, "$i", "text", "eve") }
     assert held(s, 100) == "0 1 2 3 96 97 98 99"
+    // Three quarters of seven places are five, and a part of one.
+    let t = empty_archive()
+    let odd = DocumentConfig { entries: 7 }
+    for i in 0..5 {
+        put_up(mut t, odd, "$i", "text", "ada")
+        assert take_down(mut t, "$i", "lin") == .Some("text")
+    }
+    for i in 5..20 { put_up(mut t, odd, "$i", "text", "eve") }
+    assert held(t, 20) == "0 1 2 3 4 18 19"
     // Common documents cannot keep new ones out for good.
     for i in 100..200 {
         put_up(mut s, config, "$i", "text", "ada")
@@ -306,7 +376,7 @@ test "documents that two users have used are kept over those of one" {
 test "tallies match the stored documents and stay inside the limits" (seed: u64) {
     let rng = std.rand.seeded(seed)
     let s = empty_archive()
-    let config = DocumentConfig { entries: 1 + rng.below(12), bytes: 600 + rng.below(8000) }
+    let config = DocumentConfig { entries: 1 + rng.below(12), bytes: 2400 + rng.below(8000) }
     for _ in 0..200 {
         let hash = "${rng.below(30)}"
         let user = ["", "ada", "lin", "eve"][rng.below(4)]

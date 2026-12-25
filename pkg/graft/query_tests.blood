@@ -136,3 +136,29 @@ test "generated resolver respects field authorization and directive exclusion" {
         assert r.execute("{hello @skip(if:true)}", "{}")? == r#"{"data":{}}"#
     }
 }
+
+// Leads back to the query root.
+@derive(Copy)
+priv struct Again {}
+
+impl QueryOutput for Again {
+    fn output_type() -> OutputType { OutputType { ty: TypeRef { name: "Query", required: true } } }
+    fn output(value: Again) -> Result<std.json.Value, Fault> { .Ok(std.json.object().finish()) }
+}
+
+@derive(Query)
+priv service Loops {
+    fn hello() -> str
+    fn again() -> Vec<Again>
+}
+
+priv layer Loops.Live: Loops {
+    fn hello() -> str { "Hi" }
+    fn again() -> Vec<Again> { [Again {}, Again {}] }
+}
+
+test "a root field answers every parent of a batch" {
+    provide { Unrestricted, Loops.Live, Loops.Routes } {
+        assert Loops.schema()?.execute("{again{hello}}", "{}")? == r#"{"data":{"again":[{"hello":"Hi"},{"hello":"Hi"}]}}"#
+    }
+}

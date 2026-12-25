@@ -1,20 +1,31 @@
 gdev.ratchet rejects replacements even with an unchanged count
 graft.a client schema reports the server's own problems
 graft.a code cannot break out of the response
+graft.a custom scalar literal is not weighed past the values limit
+graft.a deeply nested default survives the trip
+graft.a depth above the maximum is lowered wherever limits enter
 graft.a document that repeats shared fragments validates in bounded time
 graft.a planned execution is reported and errors of dropped branches are not counted
 graft.a read-only request cannot reach the mutation root through other types
+graft.a read-only subscription cannot reach the mutation root
+graft.a refusal stays small, whatever the client wrote
 graft.a response that is not introspection says what is missing
+graft.a root field answers every parent of a batch
 graft.a schema survives the trip through introspection
 graft.a shared fragment reports its error once
+graft.a subscriber may have a number of bytes waiting
+graft.a subscriber that is always behind keeps its order in bounded memory
+graft.a subscription pays for every directive and stops when the report is full
 graft.a type header accepts only its own attributes
 graft.a waiting source keeps the subscription open
 graft.abstract fields check concrete policies and compact mixed list error paths
 graft.access policy can reject schema discovery through aliases and fragments
+graft.an event over the limit is delivered when nothing else waits
 graft.argument records keep their defaults only when the client omits them
 graft.coercion rejects malformed and incompatible inputs
 graft.comments are published only with docs: true
 graft.custom scalar literals count towards the values limit
+graft.defaults that are not JSON are refused
 graft.derive typed fields
 graft.derived enum and string codec
 graft.derived fields use enum names and custom numeric mappings
@@ -28,30 +39,47 @@ graft.derived query routes
 graft.derived recursive inputs describe and bind themselves
 graft.derived schemas take request limits
 graft.each event of a subscription is one operation
+graft.equal arguments of implementing types are bound once
 graft.every batch and operation is reported once with schema names
+graft.every document has its own key for tables of names
 graft.explorer.Down remembers its column over a short line
+graft.explorer.a built-in scalar stays a scalar when a schema redefines it
 graft.explorer.a changing tree starts at the old shape and ends at the new one
+graft.explorer.a click past the end lands at the end
 graft.explorer.a desk learns its schema, builds a query, runs it and remembers it
 graft.explorer.a late answer to an earlier question changes nothing
 graft.explorer.a mistake can be visited and repaired
+graft.explorer.a path that the schema lacks changes nothing
 graft.explorer.a read-only pane moves and copies but never changes
 graft.explorer.a recursive schema stays within the row limit
 graft.explorer.a response tree keeps null apart from values and counts what it hides
 graft.explorer.a server that refuses says what to do, and an older one is asked again
+graft.explorer.a set beyond the deepest level is skipped whole
 graft.explorer.a ticked argument becomes a variable, and names never clash
 graft.explorer.a type's fields grow in order and red follows the query
 graft.explorer.an operation of another kind goes at the end
+graft.explorer.an unfinished list is cut without what follows it
+graft.explorer.any order of tokens has an outline
+graft.explorer.arguments count toward the row limit
 graft.explorer.brackets pair, close over themselves and wrap a selection
 graft.explorer.broken variables are kept and reported
+graft.explorer.each operation keeps the variables that it still uses
 graft.explorer.edits leave the rest of a handwritten query alone
 graft.explorer.every single tick gives a query that the schema accepts
 graft.explorer.headers are read line by line, and comments are left out
+graft.explorer.ink reaches the bottom left of a tall tree
 graft.explorer.keys edit as people expect
+graft.explorer.long keys do not add up in the paths of a response tree
 graft.explorer.missing and malformed variables are problems too
 graft.explorer.no key sequence leaves the caret inside a character
+graft.explorer.nothing is written into a comment
 graft.explorer.offers follow the type at the caret, also in unfinished text
+graft.explorer.one tick fills in a bounded number of members
 graft.explorer.only near names are repairs
+graft.explorer.operations never share a variable by accident
+graft.explorer.pasted lines may end in any way
 graft.explorer.possible types become inline fragments
+graft.explorer.problems are those of the operation at the caret
 graft.explorer.problems point at the mistake and offer the nearest name
 graft.explorer.remote.a token only travels encrypted or within this machine
 graft.explorer.remote.the request body is what GraphQL over HTTP asks for
@@ -60,6 +88,7 @@ graft.explorer.rows follow the open fields, the query and its arguments
 graft.explorer.scrolling follows the caret and stops at the ends
 graft.explorer.search finds types and fields, with prefixes first
 graft.explorer.selected lines indent and outdent together
+graft.explorer.several variables leave one list together
 graft.explorer.the caret names the field and argument under it
 graft.explorer.the outline follows fields, aliases, arguments and fragments
 graft.explorer.ticks write a whole query and unticks take it away
@@ -67,6 +96,7 @@ graft.explorer.tips on one side never share a line
 graft.explorer.tokens cover every byte that is not space
 graft.explorer.typing offers names, and one undo takes back the whole word
 graft.explorer.unfinished text still has an outline
+graft.explorer.what stood on both sides of a cut stays apart
 graft.expose: false keeps a field and its value out
 graft.field errors include alias and list path and preserve siblings
 graft.field policy partitions batches and compacts list paths per request
@@ -74,6 +104,7 @@ graft.fragment work is bounded across distinct response parents
 graft.generated registration rejects unknown owners and projected field collisions
 graft.generated resolver respects field authorization and directive exclusion
 graft.generated schemas accept explicit custom codecs and refuse missing ones
+graft.hidden entries and long input objects cost nothing at every use
 graft.http.Body MUST: Accept picks the supported type with the highest priority
 graft.http.Body MUST: Content-Type, charset and length are sent, and HEAD has no body
 graft.http.Body MUST: repeated Accept lines form one list
@@ -111,10 +142,14 @@ graft.http.a place is freed when the client left before its stream was collected
 graft.http.a refusal is a GraphQL error and the place is free after the answer
 graft.http.a refusal waits until its thread is free
 graft.http.a stream ends only when its seat is free
+graft.http.a stream that nobody collected does not delay the stop
+graft.http.a subscription over GET cannot reach the mutation root
 graft.http.a subscription that fails to start is reported as refused
+graft.http.a user over the limit cannot make the server check and store documents
 graft.http.a wrong hash or a damaged extension is refused and stores nothing
 graft.http.access denial maps to 403 without resolver calls
 graft.http.an endpoint without the feature says so and still runs texts
+graft.http.any code of an application's own quota gives valid JSON
 graft.http.atomic endpoint rolls back and hides commit failures
 graft.http.damaged persisted requests always get a response
 graft.http.damaged requests always get a response
@@ -124,10 +159,12 @@ graft.http.extreme limits neither trap nor let everything through
 graft.http.interrupted topics end every subscriber after its waiting events
 graft.http.limits for one user are reported and the response is unchanged
 graft.http.media types are negotiated in both directions
+graft.http.one large document of a new user leaves most others in place
 graft.http.one user cannot push out the documents of others
 graft.http.only a client that names event streams accepts them
 graft.http.only documents that fit the schema and its limits are stored
 graft.http.only idle users are forgotten when all places are taken
+graft.http.places are kept only for as many streams as there can be threads
 graft.http.request errors use the recommended status codes before any resolver
 graft.http.requests that no worker accepted are reported with the others
 graft.http.running requests and streams count separately for each user
@@ -144,6 +181,7 @@ graft.http.the access policy is asked for stored documents
 graft.http.the document that was unused for longest goes first
 graft.http.the handshake stores a document over POST
 graft.http.the handshake works over GET, and mutations stay refused there
+graft.http.the listener for new events never loses a ring
 graft.http.topics deliver in order to their own subscribers and never reuse a stream id
 graft.http.topics end a subscriber that falls behind after its waiting events
 graft.http.topics wake a waiting subscriber on another thread
@@ -156,6 +194,8 @@ graft.invalid enum definitions and leaf type collisions fail registration
 graft.invalid schema inputs fail at registration
 graft.limits follow the registry
 graft.locations count characters and all line endings
+graft.locations of many errors take one pass over the document
+graft.long names and numbers count towards the values limit at every use
 graft.metadata fields have an allowance of their own
 graft.multi root batching aliases context and argument isolation
 graft.mutation aliases execute serially and merged keys write once
@@ -163,6 +203,7 @@ graft.mutation introspection operation selection and query isolation
 graft.mutation root cannot be returned by a query or used as both roots
 graft.mutations report each write and an atomic mutation reports what failed
 graft.nested inputs use the published name of a hand-written type
+graft.nested object literals are not copied at every level
 graft.non-null violation bubbles to the operation root
 graft.observation changes no response
 graft.observe.both consumers hear the same reports
@@ -172,6 +213,7 @@ graft.observe.names and codes that clients can influence never add more than a f
 graft.observe.nothing is lost when several threads record at once
 graft.observe.the slow log prints one line for each slow operation with its slowest fields
 graft.omission and explicit null have different semantics
+graft.one conflict is reported once, in document order
 graft.only id, scalar and expose expose a field
 graft.only the slowest batches are kept, slowest first
 graft.operation kind follows the chosen operation
@@ -363,7 +405,10 @@ graft.spec 7.2 a scalar cannot write text that is not a JSON number
 graft.statements belong to the field whose resolver ran them
 graft.strict execution refuses denied reads, and writes before they run
 graft.surrogate checks tolerate malformed JSON
+graft.the cost of an argument does not grow with the groups that read it
 graft.the fields limit counts only the executed operation
+graft.the largest limits hold
+graft.the size of an event covers its small values
 graft.the values limit counts variables at every use
 graft.transaction failures never return successful mutation data
 graft.transaction starts only after operation selection validation and authorization
@@ -377,6 +422,7 @@ graft.uses of one enum agree and a declared enum wins
 graft.validate against an independent schema with multiple root fields
 graft.validation reports independent errors together up to a cap
 graft.variable types preserve nullability at each list level
+graft.wake-ups do not pile up
 graphed.SQL scope filters before pagination and applies to child batches
 graphed.a bulk create assigns keys for each row and other values once
 graphed.a bulk create is one ordered statement with one payload
@@ -385,27 +431,42 @@ graphed.a change that the subscriber may not see gives no event
 graphed.a column names each period once
 graphed.a denied model has nothing to count
 graphed.a failed read or a lost connection interrupts the stream
+graphed.a foreign table can be read but not merged into
 graphed.a generated graph publishes enum documentation
 graphed.a hard delete gives no event because no policy can be checked
 graphed.a matching database gives no problems in four bound statements
 graphed.a missing table is reported once and hides nothing else
 graphed.a not-null domain matters only to a create without a default
+graphed.a number that JSON cannot hold is a field error and not null
+graphed.a page accepts every cursor that it hands out
+graphed.a plain relationship list hands out a bounded number of rows
 graphed.a policy without a topic refuses the subscription
 graphed.a refused column fails only where a query selects it
+graphed.a related row without a parent is an error
+graphed.a relationship finds a uuid in any spelling
 graphed.a root and a relationship with one page type count separately
+graphed.a single relationship needs a unique key
+graphed.a soft delete needs a column that can hold a time
+graphed.a sorted column needs an order and not only equality
+graphed.a stream id that leaves no room for the field is refused
 graphed.a total binds its filter and applies the policy and soft delete
 graphed.a trigger may supply what a create omits
+graphed.a uuid relationship needs parent keys that can be a uuid
 graphed.a watched model adds a subscription root and a change type
 graphed.a watched model needs a key
 graphed.a wider unique index does not make the key unique
 graphed.aggregates describe only columns that opted in
 graphed.aliases and merged selections share reads and escape text
 graphed.aliases of one aggregate share a statement with all their values
+graphed.aliases of one list hold a bounded number of rows together
 graphed.all parents together read a bounded number of groups
 graphed.all parents together read a bounded number of rows
+graphed.an input that accepts null warns for a column that does not
 graphed.an older policy refuses every broad write
 graphed.an unreadable catalog warns, and a lost connection fails
+graphed.an unsigned field cannot hold negative values
 graphed.an upsert guards the stored row and says nothing about it
+graphed.an upsert needs an index on the same set of columns
 graphed.an upsert needs the create and the update permission
 graphed.assigned columns stay out of inputs and reach the policy check
 graphed.atomic generated mutations share SQL state and roll back nullable errors
@@ -455,8 +516,11 @@ graphed.operation selection precedes SQL and isolates relationship reads
 graphed.opted-in columns get filter and order types
 graphed.page aliases authorize only selected parents and skip empty relationship reads
 graphed.pagination variables and aliases share one SQL read
+graphed.parents that share a key count its groups each time
+graphed.parents that share a key count its rows each time
 graphed.parents without a key get an empty page
 graphed.periods group in the given time zone
+graphed.pg.a server that never answers LISTEN counts as lost
 graphed.pg.only objects with a topic are forwarded
 graphed.plain relationship lists accept a limit
 graphed.postgres resolver keeps driver failures private
@@ -476,7 +540,11 @@ graphed.shared root batches preserve public policy rows and enforce child field 
 graphed.single object requires exactly one row
 graphed.skipped root and relationship fragments avoid database work
 graphed.statements are reported with their field, rows, transaction and failure
+graphed.text keys need one spelling
+graphed.the policy decides about the graph's own filter
+graphed.the utc format keeps an infinite timestamp as text
 graphed.totalCount repeats a relationship filter
+graphed.totalCount repeats the graph's own filter
 graphed.types that convert themselves are left alone
 graphed.unlisted write inputs fail before SQL
 graphed.update and delete stay inside the read scope
@@ -485,11 +553,13 @@ graphed.updates and deletes by filter count, check and change in one statement
 graphed.views have no indexes or not-null columns to compare
 graphed.write policy denies before SQL and scopes both row versions
 graphed.write registration requires keys, allowlists and a separate root
+notes.a member over the limit cannot store queries
 notes.members cannot delete and cannot read another email
 notes.one request cannot run an unbounded number of statements
 notes.only administrators can search for an email address
 notes.session tokens are hashed before they reach SQL
 notes.subscribers follow only the notes of their own tenant
+orchard.a depth with no height grows nothing
 orchard.a filter sees only the notes that its reader may read
 orchard.a list of trees asks for each related field once
 orchard.a mistake is refused before any resolver runs
@@ -500,11 +570,14 @@ orchard.a wide response stops at the leaf limit and counts the rest
 orchard.an atomic mutation rolls back the graft that took
 orchard.every depth of the forest leaves sky above and ground below
 orchard.fog clears around the cursor and closes again
+orchard.fog stays inside a very wide window
 orchard.ink prints red and bone, and leaves the rest clear
 orchard.the bleeding tree stands alone, in the gap that the others leave
+orchard.the halftone goes on below any height
 orchard.the policy refuses a field, hides a value or drops an object
 orchard.the walker has six different poses, each inside its own frame
 server.server authenticates before running GraphQL
+server.the board keeps a bounded number of short messages
 viewer.standalone viewer
 viewer.typed ID binding rejects opaque keys on numeric resolvers with an alias path
 viewer.typed viewer derives field arguments and resolves exposed properties

@@ -47,3 +47,25 @@ test "tokens cover every byte that is not space" {
     }
     assert last == source.len() - 2
 }
+
+test "any order of tokens has an outline" {
+    let parts: Vec<str> = ["{", "}", "(", ")", "[", "]", ":", "=", "...", "on", "$$v", "@d", "a", "query", "fragment", "1", "\"x\"", "!"]
+    let seed: u64 = 1
+    for round in 0..3000 {
+        // Half of the texts begin inside a variable list, which is the loop with the most exits.
+        let source = if round % 2 == 0 { "query($$v" } else { "" }
+        for _ in 0..round % 12 + 1 {
+            seed = seed * 48271 % 2147483647
+            source.push(" ")
+            source.push(parts[seed % parts.len()])
+        }
+        for p in outline(source).picks { assert p.span.at < p.span.end && p.span.end <= source.len() }
+    }
+}
+
+test "a set beyond the deepest level is skipped whole" {
+    let o = outline("{ a ${"{ a ".repeat(5000)}${"}".repeat(5000)} last }")
+    assert o.picks.len() == MAX_DEPTH + 1
+    assert o.picks[MAX_DEPTH].path == "last"
+    assert outline("{ a ".repeat(5000)).picks.len() == MAX_DEPTH
+}

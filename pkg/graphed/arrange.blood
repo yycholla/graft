@@ -236,7 +236,7 @@ priv struct Budget {
 priv fn arrange(t: Target, edges: Vec<PgEdge>, spec: PgGraphAttrs, args: std.json.Value) -> Arrangement needs { SqlAccess } fails { BadArguments } {
     let filter = args.get("filter") ?? .Null
     let left = Budget {}
-    // `filter` and `column` on the graph belong to the caller.
+    // The graph's own filter is `own_filter`.
     let clause = if filter == .Null || spec.filter != "" { sql"TRUE" } else { filter_sql(t, edges, filter, mut left)? }
     Arrangement { filter: clause, terms: chosen_terms(t, spec, args.get("orderBy") ?? .Null)? }
 }

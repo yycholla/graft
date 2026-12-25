@@ -173,3 +173,61 @@ type __Directive { name: String! description: String isRepeatable: Boolean! loca
 
 """
 }
+
+// `hidden` deprecated entries of every kind, and defaults of a large input object.
+priv fn crowded(hidden: u64) -> Registry fails { SchemaError } {
+    let old: Option<str> = .Some("old")
+    let values: Vec<str> = ["NEW"]
+    let notes: Vec<EnumNote> = []
+    let members: Vec<Input> = [Input { name: "new", ty: iref("Int") }]
+    let args: Vec<Input> = [Input { name: "new", ty: iref("Filter"), fallback: ijson("{}") }]
+    let fields: Vec<Field> = [Field { name: "new", ty: iref("Crowd") }]
+    for i in 0..hidden {
+        values.push("OLD_$i")
+        notes.push(EnumNote { value: "OLD_$i", deprecated: old.clone() })
+        members.push(Input { name: "old$i", ty: iref("Int"), deprecated: old.clone() })
+        args.push(Input { name: "old$i", ty: iref("Int"), deprecated: old.clone() })
+        fields.push(Field { name: "old$i", ty: iref("Int"), deprecated: old.clone() })
+    }
+    fields[0].args = args.clone()
+    let root: Vec<Field> = []
+    for i in 0..20 { root.push(Field { name: "f$i", ty: iref("Crowd"), args: [Input { name: "code", ty: iref("Code") }, Input { name: "filter", ty: iref("Filter"), fallback: ijson("{}") }] }) }
+    Registry.build(Schema {
+        objects: [ObjectType { name: "Query", fields: root }, ObjectType { name: "Crowd", fields }],
+        enums: [EnumType { name: "Code", values, notes }], inputs: [InputObject { name: "Filter", fields: members }],
+        directives: [DirectiveDef { name: "crowd", args, locations: ["FIELD"] }],
+    })?
+}
+
+// The lists and defaults that a query can read once for every field of the schema.
+@budget(max_steps: 700000)
+priv fn read_often(r: Registry) {
+    let crowd = named_type(r, "Crowd")
+    let field = handle("new", "Crowd", 0).finish()
+    let input = handle("new", "Crowd", 0)
+    input.push("in", meta_string("field"))
+    input.push("input", std.json.Value.from_u64(0))
+    let filter = input.finish()
+    let none = std.json.object().finish()
+    for _ in 0..50 {
+        let _ = meta_value(r, "__Type", "fields", none, crowd)
+        let _ = meta_value(r, "__Type", "inputFields", none, named_type(r, "Filter"))
+        let _ = meta_value(r, "__Type", "enumValues", none, named_type(r, "Code"))
+        let _ = meta_value(r, "__Field", "args", none, field)
+        let _ = meta_value(r, "__InputValue", "defaultValue", none, filter)
+        let _ = meta_value(r, "__Directive", "args", none, handle("crowd", "", r.all_directives.len() - 1).finish())
+    }
+}
+
+test "hidden entries and long input objects cost nothing at every use" {
+    let r = crowded(2000)?
+    read_often(r)
+    provide { NoData, Unrestricted } {
+        let text = r.execute("{__type(name:\"Query\"){fields{type{fields{name args{name}}} args{name defaultValue type{enumValues{name} inputFields{name}}}}} __schema{directives{name args{name defaultValue}}}}", "{}")?
+        assert text.contains(r#"{"fields":[{"name":"new","args":[{"name":"new"}]}]}"#) && !text.contains("old") && !text.contains("OLD")
+        assert text.contains(r#"{"name":"filter","defaultValue":"{}","type":{"enumValues":null,"inputFields":[{"name":"new"}]}}"#)
+        assert text.contains(r#"{"name":"crowd","args":[{"name":"new","defaultValue":"{}"}]}"#)
+        let all = r.execute("{__type(name:\"Code\"){enumValues(includeDeprecated:true){name isDeprecated}}}", "{}")?
+        assert all.contains(r#"{"name":"NEW","isDeprecated":false}"#) && all.contains(r#"{"name":"OLD_1999","isDeprecated":true}"#)
+    }
+}

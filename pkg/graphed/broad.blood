@@ -195,7 +195,7 @@ priv fn create_many_query<T: PgModel + sql.Row>(rows: NewRows, allowed: RowScope
     sql"WITH \"#rows\" AS MATERIALIZED ($proposed), \"#done\" AS ($merge) SELECT ${returned_names<T>()} FROM \"#done\" AS d ORDER BY d.\"#n\""
 }
 
-priv fn create_many<T: PgModel + sql.Row + std.Json>(t: Target, spec: PgGraphAttrs, args: std.json.Value) -> Result<std.json.Value, graft.Fault> needs { sql.Db, SqlWrite } fails { sql.Error } {
+priv fn create_many<T: PgModel + sql.Row + std.Json + graft.Object>(t: Target, spec: PgGraphAttrs, args: std.json.Value) -> Result<std.json.Value, graft.Fault> needs { sql.Db, SqlWrite } fails { sql.Error } {
     let allowed = SqlWrite.write_rows(t.model, .Create, args)
     if allowed is .Deny { return .Err(forbidden()) }
     let input = args.get("input") ?? .Null
@@ -213,7 +213,7 @@ priv fn create_many<T: PgModel + sql.Row + std.Json>(t: Target, spec: PgGraphAtt
     if stored.is_empty() { return .Err(forbidden()) }
     // Only a trigger can drop single rows.
     if stored.len() != count { return .Err(graft.fault(graft.INTERNAL, "The database skipped some rows")) }
-    .Ok(pg_json(stored)?)
+    .Ok(pg_rows(stored)?)
 }
 
 // A conflicting row changes only if the caller could also update it. In all
@@ -258,7 +258,7 @@ priv fn upsert_changes(t: Target, target: Vec<str>, created: Vec<Cell>) -> Resul
     .Ok(out)
 }
 
-priv fn upsert<T: PgModel + sql.Row + std.Json>(t: Target, spec: PgGraphAttrs, args: std.json.Value) -> Result<std.json.Value, graft.Fault> needs { sql.Db, SqlAccess, SqlWrite } fails { sql.Error } {
+priv fn upsert<T: PgModel + sql.Row + std.Json + graft.Object>(t: Target, spec: PgGraphAttrs, args: std.json.Value) -> Result<std.json.Value, graft.Fault> needs { sql.Db, SqlAccess, SqlWrite } fails { sql.Error } {
     let .Some(target) = conflict_columns(t.columns, spec.conflict) else { fail .Usage }
     let creates = SqlWrite.write_rows(t.model, .Create, args)
     let updates = SqlWrite.write_rows(t.model, .Update, args)
@@ -279,7 +279,7 @@ priv fn upsert<T: PgModel + sql.Row + std.Json>(t: Target, spec: PgGraphAttrs, a
     // One answer for a refused new row, another tenant's row, a hidden row and a
     // soft-deleted row.
     if rows.is_empty() { return .Err(forbidden()) }
-    .Ok(pg_json(rows[0])?)
+    .Ok(pg_row(rows[0])?)
 }
 
 // One changed row next to the summary of the whole statement. Without changed
@@ -342,7 +342,7 @@ priv fn change_many_query<T: PgModel + sql.Row>(t: Target, action: WriteAction, 
     sql"WITH \"#sum\" AS MATERIALIZED ($summary), \"#done\" AS ($change $matched AND $guard $returning) SELECT ${returned_names<T>()}, s.\"#n\", s.\"#ok\", d.\"#hit\" IS NOT NULL AS \"#hit\" FROM \"#sum\" AS s LEFT JOIN \"#done\" AS d ON TRUE $sorted"
 }
 
-priv fn change_many<T: PgModel + sql.Row + std.Json>(t: Target, edges: Vec<PgEdge>, spec: PgGraphAttrs, action: WriteAction, args: std.json.Value) -> Result<std.json.Value, graft.Fault> needs { sql.Db, SqlAccess, SqlWrite } fails { sql.Error } {
+priv fn change_many<T: PgModel + sql.Row + std.Json + graft.Object>(t: Target, edges: Vec<PgEdge>, spec: PgGraphAttrs, action: WriteAction, args: std.json.Value) -> Result<std.json.Value, graft.Fault> needs { sql.Db, SqlAccess, SqlWrite } fails { sql.Error } {
     let allowed = SqlWrite.write_rows(t.model, action, args)
     if allowed is .Deny { return .Err(forbidden()) }
     let filter = args.get("filter") ?? .Null
@@ -371,7 +371,7 @@ priv fn change_many<T: PgModel + sql.Row + std.Json>(t: Target, edges: Vec<PgEdg
     if !rows[0].kept { return .Err(forbidden()) }
     let items = std.buf.new<std.json.Value>()
     for row in rows {
-        if row.row is .Some(value) { items.push(pg_json(value)?) }
+        if row.row is .Some(value) { items.push(pg_row(value)?) }
     }
     let out = std.json.object()
     out.push("count", graft.int_value(items.len().to_i32()))

@@ -91,7 +91,7 @@ pub memberNotes: NoteRow,
 
 - The size counts for each parent.
 - Every parent has its own cursors. `after` applies to all parents of the field, so continue one parent's list in a query that selects only that parent.
-- **A plain list without `limit` still returns every row.** With `page`, the default is 100 rows for each parent and the most is 1,000.
+- **A plain list without `limit` still returns every row.** More than 100,000 rows for all parents together are an error. With `page`, the default is 100 rows for each parent and the most is 1,000.
 
 ## Create the indexes
 

@@ -30,8 +30,25 @@ test "a response that is not introspection says what is missing" {
         (r#"{"data":{"__schema":{"queryType":{}}}}"#, "queryType.name"),
         (r#"{"__schema":{"queryType":{"name":"Q"},"types":[{"kind":"OBJECT","name":"Q","fields":[{"name":"a"}]}]}}"#, "Q.a.type"),
         (r#"{"__schema":{"queryType":{"name":"Q"},"types":[{"kind":"INPUT_OBJECT","name":"I","inputFields":[{"name":"a","defaultValue":"[1","type":{"kind":"SCALAR","name":"Int"}}]}]}}"#, "I.a.defaultValue"),
+        // Names go into documents, so they must be GraphQL names, and paths need them to differ.
+        (r#"{"__schema":{"queryType":{"name":"Q"},"mutationType":{"name":"é"}}}"#, "mutationType.name"),
+        (r#"{"__schema":{"queryType":{"name":"Q"},"types":[{"kind":"OBJECT","name":"Q","fields":[{"name":"<"}]}]}}"#, "Q.name"),
+        (r#"{"__schema":{"queryType":{"name":"Q"},"types":[{"kind":"UNION","name":"U","possibleTypes":[{"name":"a.b"}]}]}}"#, "U.possibleTypes.name"),
+        (r#"{"__schema":{"queryType":{"name":"Q"},"types":[{"kind":"OBJECT","name":"Q","fields":[{"name":"a","type":{"kind":"SCALAR","name":"1"}}]}]}}"#, "Q.a.name"),
+        (r#"{"__schema":{"queryType":{"name":"Q"},"types":[{"kind":"OBJECT","name":"Q","fields":[{"name":"a","type":{"kind":"OBJECT","name":"Q"}},{"name":"a","type":{"kind":"SCALAR","name":"Int"}}]}]}}"#, "Q.a"),
     ] {
         let .Err(problem) = try Schema.from_introspection(text) else { assert false }
         assert problem.at == place
     }
+}
+
+test "a deeply nested default survives the trip" {
+    let value = "${repeated("[", 100)}true${repeated("]", 100)}"
+    let arg = Input { name: "x", ty: TypeRef { name: "Any" }, fallback: ijson(value) }
+    let server = Registry.build(Schema {
+        scalars: [ScalarCodec { name: "Any", parse: any_value, serialize: any_value }],
+        objects: [ObjectType { name: "Query", fields: [Field { name: "f", ty: TypeRef { name: "Int" }, args: [arg] }] }],
+    })?
+    let client = Registry.build(Schema.from_introspection(asked(server, INTROSPECTION))?)?
+    assert client.sdl().contains("x: Any = $value")
 }

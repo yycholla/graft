@@ -10,7 +10,8 @@ pub struct ListenConfig {
     /// How often to look for notifications. This is the most delay it adds.
     pub poll_ms: u64 = 50,
     /// After this long without a notification, send one through `sql.Db`. If
-    /// none arrives for as long again, the connection counts as lost.
+    /// none arrives for as long again, the connection counts as lost. A server
+    /// that takes this long to accept the listener is lost too.
     pub beat_ms: u64 = 15000,
     pub retry_ms: u64 = 1000,
 }
@@ -48,13 +49,32 @@ pub fn listen(config: ListenConfig, stop: std.sync.WaitFlag, report: |ListenEven
 // Clamped, because the multiplication could overflow.
 priv fn nanos(ms: u64) -> u64 { std.num.clamp<u64>(ms, 1, 3600000) * 1000000 }
 
+// Fails a read that stays silent for `most` nanoseconds. `pg` has a deadline for
+// the sign-in, but none for a statement.
+priv layer Impatient(most: u64): std.sys.Net needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        let start = std.sys.Clock.now()
+        // A signal can end a wait early.
+        while std.sys.Poll.wait(mut poll, mut events, .Some(most))? == 0 {
+            if std.sys.Clock.now() - start >= most { fail std.sys.IoError { kind: .TimedOut, path: "" } }
+        }
+        std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+    }
+    ..
+}
+
 // Uses one connection. Returns when stopped and fails when the connection is lost.
 priv fn follow(config: ListenConfig, stop: std.sync.WaitFlag, ready: || -> ())
     needs { graft.Topics, sql.Db, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error }
 {
     let conn = pg.connect(config.pg)?
     defer conn.close()
-    conn.listen(config.channel)?
+    // The heartbeat below cannot notice a server that never answers this.
+    provide { Impatient(nanos(config.beat_ms)) } { conn.listen(config.channel)? }
     // Whoever subscribed before this point may have missed something.
     graft.Topics.interrupt()
     ready()

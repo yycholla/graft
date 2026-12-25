@@ -62,7 +62,7 @@ pub shareable service Streams {
     /// Wake the event loop of `handle` for new events, and end all streams once
     /// the server is stopping. Runs on its own thread and returns after `stop`.
     fn watch(handle: http.ServerHandle)
-    /// End every stream and thread.
+    /// End every stream and thread, for good.
     fn stop()
 }
 
@@ -134,15 +134,19 @@ priv struct Seats {
 priv const HIGH_WATER: u64 = 65536
 // The event loop closes a client that has 256 KiB queued, so hand over less.
 priv const CHUNK: u64 = 32768
+// Blood runs at most this many threads in one program.
+priv const MAX_PLACES: u64 = 4096
 // How soon a waiting call looks again without a signal.
 priv const LOOK_MS: u64 = 250
 // The event loop asks for a stream at once. It never does if the client left
 // before a worker took the request, and then nothing reports that either.
 priv const PICKUP_MS: u64 = 5000
 
+priv fn places(config: StreamConfig) -> u64 { std.num.min<u64>(config.streams, MAX_PLACES) }
+
 priv fn seats(config: StreamConfig) -> std.sync.Mutex<Seats> {
     let all: Vec<Seat> = []
-    for _ in 0..config.streams { all.push(Seat {}) }
+    for _ in 0..places(config) { all.push(Seat {}) }
     std.sync.Mutex.new(Seats { all: move all })
 }
 
@@ -153,7 +157,17 @@ priv fn permits(n: u64) -> Vec<std.sync.Semaphore> {
 }
 
 priv fn signals(config: StreamConfig) -> Signals {
-    Signals { work: permits(config.streams), answer: permits(config.streams), room: permits(config.streams), bell: permits(1) }
+    let n = places(config)
+    Signals { work: permits(n), answer: permits(n), room: permits(n), bell: permits(1) }
+}
+
+// Whether the bell rang within `wait`. A ring that comes just after the wait
+// stays for the next call.
+priv fn rung(bell: std.sync.Semaphore, wait: std.time.Duration) -> bool {
+    if !bell.acquire_timeout(1, wait) { return false }
+    // One wake covers everything written before it.
+    while bell.try_acquire_one() {}
+    true
 }
 
 priv fn await_signal(signal: std.sync.Semaphore) {
@@ -182,7 +196,8 @@ priv fn event_head() -> http.ResponseHead {
     http.ResponseHead { status: 200, headers }
 }
 
-/// Holds up to `config.streams` subscriptions. `serve` runs the threads.
+/// Holds up to `config.streams` subscriptions. `serve_streams` runs the threads.
+/// When it returns, the layer is spent: provide a new one to serve again.
 pub layer Streams.Threads(config: StreamConfig): Streams needs { std.sys.Clock } {
     let state: std.sync.Mutex<Seats> = seats(config)
     let signal: Signals = signals(config)
@@ -191,10 +206,7 @@ pub layer Streams.Threads(config: StreamConfig): Streams needs { std.sys.Clock }
 
     fn watch(handle: http.ServerHandle) {
         loop {
-            let rung = signal.bell[0].acquire_timeout(1, std.time.nanos(LOOK_MS * 1000000))
-            // One wake covers everything written before it.
-            while signal.bell[0].try_acquire_one() {}
-            if rung { handle.wake() }
+            if rung(signal.bell[0], std.time.nanos(LOOK_MS * 1000000)) { handle.wake() }
             let stopping = handle.is_stopping()
             let (first, stopped) = state.with { mut s => {
                 let first = stopping && !s.stopping
@@ -210,7 +222,7 @@ pub layer Streams.Threads(config: StreamConfig): Streams needs { std.sys.Clock }
         let conn = meta.conn_id.raw()
         let id = state.with { mut s => admit(mut s, conn, meta, req) }
         if id == 0 { return .Reply(unavailable()) }
-        let i = id % config.streams
+        let i = id % places(config)
         signal.work[i].release(1)
         loop {
             match state.with({ mut s => seat_answer(mut s.all[i], id) }) {
@@ -232,7 +244,7 @@ pub layer Streams.Threads(config: StreamConfig): Streams needs { std.sys.Clock }
     }
 
     fn refuse(out: EventStream, move response: http.Response) {
-        let i = out.id % config.streams
+        let i = out.id % places(config)
         state.with { mut s => {
             if s.all[i].id == out.id && s.all[i].phase is .Opening {
                 s.all[i].phase = .Refused
@@ -242,7 +254,7 @@ pub layer Streams.Threads(config: StreamConfig): Streams needs { std.sys.Clock }
     }
 
     fn open(out: EventStream) -> bool {
-        let i = out.id % config.streams
+        let i = out.id % places(config)
         let now = now_ms()
         state.with { mut s => {
             if s.all[i].id == out.id && s.all[i].phase is .Opening {
@@ -256,7 +268,7 @@ pub layer Streams.Threads(config: StreamConfig): Streams needs { std.sys.Clock }
     }
 
     fn send(out: EventStream, text: str) -> bool {
-        let i = out.id % config.streams
+        let i = out.id % places(config)
         while check_in(state, signal, config, out) {
             let now = now_ms()
             if state.with({ mut s => write_seat(mut s.all[i], text, now) }) {
@@ -271,14 +283,18 @@ pub layer Streams.Threads(config: StreamConfig): Streams needs { std.sys.Clock }
     fn alive(out: EventStream) -> bool { check_in(state, signal, config, out) }
 
     fn finish(out: EventStream) {
-        let i = out.id % config.streams
+        let i = out.id % places(config)
         state.with { mut s => {
             if s.all[i].phase is .Opening {
                 s.all[i].phase = .Refused
                 s.all[i].refusal = .Some(http.Response.status(500))
             }
         } }
-        while !state.with({ mut s => give_up_thread(mut s.all[i], now_ms()) }) { await_signal(signal.room[i]) }
+        while !state.with({ mut s => {
+            // The event loop has ended, so it will not ask for the stream any more.
+            if s.stopped { s.all[i].client = false }
+            give_up_thread(mut s.all[i], now_ms())
+        } }) { await_signal(signal.room[i]) }
         // The client has waited for this, to hear a refusal or the end of its stream.
         signal.answer[i].release(1)
         signal.bell[0].release(1)
@@ -286,8 +302,8 @@ pub layer Streams.Threads(config: StreamConfig): Streams needs { std.sys.Clock }
 
     fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
         let id = flight.raw()
-        if id == 0 || config.streams == 0 { return .Abort }
-        let i = id % config.streams
+        if id == 0 || places(config) == 0 { return .Abort }
+        let i = id % places(config)
         let (step, room) = state.with { mut s => {
             if s.all[i].id != id { (http.PullStep.Abort, false) } else { read_seat(mut s.all[i], mut out) }
         } }
@@ -321,7 +337,7 @@ priv fn alert(signal: Signals) {
 
 // Whether the thread should go on. Sends a heartbeat when one is due.
 priv fn check_in(state: std.sync.Mutex<Seats>, signal: Signals, config: StreamConfig, out: EventStream) -> bool needs { std.sys.Clock } {
-    let i = out.id % config.streams
+    let i = out.id % places(config)
     let now = now_ms()
     let (live, beat) = state.with { mut s => {
         if s.all[i].id == out.id && abandoned(s.all[i], now) { s.all[i].client = false }
@@ -480,7 +496,11 @@ pub fn stream_with(r: graft.Registry, req: http.Request, out: EventStream, step:
             return
         },
     }
-    let s = r.subscribe(call.query, call.operation, call.variables) catch {
+    let s = try {
+        if req.method() is .Get {
+            r.subscribe_query(call.query, call.operation, call.variables)?
+        } else { r.subscribe(call.query, call.operation, call.variables)? }
+    } catch {
         graft.RequestError { error, locations } => {
             let problems = r.check_request(call.query, call.operation, call.variables)
             if problems.is_empty() { problems = [graft.RequestError { error: error.clone(), locations: locations.clone() }] }

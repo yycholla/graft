@@ -133,3 +133,38 @@ test "prepared execution isolates loader edits and rechecks the active policy" {
         }
     }
 }
+
+// `nodes` lists one row of each type, so every level doubles the groups.
+priv layer Twins: Resolver, Counts {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn calls() -> u64 { count.load(.Relaxed) }
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, Fault>> {
+        if field == "name" { let _ = count.fetch_add(1, .Relaxed) }
+        let value = if field == "nodes" { parse_json(r#"[{"__typename":"A"},{"__typename":"B"}]"#) } else { string_value("x") }
+        Vec.filled<Result<std.json.Value, Fault>>(parents.len(), .Ok(move value))
+    }
+}
+
+test "the cost of an argument does not grow with the groups that read it" {
+    let style = Input { name: "style", ty: TypeRef { name: "String" } }
+    let fields: Vec<Field> = [
+        Field { name: "name", ty: TypeRef { name: "String" }, args: [style] },
+        Field { name: "nodes", ty: TypeRef { name: "Node" }.list(true) },
+    ]
+    let r = Registry.build(Schema { interfaces: [ObjectType { name: "Node", fields: fields.clone() }], objects: [
+        ObjectType { name: "Query", fields: fields.clone() },
+        ObjectType { name: "A", interfaces: ["Node"], fields: fields.clone() },
+        ObjectType { name: "B", interfaces: ["Node"], fields },
+    ] })?
+    let q = "query($$s:String $$t:String){nodes{nodes{nodes{nodes{nodes{nodes{a:name(style:$$s) b:name(style:$$s) c:name(style:$$t)}}}}}}}"
+    let size: u64 = 200000
+    let json = "{\"s\":\"${std.text.join(Vec.filled<str>(size, "x"), "")}\",\"t\":\"t\"}"
+    provide { Unrestricted, Twins } {
+        let before = std.perf.heap_bytes()
+        let _ = r.execute(q, json)?
+        // 64 groups, and `a` and `b` share a call in each.
+        assert Counts.calls() == 128
+        // Planning alone makes some 45 copies.
+        assert std.perf.heap_bytes() - before < 60 * size
+    }
+}

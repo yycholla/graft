@@ -36,7 +36,7 @@ priv fn type_at(t: TypeRef, layer: u64) -> TypeRef {
 }
 
 priv struct Variables {
-    priv values: Map<str, std.json.Value> = Map.new(),
+    priv values: std.SecureMap<str, std.json.Value>,
     // Input values built so far. Every use of a variable copies its value.
     priv spent: u64 = 0,
 }
@@ -150,7 +150,7 @@ priv fn marker_name(v: std.json.Value, kind: str) -> Option<str> {
 // object member and becomes null in a list.
 priv fn plain_literal(vars: Variables, v: std.json.Value) -> std.json.Value {
     if marker_name(v, ENUM) is .Some(name) { return .Str { value: name } }
-    if marker_name(v, VARIABLE) is .Some(name) { return vars.values.lookup(name) ?? .Null }
+    if marker_name(v, VARIABLE) is .Some(name) { return vars.values.get_cloned(name) ?? .Null }
     match v {
         .List { items } => {
             let out = std.buf.new<std.json.Value>()
@@ -171,19 +171,27 @@ priv fn plain_literal(vars: Variables, v: std.json.Value) -> std.json.Value {
     }
 }
 
-// What `plain_literal` will copy.
-priv fn weigh_literal(vars: Variables, v: std.json.Value) -> u64 fails { QueryError } {
+// Charge for what `plain_literal` will copy.
+priv fn spend_literal(r: Registry, mut vars: Variables, v: std.json.Value) fails { QueryError } {
     if marker_name(v, VARIABLE) is .Some(name) {
-        let .Some(value) = vars.values.get_view(name) else { return 1 }
-        return weigh(value, std.json.MAX_DEPTH)?
+        let weight = if vars.values.get_view(name) is .Some(value) { weigh(value, std.json.MAX_DEPTH)? } else { 1 }
+        spend(r, mut vars, weight)?
+        return
     }
-    let total: u64 = 1
     match v {
-        .List { items } => { for i in 0..items.len() { total += weigh_literal(vars, items.get(i))? } },
-        .Object { values, .. } => { for i in 0..values.len() { total += weigh_literal(vars, values.get(i))? } },
-        _ => { total = weigh(v, 0)? },
+        .List { items } => {
+            spend(r, mut vars, 1)?
+            for i in 0..items.len() { spend_literal(r, mut vars, items.get(i))? }
+        },
+        .Object { keys, values } => {
+            spend(r, mut vars, 1)?
+            for i in 0..keys.len() {
+                spend(r, mut vars, keys.get(i).len() / 64)?
+                spend_literal(r, mut vars, values.get(i))?
+            }
+        },
+        _ => spend(r, mut vars, weigh(v, 0)?)?,
     }
-    total
 }
 
 /// `literal` values come from a validated document and may hold variables.
@@ -201,7 +209,7 @@ priv fn coerce_layer(r: Registry, mut vars: Variables, t: TypeRef, layer: u64, v
             weight = weigh(value, std.json.MAX_DEPTH)?
         }
         spend(r, mut vars, weight)?
-        return vars.values.lookup(name)
+        return vars.values.get_cloned(name)
     }
     if v is .Null {
         if required_at(t, layer) { fail .InvalidInput { name: t.name.clone() } }
@@ -224,12 +232,12 @@ priv fn coerce_layer(r: Registry, mut vars: Variables, t: TypeRef, layer: u64, v
     }
     if r.codecs.contains(t.name) {
         if literal {
-            spend(r, mut vars, weigh_literal(vars, v)?)?
+            spend_literal(r, mut vars, v)?
             return .Some(leaf_value(r, t.name, plain_literal(vars, v), .Json)?)
         }
         spend(r, mut vars, weigh(v, r.limits.depth - depth)?)?
         if repeated_member(v) is .Some(name) { fail .Duplicate { name } }
-    } else { spend(r, mut vars, if v is .Str { .. } { weigh(v, 0)? } else { 1 })? }
+    } else { spend(r, mut vars, if v is .Str { .. } || v is .Number { .. } { weigh(v, 0)? } else { 1 })? }
     if !literal && v is .Number { value } && integer_text(value.text) is .Some(text) {
         if whole_input(t.name, text) is .Some(result) { return .Some(result.clone()) }
     }
@@ -382,7 +390,7 @@ priv struct VariableProblem {
 }
 
 /// CoerceVariableValues in §6.1.2. The document is valid. Every bad variable is reported.
-priv fn coerce_variables(r: Registry, defs: Vec<VariableDef>, json: str) -> Result<Variables, Vec<VariableProblem>> {
+priv fn coerce_variables(r: Registry, defs: Vec<VariableDef>, json: str, key: std.crypto.SipKey) -> Result<Variables, Vec<VariableProblem>> {
     let data = std.json.Value.Null
     match (try variable_data(r, json)) {
         .Ok(value) => { data = value.clone() },
@@ -401,7 +409,7 @@ priv fn coerce_variables(r: Registry, defs: Vec<VariableDef>, json: str) -> Resu
             if given[j].len() < 2 { given[j].push(i) }
         }
     }
-    let vars = Variables {}
+    let vars = Variables { values: std.SecureMap.with_key<str, std.json.Value>(key) }
     for d in defs {
         if problems.len() >= MAX_PROBLEMS { break }
         let found = given[order.binary_search(d.name) ?? 0].clone()
@@ -430,6 +438,7 @@ priv fn coerce_variables(r: Registry, defs: Vec<VariableDef>, json: str) -> Resu
     .Ok(move vars)
 }
 
+// Code can build a default by hand, so check first that it is JSON.
 priv fn check_inputs(r: Registry, owner: str, fields: Vec<Input>) fails { SchemaError } {
     let names: Set<str> = Set.new()
     for d in fields {
@@ -439,7 +448,7 @@ priv fn check_inputs(r: Registry, owner: str, fields: Vec<Input>) fails { Schema
             fail .UnknownType { name: d.ty.name.clone() }
         }
         if d.fallback is .Some(value) {
-            if !valid_constant(r, d.ty, value) { fail .InvalidDefault { name: d.name.clone() } }
+            if !valid_json(value) || !valid_constant(r, d.ty, value) { fail .InvalidDefault { name: d.name.clone() } }
         } else if d.ty.non_null() && d.deprecated.is_some() {
             fail .InvalidDeprecation { owner: owner.clone(), name: d.name.clone() }
         }

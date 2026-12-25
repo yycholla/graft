@@ -52,7 +52,8 @@ pub const INTROSPECTION_2018: str = r"query Introspection {
 fragment Input on __InputValue { name description defaultValue type { ...Ref } }
 fragment Ref on __Type { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name } } } } } } } }"
 
-/// The response is not an introspection result. `at` names the part that is wrong.
+/// The response is not an introspection result, or holds a name that GraphQL
+/// does not allow or that comes twice in one type. `at` names the part that is wrong.
 pub struct NotIntrospection { pub at: str }
 
 priv fn read_member(v: std.json.Value, key: str) -> Option<std.json.Value> {
@@ -68,6 +69,18 @@ priv fn read_text(v: std.json.Value, key: str) -> Option<str> {
 priv fn need_text(v: std.json.Value, key: str, at: str) -> str fails { NotIntrospection } {
     let .Some(text) = read_text(v, key) else { fail NotIntrospection { at: "$at.$key" } }
     text
+}
+
+// Clients write these names into documents, so only GraphQL names may pass.
+priv fn need_name(v: std.json.Value, at: str) -> str fails { NotIntrospection } {
+    let name = need_text(v, "name", at)?
+    if !name_like(name) { fail NotIntrospection { at: "$at.name" } }
+    name
+}
+
+// No type or argument list has one name twice.
+priv fn need_new(mut seen: Set<str>, name: str, at: str) fails { NotIntrospection } {
+    if !seen.insert(name.clone()) { fail NotIntrospection { at: at.clone() } }
 }
 
 priv fn read_items(v: std.json.Value, key: str) -> Vec<std.json.Value> {
@@ -89,7 +102,7 @@ priv fn read_reason(v: std.json.Value) -> Option<str> {
 
 priv fn read_ref(v: std.json.Value, at: str) -> TypeRef fails { NotIntrospection } {
     let kind = need_text(v, "kind", at)?
-    if kind != "NON_NULL" && kind != "LIST" { return TypeRef { name: need_text(v, "name", at)? } }
+    if kind != "NON_NULL" && kind != "LIST" { return TypeRef { name: need_name(v, at)? } }
     let .Some(inner) = read_member(v, "ofType") else { fail NotIntrospection { at: "$at.ofType" } }
     let out = read_ref(inner, at)?
     if kind == "LIST" { return out.list(false) }
@@ -122,9 +135,11 @@ priv fn read_default(text: str, at: str) -> std.json.Value fails { NotIntrospect
 
 priv fn read_inputs(v: std.json.Value, key: str, owner: str) -> Vec<Input> fails { NotIntrospection } {
     let out: Vec<Input> = []
+    let seen: Set<str> = Set.new()
     for item in read_items(v, key) {
-        let name = need_text(item, "name", owner)?
+        let name = need_name(item, owner)?
         let at = "$owner.$name"
+        need_new(mut seen, name, at)?
         let .Some(ty) = read_member(item, "type") else { fail NotIntrospection { at: "$at.type" } }
         let fallback: Option<std.json.Value> = .None
         if read_text(item, "defaultValue") is .Some(text) { fallback = .Some(read_default(text, "$at.defaultValue")?) }
@@ -135,34 +150,36 @@ priv fn read_inputs(v: std.json.Value, key: str, owner: str) -> Vec<Input> fails
 
 priv fn read_fields(v: std.json.Value, owner: str) -> Vec<Field> fails { NotIntrospection } {
     let out: Vec<Field> = []
+    let seen: Set<str> = Set.new()
     for item in read_items(v, "fields") {
-        let name = need_text(item, "name", owner)?
+        let name = need_name(item, owner)?
         let at = "$owner.$name"
+        need_new(mut seen, name, at)?
         let .Some(ty) = read_member(item, "type") else { fail NotIntrospection { at: "$at.type" } }
         out.push(Field { name, ty: read_ref(ty, at)?, args: read_inputs(item, "args", at)?, description: read_text(item, "description"), deprecated: read_reason(item) })
     }
     out
 }
 
-priv fn read_names(v: std.json.Value, key: str) -> Vec<str> {
+priv fn read_names(v: std.json.Value, key: str, owner: str) -> Vec<str> fails { NotIntrospection } {
     let out: Vec<str> = []
-    for item in read_items(v, key) { if read_text(item, "name") is .Some(name) { out.push(name) } }
+    for item in read_items(v, key) { if read_text(item, "name") is .Some(_) { out.push(need_name(item, "$owner.$key")?) } }
     out
 }
 
 priv fn any_value(v: std.json.Value) -> Option<std.json.Value> from {} { .Some(v.clone()) }
 
 priv fn read_type(v: std.json.Value, mut out: Schema) fails { NotIntrospection } {
-    let name = need_text(v, "name", "types")?
+    let name = need_name(v, "types")?
     let kind = need_text(v, "kind", name)?
     if name.starts_with("__") || builtin(name) { return }
     let description = read_text(v, "description")
     match kind {
         "OBJECT" | "INTERFACE" => {
-            let object = ObjectType { name: name.clone(), description, interfaces: read_names(v, "interfaces"), fields: read_fields(v, name)? }
+            let object = ObjectType { name: name.clone(), description, interfaces: read_names(v, "interfaces", name)?, fields: read_fields(v, name)? }
             if kind == "OBJECT" { out.objects.push(object) } else { out.interfaces.push(object) }
         },
-        "UNION" => out.unions.push(UnionType { name, description, members: read_names(v, "possibleTypes") }),
+        "UNION" => out.unions.push(UnionType { name, description, members: read_names(v, "possibleTypes", name)? }),
         "INPUT_OBJECT" => {
             let fields = read_inputs(v, "inputFields", name)?
             out.inputs.push(InputObject { name, description, one_of: read_flag(v, "isOneOf"), fields })
@@ -171,7 +188,7 @@ priv fn read_type(v: std.json.Value, mut out: Schema) fails { NotIntrospection }
             let values: Vec<str> = []
             let notes: Vec<EnumNote> = []
             for item in read_items(v, "enumValues") {
-                let value = need_text(item, "name", name)?
+                let value = need_name(item, name)?
                 values.push(value.clone())
                 let note = EnumNote { value, description: read_text(item, "description"), deprecated: read_reason(item) }
                 if note.description is .Some(_) || note.deprecated is .Some(_) { notes.push(note) }
@@ -193,14 +210,14 @@ pub fn Schema.from_introspection(response: str) -> Schema fails { NotIntrospecti
     let data = if read_member(whole, "data") is .Some(found) { found.clone() } else { whole.clone() }
     let .Some(source) = read_member(data, "__schema") else { fail NotIntrospection { at: "__schema" } }
     let .Some(root) = read_member(source, "queryType") else { fail NotIntrospection { at: "queryType" } }
-    let out = Schema { query: need_text(root, "name", "queryType")?, description: read_text(source, "description"), allow_root_references: true }
-    if read_member(source, "mutationType") is .Some(found) { out.mutation = read_text(found, "name") }
-    if read_member(source, "subscriptionType") is .Some(found) { out.subscription = read_text(found, "name") }
+    let out = Schema { query: need_name(root, "queryType")?, description: read_text(source, "description"), allow_root_references: true }
+    if read_member(source, "mutationType") is .Some(found) { if read_text(found, "name") is .Some(_) { out.mutation = .Some(need_name(found, "mutationType")?) } }
+    if read_member(source, "subscriptionType") is .Some(found) { if read_text(found, "name") is .Some(_) { out.subscription = .Some(need_name(found, "subscriptionType")?) } }
     for item in read_items(source, "types") { read_type(item, mut out)? }
     let known: Set<str> = Set.new()
     for def in builtin_directives() { let _ = known.insert(def.name.clone()) }
     for item in read_items(source, "directives") {
-        let name = need_text(item, "name", "directives")?
+        let name = need_name(item, "directives")?
         if known.contains(name) { continue }
         let locations: Vec<str> = []
         for place in read_items(item, "locations") { if place is .Str { value } { locations.push(value.clone()) } }

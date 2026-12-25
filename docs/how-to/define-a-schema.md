@@ -89,7 +89,7 @@ let registry = graft.Registry.build(move schema)?
 ```
 
 - Graft validates custom directives and lists them in introspection. They do not change execution.
-- By default no type may refer to the mutation or subscription root, so a query can never reach a write. `Schema.allow_root_references` turns that rule off. `execute_query`, which the HTTP endpoint uses for GET, still refuses such selections.
+- By default no type may refer to the mutation or subscription root, so a query can never reach a write. `Schema.allow_root_references` turns that rule off. `execute_query`, which the HTTP endpoint uses for GET, still refuses such selections, and so does `subscribe_query` for subscriptions.
 
 ## Rename the root types
 

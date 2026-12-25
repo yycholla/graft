@@ -5,7 +5,9 @@ namespace graft.http
 pub struct UserLimits {
     /// Requests of one user that may run at once. Keep it below the number of workers.
     pub running: u64 = 4,
-    /// Subscriptions that one user may have open.
+    /// Subscriptions that one user may have open. Each one also holds a worker
+    /// until its source has opened. If that can take long, keep `running` and
+    /// `streams` together below the number of workers.
     pub streams: u64 = 8,
     /// Requests and new subscriptions of one user per minute. 0 turns this limit off.
     pub per_minute: u64 = 600,

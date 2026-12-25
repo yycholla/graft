@@ -332,6 +332,15 @@ test "all parents together read a bounded number of groups" {
     }
 }
 
+test "parents that share a key count its groups each time" {
+    let r = sale_schema()?
+    provide { sql.Recorder(.Postgres), Seller(7, false), SaleGraph.Routes, PgResolver } {
+        sql.RecorderCtrl.push_rows(records(Vec.filled<Vec<sql.Val>>(400, [.Int(1), .Int(9)])))
+        sql.RecorderCtrl.push_rows(records(Vec.filled<Vec<sql.Val>>(300, [.Int(1), .Int(1), .Int(1)])))
+        assert r.execute("{shops{mainStats(groupBy:[paid]){count}}}", "{}")?.contains("Too many groups. Ask for fewer")
+    }
+}
+
 @derive(PgGraph)
 priv struct UnknownKeyStats {
     pub shops: ShopRow,

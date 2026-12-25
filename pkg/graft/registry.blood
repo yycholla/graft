@@ -125,6 +125,14 @@ pub struct Registry {
     priv limits: Limits = Limits {},
     priv type_names: Vec<str> = [],
     priv known_types: Set<str> = Set.new(),
+    // Introspection lists without their deprecated entries, by the name of the
+    // type, `Type.field` or `@directive`. Only where something is deprecated.
+    priv current: Map<str, std.json.Value> = Map.new(),
+    // The GraphQL text of each default for an input object, by the names above
+    // and the name of the input.
+    priv defaults: Map<str, str> = Map.new(),
+    // The object types whose arguments differ from those of `Interface.field`.
+    priv own_arguments: Map<str, Set<str>> = Map.new(),
 }
 
 pub fn builtin(name: str) -> bool {
@@ -332,7 +340,7 @@ pub fn Registry.build(move schema: Schema) -> Registry fails { SchemaError } {
     }
     let r = Registry {
         unions: union_names, objects, custom, inputs, codecs, enums, query_root, mutation_root,
-        subscription_root: subscription, description, limits, union_types,
+        subscription_root: subscription, description, limits: lowered(limits), union_types,
     }
     for obj in definitions {
         check_inputs(r, obj.name, obj.fields)?
@@ -347,8 +355,34 @@ pub fn Registry.build(move schema: Schema) -> Registry fails { SchemaError } {
     for def in directives { r.all_directives.push(def.clone()) }
     r.directives = move directives
     register_abstract(mut r, types, interfaces, unions)?
+    register_arguments(mut r, interfaces)
     register_meta(mut r, definitions)
     r
+}
+
+// Without a difference, one bound value serves the interface and the object.
+priv fn register_arguments(mut r: Registry, interfaces: Vec<ObjectType>) {
+    for item in interfaces {
+        let types = possible(r, item.name)
+        for f in item.fields {
+            let own: Set<str> = Set.new()
+            for name in types {
+                let .Some(obj) = r.objects.get_view(name) else { continue }
+                let .Some(i) = field_index(obj.fields, f.name) else { continue }
+                if !same_inputs(obj.fields[i].args, f.args) { let _ = own.insert(name.clone()) }
+            }
+            if !own.is_empty() { r.own_arguments.insert("${item.name}.${f.name}", move own) }
+        }
+    }
+}
+
+// Whether both bind every request to the same value.
+priv fn same_inputs(a: Vec<Input>, b: Vec<Input>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].name != b[i].name || a[i].ty != b[i].ty || a[i].fallback != b[i].fallback { return false }
+    }
+    true
 }
 
 // Built-in directives cannot be redefined. Custom directives cannot be applied
@@ -403,7 +437,7 @@ pub fn builtin_directives() -> Vec<DirectiveDef> {
 
 /// The same schema with other request limits.
 pub fn Registry.with_limits(move r: Registry, limits: Limits) -> Registry {
-    r.limits = limits
+    r.limits = lowered(limits)
     r
 }
 

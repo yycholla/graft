@@ -588,6 +588,9 @@ pub fn aggregate_route<T: PgModel + graft.Object + sql.Row, G: PgGraph>(spec: Pg
             groups[parent.to_u64()].push(aggregate_row(g, values)?)
         }
     }
+    if too_many(groups, keys.at) {
+        return Vec.filled<Result<std.json.Value, graft.Fault>>(count, .Err(graft.fault(graft.LIMIT_EXCEEDED, "Too many groups. Ask for fewer")))
+    }
     let out: Vec<Result<std.json.Value, graft.Fault>> = []
     for at in keys.at { out.push(.Ok(json_list(groups[at]))) }
     out

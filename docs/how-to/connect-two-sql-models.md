@@ -46,6 +46,7 @@ let response = graphed.execute_for_with<Parent, Child>(query, variables_json)?
 ## Know its limits
 
 - Lists take `limit` and `offset`, but the adapter reads all rows first. **Pages do not make the database read less.** Use it for small tables.
+- All root fields of a request together hold at most 100,000 rows and children. Aliases with different arguments count separately. A larger request raises `QueryError.Limit`.
 - Omission and null return all remaining rows from offset zero. Negative values fail before SQL.
 - For a single root marked `@Link(connection: "departments")`, the window applies to the child list and leaves `totalCount` unchanged.
 - Authors are ordered by ID. The order of children is unspecified.

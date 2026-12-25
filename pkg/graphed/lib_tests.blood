@@ -141,3 +141,19 @@ test "loaded SQL rows use Graft leaf completion and aliased error paths" {
         }
     }
 }
+
+test "aliases of one list hold a bounded number of rows together" {
+    provide { Unrestricted, std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script(Author.create_table_sql(.Sqlite))?
+        sql.exec_script(Post.create_table_sql(.Sqlite))?
+        sql.exec_script("INSERT INTO authors VALUES (1,'Ada','secret')")?
+        let posts = "INSERT INTO posts VALUES (0,1,'Post')"
+        for i in 1..400 { posts.push(",($i,1,'Post')") }
+        sql.exec_script(posts)?
+        let doc = "{"
+        for i in 1..300 { doc.push("a$i:authors(limit:$i){posts{id}} ") }
+        let plan = graft.prepare_execution(registry_for<Author, Post>()?, "$doc}", .None, "{}")?
+        let refused = load_roots<Author, Post>(plan.selections(), "Author") catch { graft.QueryError.Limit => [], _ => ? }
+        assert refused.is_empty()
+    }
+}

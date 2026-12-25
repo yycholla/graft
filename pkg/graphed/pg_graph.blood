@@ -43,7 +43,7 @@ pub trait PgGraph {
     fn pg_routes() -> Vec<PgRoute>
 }
 
-@budget(max_steps: 1000000)
+@budget(max_steps: 10000000)
 pub fn derive_graph(s: std.meta.Schema) -> std.meta.DerivePlan {
     try {
         graph_plan(s)?
@@ -442,13 +442,14 @@ pub fn load_route<T: PgModel + sql.Row + std.Json + graft.Object, G: PgGraph>(sp
     let order = order_sql(arrangement.terms, false, (args.get("orderBy") ?? .Null) != .Null)
     if spec.owner == spec.query {
         if spec.filter != "" {
-            let filter = args.get("filter") ?? .Null
-            if (try filter.get(spec.filter)) is .Ok(.Bool { value }) {
-                predicate = sql"$predicate AND t.${sql.ident(spec.column)} = $value"
+            match own_filter(target, spec, args.get("filter") ?? .Null) {
+                .Ok(own) => { predicate = sql"$predicate AND $own" },
+                .Err(error) => return [.Err(error.clone())],
             }
         }
         predicate = sql"$predicate AND (${arrangement.filter})"
         if spec.cursors { return [cursor_page<T>(target, spec, args, predicate, arrangement.terms)?] }
+        if read_slice(target, spec, args, arrangement.terms) is .Err(error) { return [.Err(error.clone())] }
         return [.Ok(pg_page<T>(args, predicate, order, spec.page != "")?)]
     }
     predicate = sql"$predicate AND (${arrangement.filter})"
@@ -457,10 +458,27 @@ pub fn load_route<T: PgModel + sql.Row + std.Json + graft.Object, G: PgGraph>(sp
     }
     let column = PgModel.pg_column<T>(spec.result)
     if column == "" { fail .Usage }
+    // One row more than `pg_related` hands out, so a longer list is refused and never cut.
+    if spec.many { order = sql"$order LIMIT ${sql.frag("${ROWS_MOST + 1}")}" }
     pg_related<T>(parents, PgRelation {
         parent: spec.parent.clone(), result: spec.result.clone(), many: spec.many, kind: edge_kind(spec)?,
         column: sql.frag(column), join: edge_join(spec)?, predicate, ordering: order,
     })?
+}
+
+// The Boolean filter that the graph itself declares. The error is public.
+priv fn own_filter(t: Target, spec: PgGraphAttrs, filter: std.json.Value) -> Result<sql.Query, graft.Fault> needs { SqlAccess } {
+    let .Ok(.Bool { value }) = try filter.get(spec.filter) else { return .Ok(sql"TRUE") }
+    // The column need not be a field of the model.
+    let names: Vec<str> = []
+    for c in t.columns {
+        if c.column == spec.column { names.push(c.name.clone()) }
+    }
+    if names.is_empty() { names.push(spec.filter.clone()) }
+    for name in names {
+        if !SqlAccess.queryable(t.model, name) { return .Err(graft.fault(graft.FORBIDDEN, "Forbidden")) }
+    }
+    .Ok(sql"t.${sql.ident(spec.column)} = $value")
 }
 
 priv fn edge_join(spec: PgGraphAttrs) -> sql.Query fails { sql.Error } {

@@ -74,3 +74,33 @@ test "a refused request leaves a stump" {
     let plan = layout(.Null, 600.0, 600.0, 180.0)
     assert plan.branches[0].kind == "cut" && plan.branches[0].r1 > 10.0
 }
+
+test "every depth of the forest leaves sky above and ground below" {
+    for depth in 0..3u64 {
+        for w in [120u64, 420] {
+            let n = w * 240
+            let tones = Vec.filled<u8>(n, 0)
+            let z = Vec.filled<f32>(n, 0.0)
+            let light = Vec.filled<f32>(n, 0.0)
+            wood(depth, w, mut tones, mut z, mut light)
+            let sky: u64 = 0
+            for t in tones { if t == 0 { sky += 1 } }
+            assert sky > n / 4 && sky < n * 19 / 20
+            for x in 0..w { assert tones[n - 1 - x] > 0 }
+        }
+    }
+}
+
+test "fog clears around the cursor and closes again" {
+    let n: u64 = 40 * 24
+    let now = Vec.filled<f32>(n * 3, 0.0)
+    let was = now.clone()
+    waft(was, mut now, 40, 10.0, 12.0, 20.0, 12.0, 4.0, 0.03)
+    assert now[12 * 40 + 20] == 1.0 && now[12 * 40 + 15] == 1.0 && now[39] < 0.01
+    assert now[n + 12 * 40 + 20] > 0.0
+    for _ in 0..400 {
+        was = now.clone()
+        waft(was, mut now, 40, 0.0, 0.0, 0.0, 0.0, 0.0, 0.03)
+    }
+    for i in 0..n { assert std.f32.is_finite(now[i]) && now[i] < 0.02 }
+}

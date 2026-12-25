@@ -330,6 +330,8 @@ orchard.a refused request leaves a stump
 orchard.a response lays out as one trunk with a fruit for every scalar
 orchard.a wide response stops at the leaf limit and counts the rest
 orchard.an atomic mutation rolls back the graft that took
+orchard.every depth of the forest leaves sky above and ground below
+orchard.fog clears around the cursor and closes again
 orchard.ink prints red and bone, and leaves the rest clear
 orchard.the policy refuses a field, hides a value or drops an object
 server.server authenticates before running GraphQL

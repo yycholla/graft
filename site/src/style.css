@@ -12,7 +12,7 @@
 }
 * { box-sizing: border-box }
 html { scroll-behavior: smooth; -webkit-text-size-adjust: 100% }
-body { margin: 0; background: var(--ground); color: var(--bone); font: 15px/1.6 OpenMono, ui-monospace, monospace; font-variant-ligatures: none }
+body { margin: 0; overflow-x: clip; background: var(--ground); color: var(--bone); font: 15px/1.6 OpenMono, ui-monospace, monospace; font-variant-ligatures: none }
 [hidden] { display: none !important }
 .defs { position: absolute }
 p, h1, h2, pre, figure, ul, ol, dl, dd { margin: 0; padding: 0 }
@@ -36,21 +36,34 @@ a.stamp:hover::before { background: #ff5268 }
 .tabs [aria-selected=true] { color: var(--bone); border-color: transparent }
 .tabs [aria-selected=true]::after { content: ""; position: absolute; inset: auto 0 -2px; height: 3px; background: var(--blood); filter: url(#worn) }
 
-/* Hero: words and query on the left, the answer on the right. */
-.hero { display: grid; grid-template-columns: minmax(0, 58ch) minmax(0, 1fr); grid-template-rows: auto 1fr; gap: 2.6rem clamp(24px, 4vw, 64px); max-width: 1440px; margin: auto; padding: clamp(28px, 5vh, 56px) var(--edge) 0 }
-.pitch { display: grid; gap: 1.1rem; justify-items: start }
+/* The forest stays put while the page scrolls over it. Without WebGL only the moon is left. */
+.night { position: fixed; z-index: -1; inset: 0; width: 100%; height: 100%; image-rendering: pixelated; background: radial-gradient(circle at 70% 34%, #8d0f25 0 min(21vh, 26vw), #2a070d calc(min(21vh, 26vw) + 1px), #090909 60vh) }
+.dusk { display: grid; align-items: end; min-height: 92vh; min-height: 92svh; max-width: 1440px; margin: auto; padding: 24px var(--edge) clamp(40px, 9vh, 96px) }
+.pitch { display: grid; gap: 1.1rem; justify-items: start; max-width: 62ch }
+/* Darkness behind the words, so that no dot crosses a letter. */
+.dusk, footer { position: relative }
+.dusk::before, footer::before { content: ""; position: absolute; z-index: -1; inset: 0 calc(50% - 50vw); background: radial-gradient(48rem 26rem at calc(max(50vw - 720px, 0px) + 16rem) calc(100% - var(--below, 0rem) - 9rem), #090909f0 30%, #090909b0 58%, #09090900) }
+.dusk::before { --below: 18rem; bottom: calc(-1 * var(--below)) }
+main { position: relative; background: linear-gradient(#09090900, #090909de 9rem calc(100% - 16rem), #09090900) }
+
+/* The query on the left, the answer on the right. */
+.play { display: grid; grid-template-columns: minmax(0, 58ch) minmax(0, 1fr); gap: 2.6rem clamp(24px, 4vw, 64px); max-width: 1440px; margin: auto; padding: 9rem var(--edge) 0 }
 .ask { display: grid; gap: 1rem; align-content: start }
-.answer { grid-column: 2; grid-row: 1 / 3; display: flex; flex-direction: column; min-width: 0 }
+.answer { display: flex; flex-direction: column; min-width: 0 }
 .answer .tabs { justify-content: flex-end }
 
 /* The word is cut like a whip-and-tongue graft and joined out of line. */
-.lockup { position: relative; font: 400 clamp(96px, 10vw, 136px)/1 Anton, Impact, sans-serif; letter-spacing: .005em; margin: 0 0 .1em -.03em; user-select: none }
+.lockup { position: relative; font: 400 clamp(120px, min(21vw, 38vh), 340px)/1 Anton, Impact, sans-serif; letter-spacing: .005em; margin: 0 0 -.02em -.03em; user-select: none }
 .lockup span { display: block; clip-path: polygon(-2% 78%, 49.5% 60%, 47.5% 69%, 102% 50%, 102% 110%, -2% 110%) }
 .lockup span + span { position: absolute; inset: 0; color: var(--blood); clip-path: polygon(-2% -10%, 110% -10%, 110% 43.7%, 46.5% 65.8%, 48.5% 56.8%, -2% 74.5%); transform: translate(.05em, -.02em) }
 .lead { max-width: 56ch; text-wrap: pretty }
 .warning { color: var(--ash); max-width: 56ch }
 .warning strong { color: #ff5268; font-weight: 400 }
-.links a { margin-right: 2ch; text-decoration-color: var(--blood) }
+.links { display: flex; flex-wrap: wrap; gap: .4rem 3ch }
+.links a { text-decoration-color: var(--blood) }
+.links button { color: var(--ash) }
+.links [aria-pressed=true] { color: var(--bone); text-decoration: line-through; text-decoration-color: var(--blood) }
+.links button:hover { color: var(--bone) }
 
 .editor { position: relative; border: 1px solid #2f2d2a; background: #11100f }
 .editor:focus-within { border-color: var(--ash) }
@@ -128,19 +141,20 @@ thead th { border-color: var(--bark) }
 .command button { position: absolute; right: 1.4rem; bottom: 1.2rem; color: var(--ash) }
 .command button:hover { color: var(--bone) }
 .tally code { color: var(--bone) }
-footer { max-width: 1440px; margin: auto; padding: clamp(72px, 9vw, 128px) var(--edge) 48px; color: var(--ash) }
+footer { display: grid; align-content: end; gap: 1rem; min-height: 100vh; min-height: 100svh; max-width: 1440px; margin: auto; padding: 0 var(--edge) clamp(40px, 9vh, 96px) }
+footer p { max-width: 56ch }
 
 @media (max-width: 1060px) {
   section { grid-template-columns: minmax(0, 1fr) }
   .rail { max-width: 62ch }
-  .hero { grid-template-columns: minmax(0, 1fr); grid-template-rows: none }
-  .answer { grid-column: 1; grid-row: auto }
+  .play { grid-template-columns: minmax(0, 1fr); padding-top: 7rem }
   .answer .tabs { justify-content: flex-start }
   .note { text-align: left }
-  .tree, section .json { white-space: pre-wrap; overflow-wrap: anywhere }
-.answer .json { min-height: 560px }
+  .tree, .answer .json { min-height: 560px }
 }
 @media (max-width: 700px) {
+  .dusk::before, footer::before { background: linear-gradient(#09090900, #090909e6 45% 80%, #09090900) }
+  footer::before { background: linear-gradient(#09090900, #090909e6 70%) }
   body { font-size: 14px }
   .pair, .body.pair.code, .grafts { grid-template-columns: minmax(0, 1fr) }
   .grafts { gap: 1.5rem }

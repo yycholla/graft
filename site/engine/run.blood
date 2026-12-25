@@ -35,3 +35,15 @@ pub fn grow(data: [u8], width: f32, height: f32, reach: f32, mut out: [u8]) -> u
 pub fn print(branches: [f32], width: u32, mut pixels: [u8], mut depth: [f32], mut light: [f32]) {
     ink(branches, width.to_u64(), mut pixels, mut depth, mut light)
 }
+
+/// Draws one depth of the forest, one tone per pixel. See `wood`.
+@export("orchard_wood")
+pub fn wood_layer(depth: u32, width: u32, mut tones: [u8], mut z: [f32], mut light: [f32]) {
+    wood(depth.to_u64(), width.to_u64(), mut tones, mut z, mut light)
+}
+
+/// Moves the fog one step. See `waft`.
+@export("orchard_waft")
+pub fn waft_step(was: [f32], mut now: [f32], width: u32, ax: f32, ay: f32, bx: f32, by: f32, radius: f32, dt: f32) {
+    waft(was, mut now, width.to_u64(), ax, ay, bx, by, radius, dt)
+}

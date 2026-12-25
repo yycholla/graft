@@ -59,3 +59,15 @@ test("highlighting keeps the text", () => {
   const text = `@derive(a.B) fn x() -> str { "<&>" } // done`
   expect(highlight(text, "blood").replace(/<\/?i[^>]*>/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&")).toBe(text)
 })
+
+test("the forest fills its frame, and fog clears where the cursor was", () => {
+  for (const depth of [0, 1, 2]) {
+    const tones = engine.wood(depth, 300, 200)
+    expect(tones.length).toBe(60000)
+    expect(tones.some(t => t > 0)).toBe(true)
+  }
+  const fog = new Float32Array(40 * 24 * 3)
+  engine.waft(fog, 40, [10, 12], [20, 12], 4, .03)
+  expect(fog[12 * 40 + 20]).toBe(1)
+  expect(fog[39]).toBeLessThan(.01)
+})

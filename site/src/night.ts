@@ -99,6 +99,8 @@ vec3 scene(vec2 p) {
   // faint spill. Things farther away catch less of it.
   float ring = length(p - lamp.xy) / reach();
   float disc = smoothstep(1.08, .84, ring + (noise(q * 9.) - .5) * .1) * mix(1., .5, smoothstep(.1, 1., ring));
+  // Where the light burns fog off: evenly to just past the rim, or a bank glows there.
+  float burn = smoothstep(1.35, .95, ring) * lamp.z;
   float spill = smoothstep(2.1, .9, ring);
   float beam = lamp.z * (.86 * disc + .15 * spill * spill);
 
@@ -134,12 +136,12 @@ vec3 scene(vec2 p) {
   vec2 c = bank(vec2(bent.x * 2.6 - time * .3, bent.y * 4.7 + 19.), moonward);
   // The moon tints the fog red, but the flashlight is white.
   vec3 mist = mix(vec3(.33, .305, .3), vec3(.68, .13, .17), halo * .8) * GLOOM + vec3(.2, .19, .18) * (.5 + .7 * thick) * beam;
-  a.y = mix(a.y, .9, disc * lamp.z * .6);
-  b.y = mix(b.y, .9, disc * lamp.z * .6);
-  c.y = mix(c.y, .9, disc * lamp.z * .6);
+  a.y = mix(a.y, .9, burn * .6);
+  b.y = mix(b.y, .9, burn * .6);
+  c.y = mix(c.y, .9, burn * .6);
   // In the light, the haze between the strands turns clear.
   // Outside the beam the fog is thin. The light first thickens it, then burns it off.
-  float shut = (1. - open * .96) * mix(1., .16 + .5 * thick, min(1., disc * lamp.z * 1.2));
+  float shut = (1. - open * .96) * mix(1., .04 + .1 * thick, burn);
   shut *= mix(HAZE, 1., min(1., spill * lamp.z)) * (1. - .6 * pull * pull);
   // The moon burns through whatever drifts across it.
   float veil = shut * mix(1., .5, smoothstep(1.5, .7, d));

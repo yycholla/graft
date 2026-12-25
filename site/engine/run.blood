@@ -16,6 +16,15 @@ pub fn run(query: [u8], variables: [u8], viewer: [u8], atomic: u32, mut out: [u8
     reply(report(q, v, who, atomic != 0), mut out)
 }
 
+/// Runs a request on the PostgreSQL graph. See `search`.
+@export("orchard_search")
+pub fn search_rows(query: [u8], viewer: [u8], rows: [u8], mut out: [u8]) -> u32 {
+    let .Ok(q) = try std.text.from_utf8_slice(query) else { return 0 }
+    let .Ok(who) = try std.text.from_utf8_slice(viewer) else { return 0 }
+    let .Ok(found) = try std.text.from_utf8_slice(rows) else { return 0 }
+    reply(search(q, who, found), mut out)
+}
+
 @export("orchard_sdl")
 pub fn sdl(mut out: [u8]) -> u32 {
     reply(schema_text(), mut out)

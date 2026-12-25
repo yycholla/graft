@@ -408,10 +408,12 @@ notes.one request cannot run an unbounded number of statements
 notes.only administrators can search for an email address
 notes.session tokens are hashed before they reach SQL
 notes.subscribers follow only the notes of their own tenant
+orchard.a filter sees only the notes that its reader may read
 orchard.a list of trees asks for each related field once
 orchard.a mistake is refused before any resolver runs
 orchard.a refused request leaves a stump
 orchard.a response lays out as one trunk with a fruit for every scalar
+orchard.a visitor may not filter by notes, and no SQL runs
 orchard.a wide response stops at the leaf limit and counts the rest
 orchard.an atomic mutation rolls back the graft that took
 orchard.every depth of the forest leaves sky above and ground below

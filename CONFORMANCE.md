@@ -32,7 +32,7 @@ This page compares Graft with the [September 2025 GraphQL specification](https:/
 The specification makes these optional.
 
 - Reading SDL, schema extensions and schema coordinates
-- `extensions` in responses and errors. The HTTP endpoint accepts request `extensions` and ignores them
+- `extensions` in responses. Errors do have them, with a [code](README.md#error-codes). The HTTP endpoint accepts request `extensions` and ignores them
 - An initial value for the root object
 
 ## Choices the specification leaves open

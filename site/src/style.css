@@ -129,6 +129,11 @@ thead th { border-color: var(--bark) }
 .gone td:not(:last-child) { color: #8f8a81; text-decoration: line-through; text-decoration-color: var(--blood) }
 #orchard { display: grid; gap: 1.2rem; min-height: 15.5rem; align-content: start; max-width: 80ch }
 
+#snoop { display: grid; gap: 1.2rem; min-height: 11.5rem; align-content: start }
+.pair.code { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); font-size: 13.5px }
+.sql { white-space: pre-wrap; overflow-wrap: anywhere }
+.sql .stamp { white-space: normal }
+
 .grafts { display: grid; grid-template-columns: 1fr 1fr; gap: 3rem }
 .tree.small { min-height: 300px; height: 300px }
 .grafts figcaption { text-align: center }
@@ -156,7 +161,7 @@ footer p { max-width: 56ch }
   .dusk::before, footer::before { background: linear-gradient(#09090900, #090909e6 45% 80%, #09090900) }
   footer::before { background: linear-gradient(#09090900, #090909e6 70%) }
   body { font-size: 14px }
-  .pair, .body.pair.code, .grafts { grid-template-columns: minmax(0, 1fr) }
+  .pair, .pair.code, .body.pair.code, .grafts { grid-template-columns: minmax(0, 1fr) }
   .grafts { gap: 1.5rem }
   .tip { font-size: 12px }
   .tip span { display: none }

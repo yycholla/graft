@@ -1,10 +1,11 @@
 // Builds the engine and the page into dist/. With --serve, also serves dist/
 // and rebuilds when a source changes. With --page, reuses the last engine.
 import {cp, mkdir, rm, watch} from "node:fs/promises"
-import {access, batching, chips, examples, mutation} from "./src/demos.ts"
+import {access, batching, chips, examples, mutation, snoop} from "./src/demos.ts"
 import {Engine} from "./src/engine.ts"
 import {escape, highlight, type Lang} from "./src/highlight.ts"
-import {calls, orchard, response} from "./src/parts.ts"
+import {calls, orchard, response, snooping} from "./src/parts.ts"
+import {record} from "./records.ts"
 
 const here = import.meta.dir, root = `${here}/..`, dist = `${here}/dist`
 const repo = "https://github.com/yycholla/graft"
@@ -20,7 +21,7 @@ async function engine() {
 /** The text between `// [name]` and `// [/name]`, without its common indent. */
 function excerpt(source: string, name: string) {
   const found = source.match(new RegExp(`^ *// \\[${name}\\]\\n([\\s\\S]*?)^ *// \\[/${name}\\]`, "m"))
-  if (!found) throw new Error(`orchard.blood has no [${name}] excerpt`)
+  if (!found) throw new Error(`The engine has no [${name}] excerpt`)
   const lines = found[1]!.trimEnd().split("\n")
   const indent = Math.min(...lines.filter(l => l.trim()).map(l => l.match(/^ */)![0].length))
   return lines.map(l => l.slice(indent).replace(/^priv /, "")).join("\n")
@@ -35,6 +36,9 @@ async function page() {
   const bytes = await Bun.file(wasm).arrayBuffer()
   const live = await Engine.load(bytes)
   const source = await Bun.file(`${here}/engine/orchard.blood`).text()
+  const ledger = await Bun.file(`${here}/engine/ledger.blood`).text()
+  const found = await record(live)
+  const asAda = snooping(live.search(snoop, "Ada", found.Ada))
   const code = (text: string, lang: Lang) => highlight(text, lang)
   const conformance = await Bun.file(`${root}/CONFORMANCE.md`).text()
   const status = conformance.split("## Status")[1]!.split("##")[0]!.trim().split("\n").slice(2)
@@ -64,6 +68,8 @@ async function page() {
     calls: calls(live.run(batching(6))),
     orchard: orchard(live.run(access, {viewer: "head gardener"}), live.run(access, {viewer: "Ada"})),
     access: code(excerpt(source, "access"), "blood"),
+    snoop: code(snoop, "graphql"), "snoop-table": asAda.table, "snoop-sql": asAda.sql,
+    scope: code(excerpt(ledger, "scope"), "blood"), found: JSON.stringify(found).replace(/</g, "\\u003c"),
     mutation: code(mutation, "graphql"), "mutation-response": response(live.run(mutation).body),
     size: `${Math.round(Bun.gzipSync(new Uint8Array(bytes)).length / 1000)} kB`, conformance: status,
   }

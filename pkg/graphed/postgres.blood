@@ -17,7 +17,7 @@ pub struct PgAttrs {
     pub sort: bool = false,
 }
 
-@deriver(graphed.derive_pg, attrs: graphed.PgAttrs, uses: [graphed.PgColumn])
+@deriver(graphed.derive_pg, attrs: graphed.PgAttrs, uses: [graphed.PgColumn, graphed.PgShape])
 pub trait PgModel {
     fn pg_relation() -> str
     fn pg_columns() -> Vec<PgColumn>
@@ -28,6 +28,8 @@ pub trait PgModel {
     fn pg_joined() -> bool
     fn pg_column(key: str) -> str
     fn pg_projection() -> str
+    /// How each field reads its column, for `PgGraph.pg_check`.
+    fn pg_shapes() -> Vec<PgShape> { [] }
 }
 
 priv fn pg_ident(name: str) -> bool {
@@ -73,6 +75,25 @@ priv fn pg_input_scalar(s: std.meta.Schema, ty: std.meta.Ty) -> str {
     }
 }
 
+// The Blood type as `sql.FromVal` sees it. Empty for types that convert themselves.
+priv fn pg_shape_type(s: std.meta.Schema, ty: std.meta.Ty) -> str {
+    match s.types[ty.id] {
+        .Str => "str",
+        .Bool => "bool",
+        .Scalar { kind: .I8 } => "i8",
+        .Scalar { kind: .I16 } => "i16",
+        .Scalar { kind: .I32 } => "i32",
+        .Scalar { kind: .I64 } => "i64",
+        .Scalar { kind: .U8 } => "u8",
+        .Scalar { kind: .U16 } => "u16",
+        .Scalar { kind: .U32 } => "u32",
+        .Scalar { kind: .U64 } => "u64",
+        .Scalar { kind: .F32 } => "f32",
+        .Scalar { kind: .F64 } => "f64",
+        _ => "",
+    }
+}
+
 // Only fixed SQL templates and validated identifiers enter generated fragments.
 pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
     let info = std.meta.def_info(s, s.target)
@@ -109,6 +130,7 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
     let columns: Vec<str> = []
     let keys: Vec<std.meta.Expr> = []
     let writes: Vec<std.meta.Expr> = []
+    let shapes: Vec<std.meta.Expr> = []
     let targets: Set<str> = Set.new()
     let writable = false
     for f in fields {
@@ -197,6 +219,9 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
             assign_create: $assign_create, assign_update: $assign_update,
             filter: $filter, sort: $sort,
         } })
+        let shape = pg_shape_type(s, ty)
+        let bridged = alias == "j"
+        shapes.push(quote { $(s.uses[1]) { name: $(f.name), kind: $shape, format: $format, joined: $bridged } })
         lookup = quote { if $key == $(f.name) { $col } else { $lookup } }
         let expr = match format {
             "" => col.clone(),
@@ -213,6 +238,7 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
     let path = std.meta.str_lit(mut b, info.path)
     let relation = std.meta.str_lit(mut b, "\"$schema\".\"$table\"")
     let write_columns: std.meta.Expr = quote { [..$writes] }
+    let read_shapes: std.meta.Expr = quote { [..$shapes] }
     let key_types: std.meta.Expr = quote { [..$keys] }
     let deleted_col = std.meta.str_lit(mut b, deleted)
     let uses_join: std.meta.Expr = quote { $joined }
@@ -228,6 +254,7 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
         std.meta.ImplFn { name: "pg_joined", overflow: .Default, body: uses_join },
         std.meta.ImplFn { name: "pg_column", overflow: .Default, body: lookup },
         std.meta.ImplFn { name: "pg_projection", overflow: .Default, body: projection },
+        std.meta.ImplFn { name: "pg_shapes", overflow: .Default, body: read_shapes },
     ])
 }
 

@@ -1,0 +1,685 @@
+// Compares a graph with the real database before the server takes requests. The
+// catalogs are read in at most four statements, however large the graph is.
+namespace graphed
+
+@derive(Copy, Eq, Show)
+pub enum PgSeverity {
+    // A request that reaches this place fails.
+    Error,
+    // It works, but slowly or only for some rows.
+    Warning,
+}
+
+/// One difference between a graph and its database. The message names tables
+/// and columns, so log it and keep it from clients.
+@derive(Eq, Show)
+pub struct PgProblem {
+    pub severity: PgSeverity,
+    /// The model, or for a graph field the GraphQL type that has it.
+    pub owner: str,
+    /// Empty for the whole model.
+    pub field: str,
+    pub message: str,
+}
+
+/// One line for a log, such as `error: NoteRow.title: notes.titel does not exist`.
+pub fn PgProblem.text(p: PgProblem) -> str {
+    let level = if p.severity == .Error { "error" } else { "warning" }
+    let place = if p.field == "" { p.owner.clone() } else { "${p.owner}.${p.field}" }
+    "$level: $place: ${p.message}"
+}
+
+/// Whether some requests cannot work.
+pub fn has_errors(problems: Vec<PgProblem>) -> bool {
+    for p in problems {
+        if p.severity == .Error { return true }
+    }
+    false
+}
+
+/// How a field reads its column. `kind` is empty for types that convert themselves.
+pub struct PgShape {
+    pub name: str,
+    pub kind: str,
+    pub format: str = "",
+    /// The column belongs to the bridge table of a relationship.
+    pub joined: bool = false,
+}
+
+@derive(std.Json)
+priv struct TableName {
+    priv schema: str,
+    priv relation: str,
+}
+
+@derive(sql.Row)
+priv struct LiveTable {
+    priv id: str,
+    priv usable: bool,
+    // pg_class.relkind, or empty for a missing table.
+    priv kind: str,
+    // Bits from pg_relation_is_updatable, which also knows about triggers and rules.
+    priv accepts: i64,
+    priv deletable: bool,
+    // Every column can be read.
+    priv readable: bool,
+    // A trigger may fill in columns before NOT NULL is checked.
+    priv triggered: bool,
+}
+
+@derive(sql.Row)
+priv struct LiveColumn {
+    priv id: str,
+    priv name: str,
+    priv shown: str,
+    // The type behind any domains, as PostgreSQL reports it to clients.
+    priv oid: i64,
+    priv builtin: bool,
+    priv texty: bool,
+    // The type is a NOT NULL domain.
+    priv strict: bool,
+    priv required: bool,
+    priv filled: bool,
+    priv fixed: bool,
+    priv readable: bool,
+    priv insertable: bool,
+    priv updatable: bool,
+}
+
+@derive(sql.Row)
+priv struct LiveIndex {
+    priv id: str,
+    priv single: bool,
+    priv partial: bool,
+    // A JSON list. An expression has an empty name.
+    priv names: str,
+}
+
+@derive(Copy, Eq, sql.Row, std.Json)
+priv struct TypePair {
+    priv a: i64,
+    priv b: i64,
+}
+
+// A comparison in the generated SQL, reported if PostgreSQL has no operator for it.
+priv struct Comparison {
+    priv types: TypePair,
+    priv problem: PgProblem,
+}
+
+priv struct Catalog {
+    priv tables: Map<str, LiveTable>,
+    priv columns: Map<str, LiveColumn>,
+    priv indexes: Vec<LiveIndex>,
+    // Without it, a missing index proves nothing.
+    priv indexed: bool,
+}
+
+priv struct Report {
+    priv problems: Vec<PgProblem> = [],
+    priv comparisons: Vec<Comparison> = [],
+    priv hidden: Vec<Hidden> = [],
+}
+
+// Columns of one table that the role may not read, reported together.
+priv struct Hidden {
+    priv id: str,
+    priv owner: str,
+    priv columns: Vec<str>,
+}
+
+// The declaration that needs a column. `why` completes the message.
+priv struct Need {
+    priv owner: str,
+    priv field: str,
+    priv why: str = "",
+}
+
+priv const BOOL: i64 = 16
+priv const BYTEA: i64 = 17
+priv const INT8: i64 = 20
+priv const INT2: i64 = 21
+priv const INT4: i64 = 23
+priv const TEXT: i64 = 25
+priv const OID: i64 = 26
+priv const FLOAT4: i64 = 700
+priv const FLOAT8: i64 = 701
+priv const DATE: i64 = 1082
+priv const TIMESTAMP: i64 = 1114
+priv const TIMESTAMPTZ: i64 = 1184
+priv const UUID: i64 = 2950
+
+priv const CAN_UPDATE: i64 = 4
+priv const CAN_INSERT: i64 = 8
+priv const CAN_DELETE: i64 = 16
+
+priv fn Report.add(mut r: Report, severity: PgSeverity, owner: str, field: str, move message: str) {
+    let problem = PgProblem { severity, owner: owner.clone(), field: field.clone(), message }
+    // Several fields can lead to the same column.
+    if !r.problems.contains(problem) { r.problems.push(move problem) }
+}
+
+priv fn Report.hide(mut r: Report, id: str, column: str, owner: str) {
+    for i in 0..r.hidden.len() {
+        if r.hidden[i].id != id { continue }
+        if !r.hidden[i].columns.contains(column) { r.hidden[i].columns.push(column.clone()) }
+        return
+    }
+    r.hidden.push(Hidden { id: id.clone(), owner: owner.clone(), columns: [column.clone()] })
+}
+
+priv fn Report.compare(mut r: Report, a: i64, b: i64, owner: str, field: str, move message: str) {
+    r.comparisons.push(Comparison {
+        types: TypePair { a, b },
+        problem: PgProblem { severity: .Error, owner: owner.clone(), field: field.clone(), message },
+    })
+}
+
+/// Compare a graph with the connected PostgreSQL, as the role that serves its
+/// requests. Fails only if the database does not answer or is not PostgreSQL.
+pub fn pg_check<G: PgGraph>() -> Vec<PgProblem> needs { sql.Db } fails { sql.Error } {
+    check_routes(PgGraph.pg_routes<G>())?
+}
+
+priv fn check_routes(routes: Vec<PgRoute>) -> Vec<PgProblem> needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() != .Postgres { fail .Usage }
+    let report = Report {}
+    let names = std.json.encode(table_names(routes))
+    let catalog = match (try read_catalog(names)) {
+        .Ok(value) => value,
+        .Err(error) => {
+            if unanswered(error) { fail error }
+            report.add(.Warning, "PostgreSQL", "", "the catalogs are not readable, so nothing was checked")
+            return report.problems
+        },
+    }
+    match (try read_indexes(names)) {
+        .Ok(found) => {
+            catalog.indexes = found.clone()
+            catalog.indexed = true
+        },
+        .Err(error) => {
+            if unanswered(error) { fail error }
+            report.add(.Warning, "PostgreSQL", "", "pg_index is not readable, so keys and indexes were not checked")
+        },
+    }
+    let seen: Set<str> = Set.new()
+    for route in routes {
+        if seen.insert(route.model.name.clone()) { check_model(mut report, catalog, route) }
+        if route.spec.write != "" { check_write(mut report, catalog, route) } else if route.spec.watch {
+            check_partial(mut report, catalog, table_id(route.relation), key_columns(route), route.spec.owner, route.spec.name, "reading a changed row")
+        } else {
+            check_read(mut report, catalog, route)
+            if route.spec.owner != route.spec.query { check_edge(mut report, catalog, route, routes) }
+        }
+    }
+    let hidden = std.mem.take(mut report.hidden)
+    for table in hidden {
+        report.add(.Error, table.owner, "", "the role needs SELECT on ${table.id} (${std.text.join(table.columns, ", ")})")
+    }
+    check_comparisons(mut report)?
+    report.problems
+}
+
+// Errors that say nothing about the schema.
+priv fn unanswered(error: sql.Error) -> bool {
+    match error {
+        .Connection | .Busy | .Timeout => true,
+        _ => false,
+    }
+}
+
+// PgModel and PgGraph accept only identifiers without quotes or dots.
+priv fn table_id(relation: str) -> str { relation.replace("\"", "") }
+
+priv fn table_names(routes: Vec<PgRoute>) -> Vec<TableName> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<TableName> = []
+    for route in routes {
+        for id in [table_id(route.relation), route.spec.through.clone()] {
+            let path = id.split(".")
+            if path.len() != 2 || !seen.insert(id.clone()) { continue }
+            out.push(TableName { schema: path[0].clone(), relation: path[1].clone() })
+        }
+    }
+    out
+}
+
+// Joining the catalogs instead of calling to_regclass also works in a schema
+// that the role may not use. There, to_regclass would fail the whole statement.
+priv fn wanted_tables(names: str) -> sql.Query {
+    sql"""
+        jsonb_to_recordset($names::jsonb) AS w(schema text, relation text)
+        JOIN pg_catalog.pg_namespace s ON s.nspname = w.schema::name
+        JOIN pg_catalog.pg_class c ON c.relnamespace = s.oid AND c.relname = w.relation::name AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+        """
+}
+
+priv fn read_catalog(names: str) -> Catalog needs { sql.Db } fails { sql.Error } {
+    let tables = sql"""
+        SELECT w.schema || '.' || w.relation AS id, has_schema_privilege(s.oid, 'USAGE') AS usable, c.relkind::text AS kind,
+            pg_relation_is_updatable(c.oid, true)::bigint AS accepts, has_table_privilege(c.oid, 'DELETE') AS deletable,
+            NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0
+                AND NOT a.attisdropped AND NOT has_column_privilege(c.oid, a.attnum, 'SELECT')) AS readable,
+            EXISTS (SELECT 1 FROM pg_catalog.pg_trigger g WHERE g.tgrelid = c.oid AND NOT g.tgisinternal
+                AND g.tgenabled <> 'D' AND g.tgtype & 7 = 7) AS triggered
+        FROM ${wanted_tables(names)}
+        """.query_as<LiveTable>()?
+    // System columns can be read too, but are never written.
+    let columns = sql"""
+        SELECT w.schema || '.' || w.relation AS id, a.attname::text AS name, format_type(a.atttypid, a.atttypmod) AS shown,
+            b.oid::bigint AS oid, b.builtin, b.texty, b.strict,
+            a.attnotnull OR b.strict OR EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.conrelid = c.oid AND k.contype = 'c'
+                AND k.convalidated AND k.conkey = ARRAY[a.attnum]
+                AND pg_get_expr(k.conbin, k.conrelid) = '(' || quote_ident(a.attname) || ' IS NOT NULL)') AS required,
+            a.attnum < 0 OR a.atthasdef OR a.attidentity <> '' OR b.defaulted AS filled,
+            a.attnum < 0 OR a.attgenerated <> '' OR a.attidentity = 'a' AS fixed,
+            has_column_privilege(c.oid, a.attnum, 'SELECT') AS readable,
+            has_column_privilege(c.oid, a.attnum, 'INSERT') AS insertable,
+            has_column_privilege(c.oid, a.attnum, 'UPDATE') AS updatable
+        FROM ${wanted_tables(names)}
+        JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum <> 0 AND NOT a.attisdropped
+        CROSS JOIN LATERAL (
+            WITH RECURSIVE d AS (
+                SELECT t.* FROM pg_catalog.pg_type t WHERE t.oid = a.atttypid
+                UNION ALL
+                SELECT t.* FROM d JOIN pg_catalog.pg_type t ON t.oid = d.typbasetype WHERE d.typtype = 'd'
+            )
+            SELECT max(d.oid::bigint) FILTER (WHERE d.typtype <> 'd') AS oid,
+                bool_or(d.typtype <> 'd' AND (d.oid < 16384 OR d.typtype <> 'b')) AS builtin,
+                bool_or(d.typtype <> 'd' AND d.typcategory = 'S') AS texty,
+                bool_or(d.typtype = 'd' AND d.typnotnull) AS strict,
+                bool_or(d.typtype = 'd' AND d.typdefault IS NOT NULL) AS defaulted
+            FROM d
+        ) AS b
+        ORDER BY 1, a.attnum
+        """.query_as<LiveColumn>()?
+    let catalog = Catalog { tables: Map.new(), columns: Map.new(), indexes: [], indexed: false }
+    for table in tables { catalog.tables.insert(table.id.clone(), table.clone()) }
+    for column in columns { catalog.columns.insert("${column.id}.${column.name}", column.clone()) }
+    catalog
+}
+
+priv fn read_indexes(names: str) -> Vec<LiveIndex> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT w.schema || '.' || w.relation AS id, i.indisunique AS single, i.indpred IS NOT NULL AS partial,
+            (SELECT json_agg(coalesce(a.attname::text, '') ORDER BY k.at)
+                FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, at)
+                LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum
+                WHERE k.at <= i.indnkeyatts)::text AS names
+        FROM ${wanted_tables(names)}
+        JOIN pg_catalog.pg_index i ON i.indrelid = c.oid AND i.indisvalid
+        """.query_as<LiveIndex>()?
+}
+
+// The pairs that `=` does not accept, by the rules PostgreSQL uses to choose an
+// operator: visible in search_path, with implicit casts only. Enums, arrays,
+// ranges and composite types equal their own kind through polymorphic operators.
+priv fn incomparable(pairs: Vec<TypePair>) -> Vec<TypePair> needs { sql.Db } fails { sql.Error } {
+    let json = std.json.encode(pairs)
+    sql"""
+        SELECT w.a, w.b FROM jsonb_to_recordset($json::jsonb) AS w(a bigint, b bigint)
+        JOIN pg_catalog.pg_type l ON l.oid = w.a::oid
+        JOIN pg_catalog.pg_type r ON r.oid = w.b::oid
+        WHERE NOT (w.a = w.b AND l.typtype IN ('e', 'r', 'm', 'c'))
+            AND NOT (l.typcategory = 'A' AND r.typcategory = 'A')
+            AND NOT EXISTS (
+                SELECT 1 FROM pg_catalog.pg_operator o WHERE o.oprname = '=' AND pg_operator_is_visible(o.oid)
+                    AND (o.oprleft = l.oid OR EXISTS (SELECT 1 FROM pg_catalog.pg_cast k
+                        WHERE k.castsource = l.oid AND k.casttarget = o.oprleft AND k.castcontext = 'i'))
+                    AND (o.oprright = r.oid OR EXISTS (SELECT 1 FROM pg_catalog.pg_cast k
+                        WHERE k.castsource = r.oid AND k.casttarget = o.oprright AND k.castcontext = 'i'))
+            )
+        """.query_as<TypePair>()?
+}
+
+priv fn check_comparisons(mut r: Report) needs { sql.Db } fails { sql.Error } {
+    let pairs: Vec<TypePair> = []
+    for c in r.comparisons {
+        if !pairs.contains(c.types) { pairs.push(c.types) }
+    }
+    if pairs.is_empty() { return }
+    let bad = match (try incomparable(pairs)) {
+        .Ok(value) => value,
+        .Err(error) => {
+            if unanswered(error) { fail error }
+            r.add(.Warning, "PostgreSQL", "", "pg_operator is not readable, so comparisons were not checked")
+            return
+        },
+    }
+    for c in r.comparisons {
+        if bad.contains(c.types) && !r.problems.contains(c.problem) { r.problems.push(c.problem.clone()) }
+    }
+}
+
+// The table, if its columns can be checked.
+priv fn known_table(c: Catalog, id: str) -> Option<LiveTable> { c.tables.lookup(id) }
+
+priv fn check_table(mut r: Report, c: Catalog, id: str, owner: str, field: str) -> bool {
+    let .Some(table) = known_table(c, id) else {
+        r.add(.Error, owner, field, "table $id does not exist")
+        return false
+    }
+    if table.usable { return true }
+    let message = "the role needs USAGE on schema ${id.split(".")[0]}"
+    for known in r.problems {
+        if known.message == message { return true }
+    }
+    r.add(.Error, owner, field, move message)
+    true
+}
+
+// A column that the generated SQL reads. Call only for a known table.
+priv fn read_column(mut r: Report, c: Catalog, id: str, column: str, need: Need) -> Option<LiveColumn> {
+    let .Some(live) = c.columns.lookup("$id.$column") else {
+        r.add(.Error, need.owner, need.field, "$id.$column does not exist${need.why}")
+        return .None
+    }
+    if !live.readable { r.hide(id, column, need.owner) }
+    .Some(live.clone())
+}
+
+// PostgreSQL never marks the columns of views as NOT NULL, and does not index them.
+priv fn stores_rows(table: LiveTable) -> bool { table.kind == "r" || table.kind == "p" }
+
+priv fn check_model(mut r: Report, c: Catalog, route: PgRoute) {
+    let model = route.model.name
+    let id = table_id(route.relation)
+    if !check_table(mut r, c, id, model, "") { return }
+    check_fields(mut r, c, route, id, false)
+    if route.deleted != "" && read_column(mut r, c, id, route.deleted, Need { owner: model.clone(), field: "", why: ", which `deleted` names" }) is .Some(live) {
+        if live.required { r.add(.Error, model, "", "$id.${route.deleted} is never null, so `deleted` hides every row") }
+    }
+    for column in route.columns {
+        if column.filter { check_partial(mut r, c, id, [column.column.clone()], model, column.name, "this filter") }
+        if !column.filter && !column.sort { continue }
+        let .Some(live) = c.columns.lookup("$id.${column.column}") else { continue }
+        r.compare(live.oid, live.oid, model, column.name, "PostgreSQL cannot compare values of type ${live.shown}, so this column cannot be filtered or sorted")
+    }
+    check_unique(mut r, c, route, id, key_columns(route))
+}
+
+// Values reach their column types through jsonb_populate_record, which refuses to
+// leave a NOT NULL domain empty, whatever the default of the column is.
+priv fn check_partial(mut r: Report, c: Catalog, id: str, supplied: Vec<str>, owner: str, field: str, what: str) {
+    for name in c.columns.keys_view() {
+        let .Some(live) = c.columns.lookup(name) else { continue }
+        if live.id != id || !live.strict || supplied.contains(live.name) { continue }
+        r.add(.Error, owner, field, "$id.${live.name} has the NOT NULL domain ${live.shown}, so $what fails. Put NOT NULL on the column instead")
+    }
+}
+
+priv fn key_columns(route: PgRoute) -> Vec<str> {
+    let keys: Vec<str> = []
+    for column in route.columns {
+        if column.key { keys.push(column.column.clone()) }
+    }
+    keys
+}
+
+// A joined field belongs to the bridge of a relationship, any other to the model's table.
+priv fn check_fields(mut r: Report, c: Catalog, route: PgRoute, id: str, joined: bool) {
+    let .Some(table) = known_table(c, id) else { return }
+    let model = route.model.name
+    for i in 0..std.num.min(route.columns.len(), route.shapes.len()) {
+        let column = route.columns[i]
+        let shape = route.shapes[i]
+        if shape.joined != joined { continue }
+        let .Some(live) = read_column(mut r, c, id, column.column, Need { owner: model.clone(), field: column.name.clone() }) else { continue }
+        if decode_problem(shape, live) is .Some((severity, message)) {
+            r.add(severity, model, column.name, "$id.${column.column} $message")
+        }
+        if column.required && !live.required && stores_rows(table) {
+            r.add(.Error, model, column.name, "$id.${column.column} can be null, but the field is not an Option")
+        }
+    }
+}
+
+// Follows sql.pg, which gives numbers, booleans and bytes their own value and
+// everything else, such as uuid, numeric and enums, as text.
+priv fn decode_problem(shape: PgShape, live: LiveColumn) -> Option<(PgSeverity, str)> {
+    if shape.format == "utc" {
+        // The types of an extension may bring their own cast.
+        if live.builtin && live.oid != TIMESTAMPTZ && !zoneless(live.oid) { return .Some((.Error, "has type ${live.shown}, but `format: \"utc\"` needs timestamptz")) }
+    }
+    if shape.kind == "" { return .None }
+    if shape.kind == "str" && shape.format == "utc" && zoneless(live.oid) {
+        return .Some((.Warning, "has type ${live.shown}, which `format: \"utc\"` only reads correctly if the session's TimeZone is UTC"))
+    }
+    let given = if shape.format == "" { value_kind(live.oid) } else { "str" }
+    let bits = int_bits(shape.kind)
+    let wants = if bits > 0 { "int" } else if shape.kind.starts_with("f") { "float" } else { shape.kind.clone() }
+    if wants == "bool" && given == "int" {
+        return .Some((.Warning, "has type ${live.shown}, and only 0 and 1 can be read as bool"))
+    }
+    if wants != given {
+        let hint = if wants == "str" { ". Add `format: \"text\"`" } else { "" }
+        let source = if shape.format == "" { "has type ${live.shown}" } else { "is read as text by `format: \"${shape.format}\"`" }
+        return .Some((.Error, "$source, which cannot be read as ${shape.kind}$hint"))
+    }
+    if wants == "int" && bits < column_bits(live.oid) {
+        return .Some((.Warning, "has type ${live.shown}, and larger values do not fit into ${shape.kind}"))
+    }
+    .None
+}
+
+priv fn zoneless(oid: i64) -> bool { oid == TIMESTAMP || oid == DATE }
+
+priv fn value_kind(oid: i64) -> str {
+    if oid == BOOL { return "bool" }
+    if oid == BYTEA { return "bytes" }
+    if oid == FLOAT4 || oid == FLOAT8 { return "float" }
+    if column_bits(oid) > 0 { "int" } else { "str" }
+}
+
+// Without the sign. Zero for other types.
+priv fn column_bits(oid: i64) -> u64 {
+    if oid == INT2 { return 15 }
+    if oid == INT4 { return 31 }
+    if oid == OID { return 32 }
+    if oid == INT8 { 63 } else { 0 }
+}
+
+priv fn int_bits(kind: str) -> u64 {
+    match kind {
+        "i8" => 7,
+        "u8" => 8,
+        "i16" => 15,
+        "u16" => 16,
+        "i32" => 31,
+        "u32" => 32,
+        "i64" => 63,
+        "u64" => 64,
+        _ => 0,
+    }
+}
+
+priv fn index_names(index: LiveIndex) -> Vec<str> { std.json.decode<Vec<str>>(index.names) ?? [] }
+
+priv fn check_unique(mut r: Report, c: Catalog, route: PgRoute, id: str, keys: Vec<str>) {
+    let .Some(table) = known_table(c, id) else { return }
+    if keys.is_empty() || !c.indexed || !stores_rows(table) { return }
+    for name in keys {
+        // Already reported.
+        if !c.columns.contains("$id.$name") { return }
+    }
+    for index in c.indexes {
+        if index.id != id || !index.single { continue }
+        // A partial index may cover exactly the rows that are not deleted.
+        if index.partial && route.deleted == "" { continue }
+        let covered = true
+        for name in index_names(index) {
+            if !keys.contains(name) { covered = false }
+        }
+        if covered { return }
+    }
+    r.add(.Warning, route.model.name, "", "no unique index covers the key (${std.text.join(keys, ", ")}) of $id, so a write or cursor may meet several rows")
+}
+
+priv fn PgGraphAttrs.need(spec: PgGraphAttrs, why: str) -> Need {
+    Need { owner: spec.owner.clone(), field: spec.name.clone(), why: why.clone() }
+}
+
+priv fn check_read(mut r: Report, c: Catalog, route: PgRoute) {
+    let spec = route.spec
+    let id = table_id(route.relation)
+    if known_table(c, id).is_none() { return }
+    // Registration reports an invalid order.
+    for term in order_terms(spec.order) ?? [] {
+        let .Some(live) = read_column(mut r, c, id, term.column, spec.need(", which `order` names")) else { continue }
+        r.compare(live.oid, live.oid, spec.owner, spec.name, "`order` names $id.${term.column}, but PostgreSQL cannot sort values of type ${live.shown}")
+    }
+    if spec.cursors { check_partial(mut r, c, id, [], spec.owner, spec.name, "a page after or before a cursor") }
+    if spec.filter != "" && read_column(mut r, c, id, spec.column, spec.need(", which `column` names")) is .Some(live) {
+        r.compare(live.oid, BOOL, spec.owner, spec.name, "`filter` needs a boolean column, but $id.${spec.column} has type ${live.shown}")
+    }
+}
+
+priv fn field_column(route: PgRoute, name: str) -> Option<PgColumn> {
+    for column in route.columns {
+        if column.name == name { return .Some(column.clone()) }
+    }
+    .None
+}
+
+priv fn key_oid(kind: str) -> i64 {
+    match kind {
+        "integer" => INT8,
+        "text" => TEXT,
+        _ => UUID,
+    }
+}
+
+priv fn check_edge(mut r: Report, c: Catalog, route: PgRoute, routes: Vec<PgRoute>) {
+    let spec = route.spec
+    let id = table_id(route.relation)
+    // The table with the key that selects the rows.
+    let keyed = id.clone()
+    if spec.through != "" {
+        let bridge = spec.through
+        if !check_table(mut r, c, bridge, spec.owner, spec.name) { return }
+        check_fields(mut r, c, route, bridge, true)
+        let via = read_column(mut r, c, bridge, spec.via, spec.need(", which `via` names"))
+        if known_table(c, id).is_some() {
+            let target = read_column(mut r, c, id, spec.target, spec.need(", which `target` names"))
+            if via is .Some(from) && target is .Some(to) {
+                r.compare(from.oid, to.oid, spec.owner, spec.name, "PostgreSQL cannot compare $bridge.${spec.via} (${from.shown}) with $id.${spec.target} (${to.shown}) without a cast")
+                check_index(mut r, c, id, spec.target, spec)
+            }
+        }
+        keyed = bridge.clone()
+    }
+    // Registration reports unknown owners and keys.
+    let .Some(result) = field_column(route, spec.result) else { return }
+    let .Some(live) = c.columns.lookup("$keyed.${result.column}") else { return }
+    let name = "$keyed.${result.column} (${live.shown})"
+    r.compare(live.oid, key_oid(spec.kind), spec.owner, spec.name, "PostgreSQL cannot compare $name with ${spec.kind} keys without a cast. Check `kind`")
+    check_index(mut r, c, keyed, result.column, spec)
+    for owner in routes {
+        if owner.model.name != spec.owner { continue }
+        let .Some(parent) = field_column(owner, spec.parent) else { return }
+        // A joined parent key depends on how its row was reached.
+        let source = table_id(owner.relation)
+        if owner.joins(spec.parent) { return }
+        let .Some(from) = c.columns.lookup("$source.${parent.column}") else { return }
+        let origin = "$source.${parent.column} (${from.shown})"
+        if spec.filterable {
+            r.compare(live.oid, from.oid, spec.owner, spec.name, "PostgreSQL cannot compare $name with $origin without a cast, so filters on this relationship fail")
+        }
+        if spec.kind == "uuid" && from.texty {
+            r.add(.Warning, spec.owner, spec.name, "$origin is cast to uuid, so one malformed value fails the whole read")
+        }
+        return
+    }
+}
+
+priv fn PgRoute.joins(route: PgRoute, name: str) -> bool {
+    for shape in route.shapes {
+        if shape.name == name { return shape.joined }
+    }
+    false
+}
+
+priv fn check_index(mut r: Report, c: Catalog, id: str, column: str, spec: PgGraphAttrs) {
+    let .Some(table) = known_table(c, id) else { return }
+    if !c.indexed || !stores_rows(table) { return }
+    for index in c.indexes {
+        if index.id == id && index_names(index).get_cloned(0) == .Some(column.clone()) { return }
+    }
+    r.add(.Warning, spec.owner, spec.name, "no index starts with $id.$column, so this relationship scans the whole table")
+}
+
+priv fn check_write(mut r: Report, c: Catalog, route: PgRoute) {
+    let spec = route.spec
+    let id = table_id(route.relation)
+    let .Some(table) = known_table(c, id) else { return }
+    let .Some(action) = write_action(spec.write) else { return }
+    let (accepted, verb) = match action {
+        .Create => (CAN_INSERT, "INSERT"),
+        .Update => (CAN_UPDATE, "UPDATE"),
+        .Delete => if route.deleted == "" { (CAN_DELETE, "DELETE") } else { (CAN_UPDATE, "UPDATE") },
+    }
+    if table.accepts & accepted == 0 {
+        r.add(.Error, spec.owner, spec.name, "PostgreSQL does not accept $verb on $id, because it is a view or foreign table without support for it")
+        return
+    }
+    let supplied = if action == .Create { [] } else { key_columns(route) }
+    if action == .Create {
+        for column in route.columns {
+            if column.assign_create || (column.create && column.required && !column.optional) { supplied.push(column.column.clone()) }
+        }
+    }
+    check_partial(mut r, c, id, supplied, spec.owner, spec.name, "this write")
+    if action == .Delete {
+        check_delete(mut r, c, route, table)
+        return
+    }
+    let denied: Vec<str> = []
+    let written: Set<str> = Set.new()
+    for column in route.columns {
+        if !writes_column(column, action) && !assigns_column(column, action) { continue }
+        let _ = written.insert(column.column.clone())
+        // The model already reported a missing column.
+        let .Some(live) = c.columns.lookup("$id.${column.column}") else { continue }
+        if live.fixed { r.add(.Error, spec.owner, spec.name, "$id.${column.column} is generated by PostgreSQL and cannot be written") }
+        if !(if action == .Create { live.insertable } else { live.updatable }) { denied.push(column.column.clone()) }
+        if action == .Create && column.create && live.required && !live.filled {
+            // A trigger can still supply the value.
+            if column.optional {
+                let severity: PgSeverity = if table.triggered { .Warning } else { .Error }
+                r.add(severity, spec.owner, spec.name, "$id.${column.column} is NOT NULL without a default, so `optional` lets clients omit a needed value")
+            } else if !column.required {
+                r.add(.Warning, spec.owner, spec.name, "$id.${column.column} is NOT NULL without a default, but the input accepts null")
+            }
+        }
+    }
+    if !denied.is_empty() { r.add(.Error, spec.owner, spec.name, "the role needs $verb on $id (${std.text.join(denied, ", ")})") }
+    if action == .Update {
+        // The policy's check of the changed row starts from t.*.
+        if !table.readable { r.add(.Warning, spec.owner, spec.name, "the role cannot SELECT every column of $id, which a SqlWrite policy with a Where predicate needs") }
+        return
+    }
+    let omitted: Vec<str> = []
+    for name in c.columns.keys_view() {
+        let .Some(live) = c.columns.lookup(name) else { continue }
+        if live.id == id && live.required && !live.filled && !written.contains(live.name) { omitted.push(live.name.clone()) }
+    }
+    if omitted.is_empty() { return }
+    let severity: PgSeverity = if table.triggered { .Warning } else { .Error }
+    r.add(severity, spec.owner, spec.name, "this create never writes columns of $id that are NOT NULL without a default (${std.text.join(omitted, ", ")})")
+}
+
+priv fn check_delete(mut r: Report, c: Catalog, route: PgRoute, table: LiveTable) {
+    let spec = route.spec
+    if route.deleted == "" {
+        if !table.deletable { r.add(.Error, spec.owner, spec.name, "the role needs DELETE on ${table.id}") }
+        return
+    }
+    let .Some(live) = c.columns.lookup("${table.id}.${route.deleted}") else { return }
+    let place = "${table.id}.${route.deleted}"
+    if live.fixed { r.add(.Error, spec.owner, spec.name, "$place is generated by PostgreSQL and cannot be written") }
+    if !live.updatable { r.add(.Error, spec.owner, spec.name, "the role needs UPDATE on $place, because this delete is soft") }
+    if !live.texty && (live.oid == UUID || value_kind(live.oid) != "str") {
+        r.add(.Error, spec.owner, spec.name, "a soft delete stores now(), but $place has type ${live.shown}")
+    }
+}

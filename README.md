@@ -808,7 +808,7 @@ The [notes server](examples/notes/main.blood) is a complete example with its row
 | `filterable: true` | Let filters on the owner follow this relationship. See [Filters on related rows](#filters-on-related-rows). |
 | `filter`, `column` | Generate one optional Boolean filter on a root. The SQL column need not be part of the projection. Cannot be combined with other filters on the same model. |
 
-Set `@PgModel(deleted: "deleted_at", ...)` on a row to exclude soft-deleted targets on both root and relationship reads. Registration checks owners, projected keys, key types, identifiers and field collisions before database access. It cannot verify physical database columns, foreign keys or access policies.
+Set `@PgModel(deleted: "deleted_at", ...)` on a row to exclude soft-deleted targets on both root and relationship reads. Registration checks owners, projected keys, key types, identifiers and field collisions before database access. It does not know the database itself, which [`pg_check`](#checking-the-database-at-startup) compares.
 
 ### Filters, sorting and cursors
 
@@ -990,6 +990,45 @@ provide { MemberReads, TenantWrites(tenant), SqlTransaction, NoteGraph.Routes, P
 ```sh
 tools/check-writes.sh
 ```
+
+## Checking the database at startup
+
+[`pg_check`](pkg/graphed/verify.blood) compares a graph with the connected database. A mistyped column is then reported before the server takes requests, instead of as `Database read failed` in a query. Run it after migrations, with the role that serves requests:
+
+```blood
+provide { sql.pg.Pooled(pool), sql.ReadOnly } {
+    let problems = graphed.pg_check<NotesGraph>()?
+    for problem in problems { std.sys.Stdio.eprintln(problem.text()) }
+    if graphed.has_errors(problems) { return 1 }
+}
+```
+
+```text
+error: NoteRow.title: public.notes.titel does not exist
+error: Mutation.deleteNote: the role needs UPDATE on public.notes.deleted_at, because this delete is soft
+warning: MemberRow.notes: no index starts with public.notes.author_id, so this relationship scans the whole table
+```
+
+Each `PgProblem` has a `severity`, the `owner` and `field` in the graph, and a `message`. Messages name tables and columns, so keep them from clients.
+
+| Severity | Reported |
+|---|---|
+| Error | Missing tables, bridge tables and columns, including those in `order`, `column`, `deleted`, `via` and `target`. |
+| Error | Columns that the Blood type or `format` cannot read, and nullable columns behind a non-`Option` field. |
+| Error | Keys, filters and orders that PostgreSQL cannot compare without a cast. |
+| Error | Creates that leave out a `NOT NULL` column without a default, and writes to generated columns or read-only views. |
+| Error | Missing `USAGE`, `SELECT`, `INSERT`, `UPDATE` or `DELETE`, for the table or for each column. |
+| Error | Filters, cursors, writes and watches on a table with a `NOT NULL` domain that they leave out. PostgreSQL refuses the partial rows they are built from, even with a default. |
+| Warning | A `key` without a unique index, and relationship keys that no index starts with. |
+| Warning | Types that only fit some values, such as `bigint` read as `i32`. |
+
+- It runs at most four read-only statements, however large the graph is. It fails with a `sql.Error` if the database does not answer. A catalog that the role cannot read gives a warning.
+- PostgreSQL does not say which columns of a view can be null, so those are not compared. Views are not checked for indexes either.
+- A `BEFORE INSERT` trigger may fill in a missing column, so on such a table that is only a warning.
+- Fields whose type has its own `sql.FromVal` are not checked for their column type.
+- It cannot see row-level security, privileges on sequences, the labels of enums, or anything that your access policies and own SQL refer to.
+
+[Offline tests](pkg/graphed/verify_tests.blood) check the rules. The [live test](tools/schema.blood.in) also compares them with what PostgreSQL and the driver really accept. It runs with [check-writes.sh](#behavior).
 
 ## Live PostgreSQL updates
 

@@ -35,6 +35,8 @@ pub trait PgGraph {
     fn pg_schema_with(move codecs: Vec<graft.ScalarCodec>, enums: Vec<graft.EnumType>) -> graft.Registry from { codecs } fails { graft.SchemaError }
     /// The relationships that filters can follow.
     fn pg_edges() -> Vec<PgEdge>
+    /// Every declaration, for `pg_check`.
+    fn pg_routes() -> Vec<PgRoute>
 }
 
 @budget(max_steps: 1000000)
@@ -186,6 +188,7 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let codecs = std.meta.param(mut b, 0)
     let enums = std.meta.param(mut b, 1)
     let configured: std.meta.Expr = quote { $(s.uses[8])($query, [..$routes], move $codecs, $enums)? }
+    let declared: std.meta.Expr = quote { [..$routes] }
     let related: std.meta.Expr = quote { [..$edges] }
     let db = std.meta.named_ty(mut b, s.uses[5])
     let access = std.meta.named_ty(mut b, s.uses[7])
@@ -205,6 +208,7 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
             std.meta.ImplFn { name: "pg_schema", overflow: .Default, body: schema },
             std.meta.ImplFn { name: "pg_schema_with", overflow: .Default, body: configured },
             std.meta.ImplFn { name: "pg_edges", overflow: .Default, body: related },
+            std.meta.ImplFn { name: "pg_routes", overflow: .Default, body: declared },
         ] },
         .Layer { name: "${info.name}.Routes", params: [], needs, target: .Some(s.uses[4]), ops: [
             std.meta.ImplFn { name: "load", overflow: .Default, body: dispatch },
@@ -227,6 +231,9 @@ pub struct PgRoute {
     priv column: str,
     priv joined: bool,
     priv columns: Vec<PgColumn>,
+    priv shapes: Vec<PgShape>,
+    priv relation: str,
+    priv deleted: str,
 }
 
 pub fn pg_route<T: graft.Object + PgModel + sql.Row>(config: PgGraphAttrs) -> PgRoute {
@@ -246,6 +253,9 @@ pub fn pg_route<T: graft.Object + PgModel + sql.Row>(config: PgGraphAttrs) -> Pg
         column: PgModel.pg_column<T>(config.result),
         joined: PgModel.pg_joined<T>(),
         columns: PgModel.pg_columns<T>(),
+        shapes: PgModel.pg_shapes<T>(),
+        relation: PgModel.pg_relation<T>(),
+        deleted: PgModel.pg_deleted<T>(),
     }
 }
 

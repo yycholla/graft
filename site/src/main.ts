@@ -1,6 +1,7 @@
 import {access, batching, chips, examples, mutation, snoop, type Example} from "./demos"
 import {Engine, type Found, type Json, type Viewer} from "./engine"
 import {highlight, type Lang} from "./highlight"
+import {stamp} from "./limb"
 import {night} from "./night"
 import {calls, orchard, problems, response, snooping} from "./parts"
 import {fields, graft, prune} from "./query"
@@ -121,7 +122,7 @@ function mutations(engine: Engine) {
       const took = report.unions.some(u => u.tree === id)
       const scion: Json = took ? [1, 2, 3, 4, 5] : null
       tree.show([old.slice(0, 4), old.slice(4), scion] as Json, {red: path => path.startsWith("data.2")})
-      $(`#graft-${id} + figcaption b`).textContent = took ? "saved" : id === 3 ? "refused" : "rolled back"
+      $(`#graft-${id} + figcaption b`).outerHTML = stamp(took ? "saved" : id === 3 ? "refused" : "rolled back", !took)
     }
     $("#mutation-response").innerHTML = response(report.body)
   }

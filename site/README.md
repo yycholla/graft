@@ -24,6 +24,7 @@ You need Blood on `PATH`, plus Clang and `wasm-ld`. `bun build.ts --page` reuses
 | [src/stalker.ts](src/stalker.ts) | Decides when the thing among the trees may move |
 | [src/night.ts](src/night.ts) | The shader that adds the moon and the flashlight, and prints the forest |
 | [engine/run.blood](engine/run.blood) | WebAssembly exports, called by [src/engine.ts](src/engine.ts) |
+| [src/limb.ts](src/limb.ts) | Draws the branches behind highlights and under tabs |
 | [src/query.ts](src/query.ts) | Edits the query when you click a branch or a field |
 | [src/demos.ts](src/demos.ts) | The queries on the page |
 

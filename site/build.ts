@@ -4,6 +4,7 @@ import {cp, mkdir, rm, watch} from "node:fs/promises"
 import {access, batching, chips, examples, mutation, snoop} from "./src/demos.ts"
 import {Engine} from "./src/engine.ts"
 import {escape, highlight, type Lang} from "./src/highlight.ts"
+import {grow} from "./src/limb.ts"
 import {calls, orchard, response, snooping} from "./src/parts.ts"
 import {record} from "./records.ts"
 
@@ -73,7 +74,7 @@ async function page() {
     mutation: code(mutation, "graphql"), "mutation-response": response(live.run(mutation).body),
     size: `${Math.round(Bun.gzipSync(new Uint8Array(bytes)).length / 1000)} kB`, conformance: status,
   }
-  const html = (await Bun.file(`${here}/index.html`).text()).replace(/\{\{([\w-]+)\}\}/g, (_, key) => {
+  const html = grow(await Bun.file(`${here}/index.html`).text()).replace(/\{\{([\w-]+)\}\}/g, (_, key) => {
     if (!(key in values)) throw new Error(`index.html asks for an unknown value: ${key}`)
     return values[key]!
   })

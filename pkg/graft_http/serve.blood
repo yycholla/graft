@@ -1,0 +1,50 @@
+namespace graft.http
+
+/// Like `routes`, but run each request on a worker thread. Use it from your own
+/// `http.Exchange` when the server also answers other paths. Without a worker
+/// pool the server calls `Exchange.handle` instead.
+pub fn worker_routes(mut b: http.RouterBuilder, path: str, get_id: u32, post_id: u32) fails { http.RouteConflict } {
+    b.add_with_plan(.Get, path, get_id, .Worker {})?
+    b.add_with_plan(.Post, path, post_id, .Worker {})?
+}
+
+/// Send every GraphQL request at `path` to `http.WorkerHandler`. The event loop
+/// answers only unknown paths and methods.
+pub layer WorkerEndpoint(path: str): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { worker_routes(mut b, path, 0, 1)? }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        // A matched request arrives here only when no worker pool is running.
+        .Reply(http.unmatched_response(req) ?? http.Response.status(503))
+    }
+}
+
+/// Serve until a signal arrives, running `http.WorkerHandler` on
+/// `workers.workers` threads. Requests beyond `workers.offload.max_in_flight`
+/// get 503 with Retry-After. Open requests get `drain_ms` from the server's
+/// configuration to finish. Open `signals` first, so that worker threads leave
+/// those signals to the watcher. Running handlers always finish before this returns.
+pub fn serve(move server: http.BoundServer, workers: http.WorkerConfig, signals: std.sys.SignalWatcher)
+    needs { http.Exchange, http.WorkerHandler, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded }
+{
+    let pool = match try http.WorkerPool.new(workers) {
+        .Ok(made) => move made,
+        .Err(error) => {
+            server.close()
+            fail error
+        },
+    }
+    defer pool.release()
+    provide { http.SseHub.None, http.PipeLane.None, http.Ticker.None, http.WorkerLane.FromPool(pool) } {
+        scope {
+            let running = fork { pool.run() }
+            // Closing also lets the workers finish when serving fails.
+            defer {
+                pool.close()
+                std.tasks.Task.join_ok(move running)
+            }
+            server.run_on_signals(signals)?
+        }
+    }
+}

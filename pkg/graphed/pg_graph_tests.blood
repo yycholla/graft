@@ -1,0 +1,143 @@
+namespace graphed
+
+@derive(Copy, PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(table: "writers")
+pub struct WriterRow {
+    @graft.Object(id: true) pub id: i64,
+    @PgModel(column: "boss_id") pub bossId: Option<i64>,
+}
+
+@derive(PgGraph)
+pub struct DemoGraph {
+    @PgGraph(owner: "WriterRow", parent: "bossId", kind: "integer") pub boss: WriterRow,
+    @PgGraph(owner: "WriterRow", parent: "id", result: "bossId", kind: "integer", many: true) pub reports: WriterRow,
+    @PgGraph(page: "WriterPage", filter: "active", column: "active") pub writers: WriterRow,
+}
+
+test "graph registration" {
+    let r = DemoGraph.pg_schema()?
+    assert r.sdl().contains("boss: WriterRow\n")
+    assert r.sdl().contains("reports: [WriterRow!]!")
+    assert !r.sdl().contains("bossId")
+    assert WriterRow.pg_column("bossId") == r#"t."boss_id""#
+    r.validate("{ writers(filter:{active:true}) { items { boss { reports { id } } } } }")?
+    provide { Unrestricted, sql.Recorder(.Postgres), DemoGraph.Routes } {
+        assert PgRoutes.load("WriterRow", "reports", .Null, [])?.is_empty()
+    }
+}
+
+priv fn writer_rows() -> sql.Rows {
+    sql.Rows { columns: ["id", "bossId"], items: [
+        sql.Record { vals: [.Int(1), .Null] },
+        sql.Record { vals: [.Int(2), .Int(1)] },
+        sql.Record { vals: [.Int(3), .Int(1)] },
+    ] }
+}
+
+test "generated layer batches both directions and preserves nulls" {
+    let r = DemoGraph.pg_schema()?
+    provide { Unrestricted, sql.Recorder(.Postgres), DemoGraph.Routes, PgResolver } {
+        sql.RecorderCtrl.push_rows(writer_rows())
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["count"], items: [sql.Record { vals: [.Int(3)] }] })
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id", "bossId"], items: [sql.Record { vals: [.Int(1), .Null] }] })
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id", "bossId"], items: [
+            sql.Record { vals: [.Int(2), .Int(1)] },
+            sql.Record { vals: [.Int(3), .Int(1)] },
+        ] })
+        let result = r.execute("{ writers(filter:{active:true}) { totalCount items { id boss { id } reports { id } } } }", "{}")?
+        assert result == r#"{"data":{"writers":{"totalCount":3,"items":[{"id":"1","boss":null,"reports":[{"id":"2"},{"id":"3"}]},{"id":"2","boss":{"id":"1"},"reports":[]},{"id":"3","boss":{"id":"1"},"reports":[]}]}}}"#
+        let calls: u64 = 0
+        for call in sql.RecorderCtrl.calls() {
+            if call is .Query { sql, params } {
+                if calls == 0 {
+                    assert sql.contains(r#"t."active" ="#)
+                    assert params[0] == .Bool(true)
+                }
+                if calls == 2 { assert params == [.Text(r#"["1"]"#)] }
+                if calls == 3 { assert sql.contains(r#"t."boss_id" IN"#) }
+                calls += 1
+            }
+        }
+        assert calls == 4
+    }
+}
+
+@derive(Copy, PgGraph)
+priv struct TypoGraph {
+    pub writers: WriterRow,
+    @PgGraph(owner: "WriterRow", parent: "missing", kind: "integer") pub manager: WriterRow,
+}
+
+@derive(Copy, PgGraph)
+priv struct CollisionGraph {
+    pub writers: WriterRow,
+    @PgGraph(owner: "WriterRow", parent: "bossId", kind: "integer") pub id: WriterRow,
+}
+
+test "graph rejects invalid wiring before database access" {
+    assert (try TypoGraph.pg_schema()).is_err()
+    assert (try CollisionGraph.pg_schema()).is_err()
+    let root = pg_route<WriterRow>(PgGraphAttrs { name: "writers" })
+    for bad in [
+        PgGraphAttrs { name: "boss", owner: "Missing", parent: "id", kind: "integer" },
+        PgGraphAttrs { name: "boss", owner: "WriterRow", parent: "id", result: "missing", kind: "integer" },
+        PgGraphAttrs { name: "boss", owner: "WriterRow", parent: "bossId", kind: "uuid" },
+        PgGraphAttrs { name: "other", order: "id DESC; --" },
+        PgGraphAttrs { name: "other", through: "foo.bar", via: "id" },
+    ] {
+        assert (try register_graph([root.clone(), pg_route<WriterRow>(bad)])).is_err()
+    }
+}
+
+@derive(Copy, PgGraph)
+@PgGraph(query: "Catalog")
+pub struct CatalogGraph {
+    pub writers: WriterRow,
+}
+
+test "generated routes expose the configured query root and hide storage columns" {
+    let r = CatalogGraph.pg_schema()?
+    assert r.sdl().contains("schema { query: Catalog }")
+    provide { Unrestricted, sql.Recorder(.Postgres), CatalogGraph.Routes, PgResolver } {
+        let q = r#"{... on Catalog {__typename __schema{queryType{name}}} t:__type(name:"WriterRow"){fields{name}}}"#
+        assert r.execute(q, "{}")? == r#"{"data":{"__typename":"Catalog","__schema":{"queryType":{"name":"Catalog"}},"t":{"fields":[{"name":"id"}]}}}"#
+        assert sql.RecorderCtrl.call_count() == 0
+    }
+}
+
+@derive(Copy, graft.Enum, std.Json)
+pub enum Priority { LOW, HIGH }
+
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(table: "tickets")
+pub struct TicketRow {
+    @graft.Object(scalar: "TicketCode") pub id: i64,
+    @graft.Object(scalar: "Priority") pub priority: str,
+}
+
+@derive(PgGraph)
+pub struct TicketGraph {
+    pub tickets: TicketRow,
+}
+
+priv fn ticket_code(v: std.json.Value) -> Option<std.json.Value> from {} {
+    let .Number { value } = v else { return .None }
+    .Some(.Str { value: "T-${value.text}" })
+}
+
+test "generated graph binds enum and scalar serializers without SQL format expressions" {
+    let code = graft.ScalarCodec { name: "TicketCode", parse: ticket_code, serialize: ticket_code }
+    let priority = Priority.enum_type()
+    let r = TicketGraph.pg_schema_with([code], [priority])?
+    assert r.sdl().contains("enum Priority")
+    provide { Unrestricted, sql.Recorder(.Postgres), TicketGraph.Routes, PgResolver } {
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id", "priority"], items: [
+            sql.Record { vals: [.Int(7), .Text("HIGH")] },
+        ] })
+        assert r.execute("{tickets{id priority}}", "{}")? == r#"{"data":{"tickets":[{"id":"T-7","priority":"HIGH"}]}}"#
+    }
+}
+
+test "generated graph rejects unregistered numeric custom scalars before SQL" {
+    assert (try TicketGraph.pg_schema()) is .Err(.UnknownType { name: "TicketCode" })
+}

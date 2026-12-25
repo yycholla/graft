@@ -1,0 +1,251 @@
+"""Drive the PostgreSQL notes server over HTTP in the disposable stack from tools/start-local.sh.
+
+Creates and drops its own database and role. Usage: check-server.py COMPOSE [SERVER_BINARY]
+"""
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+ROOT = Path(__file__).resolve().parents[1]
+COMPOSE = sys.argv[1]
+DB = f"notes_check_{os.getpid()}"
+ROLE = f"notes_app_{os.getpid()}"
+ADA, LIN, EVE, ROOT_ID = (f"00000000-0000-0000-0000-00000000000{n}" for n in (1, 2, 3, 4))
+
+
+def psql(sql, db="postgres"):
+    return subprocess.run(
+        ["docker", "compose", "-f", COMPOSE, "exec", "-T", "pg", "psql", "-XqAt", "-U", "postgres",
+         "-v", "ON_ERROR_STOP=1", "-d", db], input=sql, text=True, check=True, stdout=subprocess.PIPE).stdout.strip()
+
+
+def count(where):
+    return int(psql(f"SELECT count(*) FROM notes WHERE {where}", DB))
+
+
+def send(query, variables=None, token="ada-token", get=False):
+    headers = {"Authorization": "Bearer " + token} if token else {}
+    params = dict(query=query, variables=variables or {})
+    if get:
+        request = Request(URL + "?" + urlencode(dict(query=query)), headers=headers)
+    else:
+        request = Request(URL, json.dumps(params).encode(), {**headers, "Content-Type": "application/json"})
+    try:
+        with urlopen(request, timeout=20) as response:
+            return response.status, json.load(response)
+    except HTTPError as error:
+        return error.code, json.load(error)
+
+
+def send_raw(body):
+    request = Request(URL, body.encode(), {"Authorization": "Bearer ada-token", "Content-Type": "application/json"})
+    try:
+        with urlopen(request, timeout=20) as response:
+            return response.status
+    except HTTPError as error:
+        return error.code
+
+
+def check(name, actual, expected):
+    if actual != expected:
+        raise SystemExit(f"FAIL {name}\n  expected {expected}\n  actual   {actual}")
+    print("ok", name)
+
+
+def check_quiet(name, actual, expected):
+    if actual != expected:
+        check(name, actual, expected)
+
+
+def wait_for(name, sql, expected):
+    limit = time.monotonic() + 3
+    while int(psql(sql, DB)) < expected:
+        if time.monotonic() > limit:
+            raise SystemExit(f"FAIL {name} did not appear")
+        time.sleep(0.05)
+
+
+def status(query):
+    """Overload responses come from the HTTP server and are not JSON."""
+    request = Request(URL, json.dumps(dict(query=query)).encode(),
+                      {"Authorization": "Bearer ada-token", "Content-Type": "application/json"})
+    try:
+        with urlopen(request, timeout=20) as response:
+            return response.status
+    except HTTPError as error:
+        return error.code
+
+
+def missing_path():
+    try:
+        return urlopen(URL + "/missing", timeout=2).status
+    except HTTPError as error:
+        return error.code
+
+
+def failure(query, field, message, start=None):
+    """Every query here is one line, so the column is the field's offset."""
+    place = {"line": 1, "column": query.index(start or field) + 1}
+    return 294, {"data": None, "errors": [{"message": message, "locations": [place], "path": [field]}]}
+
+
+BLOCKED = f"SELECT count(*) FROM pg_stat_activity WHERE usename = '{ROLE}' AND wait_event_type = 'Lock'"
+ADD = "mutation($t:String!) { createNote(input:{title:$t}) { title author { name } } }"
+
+
+def scenarios(server):
+    check("no token", send("{members{name}}", token=None)[0], 401)
+    check("unknown token", send("{members{name}}", token="nope")[0], 401)
+    check("expired token", send("{members{name}}", token="old-token")[0], 401)
+    check("tenant isolation", send("{members{name}}"), (200, {"data": {"members": [{"name": "Ada"}, {"name": "Lin"}, {"name": "Zoe"}]}}))
+    check("other tenant", send("{members{name}}", token="eve-token"), (200, {"data": {"members": [{"name": "Eve"}]}}))
+
+    check("create with relationship", send(ADD, {"t": "First"}),
+          (200, {"data": {"createNote": {"title": "First", "author": {"name": "Ada"}}}}))
+    check("session assigns ownership", psql("SELECT tenant_id, author_id FROM notes WHERE title = 'First'", DB), f"1|{ADA}")
+    for name, value in (("tenantId", 2), ("authorId", f'"{EVE}"')):
+        forged = f'mutation{{createNote(input:{{title:"Forged",{name}:{value}}}){{id}}}}'
+        check(f"client {name} refused", send(forged),
+              (422, {"errors": [{"message": f"Invalid input {name}",
+                                 "locations": [{"line": 1, "column": forged.index("input") + 1}]}]}))
+    check("same title in another tenant", send(ADD, {"t": "First"}, "eve-token"),
+          (200, {"data": {"createNote": {"title": "First", "author": {"name": "Eve"}}}}))
+    psql(f"DELETE FROM notes WHERE author_id = '{EVE}'", DB)
+    check("duplicate title", send(ADD, {"t": "First"}), failure(ADD, "createNote", "Constraint violation"))
+    check("nested read", send("{notes{totalCount items{title author{name notes{title}}}}}", get=True),
+          (200, {"data": {"notes": {"totalCount": 1, "items": [
+              {"title": "First", "author": {"name": "Ada", "notes": [{"title": "First"}]}}]}}}))
+    check("mutation over GET", send('mutation{deleteNote(id:"x"){id}}', get=True)[0], 405)
+
+    batch = 'mutation{%s}' % " ".join(
+        f'{key}:createNote(input:{{title:"{title}"}}){{title}}'
+        for key, title in (("a", "Temp"), ("b", "First")))
+    check("atomic rollback response", send(batch), failure(batch, "b", "Constraint violation", "b:createNote"))
+    check("atomic rollback state", count("title = 'Temp'"), 0)
+
+    first = psql("SELECT id FROM notes WHERE title = 'First'", DB)
+    edit = 'mutation($id:UUID!){updateNote(id:$id, input:{body:"x"}){body}}'
+    drop = "mutation($id:UUID!){deleteNote(id:$id){title}}"
+    check("edit another author's note", send(edit, {"id": first}, "lin-token"), failure(edit, "updateNote", "Not found"))
+    check("edit across tenants", send(edit, {"id": first}, "eve-token"), failure(edit, "updateNote", "Not found"))
+    check("member delete", send(drop, {"id": first}), failure(drop, "deleteNote", "Forbidden"))
+    check("admin edit", send(edit, {"id": first}, "root-token"), (200, {"data": {"updateNote": {"body": "x"}}}))
+
+    # This number once overflowed while the server read it, which stopped the process.
+    check("extreme number", send_raw('{"query":"query($n:Int){members(limit:$n){id}}","variables":{"n":10e9223372036854775807}}'), 422)
+    many = "{%s}" % " ".join(f"a{n}:members(offset:{n}){{id}}" for n in range(100))
+    code, answer = send(many)
+    check("statement budget", (code, sum(v is not None for v in (answer["data"] or {}).values()), len(answer["errors"])), (294, 0, 50))
+
+    # Interleave writes for one tenant with reads for another.
+    def burst(n):
+        return send(ADD, {"t": f"Burst {n}"})[0] if n % 2 else send("{notes{totalCount}}", token="eve-token")
+    with ThreadPoolExecutor(32) as pool:
+        results = list(pool.map(burst, range(200)))
+    check("concurrent writes", results[1::2], [200] * 100)
+    check("concurrent isolation", results[::2], [(200, {"data": {"notes": {"totalCount": 0}}})] * 100)
+    check("concurrent state", count("title LIKE 'Burst %'"), 100)
+    check("no leaked transactions", psql(
+        f"SELECT count(*) FROM pg_stat_activity WHERE datname = '{DB}' AND state LIKE 'idle in transaction%'"), "0")
+
+    # Blocked queries end at the statement timeout. While seven of the eight
+    # workers wait for the lock, other requests still finish quickly.
+    with ThreadPoolExecutor(8) as pool:
+        lock = pool.submit(psql, "BEGIN; LOCK TABLE notes; SELECT pg_sleep(7); COMMIT;", DB)
+        wait_for("table lock", "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation "
+                 "WHERE c.relname = 'notes' AND l.mode = 'AccessExclusiveLock' AND l.granted", 1)
+        began = time.monotonic()
+        slow = [pool.submit(send, "{notes{totalCount}}") for _ in range(7)]
+        wait_for("blocked queries", BLOCKED, 7)
+        waits = []
+        for _ in range(20):
+            sent = time.monotonic()
+            check_quiet("request beside blocked queries", send("{members{name}}")[0], 200)
+            waits.append(time.monotonic() - sent)
+        check("requests beside blocked queries stay fast", (max(waits) < 1, any(q.done() for q in slow)), (True, False))
+        print(f"note: slowest of 20 requests beside 7 blocked queries took {max(waits) * 1000:.0f} ms")
+        check("blocked queries time out", [q.result() for q in slow], [failure("{notes{totalCount}}", "notes", "Database read failed")] * 7)
+        check("timeout bound", 4 < time.monotonic() - began < 6.5, True)
+        lock.result()
+
+    psql(f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '{ROLE}'")
+    check("recovers from dropped connections", send("{members{name}}")[0], 200)
+
+    check("admin delete", send(drop, {"id": first}, "root-token"), (200, {"data": {"deleteNote": {"title": "First"}}}))
+    check("soft delete", (count("title = 'First' AND deleted_at IS NOT NULL"), send(drop, {"id": first}, "root-token")),
+          (1, failure(drop, "deleteNote", "Not found")))
+    psql("DELETE FROM sessions WHERE member_id = '%s'" % LIN, DB)
+    check("revoked session", send("{members{name}}", token="lin-token")[0], 401)
+
+    psql(f"ALTER ROLE {ROLE} NOLOGIN; SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '{ROLE}'")
+    check("database unavailable", send("{members{name}}"), (503, {"code": "unavailable", "message": "Database unavailable"}))
+    psql(f"ALTER ROLE {ROLE} LOGIN")
+    check("database back", send("{members{name}}")[0], 200)
+
+    # Fill all 8 workers and the 56 waiting places. The rest must be refused at
+    # once, and shutdown must still answer everything that was accepted.
+    with ThreadPoolExecutor(81) as pool:
+        lock = pool.submit(psql, "BEGIN; LOCK TABLE notes; SELECT pg_sleep(3); COMMIT;", DB)
+        wait_for("table lock", "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation "
+                 "WHERE c.relname = 'notes' AND l.mode = 'AccessExclusiveLock' AND l.granted", 1)
+        flood = [pool.submit(status, "{notes{totalCount}}") for _ in range(80)]
+        wait_for("busy workers", BLOCKED, 8)
+        limit = time.monotonic() + 2
+        while sum(f.done() for f in flood) < 16 and time.monotonic() < limit:
+            time.sleep(0.02)
+        check("overload refused at once", [f.result() for f in flood if f.done()], [503] * 16)
+        check("event loop answers during overload", missing_path(), 404)
+        server.send_signal(signal.SIGTERM)
+        check("shutdown answers accepted requests", sorted(f.result() for f in flood), [200] * 64 + [503] * 16)
+        lock.result()
+    check("clean shutdown", server.wait(10), 0)
+
+
+with tempfile.TemporaryDirectory() as folder:
+    binary = sys.argv[2] if len(sys.argv) > 2 else f"{folder}/notes"
+    if len(sys.argv) < 3:
+        subprocess.run(["blood", "build", "notes.main", "-o", binary], cwd=ROOT, check=True)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    URL = f"http://127.0.0.1:{port}/graphql"
+    server = None
+    try:
+        psql(f"CREATE ROLE {ROLE} LOGIN PASSWORD 'local-check'")
+        psql(f"CREATE DATABASE {DB}")
+        psql((ROOT / "examples/notes/schema.sql").read_text().replace("notes_app", ROLE), DB)
+        people = [(ADA, 1, "Ada", "MEMBER"), (LIN, 1, "Lin", "MEMBER"), (EVE, 2, "Eve", "MEMBER"),
+                  (ROOT_ID, 1, "Zoe", "ADMIN")]
+        seed = "".join(f"INSERT INTO members VALUES ('{i}', {t}, '{n}', '{n}@example.com', '{r}');" for i, t, n, r in people)
+        for token, member, life in (("ada-token", ADA, "1 hour"), ("lin-token", LIN, "1 hour"),
+                                    ("eve-token", EVE, "1 hour"), ("root-token", ROOT_ID, "1 hour"), ("old-token", ADA, "-1 hour")):
+            digest = hashlib.sha256(token.encode()).hexdigest()
+            seed += f"INSERT INTO sessions VALUES ('{digest}', '{member}', now() + interval '{life}');"
+        psql(seed, DB)
+        env = dict(os.environ, PORT=str(port),
+                   DATABASE_URL=f"postgres://{ROLE}:local-check@127.0.0.1:15434/{DB}?sslmode=disable")
+        server = subprocess.Popen([binary], env=env)
+        for _ in range(50):
+            try:
+                socket.create_connection(("127.0.0.1", port), 1).close()
+                break
+            except OSError:
+                time.sleep(0.1)
+        scenarios(server)
+    finally:
+        if server and server.poll() is None:
+            server.kill()
+            server.wait()
+        psql(f"DROP DATABASE IF EXISTS {DB} WITH (FORCE)")
+        psql(f"DROP ROLE IF EXISTS {ROLE}")

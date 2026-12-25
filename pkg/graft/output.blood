@@ -1,0 +1,108 @@
+namespace graft
+
+/// The schema and encoding of one resolver result, including its wrappers.
+pub trait QueryOutput {
+    fn output_type() -> OutputType
+    fn output(value: Self) -> Result<std.json.Value, str>
+}
+
+pub struct OutputType {
+    pub ty: TypeRef,
+    pub model: Option<ObjectType> = .None,
+    pub variants: Vec<str> = [],
+    /// The enum behind `variants`, with its documentation.
+    pub enum_type: Option<EnumType> = .None,
+    pub origin: str = "",
+}
+
+pub fn model_output<T: Object>(origin: str) -> OutputType {
+    let model = T.description()
+    OutputType { ty: TypeRef { name: model.name.clone(), required: true }, model: .Some(model), origin: origin.clone() }
+}
+
+pub fn project_output<T: Object>(row: T) -> Result<std.json.Value, str> {
+    .Ok(T.project(row))
+}
+
+priv fn scalar_output(name: str) -> OutputType {
+    OutputType { ty: TypeRef { name: name.clone(), required: true } }
+}
+
+impl QueryOutput for str {
+    fn output_type() -> OutputType { scalar_output("String") }
+    fn output(value: str) -> Result<std.json.Value, str> { .Ok(string_value(value)) }
+}
+
+impl QueryOutput for bool {
+    fn output_type() -> OutputType { scalar_output("Boolean") }
+    fn output(value: bool) -> Result<std.json.Value, str> { .Ok(bool_value(value)) }
+}
+
+impl QueryOutput for i32 {
+    fn output_type() -> OutputType { scalar_output("Int") }
+    fn output(value: i32) -> Result<std.json.Value, str> { .Ok(int_value(value)) }
+}
+
+impl QueryOutput for f64 {
+    fn output_type() -> OutputType { scalar_output("Float") }
+    fn output(value: f64) -> Result<std.json.Value, str> {
+        if !std.f64.is_finite(value) { return .Err(NON_FINITE) }
+        resolved(value)
+    }
+}
+
+impl<T: QueryOutput> QueryOutput for Option<T> {
+    fn output_type() -> OutputType {
+        let out = T.output_type()
+        if out.ty.lists.is_empty() { out.ty.required = false } else {
+            let last = out.ty.lists.len() - 1
+            out.ty.lists[last] = false
+        }
+        out
+    }
+    fn output(value: Option<T>) -> Result<std.json.Value, str> {
+        if value is .Some(item) { return T.output(item) }
+        .Ok(.Null)
+    }
+}
+
+/// An item that fails keeps its own position: the engine reports the error there
+/// and applies the item's nullability.
+impl<T: QueryOutput> QueryOutput for Vec<T> {
+    fn output_type() -> OutputType {
+        let out = T.output_type()
+        out.ty = out.ty.list(true)
+        out
+    }
+    fn output(value: Vec<T>) -> Result<std.json.Value, str> {
+        let items = std.buf.new<std.json.Value>()
+        for row in value {
+            match T.output(row) {
+                .Ok(item) => items.push(move item),
+                .Err(message) => items.push(failed(message)),
+            }
+        }
+        .Ok(.List { items })
+    }
+}
+
+impl<T: QueryOutput> QueryOutput for Result<T, str> {
+    fn output_type() -> OutputType { T.output_type() }
+    fn output(value: Result<T, str>) -> Result<std.json.Value, str> {
+        match value {
+            .Ok(item) => T.output(item),
+            .Err(message) => .Err(message.clone()),
+        }
+    }
+}
+
+pub fn enum_output(def: EnumType) -> OutputType {
+    let out = scalar_output(def.name)
+    out.variants = def.values.clone()
+    out.enum_type = .Some(def.clone())
+    out
+}
+
+pub fn enum_result(name: str) -> Result<std.json.Value, str> {
+    .Ok(string_value(name))
+}

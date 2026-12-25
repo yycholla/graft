@@ -1,0 +1,418 @@
+namespace graft
+
+pub enum QueryError {
+    Forbidden,
+    MutationUnavailable,
+    MutationNotAllowed,
+    TransactionFailed,
+    OperationNameRequired,
+    UnknownOperation { name: str },
+    LoneAnonymousOperation,
+    Fragment { name: str },
+    Directive { name: str },
+    Syntax,
+    Duplicate { name: str },
+    InvalidInput { name: str },
+    Variable { name: str },
+    InvalidSchema,
+    Cardinality { field: str },
+    UnknownField { name: str },
+    Conflict { key: str },
+    Limit,
+    // A composite field needs a selection set, and a leaf field must not have one.
+    Subselection { name: str },
+    // Clients cannot send type system definitions (§5.1.1).
+    NotExecutable,
+    SubscriptionUnavailable,
+    SubscriptionNotAllowed,
+    // A subscription selects exactly one field, unconditionally.
+    SubscriptionRoot { name: str },
+    // The event source refused to open. The message is public.
+    SubscriptionFailed { message: str },
+}
+
+/// A public message for a request error. It names only client input and schema elements.
+pub fn QueryError.message(error: QueryError) -> str {
+    match error {
+        .Forbidden => "Forbidden",
+        .MutationUnavailable => "The schema has no mutations",
+        .MutationNotAllowed => "Mutations are not allowed here",
+        .TransactionFailed => "Transaction failed",
+        .OperationNameRequired => "An operation name is required",
+        .UnknownOperation { name } => "Unknown operation $name",
+        .LoneAnonymousOperation => "An anonymous operation must be the only operation",
+        .Fragment { name } => "Invalid fragment $name",
+        .Directive { name } => "Invalid directive $name",
+        .Syntax => "Syntax error",
+        .Duplicate { name } => "Duplicate name $name",
+        .InvalidInput { name } => "Invalid input $name",
+        .Variable { name } => "Invalid variable $name",
+        .InvalidSchema => "Internal error",
+        .Cardinality { .. } => "Internal error",
+        .UnknownField { name } => "Unknown field $name",
+        .Conflict { key } => "Conflicting selections for $key",
+        .Limit => "Request exceeds an execution limit",
+        .NotExecutable => "Requests cannot contain type system definitions",
+        .Subselection { name } => "Invalid selection set on field $name",
+        .SubscriptionUnavailable => "The schema has no subscriptions",
+        .SubscriptionNotAllowed => "Subscriptions are not allowed here",
+        .SubscriptionRoot { name } if name == "" => "A subscription must select exactly one field unconditionally",
+        .SubscriptionRoot { name } => "Subscription $name must select exactly one field unconditionally",
+        .SubscriptionFailed { message } => message.clone(),
+    }
+}
+
+// Index zero is the operation. Repeated response keys share a subtree.
+pub struct Selection {
+    // Valid argument sets are always objects. Null marks a field execution error.
+    priv concrete_args: Map<str, std.json.Value> = Map.new(),
+    pub owner: str = "",
+    pub on_types: Vec<str> = [],
+    pub args: std.json.Value = .Null,
+    pub parent: u64,
+    pub key: str,
+    pub name: str,
+    pub nested: bool,
+    pub single: bool = false,
+    pub slot: Option<u64> = .None,
+    /// Every merged occurrence of the field in the request document.
+    pub locations: Vec<Location> = [],
+}
+
+pub fn Selection.arguments_for(f: Selection, owner: str) -> std.json.Value {
+    f.concrete_args.get_cloned(owner) ?? f.args.clone()
+}
+
+priv fn operation_root(r: Registry, kind: OperationKind) -> str fails { QueryError } {
+    match kind {
+        .Query => r.query_root.clone(),
+        .Mutation => {
+            let .Some(name) = r.mutation_root else { fail .MutationUnavailable }
+            name.clone()
+        },
+        .Subscription => {
+            let .Some(name) = r.subscription_root else { fail .SubscriptionUnavailable }
+            name.clone()
+        },
+    }
+}
+
+priv fn select_operation(doc: Document, operation_name: Option<str>) -> u64 fails { QueryError } {
+    if operation_name is .Some(name) {
+        for i in 0..doc.operations.len() {
+            if name != "" && doc.operations[i].name == name { return i }
+        }
+        fail .UnknownOperation { name: name.clone() }
+    }
+    if doc.operations.len() != 1 { fail .OperationNameRequired }
+    0
+}
+
+/// A validated operation, ready to execute.
+priv struct Plan {
+    priv kind: OperationKind,
+    priv fields: Vec<Selection>,
+}
+
+priv fn plan_request(r: Registry, source: str, operation_name: Option<str>, json: str, executing: bool) -> Result<Plan, Vec<RequestError>> {
+    match parse_document(source, r.limits) {
+        .Err(problem) => .Err([problem.clone()]),
+        .Ok(doc) => plan_document(r, doc, operation_name, json, executing),
+    }
+}
+
+priv fn plan_document(r: Registry, doc: Document, operation_name: Option<str>, json: str, executing: bool) -> Result<Plan, Vec<RequestError>> {
+    let problems = validate_document(r, doc)
+    if !problems.is_empty() { return .Err(move problems) }
+    let index: u64 = 0
+    match (try select_operation(doc, operation_name)) {
+        .Ok(i) => { index = i },
+        .Err(error) => return .Err([RequestError { error: error.clone() }]),
+    }
+    let op = doc.operations[index]
+    match coerce_variables(r, op.defs, json) {
+        .Ok(vars) => match (try plan_operation(r, doc, op, vars, executing)) {
+            .Ok(fields) => .Ok(Plan { kind: op.kind, fields: fields.clone() }),
+            .Err(error) => .Err([RequestError { error: error.clone(), locations: [locate(doc.source, op.at)] }]),
+        },
+        .Err(found) => {
+            for p in found {
+                let locations: Vec<Location> = if p.at is .Some(at) { [locate(doc.source, at)] } else { [] }
+                problems.push(RequestError { error: p.error.clone(), locations })
+            }
+            .Err(move problems)
+        },
+    }
+}
+
+priv fn plan_operation(r: Registry, doc: Document, op: Operation, move vars: Variables, executing: bool) -> Vec<Selection> fails { QueryError } {
+    let root = operation_root(r, op.kind)?
+    let work = Expansion { places: node_locations(doc) }
+    work.fields[0].owner = root.clone()
+    let scope = work.scope_id([root.clone()])
+    expand(r, doc, op.body, 0, root, scope, 0, vars, mut work)?
+    bind_fields(r, doc, mut work, mut vars, executing)?
+    move work.fields
+}
+
+// Fails with the first error. `plan_request` returns all of them.
+priv fn resolve_plan(r: Registry, source: str, operation_name: Option<str>, json: str, executing: bool) -> Plan fails { QueryError } {
+    match plan_request(r, source, operation_name, json, executing) {
+        .Ok(plan) => move plan,
+        .Err(problems) => fail problems[0].error.clone(),
+    }
+}
+
+// Queries and mutations only. Subscriptions run through their own entry point.
+priv fn resolve_fields(r: Registry, source: str, operation_name: Option<str>, json: str, executing: bool) -> Vec<Selection> fails { QueryError } {
+    let plan = resolve_plan(r, source, operation_name, json, executing)?
+    if executing && plan.kind == .Subscription { fail .SubscriptionNotAllowed }
+    move plan.fields
+}
+
+/// Every request error in a document, with locations. An empty result means
+/// the document is valid.
+pub fn Registry.check(r: Registry, source: str) -> Vec<RequestError> {
+    match parse_document(source, r.limits) {
+        .Err(problem) => [problem.clone()],
+        .Ok(doc) => validate_document(r, doc),
+    }
+}
+
+/// Errors in the document, the choice of operation and the variables. Access
+/// policy, transactions and opening a subscription can still refuse a request
+/// that has none.
+pub fn Registry.check_request(r: Registry, source: str, operation_name: Option<str>, json: str) -> Vec<RequestError> {
+    match plan_request(r, source, operation_name, json, true) {
+        .Ok(_) => [],
+        .Err(problems) => move problems,
+    }
+}
+
+/// The response for a request that failed before execution. It has no `data`.
+pub fn refusal(problems: Vec<RequestError>) -> str {
+    // An errors list must not be empty (§7.1.3).
+    if problems.is_empty() { return refusal([RequestError { error: .InvalidSchema }]) }
+    let out: Vec<str> = []
+    for p in problems {
+        let entry = "{\"message\":${std.json.encode(p.error.message())}"
+        if !p.locations.is_empty() { entry.push(",\"locations\":${locations_json(p.locations)}") }
+        entry.push("}")
+        out.push(move entry)
+    }
+    "{\"errors\":[${std.text.join(out, ",")}]}"
+}
+
+priv fn locations_json(places: Vec<Location>) -> str {
+    let out: Vec<str> = []
+    for l in places { out.push("{\"line\":${l.line},\"column\":${l.column}}") }
+    "[${std.text.join(out, ",")}]"
+}
+
+priv fn argument_values(r: Registry, mut vars: Variables, defs: Vec<Input>, args: Vec<Argument>) -> std.json.Value fails { QueryError } {
+    let names = std.buf.new<str>()
+    let out = std.buf.new<std.json.Value>()
+    if !defs.is_empty() { spend(r, mut vars, 1)? }
+    for d in defs {
+        let result: Option<std.json.Value> = .None
+        if args.find_index({ a => a.name == d.name }) is .Some(i) {
+            result = coerce(r, mut vars, d.ty, args[i].value, true, false, 0)?
+        }
+        if result.is_none() && d.fallback is .Some(value) { result = coerce(r, mut vars, d.ty, value, false, false, 0)? }
+        if result is .Some(value) {
+            names.push(d.name.clone())
+            out.push(value)
+        } else if d.ty.non_null() { fail .InvalidInput { name: d.name.clone() } }
+    }
+    .Object { keys: names, values: out }
+}
+
+priv fn bind_arguments(r: Registry, mut vars: Variables, defs: Vec<Input>, args: Vec<Argument>, executing: bool) -> std.json.Value fails { QueryError } {
+    if !executing { return argument_values(r, mut vars, defs, args)? }
+    // The document and variables are valid, so a failure here belongs to the field (§6.4.1).
+    argument_values(r, mut vars, defs, args) catch {
+        QueryError.Variable { .. } => .Null,
+        QueryError.InvalidInput { .. } => .Null,
+        _ => ?,
+    }
+}
+
+priv fn bind_fields(r: Registry, doc: Document, mut work: Expansion, mut vars: Variables, executing: bool) fails { QueryError } {
+    for i in 1..work.fields.len() {
+        let .Field { name, args, .. } = doc.nodes[work.nodes[i]].kind else { fail .InvalidSchema }
+        let .Some(owner) = r.objects.get_view(work.fields[i].owner) else { fail .InvalidSchema }
+        let .Some(index) = field_index(owner.fields, name) else { fail .UnknownField { name: name.clone() } }
+        let field = owner.fields[index]
+        work.fields[i].args = bind_arguments(r, mut vars, field.args, args, executing)?
+        if !name.starts_with("__") {
+            for concrete in work.fields[i].on_types.clone() {
+                if concrete == owner.name { continue }
+                let .Some(obj) = r.objects.get_view(concrete) else { fail .InvalidSchema }
+                let .Some(own) = field_index(obj.fields, name) else { continue }
+                // Without arguments the shared value already fits.
+                if obj.fields[own].args.is_empty() { continue }
+                let bound = bind_arguments(r, mut vars, obj.fields[own].args, args, executing)?
+                work.fields[i].concrete_args.insert(concrete.clone(), move bound)
+            }
+            if !work.fields[i].nested { work.fields[i].slot = .Some(index) }
+        }
+        work.fields[i].single = field.ty.lists.is_empty()
+    }
+}
+
+pub struct BoundField {
+    pub owner: str,
+    pub on_types: Vec<str>,
+    pub parent: u64,
+    pub key: str,
+    pub name: str,
+    pub arguments: std.json.Value,
+}
+
+/// One-based field numbers, with zero reserved for the operation.
+pub fn Registry.prepare(r: Registry, source: str, json: str) -> Vec<BoundField> fails { QueryError } {
+    r.prepare_operation(source, .None, json)?
+}
+
+pub fn Registry.prepare_operation(r: Registry, source: str, operation_name: Option<str>, json: str) -> Vec<BoundField> fails { QueryError } {
+    let fields = resolve_fields(r, source, operation_name, json, false)?
+    let out: Vec<BoundField> = []
+    for i in 1..fields.len() {
+        let f = fields[i]
+        out.push(BoundField { owner: f.owner.clone(), on_types: f.on_types.clone(), parent: f.parent, key: f.key.clone(), name: f.name.clone(), arguments: f.args.clone() })
+    }
+    out
+}
+
+pub fn Registry.validate(r: Registry, source: str) fails { QueryError } {
+    let problems = r.check(source)
+    if !problems.is_empty() { fail problems[0].error.clone() }
+}
+
+priv fn condition_argument() -> Input {
+    Input { name: "if", ty: TypeRef { name: "Boolean", required: true } }
+}
+
+priv struct Expansion {
+    priv fields: Vec<Selection> = [Selection { parent: 0, key: "", name: "", nested: true }],
+    // The first document node of each field. Merged fields have equal arguments.
+    priv nodes: Vec<u64> = [0],
+    priv places: Vec<Location>,
+    priv index: Map<str, u64> = Map.new(),
+    // Sets of possible object types, numbered so that equal sets compare fast.
+    priv scopes: Vec<Vec<str>> = [],
+    priv scope_ids: Map<str, u64> = Map.new(),
+    priv narrowed: Map<str, u64> = Map.new(),
+    priv visited: Set<str> = Set.new(),
+    priv visits: u64 = 0,
+    priv metadata: u64 = 0,
+}
+
+// One pass for the whole document. `locate` starts from the beginning each time.
+priv fn node_locations(doc: Document) -> Vec<Location> {
+    let out: Vec<Location> = []
+    let at: u64 = 0
+    let last = Location { line: 1, column: 1 }
+    for node in doc.nodes {
+        let step = locate(doc.source[at..node.at], node.at - at)
+        last = if step.line == 1 {
+            Location { line: last.line, column: last.column + step.column - 1 }
+        } else { Location { line: last.line + step.line - 1, column: step.column } }
+        out.push(last)
+        at = node.at
+    }
+    out
+}
+
+priv fn Expansion.scope_id(mut work: Expansion, move names: Vec<str>) -> u64 {
+    let key = std.text.join(names, " ")
+    if work.scope_ids.lookup(key) is .Some(id) { return id }
+    let id = work.scopes.len()
+    work.scopes.push(move names)
+    work.scope_ids.insert(move key, id)
+    id
+}
+
+// The types in `scope` that a fragment on `target` applies to.
+priv fn Expansion.narrow(mut work: Expansion, r: Registry, scope: u64, target: str) -> u64 {
+    let key = "$scope $target"
+    if work.narrowed.lookup(key) is .Some(id) { return id }
+    let names: Vec<str> = []
+    for name in work.scopes[scope] {
+        if applies(r, target, name) { names.push(name.clone()) }
+    }
+    let id = work.scope_id(move names)
+    work.narrowed.insert(move key, id)
+    id
+}
+
+// CollectFields in §6.3.2 has no error for a null condition. Only `true` skips
+// and only `true` includes, so null keeps an `@skip` and drops an `@include`.
+priv fn included(uses: Vec<DirectiveUse>, vars: Variables) -> bool {
+    for d in uses {
+        if d.name != "skip" && d.name != "include" { continue }
+        let on = false
+        for a in d.args { on = plain_literal(vars, a.value) == .Bool { value: true } }
+        if on == (d.name == "skip") { return false }
+    }
+    true
+}
+
+priv fn expand(r: Registry, doc: Document, body: u64, parent: u64, owner: str, scope: u64, depth: u64, vars: Variables, mut work: Expansion) fails { QueryError } {
+    if depth >= r.limits.depth { fail .Limit }
+    // Tools reuse long `ofType` fragments in several metadata positions, so
+    // metadata has its own allowance of the same size.
+    let metadata = owner.starts_with("__")
+    for i in doc.bodies[body] {
+        let node = doc.nodes[i]
+        if metadata { work.metadata += 1 } else { work.visits += 1 }
+        if work.metadata > r.limits.fields || work.visits > r.limits.fields { fail .Limit }
+        if !included(node.directives, vars) { continue }
+        match node.kind {
+            .Field { key, name, .. } => {
+                let id = "$parent $scope $owner $key"
+                let index = work.index.lookup(id) ?? work.fields.len()
+                if index < work.fields.len() {
+                    work.fields[index].locations.push(work.places[i])
+                } else {
+                    work.index.insert(move id, index)
+                    work.nodes.push(i)
+                    work.fields.push(Selection {
+                        owner: owner.clone(), on_types: work.scopes[scope].clone(), parent, key: key.clone(),
+                        name: name.clone(), nested: node.body != 0, locations: [work.places[i]],
+                    })
+                }
+                if node.body != 0 {
+                    let .Some(ty) = r.field(owner, name) else { fail .UnknownField { name: name.clone() } }
+                    let possible_id = work.type_scope(r, ty.name)
+                    expand(r, doc, node.body, index, ty.name, possible_id, depth + 1, vars, mut work)?
+                }
+            },
+            .Inline { target } => {
+                if target == "" || target == owner {
+                    expand(r, doc, node.body, parent, owner, scope, depth + 1, vars, mut work)?
+                } else {
+                    let narrowed = work.narrow(r, scope, target)
+                    expand(r, doc, node.body, parent, target, narrowed, depth + 1, vars, mut work)?
+                }
+            },
+            .Spread { name } => {
+                let .Some(f) = doc.fragments.find_index({ f => f.name == name }) else { fail .Fragment { name: name.clone() } }
+                let target = doc.fragments[f].target
+                let narrowed = if target == owner { scope } else { work.narrow(r, scope, target) }
+                // Skip repeats only after evaluating this spread's conditions.
+                // Separate aliases have separate response parents.
+                if !work.visited.insert("$parent $f $narrowed") { continue }
+                expand(r, doc, doc.fragments[f].body, parent, target, narrowed, depth + 1, vars, mut work)?
+            },
+        }
+    }
+}
+
+// Every object type a value of this type can have.
+priv fn Expansion.type_scope(mut work: Expansion, r: Registry, name: str) -> u64 {
+    if work.narrowed.lookup(name) is .Some(id) { return id }
+    let id = work.scope_id(possible(r, name))
+    work.narrowed.insert(name.clone(), id)
+    id
+}

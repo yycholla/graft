@@ -1,0 +1,109 @@
+namespace graft
+
+test "parse input values" {
+    let p = Parser { source: r#"($n: [Int!]! = [1 2]) {active:true ids: $n}"# }
+    let defs = parse_variables(mut p)?
+    assert defs[0].ty.sdl() == "[Int!]!"
+    let v = parse_value(mut p, 0, false)?
+    assert v.get("active")? == .Bool { value: true }
+}
+
+@derive(InputType, Object)
+priv struct UserFilter {
+    @InputType(expose: true) pub isActive: bool,
+    @Object(expose: true) pub output_only: str = "",
+}
+
+priv fn search_registry() -> Registry fails { SchemaError } {
+    let filter = UserFilter.input_type()
+    let users = Field { name: "users", ty: TypeRef { name: "ID" }.list(true), args: [
+        Input { name: "filter", ty: TypeRef { name: "UserFilter" } },
+        Input { name: "limit", ty: TypeRef { name: "Int", required: true } },
+        Input { name: "ids", ty: TypeRef { name: "ID", required: true }.list(false) },
+    ] }
+    Registry.with_inputs([ObjectType { name: "Query", fields: [users] }], [], [filter])?
+}
+
+test "prepare variables" {
+    let r = search_registry()?
+    let q = r#"query Q($n: Int!, $ids: [ID!]) { users(limit:$n filter:{isActive:true} ids:$ids) }"#
+    assert !r.sdl().contains("output_only")
+    r.validate(q)?
+    let plan = r.prepare(q, r#"{"n":5,"ids":42}"#)?
+    assert std.json.encode(plan[0].arguments) == r#"{"filter":{"isActive":true},"limit":5,"ids":["42"]}"#
+}
+
+test "coercion rejects malformed and incompatible inputs" {
+    let r = search_registry()?
+    for q in [
+        "{ users(limit:2147483648) }", "{ users(limit:-2147483649) }",
+        "{ users(limit:1.0) }", "{ users(limit:true) }", "{ users(limit:null) }",
+        "{ users(limit:1 limit:2) }", "{ users(limit:1 other:2) }",
+        "{ users(limit:1 filter:{}) }", "{ users(limit:1 filter:{isActive:true x:0}) }",
+        "{ users(limit:1 filter:{isActive:true isActive:false}) }",
+        "{ users(limit:1 ids:[1 null]) }", "{ users(limit:1) users(limit:2) }",
+        r#"query($x:Int){ users(limit:$x) }"#,
+        r#"query($x:Int!){ users(limit:1) }"#,
+        r#"query($x:Int!, $x:Int!){ users(limit:$x) }"#,
+        r#"query($x:String!){ users(limit:$x) }"#,
+        r#"query($x:Query){ users(limit:$x) }"#,
+        r#"{ users(limit:$missing) }"#,
+    ] {
+        assert (try r.validate(q)).is_err()
+    }
+    let q = r#"query($n: Int!){ users(limit:$n) }"#
+    for json in ["{}", "[]", "bad", r#"{"n":null}"#, r#"{"n":1,"n":2}"#, r#"{"n":"1"}"#, r#"{"n":2147483648}"#] {
+        assert (try r.prepare(q, json)).is_err()
+    }
+    r.validate("{ users(limit:1 ids:2) users(ids:2 limit:1) }")?
+}
+
+test "omission and explicit null have different semantics" {
+    let r = search_registry()?
+    let q = r#"query($filter: UserFilter, $n:Int = 3){ users(limit:$n filter:$filter) }"#
+    let a = r.prepare(q, "{}")?
+    assert std.json.encode(a[0].arguments) == r#"{"limit":3}"#
+    let b = r.prepare(q, r#"{"filter":null}"#)?
+    assert std.json.encode(b[0].arguments) == r#"{"filter":null,"limit":3}"#
+    assert (try r.prepare(q, r#"{"n":null}"#)).is_err()
+    assert (try r.prepare(q, r#"{"filter":{"isActive":1}}"#)).is_err()
+    let c = r.prepare(q, r#"{"filter":{"isActive":false}}"#)?
+    assert std.json.encode(c[0].arguments) == r#"{"filter":{"isActive":false},"limit":3}"#
+}
+
+test "input object defaults and required cycles" {
+    let boolean = TypeRef { name: "Boolean", required: true }
+    let flag = Input { name: "enabled", ty: boolean.clone(), fallback: .Some(.Bool { value: true }) }
+    let obj = InputObject { name: "Options", fields: [flag] }
+    let arg = Input { name: "options", ty: TypeRef { name: "Options" }, fallback: .Some(std.json.object().finish()) }
+    let root = ObjectType { name: "Query", fields: [Field { name: "ok", ty: boolean.clone(), args: [arg] }] }
+    let r = Registry.with_inputs([root.clone()], [], [obj])?
+    assert r.sdl().contains("enabled: Boolean! = true")
+    assert r.sdl().contains("ok(options: Options = {}): Boolean!")
+    let result = r.prepare("{ ok }", "{}")?
+    assert std.json.encode(result[0].arguments) == r#"{"options":{"enabled":true}}"#
+    let cycle = InputObject { name: "Options", fields: [Input { name: "next", ty: TypeRef { name: "Options", required: true } }] }
+    assert (try Registry.with_inputs([root.clone()], [], [cycle])).is_err()
+}
+
+test "variable types preserve nullability at each list level" {
+    let r = search_registry()?
+    assert (try r.validate(r#"query($ids:[ID]){users(limit:1 ids:$ids)}"#)).is_err()
+    assert (try r.validate(r#"query($id:ID!){users(limit:1 ids:$id)}"#)).is_err()
+    let q = r#"query($ids:[ID!]!){users(limit:1 ids:$ids)}"#
+    assert (try r.prepare(q, r#"{"ids":[null]}"#)).is_err()
+    let plan = r.prepare(q, r#"{"ids":[1,"abc"]}"#)?
+    assert std.json.encode(plan[0].arguments.get("ids")?) == r#"["1","abc"]"#
+}
+
+test "invalid schema inputs fail at registration" {
+    let root = ObjectType { name: "Query", fields: [describe_field("ok", "Boolean", true)] }
+    for name in ["Query", "Missing"] {
+        let bad = InputObject { name: "Filter", fields: [Input { name: "owner", ty: TypeRef { name: name.clone() } }] }
+        assert (try Registry.with_inputs([root.clone()], [], [bad])).is_err()
+    }
+    let bad = InputObject { name: "Filter", fields: [
+        Input { name: "limit", ty: TypeRef { name: "Int" }, fallback: .Some(.Bool { value: false }) },
+    ] }
+    assert (try Registry.with_inputs([root.clone()], [], [bad])).is_err()
+}

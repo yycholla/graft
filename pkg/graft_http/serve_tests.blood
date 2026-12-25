@@ -1,0 +1,121 @@
+namespace graft.http
+
+priv shareable service Gate {
+    fn enter()
+    fn waiting() -> u64
+    fn open()
+}
+
+priv layer Gate.Memory: Gate {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let opened: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let flag: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    fn enter() {
+        let _ = count.fetch_add(1, .AcqRel)
+        while !opened.load(.Acquire) { let _ = flag.wait_timeout(20_000_000) }
+    }
+    fn waiting() -> u64 { count.load(.Acquire) }
+    fn open() {
+        opened.store(true, .Release)
+        flag.notify_all()
+    }
+}
+
+@derive(graft.Query)
+priv service Desk {
+    fn quick() -> str
+    fn slow() -> str
+    @graft.mutation
+    fn save() -> str
+}
+
+priv layer Desk.Gated: Desk needs { Gate } {
+    fn quick() -> str { "quick" }
+    fn slow() -> str { Gate.enter(); "slow" }
+    fn save() -> str { "saved" }
+}
+
+priv layer DeskWorker: http.WorkerHandler needs { Gate } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let .Ok(r) = try Desk.schema() else { return .Abort }
+        provide { graft.Unrestricted, Desk.Gated, Desk.Routes } { .Reply(respond(r, req)) }
+    }
+}
+
+priv fn ask(port: u16, head: str, body: str = "") -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "$head HTTP/1.1\r\nHost: local\r\nConnection: close\r\n${TYPE}Content-Length: ${body.len()}\r\n\r\n$body")?
+    move fd
+}
+
+priv fn reply(move fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    defer std.sys.Net.close_quiet(move fd)
+    let out = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut out, 4096)? > 0 {}
+    out.to_str()?
+}
+
+priv fn until_waiting(n: u64) -> bool needs { Gate, std.sys.Clock } {
+    let limit = std.sys.Clock.now() + 5_000_000_000
+    let pause = std.sync.WaitFlag.new()
+    defer pause.close()
+    while Gate.waiting() < n && std.sys.Clock.now() < limit { let _ = pause.wait_timeout(1_000_000) }
+    Gate.waiting() >= n
+}
+
+priv const SLOW: str = r#"{"query":"{slow}"}"#
+priv const QUICK: str = r#"{"query":"{quick}"}"#
+
+// Every check returns its name, because a failure must still release the gate.
+priv fn drive(port: u16) -> str needs { Gate, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let first = ask(port, "POST /graphql", SLOW)?
+    defer std.sys.Net.close_quiet(move first)
+    if !until_waiting(1) { return "first slow request did not start" }
+    if !reply(ask(port, "POST /graphql", QUICK)?)?.ends_with(r#"{"data":{"quick":"quick"}}"#) { return "blocked by a slow request" }
+    if !reply(ask(port, "GET /graphql?query=mutation%7Bsave%7D")?)?.starts_with("HTTP/1.1 405") { return "mutation over GET" }
+
+    let second = ask(port, "POST /graphql", SLOW)?
+    defer std.sys.Net.close_quiet(move second)
+    if !until_waiting(2) { return "second slow request did not start" }
+    let shed = reply(ask(port, "POST /graphql", QUICK)?)?
+    if !shed.starts_with("HTTP/1.1 503") || !shed.contains("Retry-After: 1") { return "overload: $shed" }
+    if !reply(ask(port, "GET /other")?)?.starts_with("HTTP/1.1 404") { return "event loop blocked" }
+    if !reply(ask(port, "DELETE /graphql")?)?.starts_with("HTTP/1.1 405") { return "wrong method" }
+
+    Gate.open()
+    let out = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(first, mut out, 4096)? > 0 {}
+    if !out.to_str()?.ends_with(r#"{"data":{"slow":"slow"}}"#) { return "slow reply" }
+    "ok"
+}
+
+test "slow requests leave the server responsive and overload is refused" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test,
+        Gate.Memory, DeskWorker, WorkerEndpoint("/graphql"),
+    } {
+        let signals = std.sys.Signals.open([.Term])?
+        defer signals.close() ?? ()
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 5000 })?
+        defer handle.release()
+        let port = handle.port()
+        // Two requests may run or wait. The third worker stays idle.
+        let workers = http.WorkerConfig { workers: 3, offload: http.OffloadOptions { max_in_flight: 2 } }
+        let outcome = scope {
+            let client = fork {
+                let said = try { drive(port)? } catch {
+                    std.sys.IoError { kind, .. } => "client failed: $kind",
+                    std.Malformed { .. } => "reply is not UTF-8",
+                }
+                Gate.open()
+                handle.shutdown()
+                said
+            }
+            let served: Option<()> = try serve(move server, workers, signals)
+            let said = std.tasks.Task.join_ok(move client)
+            if served.is_some() { said } else { "server failed" }
+        }
+        assert outcome == "ok"
+    }
+}

@@ -1,0 +1,457 @@
+namespace graft.http
+
+// GraphQL over HTTP draft. Each name starts with the section and level it covers.
+
+@derive(Copy, graft.Arguments)
+priv struct Pick { pub n: i32 }
+
+@derive(graft.Query)
+priv service Stock {
+    fn hello(input: Item) -> str
+    fn pick(input: Pick) -> i32
+    fn broken() -> Result<Option<str>, str>
+    fn required() -> Result<str, str>
+    @graft.mutation
+    fn add(input: Item) -> Result<Option<str>, str>
+}
+
+priv layer Stock.Fixed: Stock {
+    fn hello(input: Item) -> str { "hi ${input.name}" }
+    fn pick(input: Pick) -> i32 { input.n }
+    fn broken() -> Result<Option<str>, str> { .Err("Out of stock") }
+    fn required() -> Result<str, str> { .Err("Out of stock") }
+    fn add(input: Item) -> Result<Option<str>, str> { .Ok(.Some(input.name.clone())) }
+}
+
+// Proves that a refused request reaches no resolver.
+priv layer Stock.Untouched: Stock {
+    fn hello(input: Item) -> str { assert false; "" }
+    fn pick(input: Pick) -> i32 { assert false; 0 }
+    fn broken() -> Result<Option<str>, str> { assert false; .Ok(.None) }
+    fn required() -> Result<str, str> { assert false; .Ok("") }
+    fn add(input: Item) -> Result<Option<str>, str> { assert false; .Ok(.None) }
+}
+
+priv layer Shelf(r: graft.Registry): http.App needs { graft.Access, Stock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { routes(mut b, "/graphql", 0, 1)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        provide { Stock.Routes } { respond(r, req) }
+    }
+}
+
+// The same schema with a subscription root.
+priv fn stock() -> graft.Registry fails { graft.SchemaError } {
+    let field = graft.Field { name: "ticks", ty: graft.TypeRef { name: "String", required: false } }
+    let query = graft.Field { name: "broken", ty: graft.TypeRef { name: "String", required: false } }
+    graft.Registry.build(graft.Schema {
+        objects: [graft.ObjectType { name: "Query", fields: [query] }, graft.ObjectType { name: "Subscription", fields: [field] }],
+        subscription: .Some("Subscription"),
+    })?
+}
+
+priv const MODERN: str = "application/graphql-response+json; charset=utf-8"
+priv const LEGACY: str = "application/json; charset=utf-8"
+priv const HELLO: str = r#"{"query":"{hello(name:\"A\")}"}"#
+priv const HELLO_RESULT: str = r#"{"data":{"hello":"hi A"}}"#
+
+priv fn get(query: str, headers: str = "") -> http.Response needs { http.App } {
+    http.call(.Get, "/graphql?$query", headers)
+}
+
+priv fn accepting(accept: str, body: str = HELLO) -> http.Response needs { http.App } {
+    http.call(.Post, "/graphql", "${TYPE}Accept: $accept\r\n", body)
+}
+
+// A request error result has a non-empty errors list, a message in each, and no data.
+priv fn refused(r: http.Response, status: u16) -> bool {
+    let .Ok(body) = try std.json.decode<std.json.Value>(text(r)) else { return false }
+    let .Ok(.List { items }) = try body.get("errors") else { return false }
+    for i in 0..items.len() {
+        if !((try items.get(i).get("message")) is .Ok(.Str { .. })) { return false }
+    }
+    r.status == status && items.len() > 0 && (try body.get("data")).is_err()
+}
+
+priv fn join(a: str, b: str) -> str { "$a$b" }
+
+priv fn raw(wire: str, config: http.Config = http.Config {}) -> http.TestRes needs { http.App } {
+    http.call_raw(std.bytes.of_str(wire), config)
+}
+
+test "Request MUST: POST with application/json is supported" {
+    provide { graft.Unrestricted, Stock.Fixed, Shelf(Stock.schema()?) } {
+        let r = post(HELLO)
+        assert r.status == 200
+        assert text(r) == HELLO_RESULT
+        assert text(post(r#"{"query":"mutation{add(name:\"x\")}"}"#)) == r#"{"data":{"add":"x"}}"#
+    }
+}
+
+test "Media Types MUST: a missing charset means UTF-8, and other charsets are refused" {
+    provide { graft.Unrestricted, Stock.Fixed, Shelf(Stock.schema()?) } {
+        let body = r#"{"query":"{hello(name:\"é\")}"}"#
+        for kind in ["application/json", "application/json;", "Application/JSON ; CharSet=UTF-8", "application/json;charset=\"utf-8\"", "application/json; profile=\"a;charset=latin1\""] {
+            let r = http.call(.Post, "/graphql", "Content-Type: $kind\r\n", body)
+            assert r.status == 200
+            assert text(r) == r#"{"data":{"hello":"hi é"}}"#
+        }
+        for kind in ["application/json; charset=latin1", "application/json; charset=utf-16", "application/json; charset = latin1", "application/json; charset=utf-8; charset=latin1", "application/json; charset"] {
+            assert refused(http.call(.Post, "/graphql", "Content-Type: $kind\r\n", body), 415)
+        }
+    }
+}
+
+test "GET MUST: parameters are form-encoded in the query string" {
+    provide { graft.Unrestricted, Stock.Fixed, Shelf(Stock.schema()?) } {
+        let q = "query=query+A(%24n:String!)%7Bhello(name:%24n)%7D+query%20B%7Bbroken%7D"
+        let r = get("$q&operationName=A&variables=%7B%22n%22:%22a%2Bb+%26%C3%A9%22%7D&extensions=%7B%7D&other=%5B")
+        assert r.status == 200
+        assert text(r) == r#"{"data":{"hello":"hi a+b &é"}}"#
+        // Blood's server refuses a damaged escape itself, in plain text.
+        assert get("query=%zz").status == 400
+        assert refused(get("query=%FF"), 400)
+    }
+}
+
+test "GET: empty optional parameters count as omitted, and null is an operation name" {
+    provide { graft.Unrestricted, Stock.Fixed, Shelf(Stock.schema()?) } {
+        assert get("query=%7B__typename%7D&operationName=&variables=&extensions=").status == 200
+        assert text(get("query=query+null%7B__typename%7D&operationName=null")) == r#"{"data":{"__typename":"Query"}}"#
+        assert refused(get("query=%7B__typename%7D&operationName=null"), 422)
+        assert get("query=%7B__typename%7D&variables=null").status == 200
+        // The empty string is a document that does not parse. An absent one is a missing parameter.
+        assert refused(get("query="), 400)
+        assert refused(get("variables=%7B%7D"), 422)
+    }
+}
+
+test "GET MUST: variables and extensions are JSON objects" {
+    provide { graft.Unrestricted, Stock.Untouched, Shelf(Stock.schema()?) } {
+        for name in ["variables", "extensions"] {
+            assert refused(get("query=%7Bbroken%7D&$name=%7B"), 400)
+            for value in ["%5B%5D", "1", "%22x%22", "true"] { assert refused(get("query=%7Bbroken%7D&$name=$value"), 422) }
+        }
+    }
+}
+
+test "GET MUST: a mutation is refused with 405 and Allow before anything runs" {
+    provide { graft.Unrestricted, Stock.Untouched, Shelf(Stock.schema()?) } {
+        for target in ["query=mutation%7Badd(name:%22x%22)%7D", "query=query+A%7Bbroken%7D+mutation+B%7Badd(name:%22x%22)%7D&operationName=B"] {
+            let r = get(target)
+            assert refused(r, 405)
+            assert r.header("Allow") == .Some("GET, HEAD, POST")
+            assert http.call(.Head, "/graphql?$target").status == 405
+        }
+    }
+    provide { graft.Unrestricted, Stock.Fixed, Shelf(Stock.schema()?) } {
+        // Only the selected operation counts.
+        assert get("query=query+A%7B__typename%7D+mutation+B%7Badd(name:%22x%22)%7D&operationName=A").status == 200
+    }
+}
+
+test "subscriptions are refused with 422 before anything runs" {
+    provide { graft.Unrestricted, Stock.Untouched, Shelf(stock()?) } {
+        for r in [post(r#"{"query":"subscription{ticks}"}"#), get("query=subscription%7Bticks%7D")] {
+            assert refused(r, 422)
+            assert text(r).contains("Subscriptions are not allowed here")
+        }
+    }
+    provide { graft.Unrestricted, Stock.Untouched, Shelf(Stock.schema()?) } {
+        assert refused(post(r#"{"query":"subscription{ticks}"}"#), 422)
+    }
+}
+
+test "POST SHOULD: a missing or unsupported Content-Type is refused with 415" {
+    provide { graft.Unrestricted, Stock.Untouched, Shelf(Stock.schema()?) } {
+        assert refused(http.call(.Post, "/graphql", "", HELLO), 415)
+        for kind in ["", "text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x", "application/graphql", "application/jsonp", "text/plain; application/json", "application/json, text/plain"] {
+            let r = http.call(.Post, "/graphql", "Content-Type: $kind\r\n", HELLO)
+            assert refused(r, 415)
+            assert r.header("Accept") == .Some("application/json")
+        }
+        assert refused(http.call(.Post, "/graphql", "${TYPE}Content-Type: text/plain\r\n", HELLO), 415)
+        assert refused(http.call(.Post, "/graphql", "Content-Type: text/plain\r\n$TYPE", HELLO), 415)
+        for coding in ["gzip", "identity, gzip"] {
+            let r = http.call(.Post, "/graphql", "${TYPE}Content-Encoding: $coding\r\n", HELLO)
+            assert refused(r, 415)
+            assert r.header("Accept-Encoding") == .Some("identity")
+        }
+    }
+}
+
+test "JSON Encoding MUST: unknown members are ignored" {
+    provide { graft.Unrestricted, Stock.Fixed, Shelf(Stock.schema()?) } {
+        let deep = "${"[".repeat(100)}${"]".repeat(100)}"
+        assert text(post(join(r#"{"query":"{hello(name:\"A\")}","id":1,"id":2,"Query":3,"deep":"#, "$deep}"))) == HELLO_RESULT
+        assert text(post(join(r#"{"query":"{hello(name:\"A\")}","extensions":{"a":"#, "$deep}}"))) == HELLO_RESULT
+        let deeper = "${"[".repeat(5000)}${"]".repeat(5000)}"
+        let r = post(join(r#"{"query":"{hello(name:\"A\")}","deep":"#, "$deeper}"))
+        assert refused(r, 400)
+        assert text(r).contains("Request body is nested too deeply")
+    }
+}
+
+test "JSON Encoding: null optional parameters count as omitted" {
+    provide { graft.Unrestricted, Stock.Fixed, Shelf(Stock.schema()?) } {
+        assert text(post(r#"{"query":"{hello(name:\"A\")}","operationName":null,"variables":null,"extensions":null}"#)) == HELLO_RESULT
+        // Only the query string treats an empty operation name as omitted.
+        assert refused(post(r#"{"query":"{hello(name:\"A\")}","operationName":""}"#), 422)
+    }
+}
+
+test "Body MUST: Content-Type, charset and length are sent, and HEAD has no body" {
+    provide { graft.Unrestricted, Stock.Fixed, Shelf(Stock.schema()?) } {
+        let target = "/graphql?query=%7Bhello(name:%22%C3%A9%22)%7D"
+        let full = raw("GET $target HTTP/1.1\r\nHost: x\r\n\r\n")
+        let head = raw("HEAD $target HTTP/1.1\r\nHost: x\r\n\r\n")
+        for r in [full.clone(), head.clone()] {
+            assert r.status == 200
+            assert r.headers_all("Content-Type") == [MODERN]
+            assert r.headers_all("Content-Length") == ["${full.body.len()}"]
+        }
+        assert std.text.from_utf8(full.body)? == r#"{"data":{"hello":"hi é"}}"#
+        assert head.body.is_empty()
+    }
+}
+
+test "Body MUST: Accept picks the supported type with the highest priority" {
+    provide { graft.Unrestricted, Stock.Fixed, Shelf(Stock.schema()?) } {
+        let cases = [
+            ("application/graphql-response+json, application/json;q=0.9", MODERN),
+            ("application/graphql-response+json;q=0.5, application/json;q=0.51", LEGACY),
+            ("application/json;q=0.9, application/graphql-response+json;q=0.90", MODERN),
+            ("APPLICATION/JSON", LEGACY), ("application/json; Charset=\"UTF-8\"", LEGACY),
+            ("*/*", MODERN), ("application/*", MODERN), ("text/html, */*;q=.2", MODERN),
+            ("application/graphql-response+json;q=0, */*", LEGACY),
+            ("application/json;q=0, application/*;q=0.1", MODERN),
+            ("application/*;q=0.2, application/json;q=0.1, */*", MODERN),
+            // Named types win a tie with a wildcard, as in the usual browser client default.
+            ("application/json, text/plain, */*", LEGACY),
+            // Damaged entries are skipped, and quoted separators do not split.
+            ("application/json;q=2, ;;, */, application/graphql-response+json;q=x, */*;q=0.1", MODERN),
+            ("text/x;a=\"\\\", application/json, \", application/graphql-response+json;q=0.1", MODERN),
+        ]
+        for case in cases {
+            let (accept, media) = case
+            let r = accepting(accept)
+            assert r.status == 200
+            assert r.content_type == media
+        }
+        // Without Accept the server chooses.
+        assert post(HELLO).content_type == MODERN
+    }
+}
+
+test "Body MUST: repeated Accept lines form one list" {
+    provide { graft.Unrestricted, Stock.Fixed, Shelf(Stock.schema()?) } {
+        for lines in [
+            "Accept: text/html\r\nAccept: application/json\r\n",
+            "accept: application/graphql-response+json;q=0.1\r\nX-A: b\r\nACCEPT:application/json\r\n",
+            "Accept:\r\nX-Accept: text/html\r\nAccept: application/json\r\n",
+        ] { assert http.call(.Post, "/graphql", "$TYPE$lines", HELLO).content_type == LEGACY }
+        assert http.call(.Post, "/graphql", "${TYPE}Accept: text/html\r\nAccept: text/plain\r\n", HELLO).status == 406
+    }
+}
+
+test "Body SHOULD: 406 when no supported type is acceptable" {
+    provide { graft.Unrestricted, Stock.Untouched, Shelf(Stock.schema()?) } {
+        for accept in ["text/html", "", "application/json;q=0", "*/*;q=0", "application/jsonx", "json", "application/json;charset=latin1", "application/json;version=2", "application/graphql-response+json;q=0.000, application/json;q=1.5"] {
+            let r = accepting(accept)
+            assert refused(r, 406)
+            // The client did not accept this type, so do not claim it.
+            assert r.content_type == LEGACY
+        }
+    }
+}
+
+test "Body SHOULD: a legacy client gets application/json only for 2xx" {
+    provide { graft.Unrestricted, Stock.Fixed, Shelf(Stock.schema()?) } {
+        assert accepting("application/json").content_type == LEGACY
+        let partial = accepting("application/json", r#"{"query":"{broken}"}"#)
+        assert partial.status == 200
+        assert partial.content_type == LEGACY
+        for body in ["NONSENSE", r#"{"query":"{"}"#, r#"{"query":"{nope}"}"#] {
+            let legacy = accepting("application/json", body)
+            let modern = post(body)
+            assert legacy.status == modern.status
+            assert legacy.content_type == MODERN
+            assert text(legacy) == text(modern)
+        }
+    }
+}
+
+test "Status Codes MUST and SHOULD: data without errors is 200, and data with errors is 294" {
+    provide { graft.Unrestricted, Stock.Fixed, Shelf(Stock.schema()?) } {
+        assert post(HELLO).status == 200
+        let some = post(r#"{"query":"{hello(name:\"]}\") broken}"}"#)
+        assert some.status == 294
+        // An error on a required root field leaves null data, which is still not a request error.
+        let none = post(r#"{"query":"{required}"}"#)
+        assert none.status == 294
+        assert text(none).contains(r#""data":null"#)
+        // Strings and nested lists that look like the end of an errors list do not count.
+        assert post(r#"{"query":"{hello(name:\"]}\")}"}"#).status == 200
+        assert post(r#"{"query":"{__schema{types{name}}}"}"#).status == 200
+    }
+}
+
+test "Status Codes SHOULD: a body that is not JSON is 400" {
+    provide { graft.Unrestricted, Stock.Untouched, Shelf(Stock.schema()?) } {
+        for body in ["NONSENSE", r#"{"query":"#, "", "{} {}", r#"{"query":"{broken}",}"#, "{'query':1}"] { assert refused(post(body), 400) }
+        let wire = std.bytes.Bytes.new()
+        wire.push_str("POST /graphql HTTP/1.1\r\nHost: x\r\n${TYPE}Content-Length: 13\r\n\r\n{\"query\":\"")
+        wire.push_bytes([0xc3, 0x28])
+        wire.push_str("\"}")
+        let r = http.call_raw(wire, http.Config {})
+        assert r.status == 400
+        assert std.text.from_utf8(r.body)?.contains("not UTF-8")
+    }
+}
+
+test "Status Codes SHOULD: parameters of the wrong shape are 422" {
+    provide { graft.Unrestricted, Stock.Untouched, Shelf(Stock.schema()?) } {
+        for body in [
+            r#"{"qeury":"{broken}"}"#, r#"{}"#, "null", "1", r#"[{"query":"{broken}"}]"#,
+            r#"{"query":null}"#, r#"{"query":1}"#, r#"{"query":["{broken}"]}"#,
+            r#"{"query":"{broken}","variables":[7]}"#, r#"{"query":"{broken}","variables":"{}"}"#,
+            r#"{"query":"{broken}","operationName":1}"#, r#"{"query":"{broken}","operationName":{}}"#,
+            r#"{"query":"{broken}","extensions":[]}"#, r#"{"query":"{broken}","extensions":"x"}"#,
+            r#"{"query":"{broken}","query":"{broken}"}"#, r#"{"query":"{broken}","variables":{},"variables":null}"#,
+        ] { assert refused(post(body), 422) }
+        for name in ["query=%7Bbroken%7D", "operationName=A", "variables=%7B%7D", "extensions=%7B%7D"] {
+            assert refused(get("query=%7Bbroken%7D&$name&$name"), 422)
+        }
+    }
+}
+
+test "Status Codes SHOULD: a document that does not parse is 400 with a location" {
+    provide { graft.Unrestricted, Stock.Untouched, Shelf(Stock.schema()?) } {
+        for body in [r#"{"query":"{"}"#, r#"{"query":""}"#, r#"{"query":"{broken}}"}"#, r#"{"query":"\n  {broken(}"}"#] {
+            let r = post(body)
+            assert refused(r, 400)
+            assert text(r).contains(r#""locations":[{"line":"#)
+        }
+    }
+}
+
+test "Validation SHOULD: an invalid document is 422 with every error" {
+    provide { graft.Unrestricted, Stock.Untouched, Shelf(Stock.schema()?) } {
+        for source in ["{nope}", "{nope other}", "{broken{x}}", "{hello}", "query A{broken} query A{broken}", "fragment F on Query{broken}", "{broken ...F}", "query($$n:Int){broken}", "{broken @nope}"] {
+            let r = post("{\"query\":${std.json.encode(source)}}")
+            assert refused(r, 422)
+            assert text(r) == graft.refusal(Stock.schema()?.check_request(source, .None, "{}"))
+        }
+    }
+}
+
+test "Status Codes SHOULD: an undetermined operation is 422" {
+    provide { graft.Unrestricted, Stock.Untouched, Shelf(Stock.schema()?) } {
+        assert refused(post(r#"{"query":"query A{broken} query B{broken}"}"#), 422)
+        assert refused(post(r#"{"query":"query A{broken} query B{broken}","operationName":"C"}"#), 422)
+        assert refused(post(r#"{"query":"{broken}","operationName":"C"}"#), 422)
+    }
+}
+
+test "Status Codes SHOULD: variables that cannot be coerced are 422" {
+    provide { graft.Unrestricted, Stock.Untouched, Shelf(Stock.schema()?) } {
+        for variables in ["{}", r#"{"n":null}"#, r#"{"n":"1"}"#, r#"{"n":1.5}"#, r#"{"n":3000000000}"#] {
+            assert refused(post(join(r#"{"query":"query($n:Int!){pick(n:$n)}","variables":"#, "$variables}")), 422)
+        }
+        let deep = "${"[".repeat(60)}${"]".repeat(60)}"
+        let r = post(join(r#"{"query":"query($n:Int!){pick(n:$n)}","variables":{"n":"#, "$deep}}"))
+        assert refused(r, 422)
+        assert !text(r).contains("Syntax")
+        assert !text(r).contains("JSON")
+    }
+}
+
+test "Status Codes SHOULD: a refused request is 403, and server faults are 500" {
+    provide { NoReads, Stock.Untouched, Shelf(Stock.schema()?) } {
+        assert refused(post(r#"{"query":"{broken}"}"#), 403)
+    }
+    let place = graft.Location { line: 1, column: 1 }
+    assert error_status(graft.RequestError { error: .Syntax, locations: [place] }) == 400
+    for error in [graft.QueryError.TransactionFailed, .InvalidSchema, .Cardinality { field: "x" }] {
+        assert error_status(graft.RequestError { error: error.clone() }) == 500
+    }
+    for error in [
+        graft.QueryError.MutationUnavailable, .OperationNameRequired, .UnknownOperation { name: "x" }, .LoneAnonymousOperation,
+        .Fragment { name: "x" }, .Directive { name: "x" }, .Duplicate { name: "x" }, .InvalidInput { name: "x" },
+        .Variable { name: "x" }, .UnknownField { name: "x" }, .Conflict { key: "x" }, .Limit, .Subselection { name: "x" },
+        .SubscriptionUnavailable, .SubscriptionNotAllowed, .SubscriptionRoot { name: "x" },
+    ] { assert error_status(graft.RequestError { error: error.clone() }) == 422 }
+}
+
+test "Status Codes SHOULD: an unsupported method is 405 with Allow" {
+    provide { graft.Unrestricted, Stock.Untouched, Shelf(Stock.schema()?) } {
+        for method in [http.Method.Put, .Delete, .Patch] {
+            let r = http.call(method, "/graphql", TYPE, HELLO)
+            assert r.status == 405
+            assert r.header("Allow") == .Some("GET, HEAD, POST")
+        }
+    }
+}
+
+test "Status Codes SHOULD: oversized requests are 413, 414 and 431" {
+    provide { graft.Unrestricted, Stock.Untouched, Shelf(Stock.schema()?) } {
+        let config = http.Config { max_body: 100 }
+        assert raw("POST /graphql HTTP/1.1\r\nHost: x\r\n${TYPE}Content-Length: 101\r\n\r\n", config).status == 413
+        assert raw("GET /graphql?query=${"a".repeat(9000)} HTTP/1.1\r\nHost: x\r\n\r\n").status == 414
+        assert raw("GET /graphql HTTP/1.1\r\nHost: x\r\nX-A: ${"a".repeat(9000)}\r\n\r\n").status == 431
+    }
+}
+
+// Requests are checked again only to explain a failure, which must never run them again.
+priv layer Stock.Logged(log: std.sync.Shared<std.sync.Mutex<str>>): Stock {
+    fn hello(input: Item) -> str { "" }
+    fn pick(input: Pick) -> i32 { 0 }
+    fn broken() -> Result<Option<str>, str> { .Ok(.None) }
+    fn required() -> Result<str, str> { .Ok("") }
+    fn add(input: Item) -> Result<Option<str>, str> {
+        std.sync.Shared.with_mutex(log, { mut s => s.push("add ") })
+        if input.name == "bad" { .Err("Rejected") } else { .Ok(.None) }
+    }
+}
+
+priv layer Vault(r: graft.Registry): http.App needs { graft.Access, graft.Transaction, Stock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { routes(mut b, "/graphql", 0, 1)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        provide { Stock.Routes } { respond_atomic(r, req) }
+    }
+}
+
+test "Execution: a mutation runs once even when it fails" {
+    let first = Stock.schema()?
+    let second = Stock.schema()?
+    let log = std.sync.Shared.new_mutex<str>("")
+    provide { graft.Unrestricted, Stock.Logged(log), Shelf(first) } {
+        assert post(r#"{"query":"mutation{add(name:\"bad\")}"}"#).status == 294
+        assert std.sync.Shared.with_mutex(log, { mut s => std.mem.take(mut s) }) == "add "
+        assert refused(post(r#"{"query":"mutation{add(name:\"x\") nope}"}"#), 422)
+        assert std.sync.Shared.with_mutex(log, { s => s.clone() }) == ""
+    }
+    provide { graft.Unrestricted, Stock.Logged(log), Counted(log, false), Vault(second) } {
+        // The commit fails after the resolver ran.
+        assert refused(post(r#"{"query":"mutation{add(name:\"x\")}"}"#), 500)
+        assert std.sync.Shared.with_mutex(log, { s => s.clone() }) == "start add finish cancel "
+    }
+    std.sync.Shared.release_mutex(move log)
+}
+
+test "Request MUST: text with a lone surrogate is refused, not altered" {
+    provide { graft.Unrestricted, Stock.Untouched, Shelf(Stock.schema()?) } {
+        let head = "Content-Type: application/json\r\n"
+        let q = r#""query":"query($n:String!){hello(name:$n)}""#
+        assert http.call(.Post, "/graphql", head, "{$q,\"variables\":{\"n\":\"a${r"\udc00"}b\"}}").status == 400
+        assert http.call(.Post, "/graphql", head, "{\"query\":\"{hello(name:${r#"\"\ud800\""#})}\"}").status == 400
+        assert get("query=%7Bbroken%7D&variables=%7B%22n%22%3A%22%5Cud800%22%7D").status == 400
+    }
+}
+
+test "Request: an extreme number is an error, not a crash" {
+    provide { graft.Unrestricted, Stock.Untouched, Shelf(Stock.schema()?) } {
+        let body = r#"{"query":"query($n:String!){hello(name:$n)}","variables":{"n":10e9223372036854775807}}"#
+        assert http.call(.Post, "/graphql", "Content-Type: application/json\r\n", body).status == 422
+    }
+}

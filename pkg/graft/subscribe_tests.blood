@@ -1,0 +1,208 @@
+namespace graft
+
+priv fn chat() -> Schema {
+    let room = Input { name: "room", ty: TypeRef { name: "Int", required: true }, fallback: .Some(int_value(1)) }
+    Schema { subscription: .Some("Subscription"), objects: [
+        ObjectType { name: "Query", fields: [describe_field("ok", "String", false)] },
+        ObjectType { name: "Message", fields: [describe_field("text", "String", true), describe_field("sender", "String", false)] },
+        ObjectType { name: "Subscription", fields: [
+            Field { name: "message", ty: TypeRef { name: "Message" }, args: [room.clone()] },
+            Field { name: "ticks", ty: TypeRef { name: "Int", required: true }, args: [] },
+        ] },
+    ] }
+}
+
+priv service Log {
+    fn text() -> str
+}
+
+// Plays a script. "!x" ends the stream with an error and "?" refuses to open.
+priv layer Script(events: Vec<str>): EventSource, EventSink, Resolver, Log {
+    let log: std.sync.Mutex<str> = std.sync.Mutex.new<str>("")
+    let position: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn text() -> str { log.with { s => s.clone() } }
+    fn open(field: str, args: std.json.Value) -> Result<u64, str> {
+        log.with { mut s => s.push("open $field ${std.json.encode(args)};") }
+        if events.len() > 0 && events[0] == "?" { return .Err("Room is closed") }
+        .Ok(7)
+    }
+    fn next(stream: u64) -> SourceEvent {
+        let i = position.fetch_add(1, .Relaxed)
+        if i >= events.len() { return .Done }
+        let event = events[i]
+        if event.starts_with("!") { return .Failed { message: event[1..].clone() } }
+        .Value { value: parse_json(event) }
+    }
+    fn close(stream: u64) { log.with { mut s => s.push("close $stream;") } }
+    fn send(response: str) -> bool {
+        log.with { mut s => s.push("$response;") }
+        !response.contains("stop")
+    }
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+        if field == "sender" { return [.Err("Unknown sender")] }
+        properties(field, parents)
+    }
+}
+
+test "spec 6.2.3.2 each event runs the whole selection in order and execution errors do not end the stream" {
+    let r = Registry.build(chat())?
+    let q = r#"subscription Watch($r: Int!) { m: message(room: $r) { text sender } }"#
+    let events: Vec<str> = [r#"{"message":{"text":"a"}}"#, r#"{"message":null}"#, r#"{"message":{}}"#]
+    provide { Unrestricted, Script(events) } {
+        let s = r.subscribe(q, .Some("Watch"), r#"{"r":123}"#)?
+        assert Log.text() == r#"open message {"room":123};"#
+        let first = r#"{"data":{"m":{"text":"a","sender":null}},"errors":[{"message":"Unknown sender","locations":[{"line":1,"column":60}],"path":["m","sender"]}]}"#
+        assert s.next() is .Response { body } && body == first
+        assert s.next() is .Response { body } && body == r#"{"data":{"m":null}}"#
+        assert s.next() is .Response { body } && body.starts_with(r#"{"data":{"m":null},"errors":[{"message":"Missing field","#)
+        assert s.next() is .Done
+        assert Log.text() == r#"open message {"room":123};close 7;"#
+        assert s.next() is .Done
+        Subscription.cancel(move s)
+        assert Log.text() == r#"open message {"room":123};close 7;"#
+    }
+}
+
+test "spec 6.2.3.1 a source that fails to open is a request error with no data" {
+    let r = Registry.build(chat())?
+    provide { Unrestricted, Script(["?"]) } {
+        match (try r.run_subscription("subscription { ticks }", .None, "{}")) {
+            .Ok(_) => assert false,
+            .Err(error) => assert refusal([error]) == r#"{"errors":[{"message":"Room is closed","locations":[{"line":1,"column":16}]}]}"#,
+        }
+        assert Log.text() == "open ticks {};"
+    }
+}
+
+test "spec 6.2.3.1 invalid requests and denied fields never open the source" {
+    let r = Registry.build(chat())?
+    provide { Script([]) } {
+        provide { Unrestricted } {
+            for q in ["{ok}", "subscription {nope}", "subscription {", "subscription {message(room:null){text}}"] {
+                assert (try r.run_subscription(q, .None, "{}")).is_err()
+            }
+            let nullable = "subscription($$r:Int=2){message(room:$$r){text}}"
+            match (try r.run_subscription(nullable, .None, r#"{"r":null}"#)) {
+                .Ok(_) => assert false,
+                .Err(refused) => assert refused.error.message() == "Invalid arguments for field message",
+            }
+            assert (try r.run_subscription("subscription($$no:Boolean!){ticks @skip(if:$$no)}", .None, r#"{"no":true}"#)).is_err()
+        }
+        provide { DirectoryAccess("Ada") } {
+            assert (try r.run_subscription("subscription {ticks}", .None, "{}")) is .Err(RequestError { error: .Forbidden, .. })
+        }
+        assert Log.text() == ""
+    }
+}
+
+test "spec 6.2.3.2 a source error completes the response stream with that error" {
+    let r = Registry.build(chat())?
+    provide { Unrestricted, Script([r#"{"ticks":1}"#, "!Connection lost", r#"{"ticks":2}"#]) } {
+        assert r.run_subscription("subscription {ticks}", .None, "{}")? is .Err("Connection lost")
+        assert Log.text() == r#"open ticks {};{"data":{"ticks":1}};close 7;"#
+    }
+}
+
+test "spec 6.2.3.3 unsubscribe closes the source once" {
+    let r = Registry.build(chat())?
+    provide { Unrestricted, Script([r#"{"message":{"text":"stop"}}"#, r#"{"message":{"text":"late"}}"#]) } {
+        assert r.run_subscription("subscription {message{text}}", .None, "{}")? is .Ok(_)
+        assert Log.text() == r#"open message {"room":1};{"data":{"message":{"text":"stop"}}};close 7;"#
+    }
+    provide { Unrestricted, Script([]) } {
+        let s = r.subscribe("subscription {ticks}", .None, "{}")?
+        Subscription.cancel(move s)
+        assert Log.text() == "open ticks {};close 7;"
+    }
+}
+
+priv layer Expiring: Access {
+    let checks: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { checks.fetch_add(1, .Relaxed) < 2 }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+}
+
+test "spec 6.2.3.2 an internal failure such as revoked access cancels the source" {
+    let r = Registry.build(chat())?
+    provide { Expiring, Script([r#"{"ticks":1}"#, r#"{"ticks":2}"#]) } {
+        assert r.run_subscription("subscription {ticks}", .None, "{}")? is .Err("Forbidden")
+        assert Log.text() == r#"open ticks {};{"data":{"ticks":1}};close 7;"#
+    }
+}
+
+test "spec 6.2.3.2 every event has its own result budget" {
+    let schema = chat()
+    schema.limits.results = 2
+    let r = Registry.build(move schema)?
+    let event = r#"{"message":{"text":"a"}}"#
+    provide { Unrestricted, Script([event.clone(), event.clone(), event]) } {
+        assert r.run_subscription("subscription {message{text}}", .None, "{}")? is .Ok(_)
+        assert !Log.text().contains("errors") && Log.text().split("data").len() == 4
+    }
+}
+
+test "spec 6.2.3 ordinary execution refuses subscriptions before any resolver" {
+    let r = Registry.build(chat())?
+    let doc = "query A {ok} subscription B {ticks}"
+    provide { DirectoryAccess("Ada"), NoExecution, RecordingTx("") } {
+        assert (try r.execute("subscription {ticks}", "{}")) is .Err(.SubscriptionNotAllowed)
+        assert (try r.execute_operation(doc, .Some("B"), "{}")) is .Err(.SubscriptionNotAllowed)
+        assert (try r.execute_query(doc, .Some("B"), "{}")) is .Err(.SubscriptionNotAllowed)
+        assert (try r.execute_atomic(doc, .Some("B"), "{}")) is .Err(.SubscriptionNotAllowed)
+        assert (try prepare_execution(move r, doc, .Some("B"), "{}")) is .Err(.SubscriptionNotAllowed)
+        assert TxEvents.events() == 0
+    }
+}
+
+@derive(Copy, Arguments)
+priv struct RoomArgs { pub room: i32 }
+
+@derive(Query)
+@Query(subscription_root: "Live")
+priv service Rooms {
+    fn ok() -> str
+    @subscription(name: "said", description: "New messages")
+    fn listen(input: RoomArgs) -> Result<Stream<Label>, str>
+    @subscription
+    fn level() -> Stream<Option<f64>>
+}
+
+priv layer Rooms.Memory: Rooms, EventFeed {
+    let turn: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn ok() -> str { "ok" }
+    fn listen(input: RoomArgs) -> Result<Stream<Label>, str> {
+        if input.room < 0 { return .Err("No such room") }
+        .Ok(Stream { id: input.room.to_u64() })
+    }
+    fn level() -> Stream<Option<f64>> { Stream { id: 0 } }
+    fn next(stream: u64) -> SourceEvent {
+        if turn.fetch_add(1, .Relaxed) > 0 { return .Done }
+        if stream == 0 { return .Value { value: event<Option<f64>>("level", .Some(infinity())) } }
+        .Value { value: event("said", Label { name: "from $stream", secret: "x" }) }
+    }
+    fn close(stream: u64) { let _ = turn.store(0, .Relaxed) }
+}
+
+test "spec 6.2.3 derived services declare typed subscription fields" {
+    let r = Rooms.schema()?
+    assert r.field("Live", "said") == .Some(TypeRef { name: "Label", required: true })
+    assert Rooms.schema_parts()?.objects[1].fields[0].description == .Some("New messages")
+    provide { Unrestricted, Rooms.Memory, Rooms.Routes, Rooms.Streams } {
+        let s = r.subscribe("subscription {said(room:5){name}}", .None, "{}")?
+        assert s.next() is .Response { body } && body == r#"{"data":{"said":{"name":"from 5"}}}"#
+        assert s.next() is .Done
+        Subscription.cancel(move s)
+        let level = r.subscribe("subscription {level}", .None, "{}")?
+        assert level.next() is .Response { body } && body.contains("non-finite") && body.contains(r#""path":["level"]"#)
+        Subscription.cancel(move level)
+        match (try r.subscribe("subscription {said(room:-1){name}}", .None, "{}")) {
+            .Ok(open) => {
+                Subscription.cancel(move open)
+                assert false
+            },
+            .Err(error) => assert error.error.message() == "No such room",
+        }
+        assert r.execute("{ok}", "{}")? == r#"{"data":{"ok":"ok"}}"#
+    }
+}

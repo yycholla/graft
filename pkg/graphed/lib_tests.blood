@@ -1,0 +1,143 @@
+namespace graphed
+
+test "derived schema and values exclude storage fields" {
+    assert schema()?.contains("name: String!")
+    assert !schema()?.contains("internal_note")
+    assert !schema()?.contains("author_id")
+    let a = Author { id: 1, name: "Ada", internal_note: "hidden" }
+    assert Author.scalar_json(a) == ["\"1\"", "\"Ada\""]
+}
+
+test "merge selections and reject invalid documents" {
+    let fields = registry_for<Author, Post>()?.prepare("query Q { authors { name } authors { posts { title } } }", "{}")?
+    assert fields.len() == 4
+    for bad in ["", "{}", "{ authors }", "{ authors { name { id } } }", "{ authors { internal_note } }", "{ authors { a:id a:name } }", "{ authors { posts { author_id } } }", "{ authors { name } } trailing"] {
+        assert (try registry_for<Author, Post>()?.prepare(bad, "{}")).is_err()
+    }
+}
+
+priv fn seed() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(Author.create_table_sql(.Sqlite))?
+    sql.exec_script(Post.create_table_sql(.Sqlite))?
+    sql.exec_script("INSERT INTO authors VALUES (1,'Ada','secret'),(2,'Lin','secret'),(3,'Eve','secret'); INSERT INTO posts VALUES (1,2,'Second'),(2,1,'First'),(3,99,'Orphan')")?
+}
+
+test "authors and posts in two queries" {
+    provide { Unrestricted, std.sys.Clock.Live, sql.sqlite.Memory } {
+        seed()?
+        provide { sql.QueryBudget(2) } {
+            let result = execute("{ authors { name posts { title } } }")?
+            assert sql.QueryBudgetCtrl.used() == 2
+            assert result == r#"{"data":{"authors":[{"name":"Ada","posts":[{"title":"First"}]},{"name":"Lin","posts":[{"title":"Second"}]},{"name":"Eve","posts":[]}]}}"#
+        }
+    }
+}
+
+test "hidden fields fail before SQL and scalar queries skip posts" {
+    provide { Unrestricted, std.sys.Clock.Live, sql.sqlite.Memory } {
+        seed()?
+        provide { sql.QueryBudget(1) } {
+            assert (execute("{ authors { name leak: internal_note } }") catch { graft.QueryError.UnknownField { .. } => "hidden", _ => ? }) == "hidden"
+            assert (execute("{ authors { posts { author_id } } }") catch { graft.QueryError.UnknownField { .. } => "hidden", _ => ? }) == "hidden"
+            assert sql.QueryBudgetCtrl.used() == 0
+            let result = execute("query List { authors { key: id } }")?
+            assert sql.QueryBudgetCtrl.used() == 1
+            assert result == r#"{"data":{"authors":[{"key":"1"},{"key":"2"},{"key":"3"}]}}"#
+        }
+    }
+}
+
+test "aliases and merged selections share reads and escape text" {
+    provide { Unrestricted, std.sys.Clock.Live, sql.sqlite.Memory } {
+        seed()?
+        let _ = Post.insert(Post { id: 4, author_id: 1, title: "A \"quote\"\n" })?
+        provide { sql.QueryBudget(2) } {
+            let result = execute("{ a:authors { name } a:authors { p:posts { t:title } } b:authors { posts { id } } }")?
+            assert sql.QueryBudgetCtrl.used() == 2
+            assert result.contains(r#"{"name":"Ada","p":["#)
+            assert result.contains(r#"{"t":"A \"quote\"\n"}"#)
+            assert result.contains(r#""b":[{"posts":["#)
+            assert result.contains(r#"{"id":"4"}"#)
+            assert !result.contains("Orphan")
+        }
+    }
+}
+
+test "no parent rows skip the child lookup" {
+    provide { Unrestricted, std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script(Author.create_table_sql(.Sqlite))?
+        provide { sql.QueryBudget(1) } {
+            assert execute("{ authors { posts { title } } }")? == r#"{"data":{"authors":[]}}"#
+            assert sql.QueryBudgetCtrl.used() == 1
+        }
+    }
+}
+
+test "link" {
+    assert Post.key_index() == 1
+}
+
+test "skipped root and relationship fragments avoid database work" {
+    provide { Unrestricted, std.sys.Clock.Live, sql.sqlite.Memory } {
+        seed()?
+        provide { sql.QueryBudget(1) } {
+            assert execute("{authors @skip(if:true){name}}")? == r#"{"data":{}}"#
+            assert sql.QueryBudgetCtrl.used() == 0
+            let q = "{authors(limit:1){name ...Extra @include(if:false)}} fragment Extra on Author {posts{title}}"
+            assert execute(q)? == r#"{"data":{"authors":[{"name":"Ada"}]}}"#
+            assert sql.QueryBudgetCtrl.used() == 1
+        }
+    }
+}
+
+test "introspection alone reads no SQL and mixed roots retain order and concrete types" {
+    provide { Unrestricted, std.sys.Clock.Live, sql.sqlite.Memory } {
+        seed()?
+        provide { sql.QueryBudget(2) } {
+            assert execute("{__schema{queryType{name}} __typename}")? == r#"{"data":{"__schema":{"queryType":{"name":"Query"}},"__typename":"Query"}}"#
+            assert sql.QueryBudgetCtrl.used() == 0
+            let mixed = r#"{ t:__type(name:"Author"){fields{name type{kind}}} authors(limit:1){kind:__typename} root:__typename }"#
+            let result = execute(mixed)?
+            assert result.contains(r#""authors":[{"kind":"Author"}],"root":"Query""#)
+            assert !result.contains("internal_note")
+            assert sql.QueryBudgetCtrl.used() == 1
+        }
+        provide { sql.QueryBudget(2) } {
+            assert execute("{authors(limit:1){posts{__typename}}}")? == r#"{"data":{"authors":[{"posts":[{"__typename":"Post"}]}]}}"#
+        }
+    }
+}
+
+priv layer PageAccess: graft.Access, SqlAccess {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool {
+        if owner != "Author" || field != "name" { return true }
+        (parent.get("name") ?? .Null) == .Str { value: "Ada" }
+    }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+    fn rows(model: str) -> RowScope { .All }
+}
+
+test "page aliases authorize only selected parents and skip empty relationship reads" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, PageAccess } {
+        seed()?
+        provide { sql.QueryBudget(1) } {
+            let doc = "{a:authors(limit:1){name} b:authors(offset:1 limit:1){id} c:authors(limit:0){posts{title}}}"
+            assert execute(doc)? == r#"{"data":{"a":[{"name":"Ada"}],"b":[{"id":"2"}],"c":[]}}"#
+            assert sql.QueryBudgetCtrl.used() == 1
+        }
+        assert (execute("{authors(offset:1){name}}") catch { graft.QueryError.Forbidden => "blocked", _ => ? }) == "blocked"
+    }
+}
+
+test "loaded SQL rows use Graft leaf completion and aliased error paths" {
+    let r = registry_for<Author, Post>()?
+    provide { Unrestricted } {
+        let plan = graft.prepare_execution(move r, "{a:authors{n:name}}", .None, "{}")?
+        let rows = std.json.decode<std.json.Value>(r#"[{"row":{"name":false}}]"#)?
+        let roots: Vec<RootValue> = [RootValue { args: std.json.object().finish(), value: rows }]
+        provide { LoadedRows(roots, "Author", "posts"), LoadedAccess("Author") } {
+            assert plan.execute_strict()? == r#"{"data":null,"errors":[{"message":"Invalid result for String!","locations":[{"line":1,"column":12}],"path":["a",0,"n"]}]}"#
+        }
+    }
+}

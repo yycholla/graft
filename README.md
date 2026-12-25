@@ -1,3 +1,817 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# blood-graphed
+# Graft
+
+Graft is a GraphQL library for Blood 0.0.22. It implements queries, mutations and subscriptions from the September 2025 specification. The core uses only the standard library. Applications provide resolvers and access policies through Blood services.
+
+| Directory | Purpose |
+|---|---|
+| [pkg/graft](pkg/graft/) | Schema registry, derives, parsing, input coercion, access checks and batched execution |
+| [pkg/graphed](pkg/graphed/) | SQL adapters, PostgreSQL graph generation and two-model example |
+| [pkg/graft_http](pkg/graft_http/) | GraphQL over HTTP endpoint for Blood's `http` server |
+| [examples/server](examples/server/main.blood) | A runnable authenticated HTTP server |
+| [examples/notes](examples/notes/main.blood) | A multi-tenant PostgreSQL server with sessions, per-user policies and transactions |
+| [examples/viewer](examples/viewer/main.blood) | A runnable consumer with only `graft` as a dependency |
+| [apps/gdev](apps/gdev/main.blood) | Local and CI verification |
+| [site](site/README.md) | The website, which runs Graft in the browser as WebAssembly |
+| [tools](tools/) | Optional MoncuraHR comparison harness and live PostgreSQL checks |
+
+## Getting started
+
+Add `Dep { name: "graft" }` to a workspace member. Use `graft.Registry`, `graft.Resolver` and `graft.Access`. SQL consumers can also depend on `graphed`. The workspace lock includes adapter dependencies. The [core manifest](pkg/graft/package.blood) has no dependencies or capabilities.
+
+```sh
+blood pkg fetch
+blood run viewer.main
+blood run gdev.main -- spec
+blood run gdev.main -- core
+blood run gdev.main -- verify
+```
+
+The [workspace](workspace.blood) pins Blood 0.0.22. Run commands from the repository root. The first fetch populates the dependency cache. For a clean verification run, set `BLOOD_NO_VERDICT_CACHE=1` before running `verify`. See [gdev](apps/gdev/README.md) for the checks. To use Graft independently, copy just `pkg/graft/` outside the workspace and run `blood test` there.
+
+The regression ratchet checks the [workspace test baseline](apps/gdev/tests.txt) during `verify`. After adding tests, run `blood run gdev.main -- ratchet` to record new passing cases. Both commands reject missing test names.
+
+## GraphQL conformance
+
+Graft implements the required parts of the [September 2025 GraphQL specification](https://spec.graphql.org/September2025/) for language, type system, introspection, validation, execution and responses. [CONFORMANCE.md](CONFORMANCE.md) lists each area, how it was checked, and every known deviation. The main ones:
+
+- `execute_atomic` and `respond_atomic` return `data: null` when any field of a mutation fails, because the writes were rolled back. The specification would keep the other fields. Use `execute` or `respond` for that behavior.
+- Schemas are built in Blood code. Graft prints SDL but does not read it.
+- Subscriptions run in the library. The HTTP endpoint refuses them, because it has no streaming transport.
+
+Run `blood run gdev.main -- spec` to check the [conformance suite](pkg/graft/conformance_tests.blood) alone. `core` and `verify` run it with the other tests, most of which name the section they cover. No downloads are needed.
+
+## SQLite example
+
+The two-model adapter runs this query against an in-memory fixture.
+
+```graphql
+{ authors { name posts { title } } }
+```
+
+```json
+{
+  "data": {
+    "authors": [
+      {"name": "Ada", "posts": [{"title": "First"}]},
+      {"name": "Lin", "posts": [{"title": "Second"}]},
+      {"name": "Eve", "posts": []}
+    ]
+  }
+}
+```
+
+## Run the integration tests
+
+```sh
+blood pkg fetch
+blood test
+blood show --expanded graphed.Author
+```
+
+[The tests](pkg/graphed/lib_tests.blood) create tables, seed data and count SQL calls with `sql.QueryBudgetCtrl.used()`. SQLite is a test dependency. The library accepts a caller-provided `sql.Db`.
+
+## How it works
+
+- [Models and schema](pkg/graphed/lib.blood) combine `@derive(sql.Table, graft.Object)` on Author and Post. Call `graphed.schema()?` to get the schema in GraphQL SDL. The example wrappers select Author and Post. The parser and executor have no model-specific branches.
+- [The Object derive](pkg/graft/derive.blood) generates field names, types and accessors in declaration order. Mark a string with `@graft.Object(expose: true)` for `String!` or an i64 with `@graft.Object(id: true)` for `ID!`. Both serialize as JSON strings. Unmarked columns stay out of the API.
+- [The parser](pkg/graft/syntax.blood) accepts every executable GraphQL document. [Validation](pkg/graft/validate.blood) rejects invalid documents before any SQL. See [Request limits](#request-limits).
+- [The two-model loader](pkg/graphed/execute.blood) supplies batches to the same [Graft engine](pkg/graft/resolver.blood) used by generated PostgreSQL resolvers. It returns JSON from `graphed.execute(source)?` and propagates `graft.QueryError` or `sql.Error` to the caller. Authors are ordered by ID. Aliases share a parent read. Each alias authorizes fields only for its visible page. Relationship loads combine the parent IDs needed by those pages. If posts are selected, the adapter groups them by author ID with one additional query per bind batch. No parents or no posts selection means no child query. Post order is unspecified.
+
+## Scope
+
+This is a library milestone inspired by [Seaography](https://github.com/SeaQL/seaography). The HTTP endpoint covers one request per response, without subscriptions, batching or a schema browser. The two-model SQL adapter reads complete rows. Applications supply access policies and result-size limits. Use trusted fixtures. The direct PostgreSQL comparison uses only the disposable local database. Blood 0.0.22’s PostgreSQL authentication and TLS stack is pre-alpha and unaudited. Do not use it in production.
+
+## General resolver engine
+
+[Registry.execute](pkg/graft/resolver.blood) runs a validated query against a request-scoped `Resolver` service. It supports multiple roots and nested objects, lists and scalar fields. The example below uses a registry with `Query.viewer: String!`.
+
+```blood
+priv layer Session(viewer: str): graft.Resolver {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+        if owner == "Query" && field == "viewer" {
+            return [.Ok(.Str { value: viewer.clone() })]
+        }
+        graft.properties(field, parents)
+    }
+}
+
+test "session" {
+    let r = graft.Registry.new([graft.ObjectType { name: "Query", fields: [
+        graft.describe_field("viewer", "String", true),
+    ] }], [])?
+    provide { Session("Ada"), graft.Unrestricted } {
+        assert r.execute("{ viewer }", "{}")? == r#"{"data":{"viewer":"Ada"}}"#
+    }
+}
+```
+
+- Supply authenticated context through the layer. The engine calls `batch` with the owner type, schema field name, coerced arguments and all parent objects for that selection. Query roots receive one empty object. Return one result per parent in the original order. A provider may use SQL, another service or in-memory data. The [SQL example](pkg/graphed/resolver_tests.blood) groups posts with `sql.load_many`.
+- The engine flattens nested lists before resolving child fields and restores list boundaries afterwards. Sibling aliases with the same field and arguments share their raw batch. Each alias projects its own subselection. Separate branches and requests have separate caches. Providers are responsible for batching backend reads and sorting results.
+- Use `properties` only for trusted JSON-backed fields. It looks up the requested property on each parent. Hidden join keys can stay on the parent object. Only registered selections appear in responses.
+- A provider's `.Err(message)` becomes a public error with an alias-aware response path including array indices. Return safe messages. Invalid batch sizes, scalar mismatches and unexpected nulls produce field errors. A failed non-null field nulls its enclosing object or list until it reaches a nullable boundary. Requests that fail before execution raise `QueryError` instead.
+- Execution errors carry `path` and `locations`, with at most 16 locations each.
+- To fail one item of a list, return `Vec<Result<T, str>>` from a typed resolver, or put `graft.failed(message)` in the list. Backend JSON cannot imitate that value.
+- NaN and infinity become field errors.
+
+## Request limits
+
+`graft.Limits` bounds each request. Set it with `registry.with_limits(...)`, `Schema.limits` or `QueryOptions.limits`.
+
+| Limit | Default | Bounds |
+|---|---|---|
+| `document_bytes` | 65,536 | Query text |
+| `variable_bytes` | 1 MiB | Variables as JSON |
+| `selections` | 1,000 | Fields, spreads and inline fragments written in the document |
+| `depth` | 32 | Nesting of selections, values and list types, including fragment spreads |
+| `fields` | 1,000 | Fields of the selected operation after fragments expand. Introspection has an equal separate allowance |
+| `values` | 100,000 | Input values after variables are substituted. Long text counts once per 64 bytes, for every use |
+| `results` | 100,000 | Resolved fields and list items. Introspection has its own allowance, which grows with the schema |
+| `response_bytes` | 8 MiB | Response text, including parts later replaced by null |
+
+- A limit reached before execution refuses the request. One reached during execution turns the current field into null with one error, and no further resolver runs. Results of earlier writes stay in the response.
+- Keep `response_bytes` below the HTTP server's own reply limit. Blood's worker server drops replies over 16 MiB, which would hide the result of a mutation. Schemas with more than about 1,200 types may need a higher value for full introspection.
+- These limits do not bound database work. For SQL, also use `sql.QueryBudget` and a statement timeout, as the [notes server](examples/notes/main.blood) does.
+
+## Introspection
+
+[Schema discovery](pkg/graft/introspection.blood) runs through the normal registry and resolver engine. Metadata-only queries make no application resolver calls or database reads. `Access.visible` is not asked about introspection types. Use `__typename` on any object, including nested results. Use `__schema` and `__type(name: String!)` on the query root.
+
+```graphql
+query Inspect($name: String!) {
+  __schema {
+    queryType { name }
+    directives { name locations }
+  }
+  __type(name: $name) {
+    kind
+    fields(includeDeprecated: true) {
+      name
+      args { name defaultValue }
+      type { kind name ofType { kind name } }
+    }
+  }
+}
+```
+
+Try `{"name":"Author"}` with the SQLite fixture. Unknown type names return null. Follow `ofType` through each list and non-null wrapper to reach the named type. Defaults use GraphQL literal syntax. Implicit meta-fields stay out of ordinary field lists and SDL. Custom scalars can publish a specification URL. Descriptions, deprecations, `@oneOf` and custom directives appear when the [schema declares them](#descriptions-deprecation-and-directives).
+
+**Access policy.** Schema discovery lists registered fields, including ones that a policy might deny when reading data. It excludes storage-only columns. To disable discovery, deny `__schema` and `__type` in `Access.select_field`. Allow `__typename` separately as needed. Allowlist policies that permit discovery must also handle the introspection object types in field and visibility checks.
+
+**Root names.** Use `Registry.with_query_root("Catalog", types, scalars, inputs)?` with an object named `Catalog`, or annotate the generated graph struct with `@PgGraph(query: "Catalog")`. Access checks, resolver dispatch, type conditions, SDL and introspection use that name. The MoncuraHR fixtures choose `QueryRoot` to match Rust.
+
+## Selecting a query
+
+A document can contain named queries, mutations and shared fragments. Pass the GraphQL request's `operationName` separately from its variables. For the two-model SQLite fixture, the following call returns only the first author's name.
+
+```blood
+let document = r#"
+    query Names($n: Int!) { authors(limit: $n) { ...Label } }
+    query Articles { authors { ...Label posts { title } } }
+    fragment Label on Author { name }
+"#
+let result = graphed.execute_operation(document, .Some("Names"), r#"{"n":1}"#)?
+```
+
+Use `registry.execute_operation(document, operation_name, variables_json)?` with a custom resolver or generated PostgreSQL routes. The same arguments work with `prepare_operation` for coerced fields and `plan_operation` for an authorized plan. The generic two-model entry point is `graphed.execute_for_operation<Parent, Child>`.
+
+- Pass `.None` for a single named or anonymous query. Existing `execute`, `prepare` and `plan` methods do this automatically.
+- With multiple queries, omission raises `QueryError.OperationNameRequired`. A supplied name must match exactly, including case. An empty or unknown name raises `QueryError.UnknownOperation`.
+- Operation names must be unique. An anonymous operation must be the only operation. Fragments can appear before, between or after queries.
+- Graft validates the whole document first. Each query must declare all variables used by its fragments. Only the selected query uses request variables, runs access checks and invokes resolvers.
+
+## Fragments and conditional selections
+
+Use named fragments to share a selection and inline fragments to conditionally include a group. This example runs against the SQLite schema with `graphed.execute_with`.
+
+```graphql
+query Directory($withPosts: Boolean!, $hideId: Boolean = false) {
+  authors {
+    ...AuthorInfo
+    ... on Author @include(if: $withPosts) {
+      posts { title }
+    }
+  }
+}
+
+fragment AuthorInfo on Author {
+  id @skip(if: $hideId)
+  name
+}
+```
+
+With `{"withPosts":false,"hideId":true}`, the response contains only author names and the adapter skips the posts query. Pass variables to the operation, including those referenced inside fragments. Definitions may precede or follow the query. A type condition must overlap the enclosing type. At execution it must match the concrete object. An inline fragment can omit its type condition.
+
+Fields, named spreads and inline fragments accept `@skip(if: Boolean!)` and `@include(if: Boolean!)` once each. When both are present, a selection runs only when skip is false and include is true. If a nullable variable with a default is sent as null, `@skip` keeps the selection and `@include` drops it. Skipped fields are absent from the result. Skipping every root field returns `{"data":{}}`.
+
+Graft validates all branches, including conflicts, fragment cycles and variable references. It then merges included selections in first-occurrence order. Only included fields reach access checks and resolvers. See the [conformance cases](pkg/graft/conformance_tests.blood) and [SQL read tests](pkg/graphed/lib_tests.blood).
+
+## Interfaces, unions and runtime types
+
+An interface declares fields shared by its implementors. A union lists concrete object types. Select `__typename` directly on a union and use fragments for the other fields.
+
+```graphql
+query Search {
+  hits {
+    __typename
+    ... on Named { label }
+    ... on Book { detail: isbn }
+    ... on Writer { detail: bio }
+  }
+}
+```
+
+Register interfaces using the same field descriptors as objects. Declare implementations on each object and list the union members explicitly.
+
+```blood
+let label = graft.describe_field("label", "String", true)
+let named = graft.ObjectType { name: "Named", fields: [label.clone()] }
+let book = graft.ObjectType { name: "Book", interfaces: ["Named"], fields: [
+    label.clone(), graft.describe_field("isbn", "String", false),
+] }
+let writer = graft.ObjectType { name: "Writer", interfaces: ["Named"], fields: [
+    label, graft.describe_field("bio", "String", false),
+] }
+let hit = graft.UnionType { name: "Hit", members: ["Book", "Writer"] }
+let root = graft.ObjectType { name: "Query", fields: [
+    graft.Field { name: "hits", ty: graft.TypeRef { name: "Hit" }.list(true) },
+] }
+let registry = graft.Registry.with_abstract([root, book, writer], [named], [hit])?
+```
+
+For custom roots, codecs, enums or input objects, use `Registry.with_types(query_root, objects, codecs, enums, inputs, interfaces, unions)`. [Registration](pkg/graft/abstract.blood) checks return type covariance, argument compatibility and explicit implementation of inherited interfaces. SDL and introspection report these relationships.
+
+The default `Resolver.resolve_type` reads a string `__typename` from each returned abstract object, even if the client omits that field. A resolver layer can override `fn resolve_type(abstract_name: str, row: std.json.Value) -> Option<str>` to map its own discriminator. Return the registered concrete name. Missing or invalid names produce a field error at the response path and follow ordinary null propagation.
+
+Graft batches matching selections by concrete type and restores list order. `select_field` checks the declared selection owner and each applicable concrete owner before execution. Visibility checks use the declared result type and concrete type. Per-row field checks and resolver batches receive the concrete owner. Custom plan consumers can inspect `owner` and `on_types` on each field. See [the mixed library example](pkg/graft/conformance_tests.blood).
+
+## Request access policies
+
+[graft.Access](pkg/graft/access.blood) and [graphed.SqlAccess](pkg/graphed/access.blood) are Blood services. Capture the authenticated identity in a request layer. Never take it from GraphQL variables. Execution requires an explicit provider. Use `graft.Unrestricted` for the core or `graphed.Unrestricted` for both services only for public data or trusted fixtures.
+
+- `Registry.execute` requires `Access`. After validation and input coercion, it checks every included field with `select_field(owner, field, args)`. The names come from the schema, so aliases cannot bypass the policy. A denial raises `QueryError.Forbidden` before any resolver runs.
+- `read_field(owner, field, parent)` checks each parent before batching. Denied parents stay out of the resolver call. The response carries a `Forbidden` field error at the requested path and follows GraphQL null propagation.
+- `visible(model, row)` removes hidden objects from lists before resolving descendants. A hidden single object becomes null. Include connection wrappers in visibility rules. This check runs after fetching and cannot secure counts or page boundaries.
+- Generated PostgreSQL routes and the two-model SQL executor also require `SqlAccess`. Return `.Deny` for unknown models, `.All` for unrestricted rows or `.Where { predicate: sql"t.id = $subject::uuid" }` for a bound condition on target table `t`. Use trusted SQL expressions. The adapter combines them with filters and soft-delete checks before counting, paging and loading relationships.
+- The two-model loader passes only exposed scalar values to row checks. It checks visibility before pagination and parent permissions before loading children. Graft checks access again at completion, so keep policies consistent throughout a request. A denied field fails the entire request in this adapter. Other resolvers use partial responses by default.
+
+See [MemberAccess](tools/pg.blood.in) for a policy that permits one account and denies role rows, and [DirectoryAccess](pkg/graft/access_tests.blood) for per-record contact visibility. The local PostgreSQL comparison tests restricted access separately, then uses `Unrestricted` for the Rust baseline.
+
+These controls apply to execution. Schema validation still sees registered fields, and SQL projections can fetch private columns. Custom resolvers must scope their own reads, counts and pagination. Raw SQL and `pg_select` bypass these services. Database privileges and PostgreSQL row-level security remain separate safeguards.
+
+## Output types and schema registry
+
+[Registry](pkg/graft/registry.blood) owns a validated set of object definitions and custom scalar names. Its query root defaults to `Query`. References resolve after all types are registered, so a field can refer to a later object or back to its own type. Construction rejects invalid and reserved names, duplicate definitions, empty objects, missing types and a missing query root.
+
+```blood
+let registry = registry_for<Author, Post>()?
+let sdl = registry.sdl()
+let posts = registry.field("Author", "posts")
+registry.validate("{ authors { name posts { title } } }")?
+```
+
+Use `Registry.new(objects, custom_scalars)?` for independent schemas. [Registry tests](pkg/graft/registry_tests.blood) show multiple root fields, nullable objects and recursion. `TypeRef` starts with a nullable named type. Set `required: true` for a non-null leaf. Each `.list(required)` adds a wrapper, so `TypeRef { name: "User" }.list(true).list(false)` renders as `[[User]!]`. Both selection validation and SDL generation read the same definitions. Validation checks field existence and whether each selection needs a subselection.
+
+### Descriptions, deprecation and directives
+
+`Registry.build` takes a `graft.Schema` with everything a schema can declare. `Directory.schema_parts()?` returns that value for a derived service, so you can extend it.
+
+```blood
+let schema = Directory.schema_parts()?
+schema.description = .Some("The staff directory")
+schema.directives.push(graft.DirectiveDef { name: "trace", locations: ["QUERY", "FIELD"] })
+let registry = graft.Registry.build(move schema)?
+```
+
+- Write `@graft.Object(expose: true, description: "...", deprecated: "...")` on a field. `InputType`, `Arguments` and `Enum` accept the same attributes, as do `@graft.field`, `@graft.mutation` and `@graft.subscription`.
+- `///` comments stay private. Put `docs: true` on a type, as in `@graft.Object(docs: true)`, to publish the comments of that type and its exposed members.
+- Graft validates custom directives and lists them in introspection. They do not change execution.
+- By default no type may refer to the mutation or subscription root, so a query can never reach a write. `Schema.allow_root_references` turns that rule off. `execute_query`, which the HTTP endpoint uses for GET, still refuses such selections.
+
+| Blood field | Annotation | GraphQL output |
+|---|---|---|
+| str | `@graft.Object(expose: true)` | String! |
+| bool | `@graft.Object(expose: true)` | Boolean! |
+| i32 | `@graft.Object(expose: true)` | Int! |
+| f64 | `@graft.Object(expose: true)` | Float! |
+| i64 | `@graft.Object(id: true)` | ID! serialized as a string |
+| str | `@graft.Object(scalar: "UUID")` | UUID! serialized as a string |
+
+Wrap these fields in `Option` for nullable values. The derive omits unmarked fields and refuses unsupported exposed types at compile time. A custom scalar mapping names a schema type. Register a codec to enforce the format. The registry validates object and field relationships when constructed.
+
+## Mutations
+
+Mark each write operation on a `@derive(graft.Query)` service with `@graft.mutation`. Keep at least one query operation. The [SQLite tests](pkg/graphed/transaction_tests.blood) show typed writes and batched receipt fields.
+
+```blood
+@derive(graft.Arguments)
+priv struct NewName { pub name: str }
+
+@derive(graft.Query)
+priv service Names {
+    fn size() -> i32
+    @graft.mutation
+    fn append(input: NewName) -> Result<Option<str>, str>
+}
+```
+
+This registers `size: Int!` on `Query` and `append(name: String!): String` on `Mutation`. Use `@graft.mutation(name: "createName")` to rename a write, or `@graft.Query(mutation_root: "Write")` to rename the root. Schemas without writes report a null `__schema.mutationType`. Manual schemas can supply a distinct concrete mutation root to `Registry.with_roots`. Graft reserves that type for top-level writes and rejects routes that could expose it through a query.
+
+```graphql
+mutation Add($name: String!) {
+  first: append(name: $name)
+  second: append(name: "Lin")
+}
+```
+
+Graft validates the document, selects the operation, binds variables and checks selection permissions before dispatch. Use the mutation root's schema name in your access policy. Each top-level response key runs in selection order, including completion of its nested fields. Merged occurrences of the same key run once. Different aliases always execute separately, even when their arguments match.
+
+### Choosing a transaction boundary
+
+- `execute` and `execute_operation` run serially without opening a transaction. A nullable error allows later writes to continue. An error that nulls the root stops later writes. Earlier writes can persist.
+- `execute_atomic(document, operation_name, variables_json)` requires a request-scoped `graft.Transaction` provider. Prepared plans also support `plan.execute_atomic()`. Queries and operations with no selected writes skip the transaction. A mutation starts one transaction and finishes it only after successful response completion. A field error stops later writes, cancels the transaction and returns `data: null` with the original error paths. Engine errors also trigger cancellation. A failed start, finish or cancellation raises `QueryError.TransactionFailed`. A failed finish triggers a cleanup attempt. A failed commit may still have been applied, so verify the outcome before retrying.
+
+With an existing `sql.Db` and a `graft.Access` policy, install the transaction layer **before** the application service so that the service captures the transactional database. The generated routes then call that service.
+
+```blood
+let registry = Names.schema()?
+provide { graphed.SqlTransaction, Names.Database, Names.Routes } {
+    registry.execute_atomic(document, .Some("Add"), variables_json)?
+}
+```
+
+Use one `graphed.SqlTransaction` instance per request. It routes ordinary SQL statements and batches through the active handle and blocks commit after a failed database call. Outside the transaction it uses Blood's `sql.ReadOnly` layer. Use parameterized SQL helpers and trusted statements. Scripts, explicit handles, nested transactions and savepoints are unsupported in this layer. Only resources participating in the transaction can roll back. External calls, in-memory updates and writes through a separately captured database remain the application's responsibility.
+
+Generated PostgreSQL graphs expose writes only where you declare them. See [Generated PostgreSQL writes](#generated-postgresql-writes). The two-model adapter has no automatic writes.
+
+## Subscriptions
+
+Mark a stream on a `@derive(graft.Query)` service with `@graft.subscription`. It returns a `graft.Stream<T>`, whose id your event source chooses.
+
+```blood
+@derive(graft.Query)
+priv service Rooms {
+    fn ok() -> bool
+    @graft.subscription(name: "said")
+    fn listen(input: RoomArgs) -> Result<graft.Stream<Message>, str>
+}
+
+let s = registry.subscribe(document, operation_name, variables_json)?
+defer { graft.Subscription.cancel(move s) }
+match s.next() {
+    .Response { body } => send(body),
+    .Failed { message } => stop(message),
+    .Done => (),
+}
+```
+
+- Implement `graft.EventFeed` to supply events and close streams. Build each event with `graft.event("said", message)`, using the GraphQL field name. Provide the generated `Rooms.Streams` and `Rooms.Routes` layers. Hand-built schemas implement `graft.EventSource` instead.
+- Every event runs the whole selection and gives a complete response. An error in one event does not end the stream.
+- `cancel` closes the source. The compiler requires it on every path, and the source closes exactly once.
+- `Access` is asked before the source opens and again for each event, so revoked access stops the data.
+- `run_subscription` sends every response to a `graft.EventSink` until the stream ends or the sink returns false.
+- `subscribe` fails with a `RequestError`. Send `graft.refusal([error])` to the client. See the [tests](pkg/graft/subscribe_tests.blood).
+
+## Preloading batches
+
+For a loader that needs to see the whole operation before fetching data, use `graft.prepare_execution(move registry, document, operation_name, variables_json)?`. The plan owns the registry and the validated operation. Inspect `plan.selections()` to group reads. Edits to that copy cannot change execution. Keep plans and loaded data local to one request.
+
+Provide a `graft.Resolver` over the loaded data and call `plan.execute()?`. Graft rechecks selection permissions under the active access layer and handles metadata, aliases, response paths, scalar validation and null propagation. Use `plan.execute_strict()?` when a denied read must raise `QueryError.Forbidden`. It accepts only queries. The two-model adapter uses this mode and retains typed SQL and cardinality failures.
+
+## Resolver arguments
+
+`Registry.execute` validates the document and variables before dispatch. Interface fields use concrete object defaults for both concrete authorization and resolver calls. Custom executors can read `selection.arguments_for(owner)` from an authorized plan. The static arguments remain available as `selection.args`. Planning APIs fail on invalid bindings because they return no response data.
+
+### Typed resolver fields
+
+Use a dedicated `Arguments` record for the parameters of one field. Every member becomes an argument. Output models still require an explicit exposure annotation. The [viewer example](examples/viewer/main.blood) uses these declarations.
+
+```blood
+@derive(Copy, graft.Arguments)
+priv struct Lookup {
+    @graft.Arguments(id: true) pub id: i64,
+}
+
+@derive(graft.Object)
+priv struct Viewer {
+    @graft.Object(id: true) pub id: i64,
+    @graft.Object(expose: true) pub name: str,
+    pub internal_note: str,
+}
+```
+
+### Generated registration and dispatch
+
+Put `@derive(graft.Query)` on a dedicated Blood service. Each operation becomes a GraphQL field. Keep internal operations on a separate service. The [viewer](examples/viewer/main.blood) uses the following service and request-scoped implementation.
+
+```blood
+@derive(graft.Query)
+priv service Directory {
+    fn viewer() -> str
+    fn person(input: Lookup) -> Option<Viewer>
+}
+
+priv layer Directory.Session(name: str): Directory {
+    fn viewer() -> str { name.clone() }
+    fn person(input: Lookup) -> Option<Viewer> {
+        .Some(Viewer { id: input.id, name: name.clone(), internal_note: "private" })
+    }
+}
+```
+
+`Directory.schema()?` builds the registry with `viewer: String!`, `person(id: ID!): Viewer` and the projected `Viewer` type. The generated `Directory.Routes` layer implements `graft.Resolver`. Supply the access policy and service implementation for each request.
+
+```blood
+let r = Directory.schema()?
+provide { graft.Unrestricted, Directory.Session("Ada"), Directory.Routes } {
+    r.execute("{person(id:7){name}}", "{}")?
+}
+```
+
+- Root operations take zero parameters or one read-only `Arguments` record. Add `@graft.Query(root: "Catalog")` to the service to rename the root. Use `@graft.field(name: "people")` on an operation to rename its field.
+- Use `str`, `bool`, `i32`, `f64`, derived objects or derived enums as results. `Option` makes its position nullable and `Vec` adds a list. `Option<Vec<Option<Viewer>>>` becomes `[Viewer]`. For custom scalar mappings on models or arguments, pass `graft.QueryOptions { codecs: [code] }` to `Directory.schema_with`.
+- Handle application failures inside the service layer and return `Result<T, str>` for a public field error. The message reaches the client. Generated operations cannot declare `fails`.
+- For a computed field, declare an operation such as `@graft.field(owner: "Viewer", name: "friends") fn friends(keys: Vec<ViewerKey>) -> Vec<Vec<Viewer>>`. Derive `Arguments` on `ViewerKey` using fields present in the public parent projection. An optional second parameter carries field arguments. Return one result per valid, authorized key in order. The outer vector represents the batch and the inner vector represents the GraphQL list. See the [generated resolver tests](pkg/graft/query_tests.blood).
+- Registration collects returned objects before linking fields. It rejects missing owners, duplicate field names and collisions with projected properties. Ordinary projected properties resolve automatically. Use the manual resolver API for abstract types and custom runtime type resolution.
+
+### Manual resolver helpers
+
+Add `graft.object_field<Viewer>("person", false).with_args<Lookup>()` to the query root and register `Viewer.description()`. This declares `person(id: ID!): Viewer`. Inside a resolver layer with a captured `viewer` string, handle the root and delegate ordinary properties to Graft.
+
+```blood
+if owner == "Query" && field == "person" {
+    return graft.object_batch<Lookup, Viewer>(args, parents) { input, _parents =>
+        [.Ok(Viewer { id: input.id, name: viewer.clone(), internal_note: "private" })]
+    }
+}
+graft.properties(field, parents)
+```
+
+- `Lookup.arguments()` produces the schema arguments. `Lookup.bind(args)?` reads coerced values, including defaults. Use `str` with `id: true` for opaque IDs. An `i64` ID must fit a signed decimal integer. A failed binding in a batch returns a field error and skips the callback.
+- `Option<T>` maps both omission and explicit null to `.None`. A field with a default, such as `pub first: Option<i32> = .Some(20)`, keeps it when the client omits the argument. Such defaults do not appear in the schema. Use the raw argument object when those cases need different behavior. `Vec<T>` and `Option` can nest in arguments and derived input objects. For example, `Vec<Option<Vec<i32>>>` maps to `[[Int!]]!`.
+- `graft.related_batch<Args, ParentKey, Output>` binds a second `Arguments` record against each authorized parent. Return one result per valid key in order. Invalid keys stay out of the callback and get individual errors. See the [batch tests](pkg/graft/typed_tests.blood).
+- `Viewer.project(row)` and `graft.project_list(rows)` include only marked fields and stringify numeric IDs. Neither requires the entire model to implement `std.Json`. Primitive arguments and common output fields convert directly. Enums, custom numeric arguments and some output values still use JSON conversion.
+
+For existing JSON-backed resolvers, use `graft.decode_args<PageArgs>(args)?` inside a fallible helper to decode coerced arguments into a Blood type deriving `std.Json`. Return `graft.resolved(value)` for a typed result. These helpers round-trip through JSON. `resolved` reports NaN and infinity as errors except inside an `Option`, and it cannot carry `graft.failed`. Only serialize fields appropriate for the resolver boundary.
+
+## Custom scalars and enums
+
+Use [ScalarCodec and EnumType](pkg/graft/leaves.blood) to define leaf types. The example registers a priority enum and a string scalar accepting nonempty values.
+
+```blood
+@derive(Copy, graft.Enum, std.Json)
+pub enum Priority { LOW, HIGH }
+
+priv fn nonempty(v: std.json.Value) -> Option<std.json.Value> from {} {
+    if v is .Str { value } && !value.is_empty() { return .Some(v.clone()) }
+    .None
+}
+
+priv fn ticket_schema() -> graft.Registry fails { graft.SchemaError } {
+    let label = graft.ScalarCodec { name: "Label", parse: nonempty, serialize: nonempty }
+    let query = graft.ObjectType { name: "Query", fields: [
+        graft.Field { name: "label", ty: graft.TypeRef { name: "Label" }, args: [
+            graft.Input { name: "priority", ty: graft.TypeRef { name: "Priority", required: true } },
+        ] },
+    ] }
+    graft.Registry.with_leaves("Query", [query], [label], [Priority.enum_type()], [])?
+}
+```
+
+- Write `{ label(priority: HIGH) }` in GraphQL. For a variable of type `Priority!`, send `{"priority":"HIGH"}` as JSON. A quoted GraphQL literal or an unregistered value fails validation. Resolvers receive and return enum names as JSON strings. Names are case-sensitive.
+- `@derive(graft.Enum)` accepts public unit variants. Pair it with `std.Json` if an output model exposes it. On an exposed enum field, the object and input derives infer the enum name. The registry collects variants from derived fields and rejects conflicting definitions. For manual fields, register `Priority.enum_type()` once, or construct `graft.EnumType` with a name and ordered string values.
+- `parse` converts external input to the resolver representation. `serialize` converts resolver results to response values. Use pure named functions taking and returning JSON values, including lists and objects. Return `.None` to reject a value. Graft handles lists and nullability. Invalid documents and variable values prevent execution. An explicit null variable supplied to a defaulted required argument produces a field error during execution. Invalid outputs follow field error and null propagation rules.
+- Set `specified_by_url` on a codec to publish `@specifiedBy` in SDL and `specifiedByURL` in introspection. Schema defaults use external JSON values. Enum defaults render without quotes, including inside input objects and lists.
+- Existing name-only scalar registrations use `ScalarCodec.string`. For generated PostgreSQL graphs use `TicketGraph.pg_schema_with([code], [Priority.enum_type()])?`. Generated graphs require a codec for non-string custom scalars. A string-backed mapping defaults to a string codec, so register its enum explicitly when storing enum names in a `str` column. Graft validates the two-model adapter’s projected scalars during result completion.
+
+See the [conformance cases](pkg/graft/conformance_tests.blood) for distinct input and output conversions and the [generated PostgreSQL test](pkg/graphed/pg_graph_tests.blood) for a numeric ID formatted by a codec.
+
+## Arguments, input objects and variables
+
+Use `execute_with(source, variables_json)?` for the example models, or `execute_for_with<Parent, Child>(source, variables_json)?` for a different pair. The original execution functions supply an empty variables object.
+
+```blood
+let query = r#"query Page($n: Int! = 5, $start: Int!) { authors(limit: $n, offset: $start) { name } }"#
+let response = graphed.execute_with(query, r#"{"start":1}"#)?
+```
+
+List roots accept nullable Int arguments `limit` and `offset`. Omission and null use all remaining rows and offset zero. Negative values fail before SQL. Zero limit returns an empty page. Each alias has its own window over shared rows. Pagination is currently applied in memory after loading and does not reduce the database read size. For a single root marked `@Link(connection: "departments")`, the window applies to the child list and leaves metadata such as totalCount unchanged. Stable pagination requires a deterministic child ordering, which the generic loader does not guarantee.
+
+For independent schemas, define arguments with `Field.args` and register input objects via `Registry.with_inputs(objects, custom_scalars, inputs)?`. An input definition has a name, TypeRef and optional JSON fallback. Define nested objects and lists through these descriptors. Scalar input fields can also be derived independently of output fields.
+
+```blood
+@derive(graft.InputType)
+pub struct UserFilter {
+    @graft.InputType(expose: true) pub isActive: bool,
+}
+```
+
+Register `UserFilter.input_type()` and refer to it with `TypeRef { name: "UserFilter" }`. See [the complete registry example](pkg/graft/input_tests.blood). An `InputType` can be a field of an `Arguments` record or of another `InputType`, including itself through `Vec` or `Box`, and then binds to the Blood struct. Pass each one in `QueryOptions.inputs`.
+
+- An unexposed member needs a default or an `Option` type, because clients cannot set it.
+- `@graft.InputType(one_of: true)` on the struct requires exactly one member that is not null. Every exposed member must be an `Option`.
+
+- `registry.validate(document)?` checks every operation without requiring runtime variables or a selection. It fails with the first problem.
+- `registry.check(document)` returns up to 50 problems with locations. `registry.check_request(document, operation_name, variables_json)` adds operation selection and variables. `graft.refusal(problems)` renders them as a response.
+- `registry.prepare(document, variables_json)?` returns fields in parent-first order with coerced JSON arguments. Parent indices are one-based and zero denotes the operation. Custom resolvers can consume this plan. The SQL executor only implements the pagination arguments above.
+- [Coercion](pkg/graft/arguments.blood) checks variable usage and defaults, input fields, required values, signed 32-bit Int bounds, scalar types and nested list nullability. A single value may supply a list. Numeric IDs become strings. Omitted fields can inherit defaults while explicit null remains null at nullable locations.
+- Variables must be a JSON object. `1.0` and `1e2` are valid Int variables but not Int literals. Text with half a surrogate pair is refused.
+
+## Two-model SQL relationships
+
+[Link](pkg/graphed/link.blood) derives the GraphQL edge name, cardinality and key accessor. Mark the parent's primary key with `@Link(list: "authors")` and the child's foreign key with `@Link(list: "posts")`. SQL column names come from the derived row metadata, including column overrides. A link does not expose its key as a scalar. Use `@Link(one: "viewer")` for a required single object. Zero rows or multiple rows raise `QueryError.Cardinality`.
+
+Use `schema_for<Parent, Child>()?` and `execute_for<Parent, Child>(query)?` to choose the pair. The SQL executor supports one root edge and one child edge, each a required object or a required list of required objects. Both keys must be i64. Pairing is explicit and does not verify a database foreign-key constraint. Use `Registry.execute` with a provider for other registry graphs. [The second model pair](pkg/graphed/connection_tests.blood) exercises a single connection, a different primary key, a renamed foreign key and a hidden join column.
+
+## HTTP endpoint
+
+The [`graft.http`](pkg/graft_http/endpoint.blood) package answers GraphQL requests inside an ordinary Blood `http.App`. It follows the [GraphQL over HTTP draft](https://graphql.github.io/graphql-over-http/draft/) as read in December 2026. The core `graft` package stays free of dependencies.
+
+```sh
+GRAFT_TOKEN=secret blood run server.main
+curl http://127.0.0.1:8080/graphql -H 'Authorization: Bearer secret' \
+  -H 'Content-Type: application/json' -d '{"query":"{ viewer }"}'
+```
+
+Depend on `graft.http` and `http`, copying the capabilities from the [example manifest](examples/server/package.blood) and the `http` grants from the [workspace](workspace.blood). Build the registry once. Authenticate each request, then provide its policy and resolver around `respond`.
+
+```blood
+layer Api(registry: graft.Registry): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        graft.http.routes(mut b, "/graphql", 0, 1)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let .Some(user) = sign_in(req) else { return http.Response.status_json(401) }
+        provide { MemberAccess(user), Directory.Session(user), Directory.Routes } {
+            graft.http.respond(registry, req)
+        }
+    }
+}
+```
+
+`respond_atomic` also needs a `graft.Transaction` and rolls back a mutation when any field fails. For PostgreSQL, provide `SqlTransaction` as shown in [Write permissions](#write-permissions).
+
+| Request | Behavior |
+|---|---|
+| POST | Requires `Content-Type: application/json` in UTF-8. Accepts `query`, `operationName`, `variables` and `extensions`. Null means omitted and unknown members are ignored. |
+| GET | Takes the same parameters in the query string, with JSON for `variables`. Mutations get `405` before access checks or resolvers. HEAD works like GET without a body. |
+| `Accept` | Chooses `application/graphql-response+json` or `application/json` by weight. On a tie, a type listed by name wins over a wildcard, and then the first. Anything else gets `406`. |
+
+| Status | Meaning |
+|---|---|
+| 200 | Complete result, or a partial result for a client that accepts only `application/json` |
+| 294 | Result with field errors, as the draft recommends for the GraphQL media type |
+| 400 | Invalid JSON, Unicode, query string or GraphQL syntax |
+| 403 | Refused by `Access.select_field` |
+| 405, 406, 415 | Wrong method, response type or request type |
+| 422 | Malformed parameters, failed validation, operation selection or variable coercion, a limit reached before execution, or a subscription |
+| 500 | Failed transaction or inconsistent schema. After a failed commit the write may still have been applied |
+
+- Refused requests list every problem as `{"errors":[{"message":"...","locations":[...]}]}`. Messages come from `QueryError.message` and name only client input and schema elements. Blood's HTTP server answers damaged, oversized and excess requests itself, in plain text.
+- Requiring JSON makes browsers send a CORS preflight before a cross-site POST. The endpoint adds no CORS headers. Use `http.Request.cors_preflight` and `apply_cors` if browsers on other origins need access.
+- Responses carry `Cache-Control: no-store` because they depend on the caller.
+- The HTTP server limits bodies to 1 MiB by default. Graft's limits on documents, variables and execution still apply. Add rate limits and resolver timeouts in your application.
+- `http.serve` binds to loopback. Blood's TLS is unaudited, so terminate HTTPS in a reverse proxy.
+
+### Parallel requests
+
+`http.serve` runs every resolver on its event loop, so a slow one delays all other requests. That suits in-memory resolvers. If resolvers wait for a database or another service, run them on worker threads with [`graft.http.serve`](pkg/graft_http/serve.blood). Wrap the application's `http.App` layer in an `http.WorkerHandler`:
+
+```blood
+layer Worker(pool: sql.pg.Pool): http.WorkerHandler
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let .Ok(registry) = try NotesGraph.pg_schema() else { return .Reply(http.Response.status(500)) }
+        provide { sql.pg.Pooled(pool), Api(registry) } { .Reply(http.App.handle(mut req)) }
+    }
+}
+```
+
+Provide it with `std.tasks.PoolTasks` and `graft.http.WorkerEndpoint("/graphql")`, open the signals, bind an `http.BoundServer` and call `serve(move server, workers, signals)`. The [notes server](examples/notes/main.blood) shows the complete setup.
+
+- `http.WorkerConfig.workers` sets the number of threads. `offload.max_in_flight` limits running and waiting requests together. Any more get `503` with `Retry-After` at once, with a plain text body.
+- Requests share only what the layer captures, and Blood refuses to compile a capture that is unsafe to share. A `graft.Registry` is refused because its codecs hold function pointers. Build it inside `handle`, and once at startup to report a schema error early. The notes schema takes about 14 microseconds. The cost grows with the schema.
+- On a signal the server stops accepting connections and gives open requests `drain_ms` to finish.
+- To serve other paths too, write your own `http.Exchange` and register GraphQL with `worker_routes`.
+- Workers are shared by all callers, so one caller's slow queries can occupy all of them. Add per-user limits in your application.
+
+[Tests](pkg/graft_http/endpoint_tests.blood) cover the protocol rules and check that damaged requests always get a response. A [socket test](pkg/graft_http/serve_tests.blood) covers slow requests, overload and shutdown.
+
+## Generated PostgreSQL graphs
+
+[`@derive(PgGraph)`](pkg/graphed/pg_graph.blood) emits a schema constructor and a Blood service layer. Declare one field per root or relationship. Its type is the target row model, which derives `PgModel`, `sql.Row`, `std.Json` and `Object`. The graph struct is only a declaration and never needs to be instantiated.
+
+```blood
+@derive(PgGraph)
+priv struct HrGraph {
+    @PgGraph(page: "UserPage", order: "-created_at,id", filter: "isActive", column: "is_active")
+    pub users: UserRow,
+
+    @PgGraph(order: "-created_at,-id")
+    pub performanceReviews: ReviewRow,
+
+    @PgGraph(owner: "ReviewRow", parent: "employeeId")
+    pub employee: UserRow,
+
+    @PgGraph(owner: "UserRow", parent: "id", result: "userId", many: true,
+        through: "hr_public.user_role_assignments", via: "role_id", order: "-level,name")
+    pub roles: RoleRow,
+}
+```
+
+Build the registry once. Provide the generated routes with the resolver inside the scope of your `sql.Db` layer.
+
+```blood
+let registry = HrGraph.pg_schema()?
+provide { MemberAccess(subject), HrGraph.Routes, PgResolver } {
+    let response = registry.execute(query, variables_json)?
+}
+```
+
+The [complete MoncuraHR example](tools/pg.blood.in) includes the row definitions. [Offline tests](pkg/graphed/pg_graph_tests.blood) demonstrate a self-referencing graph with integer keys.
+
+| Declaration | Behavior |
+|---|---|
+| No `owner` | Query root returning a list. Set `page` to generate a connection with `items` and `totalCount`. Roots accept limit and offset. |
+| `name` | Override the GraphQL field name, for example when two owners use the same field name. |
+| `owner`, `parent`, `result` | Read a projected key from the owner and match the target's projected result key, defaulting to `id`. Use Blood field names even for renamed SQL columns. Keys can be hidden from GraphQL. |
+| `many` or `required` | Default is a nullable object. Use `many: true` for a non-null list of non-null objects, or `required: true` for a non-null object. |
+| `kind` | Defaults to `uuid`. Use `text` for text columns or `integer` for i32/i64 keys. Optional keys are supported. |
+| `through`, `via`, `target` | Join a schema-qualified bridge table on its `via` column and the target table's `target` column (default `id`). Mark the bridge result key with `@PgModel(joined: true, column: "user_id")`. |
+| `order` | Comma-separated target SQL columns, default `id`. Prefix a descending column with `-`. |
+| `filter`, `column` | Generate one optional Boolean filter on a root. The SQL column need not be part of the projection. |
+
+Set `@PgModel(deleted: "deleted_at", ...)` on a row to exclude soft-deleted targets on both root and relationship reads. Registration checks owners, projected keys, key types, identifiers and field collisions before database access. It cannot verify physical database columns, foreign keys or access policies.
+
+## Generated PostgreSQL writes
+
+A write needs three separate opt-ins: a column allowlist on the model, a write field on the graph and a `SqlWrite` policy at request time. Leaving out any one of them prevents the write.
+
+```blood
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(table: "notes", deleted: "deleted_at")
+pub struct NoteRow {
+    @graft.Object(scalar: "UUID") @PgModel(key: true, format: "text") pub id: str,
+    @graft.Object(expose: true) @PgModel(create: true, update: true) pub title: str,
+    @PgModel(column: "tenant_id", assign: "create") pub tenantId: i64,
+    @graft.Object(expose: true) pub locked: bool,
+}
+
+@derive(PgGraph)
+pub struct NoteGraph {
+    pub notes: NoteRow,
+    @PgGraph(write: "create") pub createNote: NoteRow,
+    @PgGraph(write: "update") pub updateNote: NoteRow,
+    @PgGraph(write: "delete") pub deleteNote: NoteRow,
+}
+```
+
+This generates the following fields. `locked` is readable but cannot be written. `tenantId` appears in neither input nor output because the server fills it in.
+
+```graphql
+type Mutation {
+  createNote(input: NoteRowCreateInput!): NoteRow
+  updateNote(id: UUID!, input: NoteRowUpdateInput!): NoteRow
+  deleteNote(id: UUID!): NoteRow
+}
+```
+
+| Column attribute | Effect |
+|---|---|
+| `key: true` | Identifies the row for update and delete. Must be non-null and unique in the database. Mark several fields for a composite key. |
+| `create: true` | Accepted by create. A non-`Option` field is required. |
+| `optional: true` | A required column that create may omit so the database default applies. |
+| `update: true` | Accepted by update. Omission keeps the stored value. Explicit null clears an `Option` field and is an error for others. |
+| `assign: "create"` | Filled in by the write policy when creating a row, and absent from the input. Use `"update"` for updates, such as a last editor, or `"both"`. |
+
+Input types follow the exposed GraphQL type, including enums and custom scalars. A hidden allowlisted column uses its Blood type. The derive refuses to write joined projections, `upper` formatted columns and the soft-delete column. Use `@PgGraph(mutation: "Write")` on the graph to rename the root and `name` on a field to rename a write.
+
+### Write permissions
+
+`graphed.Unrestricted` covers reads only. A graph with writes does not compile without a [`SqlWrite`](pkg/graphed/write.blood) provider. `UnrestrictedWrites` is the explicit opt-in for trusted tools.
+
+```blood
+priv layer TenantWrites(tenant: i64): SqlWrite {
+    fn write_rows(model: str, action: WriteAction, args: std.json.Value) -> RowScope {
+        if model != "NoteRow" || action == .Delete { return .Deny }
+        .Where { predicate: sql"t.tenant_id = $tenant" }
+    }
+    fn assign(model: str, action: WriteAction, field: str) -> Option<std.json.Value> {
+        if field == "tenantId" { return .Some(graft.id_value(tenant)) }
+        .None
+    }
+}
+
+provide { MemberReads, TenantWrites(tenant), SqlTransaction, NoteGraph.Routes, PgResolver } {
+    registry.execute_atomic(document, operation_name, variables_json)?
+}
+```
+
+- `.Deny` returns `Forbidden` before any SQL. Inspect `args` to restrict individual columns or values. `graft.Access.select_field` also runs with the mutation root as owner.
+- For create, a `.Where` predicate checks the proposed row. Columns filled by database defaults or triggers are still null at that point, so a predicate on them rejects the row.
+- `assign` supplies each `assign` column by its Blood field name. Take the value from the session. PostgreSQL casts it like client input, and the predicate checks the row that contains it. Returning `.None`, or null for a non-`Option` field, cancels the write before any SQL with `Database write failed`. The default implementation returns `.None`.
+- For update, the predicate must hold for the stored row and for the row after the change. A caller cannot move a row out of its scope.
+- Update and delete also apply `SqlAccess` and skip soft-deleted rows. A missing row and a row outside the scope both report `Not found`.
+- The policy does not check rows referenced by a foreign key. Validate those in the predicate or with a composite foreign key.
+
+### Behavior
+
+- Each write is one statement with a single bound JSON object for input values. PostgreSQL casts them to the table's column types. Other SQL text comes from validated identifiers and trusted predicates.
+- Writes return the stored row through `RETURNING`, and selections can include relationships.
+- With `deleted` set, delete stores `now()` in that column. Otherwise it removes the row.
+- Failures are nullable field errors: `Constraint violation` for unique, foreign key and check failures, and `Database write failed` for the rest. Use `execute_atomic` to roll back the whole operation on any error.
+
+[Offline tests](pkg/graphed/write_tests.blood) check the generated SQL and policies. The [live check](tools/writes.blood.in) executes the same graph against a scratch database in the disposable stack described below.
+
+```sh
+tools/check-writes.sh "$compose"
+```
+
+## PostgreSQL example server
+
+[examples/notes](examples/notes/main.blood) combines generated reads and writes, connection pooling, request transactions and the HTTP endpoint. Each request takes these steps:
+
+1. Hash the bearer token and look up an unexpired session. A missing or unknown session gets `401`. A database failure gets `503`.
+2. Build `MemberPolicy` from that session. One layer implements `graft.Access`, `graphed.SqlAccess` and `graphed.SqlWrite`.
+3. Run `respond_atomic` inside `SqlTransaction`, so a mutation commits completely or not at all.
+
+Members read their own tenant and change only their own notes. Administrators can edit or delete any note in the tenant. Email addresses are visible to their owner and to administrators.
+
+The [schema](examples/notes/schema.sql) expects a `notes_app` role. The role owns no tables and has column-level write grants, so PostgreSQL limits the damage of a mistake in the application policy.
+
+```sh
+psql "$ADMIN_URL" -c "CREATE ROLE notes_app LOGIN PASSWORD 'choose-one'" -f examples/notes/schema.sql
+token=$(openssl rand -hex 32)
+psql "$ADMIN_URL" <<SQL
+WITH m AS (INSERT INTO members (tenant_id, name, email) VALUES (1, 'Ada', 'ada@example.com') RETURNING id)
+INSERT INTO sessions SELECT '$(printf %s "$token" | sha256sum | cut -d' ' -f1)', id, now() + interval '1 day' FROM m;
+SQL
+DATABASE_URL='postgres://notes_app:choose-one@127.0.0.1/app?sslmode=disable' blood run notes.main
+```
+
+`PORT` defaults to 8080. Issue sessions from your own sign-in flow.
+
+- Eight workers with one pooled connection each run requests in [parallel](#parallel-requests), and 56 more can wait. Each statement ends after five seconds, so a blocked query cannot hold a worker for long.
+- The pool probes idle connections before reuse, so requests recover after PostgreSQL restarts.
+- The session [assigns](#write-permissions) the tenant and author of each new note. Clients cannot send either one.
+
+[Offline tests](examples/notes/main_tests.blood) cover sign-in and policy denials. The [live check](tools/check-server.py) starts the server against a temporary database and role in the disposable stack described below. It covers cross-tenant access, rollback, concurrent requests, blocked queries, overload, dropped connections and shutdown.
+
+```sh
+python3 tools/check-server.py "$compose"
+```
+
+## PostgreSQL resolver adapter
+
+[PgModel](pkg/graphed/postgres.blood) derives a quoted table reference and SELECT projection from a dedicated row struct. [The local integration](tools/pg.blood.in) wires five models into the general resolver engine. Applications provide `sql.Db` via `sql.pg.Pooled`. This package keeps `sql.pg` in test dependencies so consumers choose their own connection layer.
+
+```blood
+@derive(PgModel, sql.Row, std.Json, graft.Object)
+@PgModel(schema: "hr_public", table: "users")
+pub struct UserRow {
+    @graft.Object(scalar: "UUID") @PgModel(format: "text") pub id: str,
+    @graft.Object(expose: true) @PgModel(column: "effective_display_name") pub displayName: str,
+    @PgModel(column: "department_id", format: "text") pub departmentId: Option<str>,
+}
+```
+
+- Every struct field is projected and available to resolvers. Keep the row narrow. Only fields opted into `Object` appear in the derived GraphQL type. The example keeps the department key for joins. Column names default to Blood field names. The derive checks identifiers and accepts fixed formats for text casts, uppercase text and UTC timestamps. The table alias is `t` and `joined: true` selects from `j`.
+- For custom policies or queries outside the generated subset, implement `PgRoutes.load` in a request layer with `needs { sql.Db }`. Provide that layer with `PgResolver` to call `registry.execute`. Dispatch by owner and schema field. Choose authorized predicates and ordering in application code, and pass request values through bound SQL interpolation. Use `properties` for registered scalar fields. The adapter returns a generic database error to clients.
+- `pg_page<T>` accepts a boolean predicate without WHERE and binds LIMIT and OFFSET in PostgreSQL. The default page size is 100, capped at 1,000. Negative limits and offsets fail. A list takes one read. A connection takes a second read for totalCount, including empty pages. For consistent snapshots under concurrent writes, supply a transaction with suitable isolation.
+- `pg_related<T>` deduplicates non-null parent keys and sends one bound JSON array per relationship batch. Set `PgRelation.kind` to UUID, text or integer. Supply a trusted `join` fragment (empty for direct relations), a boolean `predicate` without WHERE, a key expression in `column` and deterministic ordering. The adapter groups projected rows by the result key and restores parent order. A missing match yields null or an empty list. All-null keys skip SQL.
+- The fixture generates its schema and routes from `HrGraph`. It does not reproduce MoncuraHR authorization. Use a least-privilege database role and apply row access policies in real applications. The local comparison uses the development account and disables TLS on loopback.
+
+## Local MoncuraHR comparison
+
+Use only the disposable development stack with the local MoncuraHR Docker images. The startup script creates a unique Compose project, publishes loopback ports 14001 and 15434, and runs migrations and synthetic seeding. Wait for the server to start, then use the printed Compose path.
+
+```sh
+tools/start-local.sh ~/Projects/MoncuraHR
+compose=/path/printed/by/startup/compose.yml
+python3 tools/compare.py ~/Projects/MoncuraHR --postgres
+# Optional independent in-memory replay
+python3 tools/compare.py ~/Projects/MoncuraHR "$compose"
+docker compose -f "$compose" down
+```
+
+The [comparison](tools/compare.py) signs into the Rust development endpoint on loopback port 14001 with the documented seed account. Direct mode runs the same queries through a Blood PostgreSQL pool on loopback port 15434. It checks decoded JSON including ordering and enforces statement budgets with `sql.QueryBudget`. The optional [in-memory replay](tools/replay.blood.in) uses separate projections loaded by Python.
+
+Observed with Rust image `0ba211bc49c9` and client checkout `72f4aa0f35`. Read counts are Blood statement calls, excluding connection setup.
+
+| Operation | Direct PostgreSQL result | Reads |
+|---|---|---:|
+| GetDepartments | Exact match, 5 departments | 2 |
+| GetEmployeesForSelector | Exact match, 5 active users with roles | 3 |
+| GetPerformanceReviews | Exact match, 4 reviews with employee and reviewer | 3 |
+| Combined three-root query | Exact match | 8 |
+| Department projection and merged alias | Exact matches, 10 departments | 2 each |
+| 15 active users with roles | Exact match | 3 |
+| Department offset past the last row | Exact match, empty items with total count | 2 |
+| Unknown department field | Rust error and Blood UnknownField | 0 |
+| `__schema { queryType { name } }` and `__typename` | Both match the configured `QueryRoot` | 0 each |
+
+All four seeded reviews have null cycles. A populated cycle adds one batched read. These checks cover the seeded operations, not all pagination, access-control or timestamp edge cases.

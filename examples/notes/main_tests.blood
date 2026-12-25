@@ -1,0 +1,58 @@
+namespace notes
+
+priv const ASK: str = "Content-Type: application/json\r\nAuthorization: Bearer secret\r\n"
+
+priv fn session(admin: bool) -> sql.Rows {
+    sql.Rows { columns: ["id", "tenant", "admin"], items: [
+        sql.Record { vals: [.Text("m1"), .Int(7), .Bool(admin)] },
+    ] }
+}
+
+test "session tokens are hashed before they reach SQL" {
+    assert token_hash("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    provide { sql.Recorder(.Postgres), Api(schema()?) } {
+        assert http.call(.Post, "/graphql", "Content-Type: application/json\r\n", r#"{"query":"{members{id}}"}"#).status == 401
+        assert sql.RecorderCtrl.call_count() == 0
+        assert http.call(.Post, "/graphql", ASK, r#"{"query":"{members{id}}"}"#).status == 401
+        let lookups: u64 = 0
+        for call in sql.RecorderCtrl.calls() {
+            if call is .Query { params, .. } {
+                assert params == [.Text(token_hash("secret"))]
+                lookups += 1
+            }
+        }
+        assert lookups == 1
+    }
+}
+
+test "members cannot delete and cannot read another email" {
+    provide { sql.Recorder(.Postgres), Api(schema()?) } {
+        sql.RecorderCtrl.push_rows(session(false))
+        let denied = http.call(.Post, "/graphql", ASK, r#"{"query":"mutation{deleteNote(id:\"n1\"){id}}"}"#)
+        assert denied.status == 294
+        assert denied.body == .Text(r#"{"data":null,"errors":[{"message":"Forbidden","locations":[{"line":1,"column":10}],"path":["deleteNote"]}]}"#)
+
+        sql.RecorderCtrl.push_rows(session(false))
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id", "name", "email"], items: [
+            sql.Record { vals: [.Text("m1"), .Text("Ada"), .Text("ada@example.com")] },
+            sql.Record { vals: [.Text("m2"), .Text("Lin"), .Text("lin@example.com")] },
+        ] })
+        let list = http.call(.Post, "/graphql", ASK, r#"{"query":"{members{email}}"}"#)
+        assert list.body == .Text(r#"{"data":{"members":[{"email":"ada@example.com"},{"email":null}]},"errors":[{"message":"Forbidden","locations":[{"line":1,"column":10}],"path":["members",1,"email"]}]}"#)
+    }
+}
+
+test "one request cannot run an unbounded number of statements" {
+    provide { sql.Recorder(.Postgres), Api(schema()?) } {
+        sql.RecorderCtrl.push_rows(session(false))
+        let roots = ""
+        for i in 0..100 { roots.push(" a$i:members(offset:$i){id}") }
+        let _ = http.call(.Post, "/graphql", ASK, "{\"query\":\"{$roots}\"}")
+        let statements: u64 = 0
+        for call in sql.RecorderCtrl.calls() {
+            if call is .Query { .. } { statements += 1 }
+        }
+        // The session lookup is not part of the budget.
+        assert statements == STATEMENTS + 1
+    }
+}

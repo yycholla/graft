@@ -1,0 +1,66 @@
+namespace graphed
+
+priv fn object_list(name: str, target: str) -> graft.Field {
+    graft.Field { name: name.clone(), ty: graft.TypeRef { name: target.clone(), required: true }.list(true) }
+}
+
+// Hidden join keys travel between resolvers, never into the output schema.
+@derive(std.Json, sql.Row)
+priv struct AuthorData {
+    pub id: i64,
+    pub name: str,
+}
+
+@derive(std.Json, sql.Row)
+priv struct PostData {
+    pub author_id: i64,
+    pub title: str,
+}
+
+priv fn sql_batch(owner: str, field: str, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> needs { sql.Db } fails { sql.Error, std.json.Bad, NotFound } {
+    if owner == "Query" && field == "authors" {
+        let rows = sql"SELECT id, name FROM authors ORDER BY id".query_as<AuthorData>()?
+        return [.Ok(std.json.decode<std.json.Value>(std.json.encode(rows))?)]
+    }
+    if owner == "Writer" && field == "posts" {
+        let ids: Vec<i64> = []
+        for row in parents {
+            let id = row.get("id")?
+            ids.push(std.json.decode<i64>(std.json.encode(id))?)
+        }
+        let groups = sql.load_many<PostData, i64>("posts", "author_id", ids, |post: PostData| -> i64 { post.author_id })?
+        let results: Vec<Result<std.json.Value, str>> = []
+        for id in ids {
+            let posts = groups.lookup(id) ?? []
+            results.push(.Ok(std.json.decode<std.json.Value>(std.json.encode(posts))?))
+        }
+        return results
+    }
+    graft.properties(field, parents)
+}
+
+priv layer WriterResolver: graft.Resolver needs { sql.Db } {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+        sql_batch(owner, field, parents) catch {
+            _ => Vec.filled<Result<std.json.Value, str>>(parents.len(), .Err("Failed to load authors")),
+        }
+    }
+}
+
+test "service batches SQL and never emits hidden join keys" {
+    let r = graft.Registry.new([
+        graft.ObjectType { name: "Query", fields: [object_list("authors", "Writer")] },
+        graft.ObjectType { name: "Writer", fields: [graft.describe_field("name", "String", true), object_list("posts", "Article")] },
+        graft.ObjectType { name: "Article", fields: [graft.describe_field("title", "String", true)] },
+    ], [])?
+    provide { Unrestricted, std.sys.Clock.Live, sql.sqlite.Memory } {
+        seed()?
+        provide { sql.QueryBudget(2), WriterResolver } {
+            assert (try r.execute("{ authors { id } }", "{}")).is_err()
+            assert sql.QueryBudgetCtrl.used() == 0
+            let result = r.execute("{ authors { name posts { title } } }", "{}")?
+            assert result == r#"{"data":{"authors":[{"name":"Ada","posts":[{"title":"First"}]},{"name":"Lin","posts":[{"title":"Second"}]},{"name":"Eve","posts":[]}]}}"#
+            assert sql.QueryBudgetCtrl.used() == 2
+        }
+    }
+}

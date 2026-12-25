@@ -1,0 +1,621 @@
+namespace graft
+
+// September 2025 GraphQL specification, mostly section 5. The schema and most
+// documents are the specification's own examples.
+priv fn pet_optional(name: str) -> TypeRef { TypeRef { name: name.clone() } }
+
+priv fn pet_needed(name: str) -> TypeRef { TypeRef { name: name.clone(), required: true } }
+
+priv fn pet_field(name: str, ty: TypeRef) -> Field { Field { name: name.clone(), ty: ty.clone() } }
+
+priv fn pet_field_with(name: str, ty: TypeRef, args: Vec<Input>) -> Field { Field { name: name.clone(), ty: ty.clone(), args: args.clone() } }
+
+priv fn pet_input(name: str, ty: TypeRef) -> Input { Input { name: name.clone(), ty: ty.clone() } }
+
+priv fn pet_any(v: std.json.Value) -> Option<std.json.Value> from {} { .Some(v.clone()) }
+
+// Serializes a value that is not JSON.
+priv fn pet_nan(_v: std.json.Value) -> Option<std.json.Value> from {} {
+    .Some(.Number { value: std.json.Number { text: "NaN" } })
+}
+
+priv fn pet_schema() -> Schema {
+    let string = pet_optional("String")
+    let boolean = pet_optional("Boolean")
+    let human = pet_optional("Human")
+    let command = pet_input("dogCommand", pet_needed("DogCommand"))
+    let pets = pet_needed("Pet").list(false)
+    Schema {
+        mutation: .Some("Mutation"), subscription: .Some("Subscription"),
+        objects: [
+            ObjectType { name: "Query", fields: [
+                pet_field("dog", pet_optional("Dog")), pet_field("human", human), pet_field("pet", pet_optional("Pet")),
+                pet_field("catOrDog", pet_optional("CatOrDog")), pet_field("sentient", pet_optional("Sentient")),
+                pet_field("humanOrAlien", pet_optional("HumanOrAlien")), pet_field("node", pet_optional("Node")),
+                pet_field("arguments", pet_optional("Arguments")),
+                pet_field_with("findDog", pet_optional("Dog"), [pet_input("searchBy", pet_optional("FindDogInput"))]),
+                pet_field_with("booleanList", boolean, [pet_input("booleanListArg", pet_needed("Boolean").list(false))]),
+            ] },
+            ObjectType { name: "Mutation", fields: [
+                pet_field_with("addPet", pet_optional("Pet"), [pet_input("pet", pet_needed("PetInput"))]),
+                pet_field_with("addPets", pet_optional("Pet").list(false), [pet_input("pets", pet_needed("PetInput").list(true))]),
+            ] },
+            ObjectType { name: "Subscription", fields: [
+                pet_field("newMessage", pet_optional("Message")), pet_field("disallowedSecondRootField", boolean),
+            ] },
+            ObjectType { name: "Message", fields: [pet_field("body", string), pet_field("sender", string)] },
+            ObjectType { name: "Dog", interfaces: ["Pet"], fields: [
+                pet_field("name", pet_needed("String")), pet_field("nickname", string), pet_field("barkVolume", pet_optional("Int")),
+                pet_field_with("doesKnowCommand", pet_needed("Boolean"), [command]),
+                pet_field_with("isHouseTrained", pet_needed("Boolean"), [pet_input("atOtherHomes", boolean)]),
+                pet_field("owner", human),
+            ] },
+            ObjectType { name: "Cat", interfaces: ["Pet"], fields: [
+                pet_field("name", pet_needed("String")), pet_field("nickname", string), pet_field("meowVolume", pet_optional("Int")),
+                pet_field("owner", human),
+            ] },
+            ObjectType { name: "Human", interfaces: ["Sentient"], fields: [pet_field("name", pet_needed("String")), pet_field("pets", pets)] },
+            ObjectType { name: "Alien", interfaces: ["Sentient"], fields: [pet_field("name", pet_needed("String"))] },
+            ObjectType { name: "Arguments", fields: [
+                pet_field_with("multipleRequirements", pet_needed("Int"), [pet_input("x", pet_needed("Int")), pet_input("y", pet_needed("Int"))]),
+                pet_field_with("booleanArgField", boolean, [pet_input("booleanArg", boolean)]),
+                pet_field_with("floatArgField", pet_optional("Float"), [pet_input("floatArg", pet_optional("Float"))]),
+                pet_field_with("intArgField", pet_optional("Int"), [pet_input("intArg", pet_optional("Int"))]),
+                pet_field_with("stringArgField", string, [pet_input("stringArg", string)]),
+                pet_field_with("nonNullBooleanArgField", pet_needed("Boolean"), [pet_input("nonNullBooleanArg", pet_needed("Boolean"))]),
+                pet_field_with("booleanListArgField", boolean.list(false), [pet_input("booleanListArg", boolean.list(true))]),
+                pet_field_with("optionalNonNullBooleanArgField", pet_needed("Boolean"), [
+                    Input { name: "optionalBooleanArg", ty: pet_needed("Boolean"), fallback: .Some(.Bool { value: false }) },
+                ]),
+                pet_field_with("anyArgField", boolean, [pet_input("any", pet_optional("Any"))]),
+            ] },
+        ],
+        interfaces: [
+            ObjectType { name: "Pet", fields: [pet_field("name", pet_needed("String"))] },
+            ObjectType { name: "Sentient", fields: [pet_field("name", pet_needed("String"))] },
+            ObjectType { name: "Node", fields: [pet_field("id", pet_needed("ID"))] },
+            // No object implements it, as in the specification's example.
+            ObjectType { name: "Resource", interfaces: ["Node"], fields: [pet_field("id", pet_needed("ID")), pet_field("url", string)] },
+        ],
+        unions: [
+            UnionType { name: "CatOrDog", members: ["Cat", "Dog"] },
+            UnionType { name: "DogOrHuman", members: ["Dog", "Human"] },
+            UnionType { name: "HumanOrAlien", members: ["Human", "Alien"] },
+        ],
+        inputs: [
+            InputObject { name: "FindDogInput", fields: [pet_input("name", string), pet_input("owner", string)] },
+            InputObject { name: "CatInput", fields: [pet_input("name", pet_needed("String")), pet_input("nickname", string)] },
+            InputObject { name: "DogInput", fields: [pet_input("name", pet_needed("String"))] },
+            InputObject { name: "PetInput", one_of: true, fields: [pet_input("cat", pet_optional("CatInput")), pet_input("dog", pet_optional("DogInput"))] },
+        ],
+        enums: [EnumType { name: "DogCommand", values: ["SIT", "DOWN", "HEEL"] }],
+        scalars: [ScalarCodec { name: "Any", parse: pet_any, serialize: pet_any }],
+        directives: [
+            DirectiveDef { name: "tag", repeatable: true, locations: ["FIELD", "FRAGMENT_DEFINITION", "SUBSCRIPTION"], args: [pet_input("name", pet_needed("String"))] },
+            DirectiveDef { name: "once", locations: ["QUERY", "FIELD", "VARIABLE_DEFINITION"], args: [pet_input("n", pet_optional("Int"))] },
+        ],
+    }
+}
+
+priv fn pet_registry() -> Registry fails { SchemaError } { Registry.build(pet_schema())? }
+
+priv fn limited_pets(limits: Limits) -> Registry fails { SchemaError } {
+    let schema = pet_schema()
+    schema.limits = limits
+    Registry.build(schema)?
+}
+
+// One line for each error: the message, then its places as line:column.
+priv fn problem_lines(problems: Vec<RequestError>) -> str {
+    let out: Vec<str> = []
+    for p in problems {
+        let line = p.error.message()
+        for l in p.locations { line.push(" ${l.line}:${l.column}") }
+        out.push(move line)
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn check_pets(source: str) -> str fails { SchemaError } { problem_lines(pet_registry()?.check(source)) }
+
+priv fn pet_argument(source: str, json: str) -> str fails { SchemaError, QueryError } {
+    let plan = pet_registry()?.prepare(source, json)?
+    std.json.encode(plan[plan.len() - 1].arguments)
+}
+
+priv fn pets_refuse(source: str, json: str) -> str fails { SchemaError } {
+    problem_lines(pet_registry()?.check_request(source, .None, json))
+}
+
+test "spec 5.1.1 executable definitions only" {
+    assert check_pets("query getDogName { dog { name } }")? == ""
+    assert check_pets("query getDogName { dog { name } }\nextend type Dog { color: String }")? == "Requests cannot contain type system definitions 2:1"
+}
+
+test "spec 5.2.1.1 operation type existence" {
+    assert check_pets(r#"mutation { addPet(pet: { cat: { name: "B" } }) { name } }"#)? == ""
+    let r = Registry.new([ObjectType { name: "Query", fields: [describe_field("hello", "String", false)] }], [])?
+    assert problem_lines(r.check("query helloQuery { hello }")) == ""
+    assert problem_lines(r.check("mutation goodbyeMutation { goodbye }")) == "The schema has no mutations 1:1"
+    assert problem_lines(r.check("subscription { hello }")) == "The schema has no subscriptions 1:1"
+}
+
+test "spec 5.2.2.1 operation name uniqueness" {
+    assert check_pets("query getDogName { dog { name } } query getOwnerName { dog { owner { name } } }")? == ""
+    assert check_pets("query getName { dog { name } }\nquery getName { dog { owner { name } } }")? == "Duplicate name getName 2:1"
+    assert check_pets("query dogOperation { dog { name } }\nmutation dogOperation { addPets(pets: []) { name } }")? == "Duplicate name dogOperation 2:1"
+}
+
+test "spec 5.2.3.1 lone anonymous operation" {
+    assert check_pets("{ dog { name } }")? == ""
+    assert check_pets("{ dog { name } } query getName { dog { owner { name } } }")? == "An anonymous operation must be the only operation 1:1"
+}
+
+test "spec 5.2.4.1 subscription single root field" {
+    for q in [
+        "subscription sub { newMessage { body sender } }",
+        "subscription sub { ...F } fragment F on Subscription { newMessage { body sender } }",
+        "subscription sub { newMessage { body } ... on Subscription { newMessage { sender } } }",
+        r#"subscription sub @tag(name: "a") { newMessage { body @include(if: false) } }"#,
+    ] { assert check_pets(q)? == "" }
+    let message = "Subscription sub must select exactly one field unconditionally"
+    assert check_pets("subscription sub { newMessage { body } disallowedSecondRootField }")? == "$message 1:40"
+    assert check_pets("subscription sub { ...F }\nfragment F on Subscription { newMessage { body } disallowedSecondRootField }")? == "$message 2:50"
+    assert check_pets("subscription sub { a: newMessage { body } b: newMessage { body } }")? == "$message 1:43"
+    assert check_pets("subscription sub { __typename }")? == "$message 1:20"
+}
+
+test "spec 5.2.4.1 subscription root refuses skip and include" {
+    let message = "Subscription sub must select exactly one field unconditionally"
+    assert check_pets("subscription sub($$b: Boolean!) { newMessage @include(if: $$b) { body } }")? == "$message 1:45"
+    assert check_pets("subscription sub { ... @skip(if: false) { newMessage { body } } }")? == "$message 1:24"
+    assert check_pets("subscription { ...F @include(if: true) } fragment F on Subscription { newMessage { body } }")? == "A subscription must select exactly one field unconditionally 1:21"
+}
+
+test "spec 5.3.1 field selections" {
+    assert check_pets("{ pet { name } catOrDog { __typename ... on Pet { name } ... on Dog { barkVolume } } }")? == ""
+    assert check_pets("{ dog { meowVolume barkVolume: kawVolume } }")? == "Unknown field meowVolume 1:9\nUnknown field kawVolume 1:20"
+    assert check_pets("{ pet { nickname } }")? == "Unknown field nickname 1:9"
+    assert check_pets("{ catOrDog { name barkVolume } }")? == "Unknown field name 1:14\nUnknown field barkVolume 1:19"
+}
+
+test "spec 5.3.2 field selection merging" {
+    for q in [
+        "{ dog { name name otherName: nickname otherName: nickname } }",
+        "{ dog { doesKnowCommand(dogCommand: SIT) doesKnowCommand(dogCommand: SIT) } }",
+        "{ pet { ... on Dog { volume: barkVolume } ... on Cat { volume: meowVolume } } }",
+    ] { assert check_pets(q)? == "" }
+    assert check_pets("{ dog { name: nickname\nname } }")? == "Conflicting selections for name 1:9 2:1"
+    assert check_pets("{ dog { doesKnowCommand(dogCommand: SIT) doesKnowCommand(dogCommand: HEEL) } }")? == "Conflicting selections for doesKnowCommand 1:9 1:42"
+    assert check_pets("query($$c: DogCommand!) { dog { doesKnowCommand(dogCommand: SIT) doesKnowCommand(dogCommand: $$c) } }")? == "Conflicting selections for doesKnowCommand 1:32 1:65"
+    assert check_pets("{ pet { ... on Dog { x: nickname } ... on Cat { x: meowVolume } } }")? == "Conflicting selections for x 1:22 1:49"
+    assert check_pets("{ pet { ... on Dog { x: name } ... on Cat { x: owner { name } } } }")? == "Conflicting selections for x 1:22 1:45"
+}
+
+test "spec 5.3.2 merging compares nested selections of merged fields" {
+    assert check_pets("{ dog { owner { name } } dog { owner { name } } }")? == ""
+    assert check_pets("{ dog { owner { x: name } } ...F } fragment F on Query { dog { owner { x: pets { name } } } }")? == "Conflicting selections for x 1:17 1:72"
+    // The parents differ, but the shape of the response must still agree.
+    assert check_pets("{ catOrDog { ... on Dog { owner { x: name } } ... on Cat { owner { x: __typename } } } }")? == ""
+    assert check_pets("{ catOrDog { ... on Dog { owner { x: name } } ... on Cat { owner { x: pets { name } } } } }")? == "Conflicting selections for x 1:35 1:68"
+}
+
+test "spec 5.3.3 leaf field selections" {
+    assert check_pets("{ dog { barkVolume } human { name } }")? == ""
+    assert check_pets("{ dog { barkVolume { sinceWhen } } }")? == "Invalid selection set on field barkVolume 1:9"
+    assert check_pets("{ human pet catOrDog }")? == "Invalid selection set on field human 1:3\nInvalid selection set on field pet 1:9\nInvalid selection set on field catOrDog 1:13"
+}
+
+test "spec 5.4.1 argument names" {
+    assert check_pets("{ dog { doesKnowCommand(dogCommand: SIT) isHouseTrained(atOtherHomes: true) @include(if: true) } }")? == ""
+    assert check_pets("{ dog { doesKnowCommand(command: CLEAN_UP_HOUSE) } }")? == "Invalid input command 1:25\nInvalid input dogCommand 1:9"
+    assert check_pets("{ dog { name @include(unless: false) } }")? == "Invalid input unless 1:23\nInvalid input if 1:14"
+}
+
+test "spec 5.4.2 argument uniqueness" {
+    assert check_pets("{ arguments { multipleRequirements(y: 2, x: 1) } }")? == ""
+    assert check_pets("{ arguments { multipleRequirements(x: 1, y: 2, x: 1) } }")? == "Duplicate name x 1:48"
+}
+
+test "spec 5.4.3 required arguments" {
+    assert check_pets("{ arguments { booleanArgField nonNullBooleanArgField(nonNullBooleanArg: true) optionalNonNullBooleanArgField } }")? == ""
+    assert check_pets("{ arguments { nonNullBooleanArgField } }")? == "Invalid input nonNullBooleanArg 1:15"
+    assert check_pets("{ arguments { nonNullBooleanArgField(nonNullBooleanArg: null) } }")? == "Invalid input Boolean 1:38"
+}
+
+test "spec 5.5.1.1 fragment name uniqueness" {
+    assert check_pets("{ dog { ...A ...B } } fragment A on Dog { name } fragment B on Dog { owner { name } }")? == ""
+    assert check_pets("{ dog { ...A } }\nfragment A on Dog { name }\nfragment A on Dog { owner { name } }")? == "Duplicate name A 3:1"
+}
+
+test "spec 5.5.1.2 fragment spread type existence" {
+    assert check_pets("{ dog { ... on Dog { name } ... @include(if: true) { name } } }")? == ""
+    assert check_pets("{ dog { ...F } }\nfragment F on NotInSchema { name }")? == "Invalid fragment NotInSchema 2:1"
+    assert check_pets("{ dog { ... on NotInSchema { name } } }")? == "Invalid fragment NotInSchema 1:9"
+}
+
+test "spec 5.5.1.3 fragments on object interface or union types" {
+    assert check_pets("{ pet { ... on Pet { name } } catOrDog { ... on CatOrDog { ... on Dog { name } } } }")? == ""
+    assert check_pets("{ dog { ...F } }\nfragment F on Int { something }")? == "Invalid fragment Int 2:1"
+    assert check_pets("{ dog { ... on Boolean { somethingElse } } }")? == "Invalid fragment Boolean 1:9"
+    assert check_pets("{ dog { ... on FindDogInput { name } } }")? == "Invalid fragment FindDogInput 1:9"
+}
+
+test "spec 5.5.1.4 fragments must be used" {
+    assert check_pets("{ dog { ...F } } fragment F on Dog { name }")? == ""
+    assert check_pets("fragment nameFragment on Dog { name } { dog { name } }")? == "Invalid fragment nameFragment 1:1"
+}
+
+test "spec 5.5.2.1 fragment spread target defined" {
+    assert check_pets("{ dog { ...undefinedFragment } }")? == "Invalid fragment undefinedFragment 1:9"
+}
+
+test "spec 5.5.2.2 fragment spreads must not form cycles" {
+    assert check_pets("{ dog { ...A } } fragment A on Dog { ...B ...C } fragment B on Dog { ...C } fragment C on Dog { name }")? == ""
+    assert check_pets("{ dog { ...A } }\nfragment A on Dog { name ...B }\nfragment B on Dog { barkVolume ...A }")? == "Invalid fragment A 3:32"
+    assert check_pets("{ dog { ...D } }\nfragment D on Dog { owner { ...O } }\nfragment O on Human { name pets { ...D } }")? == "Invalid fragment D 3:35"
+    assert check_pets("{ dog { ...A } } fragment A on Dog { ...A }")? == "Invalid fragment A 1:38"
+}
+
+test "spec 5.5.2.3.1 object spreads in object scope" {
+    assert check_pets("{ dog { ... on Dog { barkVolume } } }")? == ""
+    assert check_pets("{ dog { ... on Cat { meowVolume } } }")? == "Invalid fragment Cat 1:9"
+}
+
+test "spec 5.5.2.3.2 abstract spreads in object scope" {
+    assert check_pets("{ dog { ...P ...U } } fragment P on Pet { name } fragment U on CatOrDog { ... on Cat { meowVolume } }")? == ""
+    assert check_pets("{ dog { ...S } } fragment S on Sentient { name }")? == "Invalid fragment S 1:9"
+}
+
+test "spec 5.5.2.3.3 object spreads in abstract scope" {
+    assert check_pets("{ pet { name ... on Dog { barkVolume } } catOrDog { ... on Cat { meowVolume } } }")? == ""
+    assert check_pets("{ sentient { ... on Dog { barkVolume } } humanOrAlien { ... on Cat { meowVolume } } }")? == "Invalid fragment Dog 1:14\nInvalid fragment Cat 1:57"
+}
+
+test "spec 5.5.2.3.4 abstract spreads in abstract scope" {
+    assert check_pets("{ pet { ... on DogOrHuman { ... on Dog { barkVolume } } } }")? == ""
+    assert check_pets("{ pet { ... on Sentient { name } } }")? == "Invalid fragment Sentient 1:9"
+    // An interface may be spread where it is implemented, even without an object type.
+    assert check_pets("{ node { ... on Resource { url } } }")? == ""
+}
+
+test "spec 5.6.1 values of correct type" {
+    for q in [
+        "{ arguments { booleanArgField(booleanArg: true) floatArgField(floatArg: 123) } }",
+        r#"query($search: FindDogInput = { name: "Fido" }) { findDog(searchBy: $search) { name } }"#,
+        r#"mutation($pet: PetInput! = { cat: { name: "Brontie" } }) { addPet(pet: $pet) { name } }"#,
+    ] { assert check_pets(q)? == "" }
+    assert check_pets(r#"{ arguments { intArgField(intArg: "123") } }"#)? == "Invalid input Int 1:27"
+    assert check_pets("{ findDog(searchBy: { name: 123 }) { name } }")? == "Invalid input String 1:11"
+    assert check_pets(r#"{ dog { doesKnowCommand(dogCommand: "SIT") } }"#)? == "Invalid input DogCommand 1:25"
+    assert check_pets(r#"query($a: Int = "x") { arguments { intArgField(intArg: $a) } }"#)? == "Invalid input Int 1:7"
+}
+
+test "spec 5.6.1 oneOf literals hold exactly one non-null member" {
+    assert check_pets(r#"mutation { addPets(pets: [{ cat: { name: "B" } }, { dog: { name: "C" } }]) { name } }"#)? == ""
+    let message = "Invalid input PetInput 1:19"
+    assert check_pets("mutation { addPet(pet: {}) { name } }")? == message
+    assert check_pets(r#"mutation { addPet(pet: { cat: { name: "B" }, dog: { name: "C" } }) { name } }"#)? == message
+    assert check_pets("mutation { addPet(pet: { cat: null }) { name } }")? == "Invalid input CatInput 1:19"
+    assert check_pets(r#"mutation($p: PetInput! = { cat: { name: "B" }, dog: { name: "C" } }) { addPet(pet: $p) { name } }"#)? == "Invalid input PetInput 1:10"
+}
+
+test "spec 5.6.2 input object field names" {
+    assert check_pets(r#"{ findDog(searchBy: { name: "Fido" }) { name } }"#)? == ""
+    assert check_pets(r#"{ findDog(searchBy: { favoriteCookieFlavor: "Bacon" }) { name } }"#)? == "Invalid input favoriteCookieFlavor 1:11"
+}
+
+test "spec 5.6.3 input object field uniqueness" {
+    assert check_pets(r#"{ findDog(searchBy: { name: "a", name: "b" }) { name } }"#)? == "Duplicate name name 1:11"
+    assert check_pets("{ arguments { anyArgField(any: [{ a: 1, a: 2 }]) } }")? == "Duplicate name a 1:27"
+}
+
+test "spec 5.6.4 input object required fields" {
+    assert check_pets("mutation { addPet(pet: { dog: {} }) { name } }")? == "Invalid input name 1:19"
+    assert check_pets("mutation { addPet(pet: { dog: { name: null } }) { name } }")? == "Invalid input String 1:19"
+}
+
+test "spec 5.7.1 directives are defined" {
+    assert check_pets(r#"query($v: Int @once(n: 1)) @once { arguments @tag(name: "a") { intArgField(intArg: $v) } }"#)? == ""
+    assert check_pets("{ dog { name @unknown(if: 1) } }")? == "Invalid directive unknown 1:14"
+    // Directive arguments follow the argument rules.
+    assert check_pets("{ dog { name @tag barkVolume @tag(name: 1, x: 2) } }")? == "Invalid input name 1:14\nInvalid input String 1:35\nInvalid input x 1:44"
+    assert check_pets("query($$a: Int, $$v: Int @once(n: $$a)) { arguments { intArgField(intArg: $$v) } }")? == "Syntax error 1:33"
+}
+
+test "spec 5.7.2 directives are in valid locations" {
+    assert check_pets("query @skip(if: true) { dog { name } }")? == "Invalid directive skip 1:7"
+    assert check_pets("{ dog { ...F @once } } fragment F on Dog @once { name }")? == "Invalid directive once 1:14\nInvalid directive once 1:42"
+    assert check_pets("{ dog { name @deprecated nickname @oneOf } }")? == "Invalid directive deprecated 1:14\nInvalid directive oneOf 1:35"
+}
+
+test "spec 5.7.3 directives are unique per location" {
+    assert check_pets("query($$foo: Boolean = true, $$bar: Boolean = false) { dog @skip(if: $$foo) { name } dog @skip(if: $$bar) { nickname } }")? == ""
+    assert check_pets("query($$foo: Boolean = true, $$bar: Boolean = false) { dog @skip(if: $$foo) @skip(if: $$bar) { name } }")? == "Duplicate name skip 1:74"
+    assert check_pets(r#"{ dog { name @tag(name: "a") @tag(name: "b") } }"#)? == ""
+    assert check_pets("{ dog { name @once @once } }")? == "Duplicate name once 1:20"
+}
+
+test "spec 5.8.1 variable uniqueness" {
+    assert check_pets("query A($$b: Boolean) { ...F } query B($$b: Boolean) { ...F } fragment F on Query { dog { isHouseTrained(atOtherHomes: $$b) } }")? == ""
+    assert check_pets("query($$b: Boolean, $$b: Boolean) { dog { isHouseTrained(atOtherHomes: $$b) } }")? == "Duplicate name b 1:20"
+}
+
+test "spec 5.8.2 variables are input types" {
+    assert check_pets("query($$s: FindDogInput, $$l: [Boolean!]) { findDog(searchBy: $$s) { name } booleanList(booleanListArg: $$l) }")? == ""
+    for ty in ["Cat", "Dog!", "[Pet]", "CatOrDog", "Missing"] {
+        assert check_pets("query($$v: $ty) { arguments { intArgField(intArg: $$v) } }")? == "Invalid variable v 1:7"
+    }
+}
+
+test "spec 5.8.3 all variable uses defined" {
+    assert check_pets("query A { dog { isHouseTrained(atOtherHomes: $$b) } }")? == "Invalid variable b 1:32"
+    let fragments = r#"
+fragment F on Dog { ...G }
+fragment G on Dog { isHouseTrained(atOtherHomes: $b) }"#
+    assert check_pets("query One($$b: Boolean) { dog { ...F } }$fragments")? == ""
+    assert check_pets("query One($$b: Boolean) { dog { ...F } } query Two { dog { ...F } }$fragments")? == "Invalid variable b 3:36"
+}
+
+test "spec 5.8.4 all variables used" {
+    assert check_pets("query($$b: Boolean) { dog { ...F } } fragment F on Dog { isHouseTrained(atOtherHomes: $$b) }")? == ""
+    assert check_pets("query($$b: Boolean) { dog { isHouseTrained } }")? == "Invalid variable b 1:7"
+    assert check_pets("query A($$b: Boolean) { dog { ...F } } query B($$b: Boolean, $$x: Int) { dog { ...F } } fragment F on Dog { isHouseTrained(atOtherHomes: $$b) }")? == "Invalid variable x 1:60"
+    // A default value and a custom scalar literal are both places to look.
+    assert check_pets("query($$v: Int) { arguments { anyArgField(any: { a: [$$v] }) } }")? == ""
+}
+
+test "spec 5.8.5 all variable usages are allowed" {
+    for q in [
+        "query($$v: [Boolean]!) { arguments { booleanListArgField(booleanListArg: $$v) } }",
+        "query($$v: Boolean) { arguments { optionalNonNullBooleanArgField(optionalBooleanArg: $$v) } }",
+        "query($$v: Boolean = true) { arguments { nonNullBooleanArgField(nonNullBooleanArg: $$v) } }",
+        r#"mutation($v: CatInput!) { addPet(pet: { cat: $v }) { name } }"#,
+        r#"mutation($v: CatInput = { name: "B" }) { addPet(pet: { cat: $v }) { name } }"#,
+    ] { assert check_pets(q)? == "" }
+    assert check_pets("query($$v: Int) { arguments { booleanArgField(booleanArg: $$v) } }")? == "Invalid variable v 1:46"
+    assert check_pets("query($$v: [Boolean]) { arguments { booleanArgField(booleanArg: $$v) } }")? == "Invalid variable v 1:52"
+    assert check_pets("query($$v: Boolean) { arguments { nonNullBooleanArgField(nonNullBooleanArg: $$v) } }")? == "Invalid variable v 1:57"
+    assert check_pets("query($$v: Boolean = null) { arguments { nonNullBooleanArgField(nonNullBooleanArg: $$v) } }")? == "Invalid variable v 1:64"
+    assert check_pets("query($$v: [Boolean]) { booleanList(booleanListArg: $$v) }")? == "Invalid variable v 1:36"
+    // A oneOf member is nullable in the schema but not when it is given.
+    assert check_pets("mutation($$v: CatInput) { addPet(pet: { cat: $$v }) { name } }")? == "Invalid variable v 1:33"
+}
+
+test "validation reports independent errors together up to a cap" {
+    let lines = check_pets("query($$unused: Int) {\n  dog { nope ...Missing }\n  human\n}")?
+    assert lines == "Unknown field nope 2:9\nInvalid fragment Missing 2:14\nInvalid selection set on field human 3:3\nInvalid variable unused 1:7"
+    let q = "{ dog {"
+    for i in 0..200 { q.push(" n$i") }
+    q.push(" } }")
+    assert pet_registry()?.check(q).len() == 50
+    assert (try pet_registry()?.validate(q)) is .Err(.UnknownField { .. })
+}
+
+test "a shared fragment reports its error once" {
+    assert check_pets("query A { dog { ...F } } query B { dog { ...F ...F } }\nfragment F on Dog { nope }")? == "Unknown field nope 2:21"
+}
+
+test "locations count characters and all line endings" {
+    assert check_pets("# é\r\n{ dog { name @tag(name: \"é😀\") nope } }")? == "Unknown field nope 2:31"
+}
+
+test "spec 3.5.1 JSON integers may use a fraction or exponent form" {
+    let q = "query($$v: Int) { arguments { intArgField(intArg: $$v) } }"
+    for (json, value) in [("1.0", "1"), ("1e2", "100"), ("-0.0", "0"), ("20E-1", "2"), ("2147483647.0", "2147483647")] {
+        assert pet_argument(q, "{\"v\":$json}")? == "{\"intArg\":$value}"
+    }
+    for json in ["1.5", "1e-1", "2147483648.0", "1e999999999", "\"1\"", "true", "[1]"] {
+        assert pets_refuse(q, "{\"v\":$json}")? == "Invalid input Int 1:7"
+    }
+    // A literal is typed by its syntax.
+    assert check_pets("{ arguments { intArgField(intArg: 1.0) } }")? == "Invalid input Int 1:27"
+}
+
+test "spec 3.5.2 Float input must be finite" {
+    let q = "query($$v: Float) { arguments { floatArgField(floatArg: $$v) } }"
+    assert pet_argument(q, r#"{"v":1.5e3}"#)? == r#"{"floatArg":1.5e3}"#
+    assert pets_refuse(q, r#"{"v":1e400}"#)? == "Invalid input Float 1:7"
+}
+
+test "spec 3.5.3 variables refuse lone surrogates" {
+    let q = "query($$v: String) { arguments { stringArgField(stringArg: $$v) } }"
+    assert pet_argument(q, r#"{"v":"\ud83d\ude00 \\ud83d"}"#)? == r#"{"stringArg":"😀 \\ud83d"}"#
+    for text in [r"\ud83d", r"\ude00", r"\ude00\ud83d", r"\ud83dx"] {
+        assert pets_refuse(q, "{\"v\":\"$text\"}")? == "Invalid input v 1:7"
+    }
+}
+
+test "spec 3.5.6 custom scalar literals take lists objects enums and variables" {
+    assert pet_argument("{ arguments { anyArgField(any: { b: [1, RED, null], a: { x: 1.5 } }) } }", "{}")? == r#"{"any":{"a":{"x":1.5},"b":[1,"RED",null]}}"#
+    let q = "query($$v: Int, $$w: Any) { arguments { anyArgField(any: { a: $$v, b: [$$v, $$w] }) } }"
+    assert pet_argument(q, r#"{"v":2,"w":{"k":[true]}}"#)? == r#"{"any":{"a":2,"b":[2,{"k":[true]}]}}"#
+    // An omitted variable drops an object member and is null in a list.
+    assert pet_argument(q, "{}")? == r#"{"any":{"b":[null,null]}}"#
+}
+
+test "spec 3.5.6 JSON that looks like an internal marker stays plain data" {
+    let q = "query($$v: Any) { arguments { anyArgField(any: $$v) } }"
+    for json in [r#"{"$":"v"}"#, r#"{"$enum":"SIT"}"#, r#"[{"$":"x"}]"#] {
+        assert pet_argument(q, "{\"v\":$json}")? == "{\"any\":$json}"
+    }
+    assert pets_refuse(q, r#"{"v":{"a":1,"a":2}}"#)? == "Duplicate name a 1:7"
+}
+
+test "spec 3.5 custom scalar results must be valid JSON" {
+    let r = Registry.build(Schema {
+        objects: [ObjectType { name: "Query", fields: [describe_field("a", "Any", false), describe_field("b", "Broken", false)] }],
+        scalars: [
+            ScalarCodec { name: "Any", parse: pet_any, serialize: pet_any },
+            ScalarCodec { name: "Broken", parse: pet_any, serialize: pet_nan },
+        ],
+    })?
+    let value = std.json.decode<std.json.Value>(r#"{"a":[1,{"b":null}]}"#)?
+    assert std.json.encode(leaf_value(r, "Any", value, .Result)?) == r#"{"a":[1,{"b":null}]}"#
+    assert (try leaf_value(r, "Broken", value, .Result)) is .Err(.InvalidInput { .. })
+}
+
+test "spec 3.10.1 oneOf variables hold exactly one non-null member" {
+    let q = "mutation($$p: PetInput!) { addPet(pet: $$p) { name } }"
+    let plan = pet_registry()?.prepare(q, r#"{"p":{"cat":{"name":"B"}}}"#)?
+    assert std.json.encode(plan[0].arguments) == r#"{"pet":{"cat":{"name":"B"}}}"#
+    for json in ["{}", r#"{"cat":null}"#, r#"{"cat":{"name":"B"},"dog":null}"#, r#"{"cat":{"name":"B"},"dog":{"name":"C"}}"#] {
+        assert pets_refuse(q, "{\"p\":$json}")? == "Invalid input PetInput 1:10"
+    }
+}
+
+test "spec 6.1.2 every variable error is reported at its definition" {
+    let q = "query($$a: Int!, $$b: Int, $$c: Boolean!,\n$$d: Int) { arguments { multipleRequirements(x: $$a, y: $$a) intArgField(intArg: $$b) x: intArgField(intArg: $$d) nonNullBooleanArgField(nonNullBooleanArg: $$c) } }"
+    assert pets_refuse(q, r#"{"b":"x","c":null,"d":4}"#)? == "Invalid variable a 1:7\nInvalid input Int 1:17\nInvalid input Boolean 1:26"
+    assert pets_refuse(q, r#"{"a":1,"c":true,"extra":[]}"#)? == ""
+    assert pets_refuse(q, "{\"a\":")? == "Syntax error"
+}
+
+test "spec 6.1.2 deeply nested unknown members are named" {
+    let q = "query($$s: FindDogInput) { findDog(searchBy: $$s) { name } }"
+    let nested = ""
+    for _ in 0..40 { nested.push("[") }
+    for _ in 0..40 { nested.push("]") }
+    assert pets_refuse(q, "{\"s\":{\"nope\":$nested}}")? == "Invalid input nope 1:7"
+    assert pets_refuse(q, "{\"s\":{\"nope\":$nested}")? == "Syntax error"
+}
+
+test "spec 6.3.2 a null condition is not true" {
+    let r = pet_registry()?
+    let q = "query($$b: Boolean = true) { dog { name @DIRECTIVE(if: $$b) nickname } }"
+    // CollectFields skips only on true and includes only on true.
+    assert r.prepare(q.replace("DIRECTIVE", "skip"), r#"{"b":null}"#)?.len() == 3
+    assert r.prepare(q.replace("DIRECTIVE", "include"), r#"{"b":null}"#)?.len() == 2
+}
+
+test "the fields limit counts only the executed operation" {
+    let r = limited_pets(Limits { fields: 10 })?
+    let q = "query Small { dog { name } } query Large { dog {"
+    for i in 0..12 { q.push(" n$i: name") }
+    q.push(" } }")
+    r.validate(q)?
+    assert r.prepare_operation(q, .Some("Small"), "{}")?.len() == 2
+    assert (try r.prepare_operation(q, .Some("Large"), "{}")) is .Err(.Limit)
+}
+
+test "metadata fields have an allowance of their own" {
+    let r = limited_pets(Limits { fields: 10 })?
+    let metadata = "__schema { queryType { name kind } mutationType { name kind } }"
+    let q = "{ $metadata dog { name nickname barkVolume a: name b: name c: name } }"
+    assert r.prepare(q, "{}")?.len() == 14
+    assert (try r.prepare("{ a: $metadata b: $metadata }", "{}")) is .Err(.Limit)
+}
+
+test "the values limit counts variables at every use" {
+    let r = limited_pets(Limits { values: 100 })?
+    let q = "query($$v: Any) { arguments { a: anyArgField(any: $$v) b: anyArgField(any: $$v) } }"
+    let list = "0"
+    for _ in 0..38 { list.push(",0") }
+    assert r.prepare(q, "{\"v\":[$list]}")?.len() == 3
+    for _ in 0..20 { list.push(",0") }
+    assert (try r.prepare(q, "{\"v\":[$list]}")) is .Err(.Limit)
+    // Text is charged by size, so one long string cannot be copied for free.
+    let text = "x"
+    for _ in 0..12 { text = "$text$text" }
+    assert (try r.prepare(q, "{\"v\":\"$text\"}")) is .Err(.Limit)
+}
+
+test "limits follow the registry" {
+    assert problem_lines(limited_pets(Limits { document_bytes: 10 })?.check("{ dog { name } }")) == "Request exceeds an execution limit"
+    let deep = limited_pets(Limits { depth: 2 })?
+    assert problem_lines(deep.check("{ dog { name } }")) == ""
+    assert (try deep.validate("{ dog { owner { name } } }")) is .Err(.Limit)
+    let q = "query($$v: Int) { arguments { intArgField(intArg: $$v) } }"
+    assert (try limited_pets(Limits { variable_bytes: 4 })?.prepare(q, r#"{"v":1}"#)) is .Err(.Limit)
+}
+
+test "a document that repeats shared fragments validates in bounded time" {
+    // Every operation reaches every fragment, and every fragment spreads all later ones.
+    let q = ""
+    for i in 0..60 { q.push("query Q$i($$b: Boolean) { dog { ...F0 } } ") }
+    for i in 0..40 {
+        q.push("fragment F$i on Dog { name")
+        for j in i + 1..41 { q.push(" ...F$j") }
+        q.push(" } ")
+    }
+    q.push("fragment F40 on Dog { isHouseTrained(atOtherHomes: $$b) }")
+    assert check_pets(q)? == ""
+    // Running out of steps is not mistaken for an unused variable.
+    let .Ok(doc) = parse_document(q, Limits {}) else { fail QueryError.Syntax }
+    let c = Checker { directives: [], types: Vec.filled(doc.bodies.len(), ""), steps: 0 }
+    check_definitions(pet_registry()?, doc, mut c)
+    check_variables(pet_registry()?, doc, 0, mut c)
+    assert c.exhausted && c.problems.is_empty()
+}
+
+test "spec 4.2 the deepest GraphiQL introspection query fits the default limits" {
+    let wrappers = "kind name"
+    for _ in 0..16 { wrappers = "kind name ofType { $wrappers }" }
+    let q = "query IntrospectionQuery { __schema { description queryType { name kind } mutationType { name kind } subscriptionType { name kind } types { ...FullType } directives { name description isRepeatable locations args(includeDeprecated: true) { ...InputValue } } } } fragment FullType on __Type { kind name description specifiedByURL isOneOf fields(includeDeprecated: true) { name description args(includeDeprecated: true) { ...InputValue } type { ...TypeRef } isDeprecated deprecationReason } inputFields(includeDeprecated: true) { ...InputValue } interfaces { ...TypeRef } enumValues(includeDeprecated: true) { name description isDeprecated deprecationReason } possibleTypes { ...TypeRef } } fragment InputValue on __InputValue { name description type { ...TypeRef } defaultValue isDeprecated deprecationReason } fragment TypeRef on __Type { $wrappers }"
+    let r = pet_registry()?
+    assert problem_lines(r.check(q)) == ""
+    assert r.prepare(q, "{}")?.len() > 300
+}
+
+test "spec 3.5.1 extreme exponents are refused without overflow" {
+    let q = "query($$v: Int) { arguments { intArgField(intArg: $$v) } }"
+    for text in ["10e9223372036854775807", "1.5e-9223372036854775808", "1e99999999999999999999", "1e999999999", "1.5"] {
+        assert pets_refuse(q, "{\"v\":$text}")? == "Invalid input v 1:7" || pets_refuse(q, "{\"v\":$text}")? == "Invalid input Int 1:7"
+    }
+    assert pet_argument(q, r#"{"v":0e9223372036854775807}"#)? == r#"{"intArg":0}"#
+}
+
+test "spec 2.9.4 only later lines set the block string indent" {
+    let q = "{ arguments { stringArgField(stringArg: \"\"\"a\n    b\n      c\"\"\") } }"
+    assert pet_argument(q, "{}")? == r#"{"stringArg":"a\nb\n  c"}"#
+}
+
+test "spec 2.9.4 no surrogate code point has an escape" {
+    for text in [r"\u{D800}", r"\u{DBFF}", r"\u{DC00}", r"\u{dfff}"] {
+        assert check_pets("{ arguments { stringArgField(stringArg: \"$text\") } }")?.starts_with("Syntax error")
+    }
+}
+
+test "spec 5.2.4.1 a subscription must select a field" {
+    assert check_pets("subscription { ...F } fragment F on Subscription { ...F }")? != ""
+}
+
+test "spec 5.8.5 a default relaxes only the outer list" {
+    assert check_pets("query($$v: [Boolean!] = [true]) { booleanList(booleanListArg: $$v) }")? == ""
+    let list = pet_needed("Boolean").list(true)
+    let r = Registry.build(Schema { objects: [ObjectType { name: "Query", fields: [pet_field_with("f", pet_optional("Int"), [pet_input("a", list)])] }] })?
+    assert r.check("query($$v: [Boolean!] = [true]) { f(a: $$v) }").is_empty()
+    assert problem_lines(r.check("query($$v: [Boolean] = [true]) { f(a: $$v) }")) != ""
+}
+
+test "spec 6.3.2 one fragment under different types keeps every type's fields" {
+    let q = "{ pet { ... on Dog { ...F } ... on Cat { ...F } } } fragment F on Pet { name }"
+    let on: Vec<str> = []
+    let fields = pet_registry()?.prepare(q, "{}")?
+    for f in fields {
+        if f.name == "name" { for t in f.on_types { on.push(t.clone()) } }
+    }
+    on.sort()
+    assert on == ["Cat", "Dog"]
+}
+
+test "custom scalar literals count towards the values limit" {
+    let items = "1"
+    for _ in 0..200 { items.push(" 1") }
+    let q = "{ arguments { anyArgField(any: [$items]) } }"
+    assert (try limited_pets(Limits { values: 100 })?.prepare(q, "{}")) is .Err(.Limit)
+    let _ = limited_pets(Limits { values: 1000 })?.prepare(q, "{}")?
+}
+
+test "spec 7.1.3 a refusal never has an empty errors list" {
+    assert refusal([]) == r#"{"errors":[{"message":"Internal error"}]}"#
+}
+
+test "spec 3.6.1 whole number defaults are valid for Int" {
+    let schema = pet_schema()
+    schema.objects[0].fields.push(pet_field_with("n", pet_optional("Int"), [
+        Input { name: "a", ty: pet_optional("Int"), fallback: .Some(.Number { value: std.json.Number { text: "1e2" } }) },
+    ]))
+    let r = Registry.build(move schema)?
+    assert r.sdl().contains("n(a: Int = 100): Int")
+}

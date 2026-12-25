@@ -1,0 +1,161 @@
+/* Loosely after blood-lang.org: OpenMono on near-black, worn red ink, a narrow
+   rail beside each demo. Red means "this is what changed or what was refused". */
+@font-face { font-family: Anton; src: url("./fonts/anton.woff2") format("woff2"); font-display: swap }
+@font-face { font-family: OpenMono; src: url("./fonts/openmono-kinky-400.woff2") format("woff2"); font-display: swap }
+@font-face { font-family: OpenMono; font-style: italic; src: url("./fonts/openmono-kinky-400i.woff2") format("woff2"); font-display: swap }
+@font-face { font-family: OpenMono; font-weight: 700; src: url("./fonts/openmono-brand-700.woff2") format("woff2"); font-display: swap }
+
+:root {
+  --ground: #090909; --bone: #f6f1e8; --ash: #aaa59c; --bark: #4b4843; --blood: #f52e49; --clot: #b80929;
+  --rail: 17rem; --gap: 4rem; --edge: clamp(20px, 5vw, 72px);
+  color-scheme: dark; accent-color: var(--blood);
+}
+* { box-sizing: border-box }
+html { scroll-behavior: smooth; -webkit-text-size-adjust: 100% }
+body { margin: 0; background: var(--ground); color: var(--bone); font: 15px/1.6 OpenMono, ui-monospace, monospace; font-variant-ligatures: none }
+[hidden] { display: none !important }
+.defs { position: absolute }
+p, h1, h2, pre, figure, ul, ol, dl, dd { margin: 0; padding: 0 }
+ul, ol { list-style: none }
+code, pre, button, textarea, input { font: inherit }
+a { color: inherit; text-decoration: underline; text-decoration-color: var(--bark); text-underline-offset: .28em; text-decoration-thickness: 1px }
+a:hover { text-decoration-color: var(--blood) }
+button { color: inherit; background: none; border: 0; padding: 0; cursor: pointer }
+:focus-visible { outline: 2px solid var(--bone); outline-offset: 3px }
+.skip { position: absolute; left: -999px }
+.skip:focus { left: var(--edge); top: 12px; z-index: 5; background: var(--ground) }
+
+.stamp { position: relative; z-index: 0; display: inline-block; padding: 0 .5ch; font-weight: 700; color: var(--ground); text-decoration: none; white-space: nowrap }
+.stamp::before { content: ""; position: absolute; z-index: -1; inset: 1px 0; background: var(--blood); border-radius: 2px; filter: url(#worn) }
+a.stamp:hover::before { background: #ff5268 }
+
+/* Tabs */
+.tabs { display: flex; flex-wrap: wrap; gap: .4em 2.2ch }
+.tabs button { position: relative; padding: 0 0 .35em; color: var(--ash); border-bottom: 1px solid var(--bark) }
+.tabs button:hover { color: var(--bone) }
+.tabs [aria-selected=true] { color: var(--bone); border-color: transparent }
+.tabs [aria-selected=true]::after { content: ""; position: absolute; inset: auto 0 -2px; height: 3px; background: var(--blood); filter: url(#worn) }
+
+/* Hero: words and query on the left, the answer on the right. */
+.hero { display: grid; grid-template-columns: minmax(0, 58ch) minmax(0, 1fr); grid-template-rows: auto 1fr; gap: 2.6rem clamp(24px, 4vw, 64px); max-width: 1440px; margin: auto; padding: clamp(28px, 5vh, 56px) var(--edge) 0 }
+.pitch { display: grid; gap: 1.1rem; justify-items: start }
+.ask { display: grid; gap: 1rem; align-content: start }
+.answer { grid-column: 2; grid-row: 1 / 3; display: flex; flex-direction: column; min-width: 0 }
+.answer .tabs { justify-content: flex-end }
+
+/* The word is cut like a whip-and-tongue graft and joined out of line. */
+.lockup { position: relative; font: 400 clamp(96px, 10vw, 136px)/1 Anton, Impact, sans-serif; letter-spacing: .005em; margin: 0 0 .1em -.03em; user-select: none }
+.lockup span { display: block; clip-path: polygon(-2% 78%, 49.5% 60%, 47.5% 69%, 102% 50%, 102% 110%, -2% 110%) }
+.lockup span + span { position: absolute; inset: 0; color: var(--blood); clip-path: polygon(-2% -10%, 110% -10%, 110% 43.7%, 46.5% 65.8%, 48.5% 56.8%, -2% 74.5%); transform: translate(.05em, -.02em) }
+.lead { max-width: 56ch; text-wrap: pretty }
+.warning { color: var(--ash); max-width: 56ch }
+.warning strong { color: #ff5268; font-weight: 400 }
+.links a { margin-right: 2ch; text-decoration-color: var(--blood) }
+
+.editor { position: relative; border: 1px solid #2f2d2a; background: #11100f }
+.editor:focus-within { border-color: var(--ash) }
+.editor:has([aria-invalid=true]) { border-color: var(--clot) }
+.editor pre, .editor textarea { margin: 0; padding: 1rem 1.2rem; font: inherit; line-height: 1.6; white-space: pre; tab-size: 2; letter-spacing: 0 }
+.editor pre { position: absolute; inset: 0; overflow: hidden; pointer-events: none }
+.editor textarea { position: relative; display: block; width: 100%; min-height: 12.6rem; resize: none; overflow: auto hidden; border: 0; outline: 0; background: none; color: transparent; caret-color: var(--blood); scrollbar-width: thin }
+.editor textarea::selection { background: #f52e4966 }
+.problems { display: grid; gap: .35rem }
+.problems li { padding-left: 6ch; text-indent: -6ch }
+.problems .stamp { text-indent: 0; margin-right: 1ch }
+.chips { display: flex; flex-wrap: wrap; gap: .5rem 1ch }
+.chips button { padding: .15em 1.1ch; border: 1px solid var(--bark); color: var(--ash) }
+.chips button::before { content: "+ " }
+.chips [aria-pressed=true] { color: var(--bone); border-color: var(--ash) }
+.chips [aria-pressed=true]::before { content: "− "; color: #ff5268 }
+.chips button:not(:disabled):hover { border-color: var(--blood) }
+.chips button:disabled { opacity: .45; cursor: default }
+
+.tree { position: relative; flex: 1; min-height: 640px }
+.tree canvas { position: absolute; inset: 0; width: 100%; height: 100%; image-rendering: pixelated }
+.tip { position: absolute; transform: translateY(-50%); font-size: 13px; line-height: 18px; color: var(--ash); white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.tip.west { text-align: right }
+.tip b { font-weight: 400; color: var(--bone) }
+.tip.new b, button.tip:hover b { color: #ff5268 }
+button.tip:hover { text-decoration: line-through; text-decoration-color: var(--blood) }
+.tip.more { left: 0; bottom: 0; transform: none }
+.note { color: var(--ash); text-align: right; min-height: 1.6em }
+.json { color: var(--ash); overflow: auto; scrollbar-width: thin }
+section .json { white-space: pre-wrap; overflow-wrap: anywhere }
+.answer .json { flex: 1; min-height: 640px; max-height: 760px; padding: 1.6rem 0 }
+
+/* Code */
+pre { overflow-x: auto; scrollbar-width: thin }
+pre i { font-style: normal }
+.k { color: #ff5268 } .s { color: #dcc79b } .a { color: var(--bone); font-weight: 700 } .c { color: #8f8a81; font-style: italic !important } .p { color: #8f8a81 }
+
+/* Sections */
+section { display: grid; grid-template-columns: var(--rail) minmax(0, 1fr); gap: 2rem var(--gap); max-width: 1440px; margin: auto; padding: clamp(72px, 9vw, 128px) var(--edge) 0; scroll-margin-top: -32px }
+.rail { display: grid; gap: 1rem; align-content: start; color: var(--ash) }
+.rail code { color: var(--bone); overflow-wrap: anywhere }
+h2 { font: 700 20px/1.3 OpenMono, monospace; color: var(--bone); text-wrap: balance }
+.body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.8rem; align-content: start; min-width: 0 }
+.pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2rem 3rem; align-items: start }
+.body.pair.code { grid-template-columns: minmax(0, 1.75fr) minmax(0, 1.1fr); gap: 2rem; font-size: 13.5px }
+.pair figcaption { color: var(--ash); padding-bottom: .5rem; margin-bottom: 1rem; border-bottom: 1px solid var(--bark) }
+.tally { color: var(--ash) }
+
+.slider { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1ch }
+.slider output { min-width: 2ch; text-align: right }
+.slider input { flex: 1; max-width: 26rem; min-width: 12rem; margin-left: 2ch; cursor: pointer }
+.calls { display: grid; gap: .9rem }
+.calls li { display: grid; grid-template-columns: 16ch minmax(0, 1fr) 9ch; align-items: center; gap: 2ch }
+.call { justify-self: start; display: flex; flex-wrap: wrap; gap: 5px; padding: 6px; border: 1px solid var(--blood); min-height: 32px }
+.call i { width: 18px; height: 18px; background: radial-gradient(circle at 1px 1px, var(--bone) 1.05px, transparent 1.3px) 0 0 / 3px 3px }
+.calls .n { color: var(--ash); text-align: right; white-space: nowrap }
+#calls { display: grid; gap: 1.4rem }
+
+table { width: 100%; border-collapse: collapse; text-align: left }
+th { font-weight: 400; color: var(--ash) }
+th, td { padding: .5rem 2ch .5rem 0; border-bottom: 1px solid #2a2826; vertical-align: top }
+thead th { border-color: var(--bark) }
+.gone td:not(:last-child) { color: #8f8a81; text-decoration: line-through; text-decoration-color: var(--blood) }
+#orchard { display: grid; gap: 1.2rem; min-height: 15.5rem; align-content: start; max-width: 80ch }
+
+.grafts { display: grid; grid-template-columns: 1fr 1fr; gap: 3rem }
+.tree.small { min-height: 300px; height: 300px }
+.grafts figcaption { text-align: center }
+
+.packages { display: grid; grid-template-columns: 14ch minmax(0, 66ch); gap: 1.4rem 2ch }
+.packages dt { font-weight: 700 }
+.packages dd { color: var(--ash) }
+.packages code { color: var(--bone) }
+.command { position: relative; max-width: 72ch; padding: 1.2rem 1.4rem; border: 1px solid #2f2d2a; background: #11100f }
+.command button { position: absolute; right: 1.4rem; bottom: 1.2rem; color: var(--ash) }
+.command button:hover { color: var(--bone) }
+.tally code { color: var(--bone) }
+footer { max-width: 1440px; margin: auto; padding: clamp(72px, 9vw, 128px) var(--edge) 48px; color: var(--ash) }
+
+@media (max-width: 1060px) {
+  section { grid-template-columns: minmax(0, 1fr) }
+  .rail { max-width: 62ch }
+  .hero { grid-template-columns: minmax(0, 1fr); grid-template-rows: none }
+  .answer { grid-column: 1; grid-row: auto }
+  .answer .tabs { justify-content: flex-start }
+  .note { text-align: left }
+  .tree, section .json { white-space: pre-wrap; overflow-wrap: anywhere }
+.answer .json { min-height: 560px }
+}
+@media (max-width: 700px) {
+  body { font-size: 14px }
+  .pair, .body.pair.code, .grafts { grid-template-columns: minmax(0, 1fr) }
+  .grafts { gap: 1.5rem }
+  .tip { font-size: 12px }
+  .tip span { display: none }
+  .calls li { grid-template-columns: minmax(0, 1fr) auto; gap: .4rem 1ch }
+  .calls .call { grid-row: 2; grid-column: 1 / 3 }
+  .packages { grid-template-columns: minmax(0, 1fr); gap: .3rem }
+  .packages dd { margin-bottom: 1.2rem }
+  .command button { position: static; margin-top: .8rem }
+  /* iOS zooms into smaller inputs. */
+  .editor pre, .editor textarea { font-size: 16px }
+}
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto } }
+@media (prefers-reduced-motion: no-preference) {
+  .lockup span + span { animation: join .7s cubic-bezier(.2, .8, .2, 1) backwards }
+  @keyframes join { from { transform: translate(.22em, -.2em); opacity: 0 } }
+}

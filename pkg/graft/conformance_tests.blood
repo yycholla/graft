@@ -1,0 +1,767 @@
+namespace graft
+
+// September 2025 GraphQL specification. Use public schema and execution APIs only.
+// The archive fixture is independent of database adapters and derived models.
+priv fn archive() -> Registry fails { SchemaError } {
+    let id = TypeRef { name: "ID", required: true }
+    let int = TypeRef { name: "Int" }
+    let book = TypeRef { name: "Book" }
+    let criteria = InputObject { name: "Criteria", fields: [
+        Input { name: "ids", ty: id.list(true) },
+        Input { name: "open", ty: TypeRef { name: "Boolean" }, fallback: .Some(.Bool { value: true }) },
+    ] }
+    let query = ObjectType { name: "Query", fields: [
+        Field { name: "book", ty: book.clone(), args: [Input { name: "id", ty: id.clone() }] },
+        Field { name: "search", ty: book.list(true), args: [
+            Input { name: "where", ty: TypeRef { name: "Criteria" } },
+            Input { name: "rank", ty: int.clone() },
+            Input { name: "weight", ty: TypeRef { name: "Float" } },
+            Input { name: "scores", ty: int.list(false).list(false) },
+        ] },
+        Field { name: "shelf", ty: TypeRef { name: "Book", required: true }.list(false) },
+        describe_field("status", "String", true),
+        describe_field("fatal", "String", true),
+    ] }
+    Registry.with_inputs([query, ObjectType { name: "Book", fields: [
+        describe_field("id", "ID", true), describe_field("title", "String", true),
+    ] }], [], [criteria])?
+}
+
+test "spec 2.1 ignored tokens include BOM between tokens" {
+    let r = archive()?
+    let bom = std.json.decode<str>(r#""\uFEFF""#)?
+    r.validate("${bom}query, Read # heading\r\n {, ${bom}status, # end\r}")?
+    assert (try r.validate("{ sta${bom}tus }")).is_err()
+}
+
+test "spec 2.1 names are case sensitive and may contain digits after the first character" {
+    let r = archive()?
+    r.validate("{ _a2:status }")?
+    assert (try r.validate("{ Status }")) is .Err(.UnknownField { .. })
+    assert (try r.validate("{ 2a:status }")) is .Err(.Syntax)
+}
+
+test "spec 2.10 numeric tokens reject malformed numbers and allow adjacent negative values" {
+    let r = archive()?
+    for n in ["01", "-01", "+1", "1.", ".1", "1e", "1e+", "1name", "1_2"] {
+        assert (try r.validate("{ search(rank:$n) { id } }")) is .Err(.Syntax)
+    }
+    r.validate("{ search(weight:-1.25e+2){id} search2:search(weight:2E-3){id} }")?
+    let plan = r.prepare("{ search(scores:[1-2]) { id } }", "{}")?
+    assert std.json.encode(plan[0].arguments.get("scores")?) == "[[1],[-2]]"
+}
+
+test "spec 3.5 Int input boundaries and ID coercion" {
+    let r = archive()?
+    r.validate("{ a:search(rank:-2147483648){id} b:search(rank:2147483647){id} }")?
+    for n in ["-2147483649", "2147483648", "1.0", "1e0", "true", r#""1""#] {
+        assert (try r.validate("{ search(rank:$n) { id } }")) is .Err(.InvalidInput { .. })
+    }
+    let plan = r.prepare("{ book(id:17){id} }", "{}")?
+    assert plan[0].arguments.get("id")? == .Str { value: "17" }
+    assert (try r.validate("{ book(id:1.5){id} }")) is .Err(.InvalidInput { .. })
+}
+
+test "spec 3.10 required singular input cycles versus list recursion" {
+    let query = ObjectType { name: "Query", fields: [describe_field("status", "String", false)] }
+    let link = TypeRef { name: "Node", required: true }
+    let cycle = InputObject { name: "Node", fields: [Input { name: "next", ty: link.clone() }] }
+    assert (try Registry.with_inputs([query.clone()], [], [cycle])) is .Err(.InputCycle { .. })
+    let tree = InputObject { name: "Node", fields: [Input { name: "next", ty: link.list(true) }] }
+    let _ = Registry.with_inputs([query], [], [tree])?
+}
+
+test "spec 3.11 list coercion wraps each singleton at the required depth" {
+    let r = archive()?
+    let q = r#"query($s:[[Int]]){search(scores:$s){id}}"#
+    let plan = r.prepare(q, r#"{"s":[1,[2,null],[],null]}"#)?
+    assert std.json.encode(plan[0].arguments.get("scores")?) == "[[1],[2,null],[],null]"
+    let single = r.prepare(q, r#"{"s":3}"#)?
+    assert std.json.encode(single[0].arguments.get("scores")?) == "[[3]]"
+}
+
+test "spec 5.3 field selection requires appropriate subselections" {
+    let r = archive()?
+    assert (try r.validate("{ book(id:1) }")) is .Err(.Subselection { .. })
+    assert (try r.validate("{ status { id } }")) is .Err(.Subselection { .. })
+    assert (try r.validate("{ book(id:1){unknown} }")) is .Err(.UnknownField { .. })
+}
+
+test "spec 5.3.2 equivalent arguments merge regardless of object or argument order" {
+    let r = archive()?
+    let plan = r.prepare("{ search(rank:2 where:{ids:[1] open:true}){title} search(where:{open:true ids:[1]} rank:2){id} }", "{}")?
+    assert plan.len() == 3
+    assert plan[1].name == "title" && plan[2].name == "id"
+    assert plan[1].parent == 1 && plan[2].parent == 1
+}
+
+test "spec 5.3.2 conflicts include nested aliases and distinct variables with equal values" {
+    let r = archive()?
+    assert (try r.validate("{book(id:1){x:id} book(id:1){x:title}}")) is .Err(.Conflict { .. })
+    let q = r#"query($a:ID! $b:ID!){ book(id:$a){id} book(id:$b){id} }"#
+    assert (try r.prepare(q, r#"{"a":1,"b":1}"#)) is .Err(.Conflict { .. })
+    r.validate("{ a:book(id:1){id} b:book(id:2){id} }")?
+}
+
+test "spec 5.4 arguments must be known unique and supplied when required" {
+    let r = archive()?
+    assert (try r.validate("{book(extra:1 id:2){id}}")) is .Err(.InvalidInput { .. })
+    assert (try r.validate("{book(id:1 id:1){id}}")) is .Err(.Duplicate { .. })
+    assert (try r.validate("{book{id}}")) is .Err(.InvalidInput { .. })
+    assert (try r.validate("{book(id:null){id}}")) is .Err(.InvalidInput { .. })
+}
+
+test "spec 5.6 input object fields reject duplicates unknowns and missing required values" {
+    let r = archive()?
+    assert (try r.validate("{search(where:{ids:1 ids:2}){id}}")) is .Err(.Duplicate { .. })
+    for obj in ["{}", "{ids:[] extra:true}", "{ids:null}", "{ids:[1 null]}", "{ids:1 open:1}"] {
+        assert (try r.validate("{search(where:$obj){id}}")) is .Err(.InvalidInput { .. })
+    }
+}
+
+test "spec 5.8 variable definitions and usages" {
+    let r = archive()?
+    assert (try r.validate(r#"query($x:ID! $x:ID!){book(id:$x){id}}"#)) is .Err(.Duplicate { .. })
+    for q in [r#"{book(id:$x){id}}"#, r#"query($x:ID){status}"#, r#"query($x:Book){book(id:$x){id}}"#, r#"query($x:ID){book(id:$x){id}}"#, r#"query($x:[ID]!){search(where:{ids:$x}){id}}"#] {
+        assert (try r.validate(q)) is .Err(.Variable { .. })
+    }
+    r.validate(r#"query($x:ID=1){book(id:$x){id}}"#)?
+}
+
+test "spec 6.1 variable default precedes input field default and explicit null overrides both" {
+    let r = archive()?
+    let q = r#"query($x:Boolean=false){search(where:{ids:7 open:$x}){id}}"#
+    let omitted = r.prepare(q, "{}")?
+    let explicit = r.prepare(q, r#"{"x":null}"#)?
+    let no_default = r.prepare(r#"query($x:Boolean){search(where:{ids:7 open:$x}){id}}"#, "{}")?
+    assert omitted[0].arguments.get("where")?.get("open")? == .Bool { value: false }
+    assert explicit[0].arguments.get("where")?.get("open")? == .Null
+    assert no_default[0].arguments.get("where")?.get("open")? == .Bool { value: true }
+}
+
+priv layer ArchiveData: Resolver {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+        if owner == "Book" { return properties(field, parents) }
+        if field == "fatal" { return [.Err("unavailable")] }
+        if field == "status" { return [.Ok(.Str { value: "ok" })] }
+        let data = if field == "book" {
+            r#"{"id":5,"title":"Ocean"}"#
+        } else {
+            r#"[{"id":5,"title":"Ocean"},{"id":6,"title":null}]"#
+        }
+        [.Ok(std.json.decode<std.json.Value>(data) ?? .Null)]
+    }
+}
+
+test "spec 6.3 and 7.2 merged selections preserve first occurrence order and serialize ID as string" {
+    let r = archive()?
+    provide { Unrestricted, ArchiveData } {
+        let q = "{ z:book(id:5){title} a:status z:book(id:5){id title} }"
+        assert r.execute(q, "{}")? == r#"{"data":{"z":{"title":"Ocean","id":"5"},"a":"ok"}}"#
+    }
+}
+
+priv fn single_error_path(response: std.json.Value) -> str fails { NotFound } {
+    let .List { items } = response.get("errors")? else { fail NotFound {} }
+    assert items.len() == 1
+    std.json.encode(items.get(0).get("path")?)
+}
+
+test "spec 6.4.4 and 7.1.4 nullable elements preserve siblings and original aliased error path" {
+    let r = archive()?
+    provide { Unrestricted, ArchiveData } {
+        let result = r.execute("{ hits:search { label:title } status }", "{}")?
+        let response = std.json.decode<std.json.Value>(result)?
+        assert std.json.encode(response.get("data")?) == r#"{"hits":[{"label":"Ocean"},null],"status":"ok"}"#
+        assert single_error_path(response)? == r#"["hits",1,"label"]"#
+    }
+}
+
+test "spec 6.4.4 non-null element failure nulls the list once" {
+    let r = archive()?
+    provide { Unrestricted, ArchiveData } {
+        let result = r.execute("{ shelf { title } status }", "{}")?
+        let response = std.json.decode<std.json.Value>(result)?
+        assert std.json.encode(response.get("data")?) == r#"{"shelf":null,"status":"ok"}"#
+        assert single_error_path(response)? == r#"["shelf",1,"title"]"#
+    }
+}
+
+test "spec 7.1 execution error at non-null root returns null data and one located error" {
+    let r = archive()?
+    provide { Unrestricted, ArchiveData } {
+        let result = r.execute("{ status broken:fatal }", "{}")?
+        assert result == r#"{"data":null,"errors":[{"message":"unavailable","locations":[{"line":1,"column":10}],"path":["broken"]}]}"#
+    }
+}
+
+priv layer NoExecution: Resolver {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+        assert false
+        []
+    }
+}
+
+test "spec 6.1 and 7.1.3 request errors prevent execution of even valid siblings" {
+    let r = archive()?
+    provide { Unrestricted, NoExecution } {
+        assert (try r.execute("{ status missing }", "{}")) is .Err(.UnknownField { .. })
+        let q = r#"query($id:ID!){status book(id:$id){title}}"#
+        r.validate(q)?
+        assert (try r.execute(q, "{}")) is .Err(.Variable { .. })
+        assert (try r.execute(q, r#"{"id":false}"#)) is .Err(.InvalidInput { .. })
+    }
+}
+
+test "spec 2.9 named fragments merge across definitions and distinct parents" {
+    let r = archive()?
+    let q = r#"fragment Card on Book { label:title ...Identity }
+        query Read { first:book(id:5){...Card ...Card} second:book(id:5){id ...Card} }
+        fragment Identity on Book { id }"#
+    provide { Unrestricted, ArchiveData } {
+        assert r.execute(q, "{}")? == r#"{"data":{"first":{"label":"Ocean","id":"5"},"second":{"id":"5","label":"Ocean"}}}"#
+    }
+}
+
+test "spec 5.5 unknown unused duplicate and impossible fragments" {
+    let r = archive()?
+    for q in [
+        "{...Missing}", "{status} fragment Extra on Query {status}",
+        "{...on Book {id}}", "{...on Missing {status}}", "{...on String {status}}",
+        "{...A} fragment A on Book {id}", "{...A} fragment A on Query {...A}",
+        "{...A} fragment A on Query {...B} fragment B on Query {...A @skip(if:true)}",
+        "{...A} fragment A on Query {book(id:1){...A}}",
+    ] {
+        assert (try r.validate(q)) is .Err(.Fragment { .. })
+    }
+    assert (try r.validate("{...A} fragment A on Query {status} fragment A on Query {status}")) is .Err(.Duplicate { .. })
+    for q in ["{. . .A}", "{...}", "{...on {status}}", "fragment on on Query {status} {status}", "{...A {status}}"] {
+        assert (try r.validate(q)) is .Err(.Syntax)
+    }
+}
+
+test "spec 5.3.2 and 5.7 skipped selections still participate in validation" {
+    let r = archive()?
+    provide { Unrestricted, NoExecution } {
+        assert (try r.execute("{status ...F @skip(if:true)} fragment F on Query {status:fatal}", "{}")) is .Err(.Conflict { .. })
+        assert (try r.execute("{... @include(if:false){unknown}}", "{}")) is .Err(.UnknownField { .. })
+        assert (try r.execute("{missing @skip(if:true)}", "{}")) is .Err(.UnknownField { .. })
+        assert (try r.execute("{...F @skip(if:true)} fragment F on Query {book{id}}", "{}")) is .Err(.InvalidInput { .. })
+    }
+}
+
+test "spec 5.7 directives are known non-repeatable and require a Boolean condition" {
+    let r = archive()?
+    for q in [
+        "{status @unknown}", "{status @include}", "{status @skip()}", "{status @skip(if:1)}",
+        "{status @skip(if:null)}", "{status @include(if:true if:false)}", "{status @skip(unless:true)}",
+        "{status @skip(if:false other:true)}", "{status @skip(if:true) @skip(if:false)}",
+        "{... @include(if:true) @include(if:true){status}}",
+        "query Q @skip(if:true) {status}", "{...A} fragment A on Query @include(if:true){status}",
+        r#"query($x:Boolean){status @include(if:$x)}"#, r#"{status @skip(if:$missing)}"#,
+    ] {
+        assert (try r.validate(q)).is_err()
+    }
+}
+
+test "spec 5.8 variables in nested fragments belong to the operation" {
+    let r = archive()?
+    let q = r#"query Q($id:ID!, $show:Boolean=true) { ...Root }
+        fragment Root on Query { book(id:$id){...on Book { ...Title @include(if:$show) }} }
+        fragment Title on Book { title }"#
+    r.validate(q)?
+    provide { Unrestricted, ArchiveData } {
+        assert r.execute(q, r#"{"id":5}"#)? == r#"{"data":{"book":{"title":"Ocean"}}}"#
+        assert r.execute(q, r#"{"id":5,"show":false}"#)? == r#"{"data":{"book":{}}}"#
+        // CollectFields includes a selection only when the condition is true.
+        assert r.execute(q, r#"{"id":5,"show":null}"#)? == r#"{"data":{"book":{}}}"#
+    }
+}
+
+test "spec 6.3 field collection uses both directives and first included occurrence" {
+    let r = archive()?
+    let q = r#"query($hide:Boolean! $show:Boolean!) {
+        status @skip(if:$hide) @include(if:$show)
+        ... on Query @include(if:true) { current:status }
+        ... { status }
+    }"#
+    provide { Unrestricted, ArchiveData } {
+        assert r.execute(q, r#"{"hide":false,"show":true}"#)? == r#"{"data":{"status":"ok","current":"ok"}}"#
+        for vars in [r#"{"hide":true,"show":true}"#, r#"{"hide":true,"show":false}"#, r#"{"hide":false,"show":false}"#] {
+            assert r.execute(q, vars)? == r#"{"data":{"current":"ok","status":"ok"}}"#
+        }
+    }
+}
+
+test "spec 6.3 skipped spread does not suppress later inclusion or leak merged fields" {
+    let r = archive()?
+    let q = "{ ...F @skip(if:true) book(id:5){title} ...F } fragment F on Query {book(id:5){id}}"
+    provide { Unrestricted, ArchiveData } {
+        assert r.execute(q, "{}")? == r#"{"data":{"book":{"title":"Ocean","id":"5"}}}"#
+        assert r.execute("{book(id:5) @skip(if:true){title} book(id:5){id}}", "{}")? == r#"{"data":{"book":{"id":"5"}}}"#
+    }
+    provide { Unrestricted, NoExecution } {
+        assert r.execute("{... @skip(if:true){status} fatal @include(if:false)}", "{}")? == r#"{"data":{}}"#
+    }
+}
+
+test "spec 5.2 operation names are unique and anonymous operations stand alone" {
+    let r = archive()?
+    assert (try r.validate("query Read { status } query Read { fatal }")) is .Err(.Duplicate { .. })
+    for doc in ["{status} query Read {fatal}", "query Read {status} {fatal}", "{status}{fatal}",
+        "query {status} query Read {fatal}", r#"query($id:ID!){book(id:$id){title}} query Read {status}"#] {
+        assert (try r.validate(doc)) is .Err(.LoneAnonymousOperation)
+    }
+    r.validate("query Read { ...Read } fragment Read on Query { status } query read { fatal }")?
+    r.validate("{ ...Read } fragment Read on Query { status }")?
+}
+
+test "spec 6.1 operation selection requires an exact name only for multiple queries" {
+    let r = archive()?
+    let doc = "query Read { result:status } query read { result:book(id:5){title} }"
+    r.validate(doc)?
+    provide { Unrestricted, NoExecution } {
+        assert (try r.execute(doc, "{}")) is .Err(.OperationNameRequired)
+        assert (try r.execute_operation(doc, .None, "{}")) is .Err(.OperationNameRequired)
+        assert (try r.execute_operation(doc, .Some("READ"), "{}")) is .Err(.UnknownOperation { .. })
+        assert (try r.execute_operation("query Read { status }", .Some("Other"), "{}")) is .Err(.UnknownOperation { .. })
+        assert (try r.execute_operation("{status}", .Some(""), "{}")) is .Err(.UnknownOperation { .. })
+    }
+    provide { Unrestricted, ArchiveData } {
+        let expected = r#"{"data":{"result":"ok"}}"#
+        assert r.execute_operation(doc, .Some("Read"), "{}")? == expected
+        assert r.execute_operation(doc, .Some("read"), "{}")? == r#"{"data":{"result":{"title":"Ocean"}}}"#
+        assert r.execute_operation("query Read {result:status}", .None, "{}")? == expected
+        assert r.execute_operation("{result:status}", .None, "{}")? == expected
+    }
+}
+
+test "spec 5.5 and 5.8 fragment usage spans operations but variable scope does not" {
+    let r = archive()?
+    let doc = r#"query A($x:ID!=5){...Shared}
+        fragment Shared on Query {book(id:$x){id}}
+        query B($x:ID!=6){...Shared}
+        query C { ...Extra }
+        fragment Extra on Query {status}"#
+    r.validate(doc)?
+    let a = r.prepare_operation(doc, .Some("A"), "{}")?
+    let b = r.prepare_operation(doc, .Some("B"), "{}")?
+    assert a[0].arguments.get("id")? == .Str { value: "5" }
+    assert b[0].arguments.get("id")? == .Str { value: "6" }
+    assert (try r.prepare(doc, "{}")) is .Err(.OperationNameRequired)
+    let bad = r#"query A($x:ID!){...Shared} query B {...Shared} fragment Shared on Query {book(id:$x){id}}"#
+    assert (try r.prepare_operation(bad, .Some("A"), r#"{"x":5}"#)) is .Err(.Variable { .. })
+}
+
+test "spec 6.1 validation covers unselected queries before any execution" {
+    let r = archive()?
+    provide { Unrestricted, NoExecution } {
+        let bad = "query A {status} query B {missing}"
+        assert (try r.execute_operation(bad, .Some("A"), "{}")) is .Err(.UnknownField { .. })
+        let unused = r#"query A {status} query B($x:Int){status}"#
+        assert (try r.execute_operation(unused, .Some("A"), "{}")) is .Err(.Variable { .. })
+        let dead = "query A {status} query B {fatal} fragment Dead on Query {status}"
+        assert (try r.execute_operation(dead, .Some("A"), "{}")) is .Err(.Fragment { .. })
+    }
+}
+
+test "spec 6.1.2 only selected operation coerces request variables and evaluates directives" {
+    let r = archive()?
+    let doc = r#"query Details($x:ID!, $more:Boolean!) {book(id:$x){title @include(if:$more)}}
+        query Health($x:Boolean!) {status @include(if:$x)}"#
+    provide { Unrestricted, ArchiveData } {
+        let plan = r.plan_operation(doc, .Some("Health"), r#"{"x":true}"#)?
+        assert plan.len() == 2 && plan[1].name == "status" && plan[1].parent == 0
+        assert r.execute_operation(doc, .Some("Health"), r#"{"x":false}"#)? == r#"{"data":{}}"#
+        assert r.execute_operation(doc, .Some("Details"), r#"{"x":5,"more":true}"#)? == r#"{"data":{"book":{"title":"Ocean"}}}"#
+        assert (try r.execute_operation(doc, .Some("Details"), r#"{"x":5}"#)) is .Err(.Variable { .. })
+    }
+}
+
+test "spec 4.1 typename uses the concrete owner and honors aliases" {
+    let r = archive()?
+    provide { Unrestricted, ArchiveData } {
+        let q = "{ root:__typename book(id:5){ ... on Book { kind:__typename title } } }"
+        assert r.execute(q, "{}")? == r#"{"data":{"root":"Query","book":{"kind":"Book","title":"Ocean"}}}"#
+    }
+}
+
+test "spec 4.2 schema and type lookup require no application resolver" {
+    let r = archive()?
+    provide { Unrestricted, NoExecution } {
+        let q = r#"query Inspect($name:String!){
+            __schema { __typename queryType { name kind } mutationType {name} subscriptionType {name} }
+            known:__type(name:$name){name kind interfaces{name} inputFields{name}}
+            missing:__type(name:"Missing"){name}
+        }"#
+        assert r.execute(q, r#"{"name":"Book"}"#)? == r#"{"data":{"__schema":{"__typename":"__Schema","queryType":{"name":"Query","kind":"OBJECT"},"mutationType":null,"subscriptionType":null},"known":{"name":"Book","kind":"OBJECT","interfaces":[],"inputFields":null},"missing":null}}"#
+    }
+    for bad in ["{__schema}", "{__type{name}}", "{__type(name:42){kind}}", "{__typename(x:true)}", "{book(id:5){__schema{description}}}", "{__schema{types{unknown}}}"] {
+        assert (try r.validate(bad)).is_err()
+    }
+    assert !r.sdl().contains("__")
+}
+
+test "spec 4.2.2 input defaults and type wrappers preserve each nullability level" {
+    let r = archive()?
+    provide { Unrestricted, NoExecution } {
+        let q = r#"{ t:__type(name:"Criteria"){
+          kind isOneOf fields{name} inputFields(includeDeprecated:true){
+            name defaultValue type { kind name ofType {kind ofType {kind ofType {kind name}}} }
+          }
+        }}"#
+        assert r.execute(q, "{}")? == r#"{"data":{"t":{"kind":"INPUT_OBJECT","isOneOf":false,"fields":null,"inputFields":[{"name":"ids","defaultValue":null,"type":{"kind":"NON_NULL","name":null,"ofType":{"kind":"LIST","ofType":{"kind":"NON_NULL","ofType":{"kind":"SCALAR","name":"ID"}}}}},{"name":"open","defaultValue":"true","type":{"kind":"SCALAR","name":"Boolean","ofType":null}}]}}}"#
+    }
+}
+
+test "spec 4.2 fields exclude implicit meta-fields and introspection describes itself" {
+    let r = archive()?
+    provide { Unrestricted, NoExecution } {
+        let q = r#"{ t:__type(name:"Book"){fields{name args{name} isDeprecated type{ofType{name}}}} }"#
+        assert r.execute(q, "{}")? == r#"{"data":{"t":{"fields":[{"name":"id","args":[],"isDeprecated":false,"type":{"ofType":{"name":"ID"}}},{"name":"title","args":[],"isDeprecated":false,"type":{"ofType":{"name":"String"}}}]}}}"#
+        let schema = r.execute("{__schema{types{kind name fields{name args{name defaultValue}} enumValues{name}} directives{name isRepeatable locations args{name type{kind ofType{name}}}}}}", "{}")?
+        assert !schema.contains("errors")
+        assert schema.contains(r#""name":"__TypeKind","fields":null,"enumValues":[{"name":"SCALAR"}"#)
+        assert schema.contains(r#""name":"includeDeprecated","defaultValue":"false""#)
+        assert schema.contains(r#""name":"skip","isRepeatable":false,"locations":["FIELD","FRAGMENT_SPREAD","INLINE_FRAGMENT"]"#)
+        assert schema.contains(r#""name":"if","type":{"kind":"NON_NULL","ofType":{"name":"Boolean"}}"#)
+    }
+}
+
+test "spec 4.2 schema discovery with reusable field input and type reference fragments" {
+    let r = archive()?
+    let q = r#"query Discovery {
+        __schema {
+            description queryType {name} mutationType {name} subscriptionType {name}
+            types { ...Details }
+            directives { name description locations isRepeatable args(includeDeprecated:true) { ...InputInfo } }
+        }
+    }
+    fragment Details on __Type {
+        kind name description specifiedByURL isOneOf
+        fields(includeDeprecated:true) {
+            name description args(includeDeprecated:true){...InputInfo}
+            type {...Ref} isDeprecated deprecationReason
+        }
+        inputFields(includeDeprecated:true) { ...InputInfo }
+        interfaces { ...Ref }
+        enumValues(includeDeprecated:true) { name description isDeprecated deprecationReason }
+        possibleTypes { ...Ref }
+    }
+    fragment InputInfo on __InputValue {
+        name description type { ...Ref } defaultValue isDeprecated deprecationReason
+    }
+    fragment Ref on __Type {
+        kind name ofType {kind name ofType {kind name ofType {kind name
+            ofType {kind name ofType {kind name ofType {kind name
+                ofType {kind name ofType {kind name ofType {kind name}}}
+            }}}
+        }}}
+    }"#
+    provide { Unrestricted, NoExecution } {
+        let result = r.execute(q, "{}")?
+        assert result.contains(r#""queryType":{"name":"Query"}"#)
+        assert result.contains(r#""kind":"INPUT_OBJECT","name":"Criteria""#)
+        assert !result.contains("errors")
+    }
+}
+
+// The Tag codec converts an external string to an internal number and back.
+// Both directions reject representations intended for the other direction.
+priv fn parse_tag(v: std.json.Value) -> Option<std.json.Value> from {} {
+    if (v != .Str { value: "T-7" }) { return .None }
+    .Some(std.json.decode<std.json.Value>("7") ?? .Null)
+}
+
+priv fn serialize_tag(v: std.json.Value) -> Option<std.json.Value> from {} {
+    if std.json.encode(v) != "7" { return .None }
+    .Some(.Str { value: "T-7" })
+}
+
+priv fn catalog() -> Registry fails { SchemaError } {
+    let color = TypeRef { name: "Color", required: true }
+    let filter = InputObject { name: "Palette", fields: [
+        Input { name: "colors", ty: color.list(true) },
+    ] }
+    let root = ObjectType { name: "Query", fields: [
+        Field { name: "paint", ty: color.clone(), args: [
+            Input { name: "color", ty: color.clone(), fallback: .Some(.Str { value: "RED" }) },
+            Input { name: "filter", ty: TypeRef { name: "Palette" }, fallback: .Some(std.json.decode<std.json.Value>(r#"{"colors":["RED"]}"#) ?? .Null) },
+        ] },
+        Field { name: "tag", ty: TypeRef { name: "Tag", required: true }, args: [
+            Input { name: "value", ty: TypeRef { name: "Tag", required: true } },
+        ] },
+        describe_field("broken", "Tag", false),
+        Field { name: "colors", ty: TypeRef { name: "Color" }.list(true) },
+    ] }
+    let tag = ScalarCodec { name: "Tag", parse: parse_tag, serialize: serialize_tag, specified_by_url: .Some("https://example.org/tag") }
+    Registry.with_leaves("Query", [root], [tag], [EnumType { name: "Color", values: ["RED", "BLUE"] }], [filter])?
+}
+
+priv layer PaintShop: Resolver {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+        if field == "paint" { return [.Ok(args.get("color") ?? .Null)] }
+        if field == "tag" { return [.Ok(args.get("value") ?? .Null)] }
+        if field == "colors" { return [.Ok(std.json.decode<std.json.Value>(r#"["BLUE","GREEN",null]"#) ?? .Null)] }
+        [.Ok(.Str { value: "private backend value" })]
+    }
+}
+
+test "spec 3.5 custom scalar input and result coercion are distinct" {
+    let r = catalog()?
+    let q = r#"query Read($id:Tag!="T-7"){ tag(value:$id) }"#
+    let plan = r.prepare(q, "{}")?
+    assert std.json.encode(plan[0].arguments.get("value")?) == "7"
+    provide { Unrestricted, PaintShop } {
+        let expected = r#"{"data":{"tag":"T-7"}}"#
+        assert r.execute(q, r#"{"id":"T-7"}"#)? == expected
+        assert r.execute(r#"{tag(value:"T-7")}"#, "{}")? == expected
+    }
+    provide { Unrestricted, NoExecution } {
+        assert (try r.execute(q, r#"{"id":7}"#)) is .Err(.InvalidInput { .. })
+        assert (try r.execute(r#"{tag(value:"bad")}"#, "{}")) is .Err(.InvalidInput { .. })
+    }
+}
+
+test "spec 3.9 enum literals and JSON variables have distinct syntax" {
+    let r = catalog()?
+    let q = r#"query Paint($color:Color!=BLUE){paint(color:$color)}"#
+    provide { Unrestricted, PaintShop } {
+        let expected = r#"{"data":{"paint":"BLUE"}}"#
+        assert r.execute("{paint(color:BLUE)}", "{}")? == expected
+        assert r.execute(q, "{}")? == expected
+        assert r.execute(q, r#"{"color":"BLUE"}"#)? == expected
+        assert r.execute("{paint}", "{}")? == r#"{"data":{"paint":"RED"}}"#
+    }
+    for doc in [r#"{paint(color:"BLUE")}"#, "{paint(color:blue)}", "{paint(color:GREEN)}",
+        "{paint(color:true)}", "{paint(color:1)}", r#"query($c:Color!="RED"){paint(color:$c)}"#,
+        r#"{paint(filter:{colors:[BLUE "RED"]})}"#, "{tag(value:BLUE)}"] {
+        assert (try r.validate(doc)) is .Err(.InvalidInput { .. })
+    }
+    for json in [r#"{"color":"GREEN"}"#, r#"{"color":{"$enum":"RED"}}"#, r#"{"color":2}"#] {
+        assert (try r.prepare(q, json)) is .Err(.InvalidInput { .. })
+    }
+    let fields = r.prepare("{paint(filter:{colors:BLUE})}", "{}")?
+    assert std.json.encode(fields[0].arguments.get("filter")?) == r#"{"colors":["BLUE"]}"#
+}
+
+test "spec 3.9 and 6.4 invalid resolver values cause located errors without exposing values" {
+    let r = catalog()?
+    provide { Unrestricted, PaintShop } {
+        let result = r.execute("{bad:broken list:colors paint}", "{}")?
+        assert result.contains(r#""data":{"bad":null,"list":["BLUE",null,null],"paint":"RED"}"#)
+        assert result.contains(r#""path":["bad"]"#)
+        assert result.contains(r#""path":["list",1]"#)
+        assert !result.contains("private backend value")
+    }
+}
+
+test "spec 4.2 enum metadata scalar URLs and typed defaults agree with SDL" {
+    let r = catalog()?
+    assert r.sdl().contains("enum Color {\n  RED\n  BLUE\n}")
+    assert r.sdl().contains("color: Color! = RED")
+    assert r.sdl().contains("filter: Palette = {colors: [RED]}")
+    assert r.sdl().contains(r#"scalar Tag @specifiedBy(url: "https://example.org/tag")"#)
+    provide { Unrestricted, NoExecution } {
+        let q = r#"{ e:__type(name:"Color"){kind enumValues(includeDeprecated:true){name isDeprecated}} s:__type(name:"Tag"){kind specifiedByURL} }"#
+        assert r.execute(q, "{}")? == r#"{"data":{"e":{"kind":"ENUM","enumValues":[{"name":"RED","isDeprecated":false},{"name":"BLUE","isDeprecated":false}]},"s":{"kind":"SCALAR","specifiedByURL":"https://example.org/tag"}}}"#
+        let defaults = r.execute("{__schema{queryType{fields{args{name defaultValue}}}}}", "{}")?
+        assert defaults.contains(r#""defaultValue":"{colors: [RED]}""#)
+    }
+}
+
+priv fn library_schema() -> Registry fails { SchemaError } {
+    let id = describe_field("id", "ID", true)
+    let label = describe_field("label", "String", true)
+    let node = ObjectType { name: "Node", fields: [id.clone()] }
+    let named = ObjectType { name: "Named", interfaces: ["Node"], fields: [id.clone(), label.clone()] }
+    let book = ObjectType { name: "Book", interfaces: ["Named", "Node"], fields: [
+        id.clone(), label.clone(), describe_field("isbn", "String", false), describe_field("author", "Writer", false),
+    ] }
+    let writer = ObjectType { name: "Writer", interfaces: ["Named", "Node"], fields: [
+        id, label, describe_field("bio", "String", false),
+    ] }
+    let union = UnionType { name: "Hit", members: ["Writer", "Book"] }
+    let root = ObjectType { name: "Query", fields: [
+        Field { name: "hits", ty: TypeRef { name: "Hit" }.list(true) },
+        Field { name: "strict", ty: TypeRef { name: "Hit", required: true }.list(false) },
+        describe_field("node", "Node", false), describe_field("item", "Hit", false),
+    ] }
+    Registry.with_abstract([root, book, writer], [node, named], [union])?
+}
+
+priv layer LibraryData: Resolver {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+        if owner != "Query" {
+            if field == "isbn" { assert owner == "Book" && parents.len() == 2 }
+            if field == "bio" { assert owner == "Writer" && parents.len() == 1 }
+            return properties(field, parents)
+        }
+        let data = if field == "hits" {
+            r#"[{"__typename":"Book","id":1,"label":"One","isbn":"A"},{"__typename":"Writer","id":2,"label":"Two","bio":"B"},{"__typename":"Book","id":3,"label":"Three","isbn":"C"}]"#
+        } else if field == "node" {
+            r#"{"__typename":"Book","id":1,"label":"One","author":{"id":2,"label":"Two"}}"#
+        } else if field == "strict" {
+            r#"[{"__typename":"Book"},{"__typename":"Query"}]"#
+        } else { "{}" }
+        [.Ok(std.json.decode<std.json.Value>(data) ?? .Null)]
+    }
+}
+
+test "spec 3.7 interface contracts require invariant arguments and covariant results" {
+    let root = ObjectType { name: "Query", fields: [describe_field("node", "Node", false)] }
+    let field = describe_field("next", "Node", false)
+    field.args.push(Input { name: "n", ty: TypeRef { name: "Int" } })
+    let node = ObjectType { name: "Node", fields: [field.clone()] }
+    let actual = describe_field("next", "Book", true)
+    actual.args = field.args.clone()
+    let book = ObjectType { name: "Book", interfaces: ["Node"], fields: [actual.clone()] }
+    let _ = Registry.with_abstract([root.clone(), book.clone()], [node.clone()], [])?
+    book.fields[0].args[0].ty.required = true
+    assert (try Registry.with_abstract([root.clone(), book.clone()], [node.clone()], [])) is .Err(.InvalidInterface { .. })
+    book.fields[0] = actual.clone()
+    book.fields[0].args.push(Input { name: "extra", ty: TypeRef { name: "Int", required: true } })
+    assert (try Registry.with_abstract([root.clone(), book.clone()], [node.clone()], [])) is .Err(.InvalidInterface { .. })
+    book.fields[0] = describe_field("other", "String", true)
+    assert (try Registry.with_abstract([root, book], [node], [])) is .Err(.InvalidInterface { .. })
+}
+
+test "spec 3.8 unions require distinct concrete object members" {
+    let root = ObjectType { name: "Query", fields: [describe_field("result", "Result", false)] }
+    let node = ObjectType { name: "Node", fields: [describe_field("id", "ID", true)] }
+    let bad: Vec<Vec<str>> = [[], ["String"], ["Node"], ["Result"], ["Query","Query"], ["Missing"]]
+    for members in bad {
+        let union = UnionType { name: "Result", members: members.clone() }
+        assert (try Registry.with_abstract([root.clone()], [node.clone()], [union])) is .Err(.InvalidUnion { .. })
+    }
+}
+
+test "spec 4.2 abstract types expose interfaces and concrete possible types" {
+    let r = library_schema()?
+    assert r.sdl().contains("type Book implements Named & Node")
+    assert r.sdl().contains("interface Named implements Node")
+    assert r.sdl().contains("union Hit = Writer | Book")
+    provide { Unrestricted, NoExecution } {
+        let q = r#"{ i:__type(name:"Named"){kind interfaces{name} possibleTypes{name}} u:__type(name:"Hit"){kind fields{name} interfaces{name} possibleTypes{name}} }"#
+        assert r.execute(q, "{}")? == r#"{"data":{"i":{"kind":"INTERFACE","interfaces":[{"name":"Node"}],"possibleTypes":[{"name":"Book"},{"name":"Writer"}]},"u":{"kind":"UNION","fields":null,"interfaces":null,"possibleTypes":[{"name":"Writer"},{"name":"Book"}]}}}"#
+    }
+}
+
+test "spec 5.3 and 5.5 abstract selections validate against static types and possible overlaps" {
+    let r = library_schema()?
+    for q in ["{hits{id}}", "{node{label}}", "{node{...on Writer{isbn}}}", "{hits{...on Query{node{id}}}}", "{node{...on Book{...on Writer{id}}}}"] {
+        assert (try r.validate(q)).is_err()
+    }
+    assert (try r.validate("{hits{...on Book{x:id} ...on Writer{x:bio}}}")) is .Err(.Conflict { .. })
+    assert (try r.validate("{node{x:id ...on Named{x:label}}}")) is .Err(.Conflict { .. })
+    r.validate("{node{... on Hit{ ...on Named {label} }}}")?
+}
+
+test "spec 6.3 and 6.4 mixed union results batch by concrete owner and retain response order" {
+    let r = library_schema()?
+    let q = "{ hits { kind:__typename ...Shared ... on Writer { detail:bio } ...on Book {detail:isbn} } } fragment Shared on Named {label}"
+    provide { Unrestricted, LibraryData } {
+        assert r.execute(q, "{}")? == r#"{"data":{"hits":[{"kind":"Book","label":"One","detail":"A"},{"kind":"Writer","label":"Two","detail":"B"},{"kind":"Book","label":"Three","detail":"C"}]}}"#
+        let nested = "{ node {id ...on Named {label id} ...on Book {author{id}} ...on Book {author{label}}} }"
+        assert r.execute(nested, "{}")? == r#"{"data":{"node":{"id":"1","label":"One","author":{"id":"2","label":"Two"}}}}"#
+    }
+}
+
+test "spec 6.4 invalid and missing runtime types yield located errors with null propagation" {
+    let r = library_schema()?
+    provide { Unrestricted, LibraryData } {
+        let result = r.execute("{a:item{__typename} b:strict{__typename}}", "{}")?
+        assert result.contains(r#""data":{"a":null,"b":null}"#)
+        assert result.contains(r#""path":["a"]"#)
+        assert result.contains(r#""path":["b",1]"#)
+    }
+}
+
+priv layer CustomType: Resolver {
+    fn resolve_type(abstract_name: str, row: std.json.Value) -> Option<str> {
+        if (abstract_name == "Hit" && (row.get("print") ?? .Null) == .Bool { value: true }) { return .Some("Book") }
+        .None
+    }
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+        if owner == "Query" { return [.Ok(std.json.decode<std.json.Value>(r#"{"print":true,"id":4}"#) ?? .Null)] }
+        properties(field, parents)
+    }
+}
+
+test "spec 6.4.3 runtime resolver can map a provider discriminator to an object" {
+    let r = library_schema()?
+    provide { Unrestricted, CustomType } {
+        assert r.execute("{item{__typename ...on Node{id}}}", "{}")? == r#"{"data":{"item":{"__typename":"Book","id":"4"}}}"#
+    }
+}
+
+priv layer ArgumentResolver: Resolver {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+        if field == "node" { return [.Ok(std.json.decode<std.json.Value>(r#"{"__typename":"Book"}"#) ?? .Null)] }
+        if field == "other" { return [.Ok(.Str { value: "ok" })] }
+        [.Ok(args.get("style") ?? .Null)]
+    }
+}
+
+priv layer ConcretePolicy: Access {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool {
+        owner != "Book" || (args.get("style") ?? .Null) == .Str { value: "book" }
+    }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+}
+
+test "spec 6.4.1 concrete defaults agree across fragments and access checks" {
+    let label = describe_field("label", "String", true)
+    label.args = [Input { name: "style", ty: TypeRef { name: "String" }, fallback: .Some(.Str { value: "base" }) }]
+    let base = ObjectType { name: "Node", fields: [label.clone()] }
+    label.args[0].fallback = .Some(.Str { value: "book" })
+    let book = ObjectType { name: "Book", interfaces: ["Node"], fields: [label] }
+    let q = ObjectType { name: "Query", fields: [describe_field("node", "Node", true)] }
+    let r = Registry.with_abstract([q, book], [base], [])?
+    provide { ConcretePolicy, ArgumentResolver } {
+        assert r.execute("{node{a:label ... on Book { b:label }}}", "{}")? == r#"{"data":{"node":{"a":"book","b":"book"}}}"#
+        assert (try r.execute(r#"{node{label(style:"base")}}"#, "{}")) is .Err(.Forbidden)
+    }
+}
+
+test "spec 6.4.1 explicit null at a defaulted required argument preserves siblings" {
+    let label = describe_field("label", "String", false)
+    label.args = [Input { name: "style", ty: TypeRef { name: "String", required: true }, fallback: .Some(.Str { value: "base" }) }]
+    let q = ObjectType { name: "Query", fields: [label, describe_field("other", "String", false)] }
+    let r = Registry.new([q], [])?
+    let doc = "query($$s:String){a:label(style:$$s) other}"
+    provide { Unrestricted, ArgumentResolver } {
+        assert r.execute(doc, "{}")? == r#"{"data":{"a":"base","other":"ok"}}"#
+        assert r.execute(doc, r#"{"s":null}"#)? == r#"{"data":{"a":null,"other":"ok"},"errors":[{"message":"Invalid field arguments","locations":[{"line":1,"column":18}],"path":["a"]}]}"#
+        assert (try r.execute(doc, r#"{"s":1}"#)).is_err()
+    }
+}
+
+priv layer SerialWrites: Resolver {
+    let version: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+        if owner == "Write" {
+            let _ = version.fetch_add(1, .Relaxed)
+            return [.Ok(std.json.object().finish())]
+        }
+        [.Ok(.Str { value: "${version.load(.Relaxed)}" })]
+    }
+}
+
+test "spec 6.3.4 serial mutation completes children before the next root field" {
+    let r = Registry.with_roots("Read", .Some("Write"), [
+        ObjectType { name: "Read", fields: [describe_field("version", "String", true)] },
+        ObjectType { name: "Write", fields: [describe_field("save", "Receipt", true)] },
+        ObjectType { name: "Receipt", fields: [describe_field("version", "String", true)] },
+    ], [], [], [], [], [])?
+    provide { Unrestricted, SerialWrites } {
+        let doc = "mutation {first:save{version} second:save{version} first:save{v:version}}"
+        assert r.execute(doc, "{}")? == r#"{"data":{"first":{"version":"1","v":"1"},"second":{"version":"2"}}}"#
+    }
+}
+
+test "spec 6.2.2 query only schema rejects mutation operations" {
+    let r = archive()?
+    assert (try r.validate("mutation {status}")) is .Err(.MutationUnavailable)
+}

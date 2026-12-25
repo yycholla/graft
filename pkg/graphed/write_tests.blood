@@ -1,0 +1,268 @@
+namespace graphed
+
+@derive(Copy, graft.Enum, std.Json)
+pub enum NoteLevel { LOW, HIGH }
+
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(table: "notes", deleted: "deleted_at")
+pub struct NoteRow {
+    @graft.Object(scalar: "UUID") @PgModel(key: true, format: "text") pub id: str,
+    @graft.Object(expose: true) @PgModel(create: true, update: true) pub title: str,
+    @graft.Object(scalar: "NoteLevel") @PgModel(create: true, update: true, optional: true, format: "text") pub level: str,
+    @graft.Object(expose: true) @PgModel(column: "body_text", create: true, update: true) pub body: Option<str>,
+    @PgModel(column: "tenant_id", create: true, update: true) pub tenantId: i32,
+    @graft.Object(expose: true) pub locked: bool,
+}
+
+@derive(PgGraph)
+pub struct NoteGraph {
+    pub notes: NoteRow,
+    @PgGraph(write: "create") pub createNote: NoteRow,
+    @PgGraph(write: "update") pub updateNote: NoteRow,
+    @PgGraph(write: "delete", name: "removeNote") pub deleteNote: NoteRow,
+}
+
+priv fn note_schema() -> graft.Registry fails { graft.SchemaError } {
+    NoteGraph.pg_schema_with([], [NoteLevel.enum_type()])?
+}
+
+priv fn note_result(title: str) -> sql.Rows {
+    sql.Rows { columns: ["id", "title", "level", "body", "tenantId", "locked"], items: [
+        sql.Record { vals: [.Text("n1"), .Text(title.clone()), .Text("LOW"), .Null, .Int(1), .Bool(false)] },
+    ] }
+}
+
+/// Tenant 1 may write its own rows and may never delete.
+priv layer TenantWrites: SqlWrite {
+    fn write_rows(model: str, action: WriteAction, args: std.json.Value) -> RowScope {
+        if model != "NoteRow" || action == .Delete { return .Deny }
+        let tenant: i64 = 1
+        .Where { predicate: sql"t.tenant_id = $tenant" }
+    }
+}
+
+priv fn last_write() -> (str, Vec<sql.Val>) needs { sql.RecorderCtrl } {
+    let out = ""
+    let bound: Vec<sql.Val> = []
+    for call in sql.RecorderCtrl.calls() {
+        if call is .Returning { sql, params } {
+            out = sql.clone()
+            bound = params.clone()
+        }
+    }
+    (out, bound)
+}
+
+test "generated writes publish only allowlisted inputs" {
+    let sdl = note_schema()?.sdl()
+    assert !sdl.contains("schema {")
+    assert sdl.contains("input NoteRowCreateInput {\n  title: String!\n  level: NoteLevel\n  body: String\n  tenantId: Int!\n}")
+    assert sdl.contains("input NoteRowUpdateInput {\n  title: String\n  level: NoteLevel\n  body: String\n  tenantId: Int\n}")
+    assert sdl.contains("createNote(input: NoteRowCreateInput!): NoteRow\n")
+    assert sdl.contains("updateNote(id: UUID!, input: NoteRowUpdateInput!): NoteRow\n")
+    assert sdl.contains("removeNote(id: UUID!): NoteRow\n")
+    assert !sdl.contains("tenantId: Int!\n  locked")
+}
+
+test "unlisted write inputs fail before SQL" {
+    let r = note_schema()?
+    provide { Unrestricted, UnrestrictedWrites, sql.Recorder(.Postgres), NoteGraph.Routes, PgResolver } {
+        assert (try r.execute(r#"mutation {createNote(input:{title:"A",tenantId:1,locked:true}){id}}"#, "{}")) is .Err(.InvalidInput { name: "locked" })
+        assert (try r.execute(r#"mutation {createNote(input:{id:"x",title:"A",tenantId:1}){id}}"#, "{}")).is_err()
+        assert (try r.execute(r#"mutation {createNote(input:{tenantId:1}){id}}"#, "{}")).is_err()
+        assert (try r.execute(r#"mutation {createNote(input:{title:"A",tenantId:1,level:NOPE}){id}}"#, "{}")).is_err()
+        assert sql.RecorderCtrl.call_count() == 0
+    }
+}
+
+test "create binds one payload and omits defaulted columns" {
+    let r = note_schema()?
+    provide { Unrestricted, UnrestrictedWrites, sql.Recorder(.Postgres), NoteGraph.Routes, PgResolver } {
+        sql.RecorderCtrl.push_rows(note_result("O'Brien"))
+        let q = r#"mutation Add($t:String!){made:createNote(input:{title:$t,tenantId:1,body:null}){title}}"#
+        assert r.execute(q, r#"{"t":"O'Brien"}"#)? == r#"{"data":{"made":{"title":"O'Brien"}}}"#
+        let (text, params) = last_write()
+        assert text.starts_with(r#"INSERT INTO "public"."notes" AS t ("title", "body_text", "tenant_id") SELECT t."title", t."body_text", t."tenant_id" FROM jsonb_populate_record(NULL::"public"."notes", $1::jsonb) AS t"#)
+        assert params == [.Text(r#"{"title":"O'Brien","body_text":null,"tenant_id":1}"#)]
+    }
+}
+
+test "update keeps omitted columns and rejects null for required ones" {
+    let r = note_schema()?
+    provide { Unrestricted, UnrestrictedWrites, sql.Recorder(.Postgres), NoteGraph.Routes, PgResolver } {
+        assert r.execute(r#"mutation {updateNote(id:"n1",input:{title:null}){id}}"#, "{}")? == r#"{"data":{"updateNote":null},"errors":[{"message":"title cannot be null","locations":[{"line":1,"column":11}],"path":["updateNote"]}]}"#
+        assert r.execute(r#"mutation {updateNote(id:"n1",input:{}){id}}"#, "{}")?.contains("No fields to write")
+        assert sql.RecorderCtrl.call_count() == 0
+        sql.RecorderCtrl.push_rows(note_result("B"))
+        assert r.execute(r#"mutation {updateNote(id:"n1",input:{body:null}){title}}"#, "{}")? == r#"{"data":{"updateNote":{"title":"B"}}}"#
+        let (text, params) = last_write()
+        assert text.contains(r#"SET "body_text" = n."body_text" FROM"#)
+        assert text.contains(r#"t."id" = n."id""#)
+        assert text.contains(r#"t."deleted_at" IS NULL"#)
+        assert params == [.Text(r#"{"id":"n1","body_text":null}"#)]
+    }
+}
+
+test "delete honors the soft-delete column" {
+    let r = note_schema()?
+    provide { Unrestricted, UnrestrictedWrites, sql.Recorder(.Postgres), NoteGraph.Routes, PgResolver } {
+        sql.RecorderCtrl.push_rows(note_result("Gone"))
+        assert r.execute(r#"mutation {removeNote(id:"n1"){title}}"#, "{}")? == r#"{"data":{"removeNote":{"title":"Gone"}}}"#
+        let (text, _params) = last_write()
+        assert text.starts_with(r#"UPDATE "public"."notes" AS t SET "deleted_at" = now() FROM"#)
+        assert r.execute(r#"mutation {removeNote(id:"n2"){title}}"#, "{}")? == r#"{"data":{"removeNote":null},"errors":[{"message":"Not found","locations":[{"line":1,"column":11}],"path":["removeNote"]}]}"#
+    }
+}
+
+test "write policy denies before SQL and scopes both row versions" {
+    let r = note_schema()?
+    provide { Unrestricted, TenantWrites, sql.Recorder(.Postgres), NoteGraph.Routes, PgResolver } {
+        assert r.execute(r#"mutation {removeNote(id:"n1"){id}}"#, "{}")? == r#"{"data":{"removeNote":null},"errors":[{"message":"Forbidden","locations":[{"line":1,"column":11}],"path":["removeNote"]}]}"#
+        assert sql.RecorderCtrl.call_count() == 0
+        let _ = r.execute(r#"mutation {createNote(input:{title:"A",tenantId:2}){id}}"#, "{}")?
+        let (created, _args) = last_write()
+        assert created.contains("AND (t.tenant_id = $2) RETURNING")
+        let _ = r.execute(r#"mutation {updateNote(id:"n1",input:{tenantId:2}){id}}"#, "{}")?
+        let (updated, params) = last_write()
+        assert updated.contains("AND (t.tenant_id = $2) AND EXISTS (SELECT 1 FROM jsonb_populate_record(t.*, $3::jsonb) AS t WHERE (TRUE) AND (t.tenant_id = $4))")
+        assert params.len() == 4
+    }
+}
+
+priv layer HiddenRows: SqlAccess {
+    fn rows(model: str) -> RowScope { .Deny }
+}
+
+test "update and delete stay inside the read scope" {
+    let r = note_schema()?
+    provide { graft.Unrestricted, HiddenRows, UnrestrictedWrites, sql.Recorder(.Postgres), NoteGraph.Routes, PgResolver } {
+        assert r.execute(r#"mutation {updateNote(id:"n1",input:{title:"B"}){id}}"#, "{}")?.contains("Not found")
+        let (updated, _args) = last_write()
+        assert updated.contains("AND FALSE")
+        assert r.execute(r#"mutation {removeNote(id:"n1"){id}}"#, "{}")?.contains("Not found")
+        let (removed, _params) = last_write()
+        assert removed.contains("AND FALSE")
+    }
+}
+
+test "atomic generated writes roll back after a missing row" {
+    let r = note_schema()?
+    provide { Unrestricted, UnrestrictedWrites, sql.Recorder(.Postgres) } {
+        provide { SqlTransaction, NoteGraph.Routes, PgResolver } {
+            sql.RecorderCtrl.push_rows(note_result("A"))
+            let q = r#"mutation {a:createNote(input:{title:"A",tenantId:1}){id} b:removeNote(id:"missing"){id}}"#
+            assert r.execute_atomic(q, .None, "{}")? == r#"{"data":null,"errors":[{"message":"Not found","locations":[{"line":1,"column":58}],"path":["b"]}]}"#
+        }
+        let commits: u64 = 0
+        let rollbacks: u64 = 0
+        for call in sql.RecorderCtrl.calls() {
+            if call is .Commit { .. } { commits += 1 }
+            if call is .Rollback { .. } { rollbacks += 1 }
+        }
+        assert commits == 0 && rollbacks == 1
+    }
+}
+
+@derive(Copy, PgGraph)
+priv struct KeylessGraph {
+    pub writers: WriterRow,
+    @PgGraph(write: "delete") pub deleteWriter: WriterRow,
+}
+
+@derive(Copy, PgGraph)
+priv struct UnlistedGraph {
+    pub writers: WriterRow,
+    @PgGraph(write: "create") pub createWriter: WriterRow,
+}
+
+@derive(PgGraph)
+@PgGraph(mutation: "Query")
+priv struct SharedRootGraph {
+    pub notes: WriterRow,
+    @PgGraph(write: "create") pub createNote: NoteRow,
+}
+
+test "write registration requires keys, allowlists and a separate root" {
+    assert (try KeylessGraph.pg_schema()) is .Err(.InvalidRoute { .. })
+    assert (try UnlistedGraph.pg_schema()) is .Err(.InvalidRoute { .. })
+    assert (try SharedRootGraph.pg_schema_with([], [NoteLevel.enum_type()])) is .Err(.InvalidMutationRoot)
+}
+
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(table: "entries")
+pub struct EntryRow {
+    @graft.Object(scalar: "UUID") @PgModel(key: true, assign: "create", format: "text") pub id: str,
+    @graft.Object(expose: true) @PgModel(create: true, update: true) pub label: str,
+    @PgModel(column: "owner_id", assign: "create") pub ownerId: i64,
+    @graft.Object(expose: true) @PgModel(assign: "update") pub editor: Option<str>,
+}
+
+@derive(PgGraph)
+pub struct EntryGraph {
+    pub entries: EntryRow,
+    @PgGraph(write: "create") pub createEntry: EntryRow,
+    @PgGraph(write: "update") pub updateEntry: EntryRow,
+}
+
+priv layer EntryWrites(owner: i64, editor: str): SqlWrite {
+    fn write_rows(model: str, action: WriteAction, args: std.json.Value) -> RowScope {
+        .Where { predicate: sql"t.owner_id = $owner" }
+    }
+    fn assign(model: str, action: WriteAction, field: str) -> Option<std.json.Value> {
+        match field {
+            "id" => .Some(graft.string_value("00000000-0000-0000-0000-0000000000aa")),
+            "ownerId" => .Some(graft.id_value(owner)),
+            "editor" => .Some(graft.string_value(editor)),
+            _ => .None,
+        }
+    }
+}
+
+priv fn entry_result() -> sql.Rows {
+    sql.Rows { columns: ["id", "label", "ownerId", "editor"], items: [
+        sql.Record { vals: [.Text("e1"), .Text("A"), .Int(9), .Null] },
+    ] }
+}
+
+test "assigned columns stay out of inputs and reach the policy check" {
+    let r = EntryGraph.pg_schema()?
+    assert r.sdl().contains("input EntryRowCreateInput {\n  label: String!\n}")
+    assert r.sdl().contains("input EntryRowUpdateInput {\n  label: String\n}")
+    provide { Unrestricted, EntryWrites(9, "ada"), sql.Recorder(.Postgres), EntryGraph.Routes, PgResolver } {
+        assert (try r.execute(r#"mutation {createEntry(input:{label:"A",ownerId:1}){id}}"#, "{}")) is .Err(.InvalidInput { name: "ownerId" })
+        assert r.execute(r#"mutation {updateEntry(id:"e1",input:{}){id}}"#, "{}")?.contains("No fields to write")
+        assert sql.RecorderCtrl.call_count() == 0
+
+        sql.RecorderCtrl.push_rows(entry_result())
+        let _ = r.execute(r#"mutation {createEntry(input:{label:"A"}){id}}"#, "{}")?
+        let (created, sent) = last_write()
+        assert created.contains(r#"("id", "label", "owner_id") SELECT"#)
+        assert created.contains("AND (t.owner_id = $2)")
+        assert sent[0] == .Text(r#"{"id":"00000000-0000-0000-0000-0000000000aa","label":"A","owner_id":"9"}"#)
+
+        sql.RecorderCtrl.push_rows(entry_result())
+        let _ = r.execute(r#"mutation {updateEntry(id:"e1",input:{label:"B"}){id}}"#, "{}")?
+        let (updated, params) = last_write()
+        assert updated.contains(r#"SET "label" = n."label", "editor" = n."editor" FROM"#)
+        assert params[0] == .Text(r#"{"id":"e1","label":"B","editor":"ada"}"#)
+    }
+}
+
+priv layer NullOwner: SqlWrite {
+    fn write_rows(model: str, action: WriteAction, args: std.json.Value) -> RowScope { .All }
+    fn assign(model: str, action: WriteAction, field: str) -> Option<std.json.Value> {
+        if field == "id" { return .Some(graft.string_value("e1")) }
+        .Some(.Null)
+    }
+}
+
+test "missing or null assigned values cancel the write without naming the column" {
+    let r = EntryGraph.pg_schema()?
+    let q = r#"mutation {createEntry(input:{label:"A"}){id}}"#
+    let failed = r#"{"data":{"createEntry":null},"errors":[{"message":"Database write failed","locations":[{"line":1,"column":11}],"path":["createEntry"]}]}"#
+    provide { Unrestricted, sql.Recorder(.Postgres) } {
+        provide { UnrestrictedWrites, EntryGraph.Routes, PgResolver } { assert r.execute(q, "{}")? == failed }
+        provide { NullOwner, EntryGraph.Routes, PgResolver } { assert r.execute(q, "{}")? == failed }
+        assert sql.RecorderCtrl.call_count() == 0
+    }
+}

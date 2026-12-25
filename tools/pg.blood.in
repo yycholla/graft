@@ -1,0 +1,134 @@
+namespace graphed
+
+@derive(PgModel, sql.Row, std.Json, graft.Object)
+@PgModel(schema: "hr_public", deleted: "deleted_at", table: "departments")
+pub struct DepartmentRow {
+    @graft.Object(scalar: "UUID") @PgModel(format: "text") pub id: str,
+    @graft.Object(expose: true) pub name: str,
+    @graft.Object(expose: true) pub description: Option<str>,
+    @graft.Object(scalar: "UUID") @PgModel(column: "manager_id", format: "text") pub managerId: Option<str>,
+    @graft.Object(scalar: "UUID") @PgModel(column: "parent_department_id", format: "text") pub parentDepartmentId: Option<str>,
+    @graft.Object(scalar: "DateTime") @PgModel(column: "created_at", format: "utc") pub createdAt: str,
+    @graft.Object(scalar: "DateTime") @PgModel(column: "updated_at", format: "utc") pub updatedAt: str,
+}
+
+@derive(PgModel, sql.Row, std.Json, graft.Object)
+@PgModel(schema: "hr_public", deleted: "deleted_at", table: "users")
+pub struct UserRow {
+    @graft.Object(scalar: "UUID") @PgModel(format: "text") pub id: str,
+    @graft.Object(expose: true) pub email: str,
+    @graft.Object(expose: true) @PgModel(column: "effective_display_name") pub displayName: str,
+    @graft.Object(scalar: "UUID") @PgModel(column: "department_id", format: "text") pub departmentId: Option<str>,
+}
+
+@derive(PgModel, sql.Row, std.Json, graft.Object)
+@PgModel(schema: "hr_public", deleted: "deleted_at", table: "roles")
+pub struct RoleRow {
+    @graft.Object(scalar: "UUID") @PgModel(format: "text") pub id: str,
+    @graft.Object(expose: true) pub name: str,
+    @PgModel(joined: true, column: "user_id", format: "text") pub userId: str,
+}
+
+@derive(PgModel, sql.Row, std.Json, graft.Object)
+@PgModel(schema: "hr_public", deleted: "deleted_at", table: "performance_reviews")
+pub struct ReviewRow {
+    @graft.Object(scalar: "UUID") @PgModel(format: "text") pub id: str,
+    @graft.Object(expose: true) @PgModel(format: "upper") pub status: str,
+    @graft.Object(expose: true) @PgModel(column: "overall_rating") pub overallRating: Option<i32>,
+    @graft.Object(scalar: "DateTime") @PgModel(column: "created_at", format: "utc") pub createdAt: str,
+    @graft.Object(scalar: "DateTime") @PgModel(column: "updated_at", format: "utc") pub updatedAt: str,
+    @PgModel(column: "employee_id", format: "text") pub employeeId: str,
+    @PgModel(column: "reviewer_id", format: "text") pub reviewerId: Option<str>,
+    @PgModel(column: "cycle_id", format: "text") pub cycleId: Option<str>,
+}
+
+@derive(PgModel, sql.Row, std.Json, graft.Object)
+@PgModel(schema: "hr_public", deleted: "deleted_at", table: "review_cycles")
+pub struct CycleRow {
+    @graft.Object(scalar: "UUID") @PgModel(format: "text") pub id: str,
+    @graft.Object(expose: true) pub name: str,
+    @graft.Object(expose: true) @PgModel(column: "review_type", format: "upper") pub reviewType: str,
+    @graft.Object(expose: true) @PgModel(column: "start_date", format: "text") pub startDate: str,
+    @graft.Object(expose: true) @PgModel(column: "end_date", format: "text") pub endDate: str,
+}
+
+// This struct is a compile-time graph declaration. No row is constructed.
+@derive(PgGraph)
+@PgGraph(query: "QueryRoot")
+priv struct HrGraph {
+    @PgGraph(page: "DepartmentPage", order: "name,id")
+    pub departments: DepartmentRow,
+    @PgGraph(page: "UserPage", order: "-created_at,id", filter: "isActive", column: "is_active")
+    pub users: UserRow,
+    @PgGraph(order: "-created_at,-id")
+    pub performanceReviews: ReviewRow,
+
+    @PgGraph(owner: "UserRow", parent: "id", result: "userId", many: true,
+        through: "hr_public.user_role_assignments", via: "role_id", order: "-level,name")
+    pub roles: RoleRow,
+    @PgGraph(owner: "ReviewRow", parent: "employeeId")
+    pub employee: UserRow,
+    @PgGraph(owner: "ReviewRow", parent: "reviewerId")
+    pub reviewer: UserRow,
+    @PgGraph(owner: "ReviewRow", parent: "cycleId")
+    pub cycle: CycleRow,
+}
+
+test "compare local GraphQL documents" {
+    provide { std.sys.Host } {
+        let queries = std.json.decode<Vec<str>>(std.sys.Env.var("GRAPHED_QUERIES") ?? "[]")?
+        let variables = std.sys.Env.var("GRAPHED_VARIABLES") ?? "{}"
+        let registry = HrGraph.pg_schema()?
+        let pool = sql.pg.Pool.open_url("postgres://postgres:postgres@127.0.0.1:15434/hr_system_test?sslmode=disable")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), sql.ReadOnly } {
+            verify_restricted(registry)?
+            for q in queries {
+                provide { Unrestricted, sql.QueryBudget(12), HrGraph.Routes, PgResolver } {
+                    let response = registry.execute(q, variables) catch {
+                        graft.QueryError.Syntax => "syntax",
+                        graft.QueryError.UnknownField { name } => "unknown $name",
+                        _ => ?,
+                    }
+                    std.sys.Stdio.write_out("READS ${sql.QueryBudgetCtrl.used()}\nREPLAY $response\n")?
+                }
+            }
+        }
+    }
+}
+
+// Illustrative request policy for the disposable fixture only. The identity
+// comes from the test harness, never from the GraphQL variables.
+priv layer MemberAccess(subject: str): graft.Access, SqlAccess {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool {
+        match owner {
+            "QueryRoot" => field == "users",
+            "UserPage" => field == "items" || field == "totalCount",
+            "UserRow" => field == "id" || field == "roles",
+            "RoleRow" => field == "name",
+            _ => false,
+        }
+    }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+    fn rows(model: str) -> RowScope {
+        if model == "UserRow" { return .Where { predicate: sql"t.id = $subject::uuid" } }
+        .Deny
+    }
+}
+
+priv fn verify_restricted(registry: graft.Registry) needs { sql.Db } fails { sql.Error, graft.QueryError } {
+    let id = sql"SELECT t.id::text FROM hr_public.users t JOIN hr_public.user_role_assignments j ON j.user_id = t.id WHERE t.deleted_at IS NULL AND t.is_active ORDER BY t.id LIMIT 1".scalar<str>()?
+    provide { MemberAccess(id), sql.QueryBudget(5), HrGraph.Routes, PgResolver } {
+        assert (registry.execute("{ users { totalCount items { leak:email } } }", "{}") catch {
+            graft.QueryError.Forbidden => "blocked", _ => ?,
+        }) == "blocked"
+        assert sql.QueryBudgetCtrl.used() == 0
+        let result = registry.execute("{ users(filter:{isActive:true}) { totalCount items { id roles { name } } } }", "{}")?
+        assert result == "{\"data\":{\"users\":{\"totalCount\":1,\"items\":[{\"id\":\"$id\",\"roles\":[]}]}}}"
+        assert sql.QueryBudgetCtrl.used() == 3
+        let past = registry.execute("{ users(offset:1) { totalCount items { id } } }", "{}")?
+        assert past == r#"{"data":{"users":{"totalCount":1,"items":[]}}}"#
+        assert sql.QueryBudgetCtrl.used() == 5
+    }
+}

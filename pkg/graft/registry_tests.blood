@@ -1,0 +1,74 @@
+namespace graft
+
+test "recursive object fields and nested list wrappers" {
+    let ty = TypeRef { name: "User" }.list(true).list(false)
+    assert ty.sdl() == "[[User]!]"
+    let r = Registry.new([
+        ObjectType { name: "Query", fields: [Field { name: "users", ty: ty.clone() }] },
+        ObjectType { name: "User", fields: [
+            Field { name: "manager", ty: TypeRef { name: "User" } },
+            Field { name: "id", ty: TypeRef { name: "UUID", required: true } },
+        ] },
+    ], ["UUID"])?
+    assert r.field("Query", "users") == .Some(ty)
+    assert r.sdl().contains("id: UUID!")
+}
+
+@derive(Object)
+priv struct Profile {
+    @Object(scalar: "UUID") pub uuid: str,
+    @Object(expose: true) pub active: bool,
+    @Object(expose: true) pub score: i32,
+    @Object(expose: true) pub ratio: f64,
+    @Object(expose: true) pub nickname: Option<str>,
+    @Object(id: true) pub manager: Option<i64>,
+}
+
+test "derive typed fields" {
+    let p = Profile { uuid: "abc", active: true, score: 3, ratio: 0.5, nickname: .None, manager: .Some(4) }
+    assert Profile.scalar_json(p) == ["\"abc\"", "true", "3", "0.5", "null", "\"4\""]
+    assert Profile.description().fields[4].ty.sdl() == "String"
+}
+
+test "reject invalid schemas before queries" {
+    let field = describe_field("label", "String", true)
+    let root = ObjectType { name: "Query", fields: [field.clone()] }
+    assert (try Registry.new([], [])).is_err()
+    assert (try Registry.new([root.clone(), root.clone()], [])).is_err()
+    assert (try Registry.new([root.clone()], ["Query"])).is_err()
+    assert (try Registry.new([root.clone()], ["String"])).is_err()
+    assert (try Registry.new([root.clone()], ["UUID", "UUID"])).is_err()
+    assert (try Registry.new([root.clone()], ["9bad"])).is_err()
+    assert (try Registry.new([ObjectType { name: "Query", fields: [] }], [])).is_err()
+    assert (try Registry.new([ObjectType { name: "Query", fields: [field.clone(), field.clone()] }], [])).is_err()
+    assert (try Registry.new([ObjectType { name: "Query", fields: [describe_field("__private", "String", true)] }], [])).is_err()
+    assert (try Registry.new([ObjectType { name: "Query", fields: [describe_field("owner", "Missing", false)] }], [])).is_err()
+}
+
+test "validate against an independent schema with multiple root fields" {
+    let r = Registry.new([
+        ObjectType { name: "Query", fields: [
+            describe_field("viewer", "Profile", false),
+            describe_field("online", "Boolean", true),
+        ] },
+        Profile.description(),
+    ], ["UUID"])?
+    r.validate("{ online me: viewer { nickname score uuid } }")?
+    assert (try r.validate("{ viewer }")).is_err()
+    assert (try r.validate("{ viewer { uuid { name } } }")).is_err()
+    assert (try r.validate("{ viewer { password } }")).is_err()
+    assert r.sdl().contains("scalar UUID\n")
+    assert r.sdl().contains("manager: ID\n")
+    assert r.sdl().contains("score: Int!")
+    assert r.sdl().contains("ratio: Float!")
+    assert r.sdl().contains("active: Boolean!")
+}
+
+test "fragment work is bounded across distinct response parents" {
+    let r = Registry.build(Schema { limits: Limits { fields: 100 }, objects: [
+        ObjectType { name: "Query", fields: [describe_field("next", "Query", false), describe_field("value", "String", false)] },
+    ] })?
+    let q = "{ ...A } fragment A on Query { a:next{...B} b:next{...B} } fragment B on Query { a:next{...C} b:next{...C} } fragment C on Query { a:next{...D} b:next{...D} } fragment D on Query { a:next{...E} b:next{...E} } fragment E on Query { a:next{...F} b:next{...F} } fragment F on Query { a:value b:value c:value }"
+    r.validate(q)?
+    assert (try r.prepare(q, "{}")) is .Err(.Limit)
+}

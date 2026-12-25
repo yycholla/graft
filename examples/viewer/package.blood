@@ -1,0 +1,6 @@
+Package {
+    name: "viewer"
+    entry: "viewer.main"
+    deps: [Dep { name: "graft" }]
+    caps: [.Stdio]
+}

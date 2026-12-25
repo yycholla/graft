@@ -1,0 +1,663 @@
+namespace graft
+
+pub struct Input {
+    pub variants: Vec<str> = [],
+    /// The enum behind `variants`, with its documentation.
+    pub enum_type: Option<EnumType> = .None,
+    pub name: str,
+    pub ty: TypeRef,
+    pub fallback: Option<std.json.Value> = .None,
+    pub description: Option<str> = .None,
+    /// The deprecation reason. `.None` means the input is not deprecated.
+    pub deprecated: Option<str> = .None,
+}
+
+pub struct InputObject {
+    pub description: Option<str> = .None,
+    /// Require exactly one non-null member (`@oneOf`).
+    pub one_of: bool = false,
+    pub name: str,
+    pub fields: Vec<Input>,
+}
+
+pub fn TypeRef.non_null(t: TypeRef) -> bool {
+    if t.lists.is_empty() { t.required } else { t.lists[t.lists.len() - 1] }
+}
+
+/// Whether null is refused inside `layer` list wrappers, counted from the named type.
+priv fn required_at(t: TypeRef, layer: u64) -> bool {
+    if layer == 0 { t.required } else { t.lists[layer - 1] }
+}
+
+priv fn type_at(t: TypeRef, layer: u64) -> TypeRef {
+    let out = t.clone()
+    out.lists.truncate(layer)
+    out
+}
+
+priv struct Variables {
+    priv values: Map<str, std.json.Value> = Map.new(),
+    // Input values built so far. Every use of a variable copies its value.
+    priv spent: u64 = 0,
+}
+
+// Charge before copying, so that repeated large variables cannot exhaust memory.
+priv fn spend(r: Registry, mut vars: Variables, count: u64) fails { QueryError } {
+    vars.spent += count
+    if vars.spent > r.limits.values { fail .Limit }
+}
+
+// Long text counts as several values, one for each 64 bytes.
+priv fn weigh(v: std.json.Value, room: u64) -> u64 fails { QueryError } {
+    let total: u64 = 1
+    match v {
+        .Str { value } => { total += value.len() / 64 },
+        .Number { value } => { total += value.text.len() / 64 },
+        .List { items } => {
+            if room == 0 { fail .Limit }
+            for i in 0..items.len() { total += weigh(items.get(i), room - 1)? }
+        },
+        .Object { keys, values } => {
+            if room == 0 { fail .Limit }
+            for i in 0..keys.len() { total += keys.get(i).len() / 64 + weigh(values.get(i), room - 1)? }
+        },
+        _ => {},
+    }
+    total
+}
+
+priv fn input_type(r: Registry, name: str) -> bool {
+    builtin(name) || r.codecs.contains(name) || r.enums.contains(name) || r.inputs.contains(name)
+}
+
+// JSON does not separate integers from floats, so `1.0` and `1e2` are integer
+// input (§3.5). The length bound keeps `1e999999` from growing.
+priv fn integer_text(text: str) -> Option<str> {
+    let digits = ""
+    let exponent: i64 = 0
+    let negative = text.starts_with("-")
+    let i: u64 = if negative { 1 } else { 0 }
+    let fraction = false
+    while i < text.len() {
+        let c = text.byte(i)
+        i += 1
+        if c == '.' {
+            fraction = true
+        } else if c == 'e' || c == 'E' {
+            let start = if i < text.len() && text.byte(i) == '+' { i + 1 } else { i }
+            // An exponent this large leaves an integer only when the number is zero.
+            // Clamp it, because the client chooses it and the sums below must not overflow.
+            let written = (try std.num.parse_i64(text[start..text.len()])).ok() ?? -1000000000000
+            exponent += std.num.max(-1000000000000, std.num.min(written, 1000000000000))
+            break
+        } else {
+            digits.push(text[i - 1..i])
+            if fraction { exponent -= 1 }
+        }
+    }
+    let first: u64 = 0
+    while first < digits.len() && digits.byte(first) == '0' { first += 1 }
+    if first == digits.len() { return .Some("0") }
+    let last = digits.len()
+    while digits.byte(last - 1) == '0' {
+        last -= 1
+        exponent += 1
+    }
+    if exponent < 0 || exponent > 64 { return .None }
+    let out = if negative { "-" } else { "" }
+    out.push(digits[first..last])
+    for _ in 0..exponent { out.push("0") }
+    .Some(out)
+}
+
+// `text` is already known to be a whole number.
+priv fn whole_input(name: str, text: str) -> Option<std.json.Value> {
+    if name == "ID" { return .Some(.Str { value: text.clone() }) }
+    if name != "Int" { return .None }
+    let n: Option<i64> = try std.num.parse_i64(text)
+    let .Some(i) = n else { return .None }
+    if i < -2147483648 || i > 2147483647 { return .None }
+    .Some(.Number { value: std.json.Number { text: text.clone() } })
+}
+
+priv fn scalar_input(name: str, v: std.json.Value) -> std.json.Value fails { QueryError } {
+    match v {
+        .Bool { .. } if name == "Boolean" => return v.clone(),
+        .Str { .. } if name == "ID" || name == "String" => return v.clone(),
+        .Number { value } => {
+            let text = value.text
+            if name == "Float" && number_text(text) {
+                let .Ok(n) = try std.num.parse_f64(text) else { fail .InvalidInput { name: name.clone() } }
+                if std.f64.is_finite(n) { return v.clone() }
+            }
+            let whole = !text.contains(".") && !text.contains("e") && !text.contains("E")
+            if whole && number_text(text) && whole_input(name, text) is .Some(result) { return result.clone() }
+        },
+        _ => (),
+    }
+    fail .InvalidInput { name: name.clone() }
+}
+
+// The name inside a variable or enum marker. Only document literals hold markers.
+priv fn marker_name(v: std.json.Value, kind: str) -> Option<str> {
+    if v is .Object { keys, values } && keys.len() == 1 && keys.get(0) == kind {
+        if values.get(0) is .Str { value } { return .Some(value.clone()) }
+    }
+    .None
+}
+
+// The JSON form of a custom scalar literal. An omitted variable leaves out its
+// object member and becomes null in a list.
+priv fn plain_literal(vars: Variables, v: std.json.Value) -> std.json.Value {
+    if marker_name(v, ENUM) is .Some(name) { return .Str { value: name } }
+    if marker_name(v, VARIABLE) is .Some(name) { return vars.values.lookup(name) ?? .Null }
+    match v {
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(plain_literal(vars, items.get(i))) }
+            .List { items: out }
+        },
+        .Object { keys, values } => {
+            let names = std.buf.new<str>()
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..keys.len() {
+                if marker_name(values.get(i), VARIABLE) is .Some(name) && !vars.values.contains(name) { continue }
+                names.push(keys.get(i).clone())
+                out.push(plain_literal(vars, values.get(i)))
+            }
+            .Object { keys: names, values: out }
+        },
+        _ => v.clone(),
+    }
+}
+
+// What `plain_literal` will copy.
+priv fn weigh_literal(vars: Variables, v: std.json.Value) -> u64 fails { QueryError } {
+    if marker_name(v, VARIABLE) is .Some(name) {
+        let .Some(value) = vars.values.get_view(name) else { return 1 }
+        return weigh(value, std.json.MAX_DEPTH)?
+    }
+    let total: u64 = 1
+    match v {
+        .List { items } => { for i in 0..items.len() { total += weigh_literal(vars, items.get(i))? } },
+        .Object { values, .. } => { for i in 0..values.len() { total += weigh_literal(vars, values.get(i))? } },
+        _ => { total = weigh(v, 0)? },
+    }
+    total
+}
+
+/// `literal` values come from a validated document and may hold variables.
+/// `.None` means an omitted variable.
+priv fn coerce(r: Registry, mut vars: Variables, t: TypeRef, v: std.json.Value, literal: bool, _fallback: bool, depth: u64) -> Option<std.json.Value> fails { QueryError } {
+    coerce_layer(r, mut vars, t, t.lists.len(), v, literal, depth)?
+}
+
+priv fn coerce_layer(r: Registry, mut vars: Variables, t: TypeRef, layer: u64, v: std.json.Value, literal: bool, depth: u64) -> Option<std.json.Value> fails { QueryError } {
+    if depth > r.limits.depth { fail .Limit }
+    if literal && marker_name(v, VARIABLE) is .Some(name) {
+        let weight: u64 = 0
+        if vars.values.get_view(name) is .Some(value) {
+            if value is .Null && required_at(t, layer) { fail .Variable { name: name.clone() } }
+            weight = weigh(value, std.json.MAX_DEPTH)?
+        }
+        spend(r, mut vars, weight)?
+        return vars.values.lookup(name)
+    }
+    if v is .Null {
+        if required_at(t, layer) { fail .InvalidInput { name: t.name.clone() } }
+        spend(r, mut vars, 1)?
+        return .Some(.Null)
+    }
+    if layer > 0 {
+        spend(r, mut vars, 1)?
+        let out = std.buf.new<std.json.Value>()
+        if v is .List { items } {
+            for i in 0..items.len() { out.push(coerce_item(r, mut vars, t, layer - 1, items.get(i), literal, depth + 1)?) }
+        } else { out.push(coerce_item(r, mut vars, t, layer - 1, v, literal, depth + 1)?) }
+        return .Some(.List { items: out })
+    }
+    if r.inputs.get_view(t.name) is .Some(obj) {
+        let out = coerce_members(r, mut vars, obj.fields, v, literal, depth + 1)?
+        // Exactly one member, which rules out an omitted variable too (§3.10.1).
+        if obj.one_of && !single_member(out) { fail .InvalidInput { name: t.name.clone() } }
+        return .Some(move out)
+    }
+    if r.codecs.contains(t.name) {
+        if literal {
+            spend(r, mut vars, weigh_literal(vars, v)?)?
+            return .Some(leaf_value(r, t.name, plain_literal(vars, v), .Json)?)
+        }
+        spend(r, mut vars, weigh(v, r.limits.depth - depth)?)?
+        if repeated_member(v) is .Some(name) { fail .Duplicate { name } }
+    } else { spend(r, mut vars, if v is .Str { .. } { weigh(v, 0)? } else { 1 })? }
+    if !literal && v is .Number { value } && integer_text(value.text) is .Some(text) {
+        if whole_input(t.name, text) is .Some(result) { return .Some(result.clone()) }
+    }
+    .Some(leaf_value(r, t.name, v, if literal { .Literal } else { .Json })?)
+}
+
+// An omitted variable in a list counts as null.
+priv fn coerce_item(r: Registry, mut vars: Variables, t: TypeRef, layer: u64, v: std.json.Value, literal: bool, depth: u64) -> std.json.Value fails { QueryError } {
+    if coerce_layer(r, mut vars, t, layer, v, literal, depth)? is .Some(item) { return item }
+    if required_at(t, layer) { fail .InvalidInput { name: t.name.clone() } }
+    .Null
+}
+
+priv fn single_member(v: std.json.Value) -> bool {
+    let .Object { keys, values } = v else { return false }
+    keys.len() == 1 && !(values.get(0) is .Null)
+}
+
+// Sorting avoids a hash table over names that the client chose.
+priv fn repeated_member(v: std.json.Value) -> Option<str> {
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                if repeated_member(items.get(i)) is .Some(name) { return .Some(name) }
+            }
+        },
+        .Object { keys, values } => {
+            let names: Vec<str> = []
+            for i in 0..keys.len() { names.push(keys.get(i).clone()) }
+            names.sort()
+            for i in 1..names.len() {
+                if names[i] == names[i - 1] { return .Some(names[i].clone()) }
+            }
+            for i in 0..values.len() {
+                if repeated_member(values.get(i)) is .Some(name) { return .Some(name) }
+            }
+        },
+        _ => {},
+    }
+    .None
+}
+
+priv fn coerce_members(r: Registry, mut vars: Variables, defs: Vec<Input>, v: std.json.Value, literal: bool, depth: u64) -> std.json.Value fails { QueryError } {
+    if depth > r.limits.depth { fail .Limit }
+    let .Object { keys, values } = v else { fail .InvalidInput { name: "object" } }
+    let given: Vec<Option<u64>> = Vec.filled(defs.len(), .None)
+    for i in 0..keys.len() {
+        let .Some(j) = input_index(defs, keys.get(i)) else { fail .InvalidInput { name: keys.get(i).clone() } }
+        if given[j].is_some() { fail .Duplicate { name: keys.get(i).clone() } }
+        given[j] = .Some(i)
+    }
+    let names = std.buf.new<str>()
+    let out = std.buf.new<std.json.Value>()
+    spend(r, mut vars, 1)?
+    for j in 0..defs.len() {
+        let d = defs[j]
+        let result: Option<std.json.Value> = .None
+        if given[j] is .Some(i) { result = coerce(r, mut vars, d.ty, values.get(i), literal, false, depth)? }
+        if result.is_none() && d.fallback is .Some(value) { result = coerce(r, mut vars, d.ty, value, false, false, depth)? }
+        if result is .Some(value) {
+            names.push(d.name.clone())
+            out.push(value)
+        } else if d.ty.non_null() { fail .InvalidInput { name: d.name.clone() } }
+    }
+    .Object { keys: names, values: out }
+}
+
+/// Whether valid JSON text escapes half a surrogate pair. That is legal JSON
+/// but not a Unicode string (§3.5.3). Decoding replaces such an escape, so
+/// check the text the client sent before you decode and encode it again.
+pub fn lone_surrogate(json: [u8]) -> bool {
+    let i: u64 = 0
+    while i + 1 < json.len() {
+        if json[i] != '\\' {
+            i += 1
+            continue
+        }
+        if json[i + 1] != 'u' {
+            i += 2
+            continue
+        }
+        let code = escape_code(json, i)
+        i += 6
+        if code >= 0xdc00 && code <= 0xdfff { return true }
+        if code < 0xd800 || code > 0xdfff { continue }
+        let low = escape_code(json, i)
+        if low < 0xdc00 || low > 0xdfff { return true }
+        i += 6
+    }
+    false
+}
+
+// The code of a `\uXXXX` escape at `at`, or zero when there is none.
+priv fn escape_code(json: [u8], at: u64) -> u64 {
+    if at + 6 > json.len() || json[at] != '\\' || json[at + 1] != 'u' { return 0 }
+    let code: u64 = 0
+    for i in at + 2..at + 6 {
+        let c = json[i]
+        if !std.text.is_ascii_hexdigit(c) { return 0 }
+        let digit = if c >= 'a' { c - 'a' + 10 } else if c >= 'A' { c - 'A' + 10 } else { c - '0' }
+        code = code * 16 + digit.to_u64()
+    }
+    code
+}
+
+// The deepest nesting outside strings. The text may be malformed.
+priv fn json_nesting(json: str) -> u64 {
+    let depth: u64 = 0
+    let deepest: u64 = 0
+    let text = false
+    let i: u64 = 0
+    while i < json.len() {
+        let c = json.byte(i)
+        if text && c == '\\' { i += 1 } else if c == '"' { text = !text }
+        if !text && (c == '[' || c == '{') { depth += 1 }
+        if !text && (c == ']' || c == '}') && depth > 0 { depth -= 1 }
+        deepest = std.num.max(deepest, depth)
+        i += 1
+    }
+    deepest
+}
+
+// Nesting past `limits.depth` is read too, so that the error can name the input.
+priv fn variable_data(r: Registry, json: str) -> std.json.Value fails { QueryError } {
+    if json.len() > r.limits.variable_bytes { fail .Limit }
+    let .Ok(data) = try std.json.decode_value_bytes(json, std.json.MAX_DEPTH) else {
+        if json_nesting(json) > std.json.MAX_DEPTH { fail .Limit }
+        fail .Syntax
+    }
+    if !(data is .Object { .. }) { fail .Syntax }
+    data
+}
+
+// The declared variables whose JSON text holds a lone surrogate.
+priv fn broken_text(json: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    if !lone_surrogate(json) { return out }
+    let cursor = std.json.Cursor.new(json)
+    while cursor.next_field()? is .Some(field) {
+        if lone_surrogate(field.value.raw()?) { out.push(field.key_str()?) }
+    }
+    out.sort()
+    out
+}
+
+priv struct VariableProblem {
+    priv error: QueryError,
+    // The byte offset of the variable definition, if one is to blame.
+    priv at: Option<u64> = .None,
+}
+
+/// CoerceVariableValues in §6.1.2. The document is valid. Every bad variable is reported.
+priv fn coerce_variables(r: Registry, defs: Vec<VariableDef>, json: str) -> Result<Variables, Vec<VariableProblem>> {
+    let data = std.json.Value.Null
+    match (try variable_data(r, json)) {
+        .Ok(value) => { data = value.clone() },
+        .Err(error) => return .Err([VariableProblem { error: error.clone() }]),
+    }
+    let .Object { keys, values } = data else { return .Err([VariableProblem { error: .Syntax }]) }
+    let .Ok(broken) = try broken_text(json) else { return .Err([VariableProblem { error: .Syntax }]) }
+    let problems: Vec<VariableProblem> = []
+    // Binary search, because the client chooses both sets of names.
+    let order: Vec<str> = []
+    for d in defs { order.push(d.name.clone()) }
+    order.sort()
+    let given: Vec<Vec<u64>> = Vec.filled(defs.len(), [])
+    for i in 0..keys.len() {
+        if (try order.binary_search(keys.get(i))) is .Ok(j) {
+            if given[j].len() < 2 { given[j].push(i) }
+        }
+    }
+    let vars = Variables {}
+    for d in defs {
+        if problems.len() >= MAX_PROBLEMS { break }
+        let found = given[order.binary_search(d.name) ?? 0].clone()
+        let raw = if found.is_empty() { std.json.Value.Null } else { values.get(found[0]).clone() }
+        let result = if found.len() > 1 {
+            Result<Option<std.json.Value>, QueryError>.Err(.Duplicate { name: d.name.clone() })
+        } else if (try broken.binary_search(d.name)).is_ok() {
+            Result<Option<std.json.Value>, QueryError>.Err(.InvalidInput { name: d.name.clone() })
+        } else if !found.is_empty() {
+            try coerce(r, mut vars, d.ty, raw, false, false, 0)
+        } else if d.fallback is .Some(value) {
+            try coerce(r, mut vars, d.ty, value, true, false, 0)
+        } else if d.ty.non_null() {
+            Result<Option<std.json.Value>, QueryError>.Err(.Variable { name: d.name.clone() })
+        } else { Result<Option<std.json.Value>, QueryError>.Ok(.None) }
+        match result {
+            .Ok(value) => {
+                if value is .Some(item) { vars.values.insert(d.name.clone(), item) }
+            },
+            .Err(error) => problems.push(VariableProblem { error: error.clone(), at: .Some(d.at) }),
+        }
+    }
+    if !problems.is_empty() { return .Err(move problems) }
+    // Uses are counted on their own, so one large variable can still be used once.
+    vars.spent = 0
+    .Ok(move vars)
+}
+
+priv fn check_inputs(r: Registry, owner: str, fields: Vec<Input>) fails { SchemaError } {
+    let names: Set<str> = Set.new()
+    for d in fields {
+        check_name(d.name)?
+        if !names.insert(d.name.clone()) { fail .DuplicateField { owner: owner.clone(), name: d.name.clone() } }
+        if !input_type(r, d.ty.name) {
+            fail .UnknownType { name: d.ty.name.clone() }
+        }
+        if d.fallback is .Some(value) {
+            if !valid_constant(r, d.ty, value) { fail .InvalidDefault { name: d.name.clone() } }
+        } else if d.ty.non_null() && d.deprecated.is_some() {
+            fail .InvalidDeprecation { owner: owner.clone(), name: d.name.clone() }
+        }
+    }
+}
+
+priv fn check_one_of(obj: InputObject) fails { SchemaError } {
+    for d in obj.fields {
+        if d.ty.non_null() || d.fallback.is_some() { fail .InvalidOneOf { owner: obj.name.clone(), name: d.name.clone() } }
+    }
+}
+
+// Check only what the constant says. Defaults of omitted members are checked
+// where they are declared, so nested input objects do not multiply the work.
+priv fn valid_constant(r: Registry, ty: TypeRef, v: std.json.Value) -> bool {
+    if v is .Null { return !ty.non_null() }
+    if !ty.lists.is_empty() {
+        let inner = ty.clone()
+        let _ = inner.lists.pop() ?? false
+        if v is .List { items } {
+            for i in 0..items.len() {
+                if !valid_constant(r, inner, items.get(i)) { return false }
+            }
+            return true
+        }
+        return valid_constant(r, inner, v)
+    }
+    let .Some(obj) = r.inputs.get_view(ty.name) else {
+        let given = v.clone()
+        if (ty.name == "Int" || ty.name == "ID") && v is .Number { value } && integer_text(value.text) is .Some(text) {
+            given = .Number { value: std.json.Number { text } }
+        }
+        return printable(v) && (try leaf_value(r, ty.name, given, .Json)).is_ok()
+    }
+    let .Object { keys, values } = v else { return false }
+    let given: Map<str, u64> = Map.new()
+    for i in 0..keys.len() {
+        if given.contains(keys.get(i)) { return false }
+        given.insert(keys.get(i).clone(), i)
+    }
+    let found: u64 = 0
+    for d in obj.fields {
+        if given.lookup(d.name) is .Some(i) {
+            found += 1
+            if !valid_constant(r, d.ty, values.get(i)) || (obj.one_of && values.get(i) is .Null) { return false }
+        } else if d.ty.non_null() && d.fallback.is_none() { return false }
+    }
+    found == given.len() && (!obj.one_of || found == 1)
+}
+
+// GraphQL object members need names, while JSON allows any key.
+priv fn printable(v: std.json.Value) -> bool {
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                if !printable(items.get(i)) { return false }
+            }
+            true
+        },
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if !name_like(keys.get(i)) || !printable(values.get(i)) { return false }
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+// Return one node on a cycle, numbered `first` or higher. Removing finished nodes first keeps this linear
+// and free of recursion, however long the chains are.
+priv fn find_cycle(edges: Vec<Vec<u64>>, first: u64) -> Option<u64> {
+    let waiting: Vec<u64> = []
+    let sources: Vec<Vec<u64>> = []
+    let ready: Vec<u64> = []
+    for i in 0..edges.len() {
+        waiting.push(edges[i].len())
+        sources.push([])
+        if edges[i].is_empty() { ready.push(i) }
+    }
+    for i in 0..edges.len() {
+        for target in edges[i] { sources[target].push(i) }
+    }
+    while !ready.is_empty() {
+        let done = ready.pop() ?? 0
+        for i in sources[done] {
+            waiting[i] -= 1
+            if waiting[i] == 0 { ready.push(i) }
+        }
+    }
+    for i in 0..edges.len() {
+        if waiting[i] == 0 { continue }
+        // Some of the nodes left only lead to a cycle, so walk until on it.
+        let at = i
+        let steps: u64 = 0
+        while steps < edges.len() || at < first {
+            steps += 1
+            for target in edges[at] {
+                if waiting[target] == 0 { continue }
+                at = target
+                break
+            }
+        }
+        return .Some(at)
+    }
+    .None
+}
+
+// The fields that take their default when `v` is applied to an input object.
+priv fn default_edges(index: Map<str, u64>, slots: Vec<Map<str, u64>>, defs: Vec<InputObject>, name: str, v: std.json.Value, mut out: Vec<u64>) {
+    let .Some(i) = index.lookup(name) else { return }
+    if v is .List { items } {
+        for k in 0..items.len() { default_edges(index, slots, defs, name, items.get(k), mut out) }
+        return
+    }
+    let .Object { keys, .. } = v else { return }
+    // The node of the type itself stands for an empty object.
+    if keys.len() == 0 {
+        out.push(i)
+        return
+    }
+    for d in defs[i].fields {
+        if v.get_view(d.name) is .Some(given) {
+            default_edges(index, slots, defs, d.ty.name, given, mut out)
+        } else if slots[i].lookup(d.name) is .Some(slot) { out.push(slot) }
+    }
+}
+
+// Two rules of §3.10. Required singular members must not form a loop, because
+// no finite value exists. InputObjectDefaultValueHasCycle must be false: here,
+// as a graph whose nodes are the types and the fields with a default.
+priv fn check_input_cycles(defs: Vec<InputObject>) fails { SchemaError } {
+    let index: Map<str, u64> = Map.new()
+    for i in 0..defs.len() { index.insert(defs[i].name.clone(), i) }
+    let required: Vec<Vec<u64>> = []
+    let defaults: Vec<Vec<u64>> = []
+    let slots: Vec<Map<str, u64>> = []
+    let places: Vec<(u64, u64)> = []
+    for i in 0..defs.len() {
+        let needs: Vec<u64> = []
+        let own: Vec<u64> = []
+        let slot: Map<str, u64> = Map.new()
+        for k in 0..defs[i].fields.len() {
+            let d = defs[i].fields[k]
+            let .Some(target) = index.lookup(d.ty.name) else { continue }
+            if d.ty.required && d.ty.lists.is_empty() { needs.push(target) }
+            if d.fallback.is_none() { continue }
+            slot.insert(d.name.clone(), defs.len() + places.len())
+            own.push(defs.len() + places.len())
+            places.push((i, k))
+        }
+        required.push(move needs)
+        defaults.push(move own)
+        slots.push(move slot)
+    }
+    if find_cycle(required, 0) is .Some(i) { fail .InputCycle { name: defs[i].name.clone() } }
+    for place in places {
+        let d = defs[place.0].fields[place.1]
+        let out: Vec<u64> = []
+        if d.fallback is .Some(value) { default_edges(index, slots, defs, d.ty.name, value, mut out) }
+        defaults.push(move out)
+    }
+    // Type nodes lead only to fields, so every cycle has a field.
+    if find_cycle(defaults, defs.len()) is .Some(node) {
+        let place = places[node - defs.len()]
+        fail .DefaultCycle { owner: defs[place.0].name.clone(), name: defs[place.0].fields[place.1].name.clone() }
+    }
+}
+
+// Schema defaults are external JSON. Enum values in SDL are unquoted,
+// including inside list and input-object defaults.
+priv fn constant_sdl(r: Registry, ty: TypeRef, v: std.json.Value) -> str {
+    if !ty.lists.is_empty() {
+        let inner = ty.clone()
+        let _ = inner.lists.pop() ?? false
+        if v is .List { items } {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { parts.push(constant_sdl(r, inner, items.get(i))) }
+            return "[${std.text.join(parts, ", ")}]"
+        }
+        return constant_sdl(r, inner, v)
+    }
+    if r.enums.contains(ty.name) && v is .Str { value } { return value.clone() }
+    if r.inputs.get_view(ty.name) is .Some(obj) && v is .Object { .. } {
+        let parts: Vec<str> = []
+        for d in obj.fields {
+            if (try v.get(d.name)) is .Ok(item) { parts.push("${d.name}: ${constant_sdl(r, d.ty, item)}") }
+        }
+        return "{${std.text.join(parts, ", ")}}"
+    }
+    // `1.0` and `1e2` are whole numbers in JSON but not in GraphQL.
+    if (ty.name == "Int" || ty.name == "ID") && v is .Number { value } {
+        if integer_text(value.text) is .Some(text) { return text }
+    }
+    literal_sdl(v)
+}
+
+// A custom scalar can hold any value. Object members are unquoted in GraphQL.
+priv fn literal_sdl(v: std.json.Value) -> str {
+    match v {
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { parts.push(literal_sdl(items.get(i))) }
+            "[${std.text.join(parts, ", ")}]"
+        },
+        .Object { keys, values } => {
+            let parts: Vec<str> = []
+            for i in 0..keys.len() { parts.push("${keys.get(i)}: ${literal_sdl(values.get(i))}") }
+            "{${std.text.join(parts, ", ")}}"
+        },
+        .Str { value } => quoted(value),
+        _ => std.json.encode(v),
+    }
+}
+
+priv fn input_sdl(r: Registry, d: Input) -> str {
+    let out = "${d.name}: ${d.ty.sdl()}"
+    if d.fallback is .Some(v) { out.push(" = ${constant_sdl(r, d.ty, v)}") }
+    out.push(deprecated_sdl(d.deprecated))
+    out
+}

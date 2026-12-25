@@ -1,0 +1,84 @@
+namespace server
+
+@derive(graft.Arguments)
+priv struct Message { pub text: str }
+
+@derive(graft.Query)
+priv service Board {
+    fn viewer() -> str
+    fn messages() -> Vec<str>
+    @graft.mutation
+    fn post(input: Message) -> Result<Option<str>, str>
+}
+
+// One request's view of the shared board. The user comes from authentication.
+priv layer Board.Session(user: str, notes: std.sync.Shared<std.sync.Mutex<Vec<str>>>): Board {
+    fn viewer() -> str { user.clone() }
+    fn messages() -> Vec<str> { std.sync.Shared.with_mutex(notes, { ns => ns.clone() }) }
+    fn post(input: Message) -> Result<Option<str>, str> {
+        if input.text.is_empty() { return .Err("text is empty") }
+        let line = "$user: ${input.text}"
+        std.sync.Shared.with_mutex(notes, { mut ns => ns.push(line.clone()) })
+        .Ok(.Some(line))
+    }
+}
+
+// Replace the single shared token with your own session lookup.
+priv layer Api(registry: graft.Registry, token: str): http.App {
+    let notes: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        graft.http.routes(mut b, "/graphql", 0, 1)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let supplied = req.bearer() ?? ""
+        if token.is_empty() || !std.crypto.ct_eq(supplied, token) {
+            return http.Response.error_json(401, "unauthorized", "Send a bearer token").with_header("WWW-Authenticate", "Bearer")
+        }
+        provide { graft.Unrestricted, Board.Session("ada", notes), Board.Routes } {
+            graft.http.respond(registry, req)
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let token = std.sys.Env.var("GRAFT_TOKEN") ?? ""
+        if token.is_empty() {
+            std.sys.Stdio.eprintln("Set GRAFT_TOKEN to the bearer token clients must send")
+            return 2
+        }
+        let .Ok(registry) = try Board.schema() else { return 1 }
+        provide { Api(registry, token) } {
+            serve() catch { _ => {
+                std.sys.Stdio.eprintln("Could not serve on port 8080")
+                return 1
+            } }
+        }
+    }
+    0
+}
+
+priv fn serve() needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError, http.RouteConflict } {
+    let listener = http.listen(8080)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    std.sys.Stdio.eprintln("http://127.0.0.1:8080/graphql")
+    http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+}
+
+test "server authenticates before running GraphQL" {
+    provide { Api(Board.schema()?, "secret") } {
+        let json = "Content-Type: application/json\r\n"
+        assert http.call(.Post, "/graphql", json, r#"{"query":"{viewer}"}"#).status == 401
+        assert http.call(.Post, "/graphql", "${json}Authorization: Bearer wrong\r\n", r#"{"query":"{viewer}"}"#).status == 401
+        let ok = http.call(.Post, "/graphql", "${json}Authorization: Bearer secret\r\n", r#"{"query":"{viewer}"}"#)
+        assert ok.status == 200
+        assert ok.body == .Text(r#"{"data":{"viewer":"ada"}}"#)
+        assert http.call(.Delete, "/graphql").status == 405
+        assert http.call(.Get, "/other").status == 404
+    }
+}

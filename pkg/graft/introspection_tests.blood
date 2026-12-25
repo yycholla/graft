@@ -1,0 +1,175 @@
+namespace graft
+
+priv fn iref(name: str) -> TypeRef { TypeRef { name: name.clone() } }
+priv fn ireq(name: str) -> TypeRef { TypeRef { name: name.clone(), required: true } }
+priv fn ijson(text: str) -> Option<std.json.Value> { try std.json.decode<std.json.Value>(text) }
+
+// Every kind of type, with documentation, deprecations and defaults.
+priv fn library() -> Schema {
+    let id = Field { name: "id", ty: ireq("ID"), description: .Some("Stable key.") }
+    let label = Field { name: "label", ty: iref("String") }
+    let old = Field { name: "code", ty: iref("Int"), deprecated: .Some("Use `id`.\nIt is \"stable\".") }
+    let color = Field { name: "color", ty: ireq("Color"), args: [
+        Input { name: "scale", ty: iref("Float"), fallback: ijson("1.5"), deprecated: .Some("No longer supported") },
+        Input { name: "tags", ty: ireq("String").list(true), fallback: ijson(r#"["a\"b","c"]"#), description: .Some("Any of these.") },
+    ] }
+    let find = Field { name: "find", ty: ireq("Hit").list(false).list(true), args: [
+        Input { name: "where", ty: iref("Filter"), fallback: ijson(r#"{"tags":["x"],"color":"BLUE","inner":{"req":1},"req":2}"#) },
+        Input { name: "by", ty: iref("Key") },
+    ] }
+    Schema {
+        query: "Root", mutation: .Some("Write"), subscription: .Some("Events"),
+        description: .Some("The library.\n\n  It has books."),
+        objects: [
+            ObjectType { name: "Root", fields: [Field { name: "node", ty: iref("Node") }, find, Field { name: "at", ty: iref("Date") }] },
+            ObjectType { name: "Write", fields: [Field { name: "add", ty: iref("Book") }] },
+            ObjectType { name: "Events", fields: [Field { name: "added", ty: iref("Book") }] },
+            ObjectType { name: "Pen", interfaces: ["Node"], fields: [id.clone()] },
+            ObjectType {
+                name: "Book", interfaces: ["Named", "Node"], description: .Some("A \"\"\"bound\"\"\" work.\nWith pages."),
+                fields: [id.clone(), label.clone(), old, color],
+            },
+        ],
+        interfaces: [
+            ObjectType { name: "Node", fields: [id.clone()], description: .Some("Has a key.") },
+            ObjectType { name: "Named", interfaces: ["Node"], fields: [id, label] },
+        ],
+        unions: [UnionType { name: "Hit", members: ["Pen", "Book"], description: .Some("A search result.") }],
+        inputs: [
+            InputObject { name: "Filter", description: .Some("Narrows a search."), fields: [
+                Input { name: "tags", ty: ireq("String").list(false) },
+                Input { name: "color", ty: iref("Color"), fallback: ijson(r#""RED""#), description: .Some("Main color.") },
+                Input { name: "inner", ty: iref("Filter"), deprecated: .Some("") },
+                Input { name: "req", ty: ireq("Int") },
+            ] },
+            InputObject { name: "Key", one_of: true, fields: [
+                Input { name: "id", ty: iref("ID") }, Input { name: "label", ty: iref("String") },
+            ] },
+        ],
+        enums: [EnumType {
+            name: "Color", values: ["RED", "BLUE", "PLAID"], description: .Some("Ink."),
+            notes: [
+                EnumNote { value: "PLAID", deprecated: .Some("Not a color") },
+                EnumNote { value: "RED", description: .Some("Like \\ this") },
+            ],
+        }],
+        scalars: [ScalarCodec {
+            description: .Some("A day."), specified_by_url: .Some("https://example.org/date"), ..ScalarCodec.string("Date")
+        }],
+        directives: [
+            DirectiveDef {
+                name: "tag", repeatable: true, locations: ["FIELD", "OBJECT"], description: .Some("Marks a thing."),
+                args: [
+                    Input { name: "name", ty: ireq("String"), description: .Some("The mark.") },
+                    Input { name: "old", ty: iref("Color"), fallback: ijson(r#""BLUE""#), deprecated: .Some("Unused") },
+                ],
+            },
+            DirectiveDef { name: "live", locations: ["QUERY"] },
+        ],
+    }
+}
+
+priv layer NoData: Resolver {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+        [.Err("no data")]
+    }
+}
+
+priv fn ask(source: str) -> str fails { SchemaError, QueryError } {
+    let r = Registry.build(library())?
+    provide { NoData, Unrestricted } { r.execute(source, "{}")? }
+}
+
+test "spec 4.2 schema lists its roots and description" {
+    let out = ask("{ __schema { description queryType {name} mutationType {name} subscriptionType {name} } }")?
+    assert out == r#"{"data":{"__schema":{"description":"The library.\n\n  It has books.","queryType":{"name":"Root"},"mutationType":{"name":"Write"},"subscriptionType":{"name":"Events"}}}}"#
+    let r = Registry.build(Schema { objects: [ObjectType { name: "Query", fields: [describe_field("ok", "Boolean", false)] }] })?
+    provide { NoData, Unrestricted } {
+        assert r.execute("{ __schema { description mutationType {name} subscriptionType {name} types {name} } }", "{}")? ==
+            r#"{"data":{"__schema":{"description":null,"mutationType":null,"subscriptionType":null,"types":[{"name":"Query"},{"name":"String"},{"name":"Boolean"},{"name":"__Schema"},{"name":"__Type"},{"name":"__Field"},{"name":"__InputValue"},{"name":"__EnumValue"},{"name":"__Directive"},{"name":"__TypeKind"},{"name":"__DirectiveLocation"}]}}}"#
+        // An unused built-in scalar is not part of the schema.
+        assert r.execute(r#"{ __type(name: "Int") {name} }"#, "{}")? == r#"{"data":{"__type":null}}"#
+    }
+}
+
+test "spec 4.2.1 directives list the built-in and the custom ones" {
+    let out = ask("{ __schema { directives { name isRepeatable locations args { name defaultValue type { kind name ofType { name } } } } } }")?
+    let bool_arg = r#""args":[{"name":"if","defaultValue":null,"type":{"kind":"NON_NULL","name":null,"ofType":{"name":"Boolean"}}}]"#
+    let text = r#""type":{"kind":"NON_NULL","name":null,"ofType":{"name":"String"}}"#
+    let list: Vec<str> = [
+        "{\"name\":\"include\",\"isRepeatable\":false,\"locations\":[\"FIELD\",\"FRAGMENT_SPREAD\",\"INLINE_FRAGMENT\"],$bool_arg}",
+        "{\"name\":\"skip\",\"isRepeatable\":false,\"locations\":[\"FIELD\",\"FRAGMENT_SPREAD\",\"INLINE_FRAGMENT\"],$bool_arg}",
+        "{\"name\":\"deprecated\",\"isRepeatable\":false,\"locations\":[\"FIELD_DEFINITION\",\"ARGUMENT_DEFINITION\",\"INPUT_FIELD_DEFINITION\",\"ENUM_VALUE\"],\"args\":[{\"name\":\"reason\",\"defaultValue\":\"\\\"No longer supported\\\"\",$text}]}",
+        "{\"name\":\"specifiedBy\",\"isRepeatable\":false,\"locations\":[\"SCALAR\"],\"args\":[{\"name\":\"url\",\"defaultValue\":null,$text}]}",
+        "{\"name\":\"oneOf\",\"isRepeatable\":false,\"locations\":[\"INPUT_OBJECT\"],\"args\":[]}",
+        "{\"name\":\"tag\",\"isRepeatable\":true,\"locations\":[\"FIELD\",\"OBJECT\"],\"args\":[{\"name\":\"name\",\"defaultValue\":null,$text}]}",
+        "{\"name\":\"live\",\"isRepeatable\":false,\"locations\":[\"QUERY\"],\"args\":[]}",
+    ]
+    assert out == "{\"data\":{\"__schema\":{\"directives\":[${std.text.join(list, ",")}]}}}"
+    let old = ask("{ __schema { directives { description args(includeDeprecated: true) { name description defaultValue deprecationReason } } } }")?
+    assert old.contains(r#"{"description":"Marks a thing.","args":[{"name":"name","description":"The mark.","defaultValue":null,"deprecationReason":null},{"name":"old","description":null,"defaultValue":"BLUE","deprecationReason":"Unused"}]}"#)
+}
+
+test "spec 4.2.2 every kind of type has its own fields and null for the rest" {
+    let q = "query($$n: String!) { __type(name: $$n) { kind name description specifiedByURL isOneOf ofType {name} fields {name} interfaces {name} possibleTypes {name} enumValues {name} inputFields {name} } }"
+    let r = Registry.build(library())?
+    for case in [
+        ("Date", r#""kind":"SCALAR","name":"Date","description":"A day.","specifiedByURL":"https://example.org/date","isOneOf":null,"ofType":null,"fields":null,"interfaces":null,"possibleTypes":null,"enumValues":null,"inputFields":null"#),
+        ("Int", r#""kind":"SCALAR","name":"Int","description":"A whole number that fits in 32 bits, sign included.","specifiedByURL":null,"isOneOf":null,"ofType":null,"fields":null,"interfaces":null,"possibleTypes":null,"enumValues":null,"inputFields":null"#),
+        ("Book", r#""kind":"OBJECT","name":"Book","description":"A \"\"\"bound\"\"\" work.\nWith pages.","specifiedByURL":null,"isOneOf":null,"ofType":null,"fields":[{"name":"id"},{"name":"label"},{"name":"color"}],"interfaces":[{"name":"Named"},{"name":"Node"}],"possibleTypes":null,"enumValues":null,"inputFields":null"#),
+        ("Pen", r#""kind":"OBJECT","name":"Pen","description":null,"specifiedByURL":null,"isOneOf":null,"ofType":null,"fields":[{"name":"id"}],"interfaces":[{"name":"Node"}],"possibleTypes":null,"enumValues":null,"inputFields":null"#),
+        ("Node", r#""kind":"INTERFACE","name":"Node","description":"Has a key.","specifiedByURL":null,"isOneOf":null,"ofType":null,"fields":[{"name":"id"}],"interfaces":[],"possibleTypes":[{"name":"Pen"},{"name":"Book"}],"enumValues":null,"inputFields":null"#),
+        ("Named", r#""kind":"INTERFACE","name":"Named","description":null,"specifiedByURL":null,"isOneOf":null,"ofType":null,"fields":[{"name":"id"},{"name":"label"}],"interfaces":[{"name":"Node"}],"possibleTypes":[{"name":"Book"}],"enumValues":null,"inputFields":null"#),
+        ("Hit", r#""kind":"UNION","name":"Hit","description":"A search result.","specifiedByURL":null,"isOneOf":null,"ofType":null,"fields":null,"interfaces":null,"possibleTypes":[{"name":"Pen"},{"name":"Book"}],"enumValues":null,"inputFields":null"#),
+        ("Color", r#""kind":"ENUM","name":"Color","description":"Ink.","specifiedByURL":null,"isOneOf":null,"ofType":null,"fields":null,"interfaces":null,"possibleTypes":null,"enumValues":[{"name":"RED"},{"name":"BLUE"}],"inputFields":null"#),
+        ("Filter", r#""kind":"INPUT_OBJECT","name":"Filter","description":"Narrows a search.","specifiedByURL":null,"isOneOf":false,"ofType":null,"fields":null,"interfaces":null,"possibleTypes":null,"enumValues":null,"inputFields":[{"name":"tags"},{"name":"color"},{"name":"req"}]"#),
+        ("Key", r#""kind":"INPUT_OBJECT","name":"Key","description":null,"specifiedByURL":null,"isOneOf":true,"ofType":null,"fields":null,"interfaces":null,"possibleTypes":null,"enumValues":null,"inputFields":[{"name":"id"},{"name":"label"}]"#),
+    ] {
+        provide { NoData, Unrestricted } {
+            assert r.execute(q, "{\"n\":\"${case.0}\"}")? == "{\"data\":{\"__type\":{${case.1}}}}"
+        }
+    }
+    let wrapped = ask(r#"{ __type(name: "Root") { fields { name type { kind name isOneOf fields {name} ofType { kind name ofType { kind ofType { kind ofType { name } } } } } } } }"#)?
+    assert wrapped.contains(r#"{"name":"find","type":{"kind":"NON_NULL","name":null,"isOneOf":null,"fields":null,"ofType":{"kind":"LIST","name":null,"ofType":{"kind":"LIST","ofType":{"kind":"NON_NULL","ofType":{"name":"Hit"}}}}}}"#)
+}
+
+test "spec 4.2 deprecated elements appear only on request" {
+    let hidden = ask(r#"{ __type(name: "Book") { fields { name args { name } } } }"#)?
+    assert hidden == r#"{"data":{"__type":{"fields":[{"name":"id","args":[]},{"name":"label","args":[]},{"name":"color","args":[{"name":"tags"}]}]}}}"#
+    let fields = ask(r#"{ __type(name: "Book") { fields(includeDeprecated: true) { name description isDeprecated deprecationReason args(includeDeprecated: true) { name description isDeprecated deprecationReason defaultValue } } } }"#)?
+    assert fields.contains(r#"{"name":"id","description":"Stable key.","isDeprecated":false,"deprecationReason":null,"args":[]}"#)
+    assert fields.contains(r#"{"name":"code","description":null,"isDeprecated":true,"deprecationReason":"Use `id`.\nIt is \"stable\".","args":[]}"#)
+    assert fields.contains(r#""args":[{"name":"scale","description":null,"isDeprecated":true,"deprecationReason":"No longer supported","defaultValue":"1.5"},{"name":"tags","description":"Any of these.","isDeprecated":false,"deprecationReason":null,"defaultValue":"[\"a\\\"b\", \"c\"]"}]"#)
+    let values = ask(r#"{ __type(name: "Color") { enumValues(includeDeprecated: true) { name description isDeprecated deprecationReason } } }"#)?
+    assert values == r#"{"data":{"__type":{"enumValues":[{"name":"RED","description":"Like \\ this","isDeprecated":false,"deprecationReason":null},{"name":"BLUE","description":null,"isDeprecated":false,"deprecationReason":null},{"name":"PLAID","description":null,"isDeprecated":true,"deprecationReason":"Not a color"}]}}}"#
+    let inputs = ask(r#"{ __type(name: "Filter") { inputFields(includeDeprecated: true) { name description defaultValue isDeprecated deprecationReason type { kind name } } } }"#)?
+    assert inputs.contains(r#"{"name":"color","description":"Main color.","defaultValue":"RED","isDeprecated":false,"deprecationReason":null,"type":{"kind":"ENUM","name":"Color"}}"#)
+    assert inputs.contains(r#"{"name":"inner","description":null,"defaultValue":null,"isDeprecated":true,"deprecationReason":"","type":{"kind":"INPUT_OBJECT","name":"Filter"}}"#)
+    // The argument is non-null.
+    let refused: Option<str> = try ask(r#"{ __type(name: "Book") { fields(includeDeprecated: null) { name } } }"#)
+    assert refused.is_none()
+}
+
+test "spec 4.2 introspection types match the specification" {
+    let r = Registry.build(library())?
+    // SDL notation makes the exact names, arguments and nullability readable.
+    let shape = ""
+    for obj in meta_objects() {
+        shape.push("type ${obj.name} {")
+        for f in obj.fields {
+            let args = f.args.clone()
+            for arg in mut args { arg.description = .None }
+            shape.push(" ${f.name}${arguments_sdl(r, args, "")}: ${f.ty.sdl()}")
+        }
+        shape.push(" }\n")
+    }
+    assert shape == """
+type __Schema { description: String types: [__Type!]! queryType: __Type! mutationType: __Type subscriptionType: __Type directives: [__Directive!]! }
+type __Type { kind: __TypeKind! name: String description: String specifiedByURL: String fields(includeDeprecated: Boolean! = false): [__Field!] interfaces: [__Type!] possibleTypes: [__Type!] enumValues(includeDeprecated: Boolean! = false): [__EnumValue!] inputFields(includeDeprecated: Boolean! = false): [__InputValue!] ofType: __Type isOneOf: Boolean }
+type __Field { name: String! description: String args(includeDeprecated: Boolean! = false): [__InputValue!]! type: __Type! isDeprecated: Boolean! deprecationReason: String }
+type __InputValue { name: String! description: String type: __Type! defaultValue: String isDeprecated: Boolean! deprecationReason: String }
+type __EnumValue { name: String! description: String isDeprecated: Boolean! deprecationReason: String }
+type __Directive { name: String! description: String isRepeatable: Boolean! locations: [__DirectiveLocation!]! args(includeDeprecated: Boolean! = false): [__InputValue!]! }
+
+"""
+}

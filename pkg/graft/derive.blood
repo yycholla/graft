@@ -1,0 +1,442 @@
+namespace graft
+
+/// `id`, `scalar` and `expose: true` expose a field, and `expose: false` always
+/// keeps it out. Documentation never exposes one. `description` also belongs on
+/// the type.
+pub struct ObjectAttrs {
+    pub id: bool = false,
+    pub expose: bool = false,
+    pub scalar: str = "",
+    pub description: str = "",
+    /// The deprecation reason.
+    pub deprecated: str = "",
+    /// On the type: publish the `///` comments of the type and its exposed
+    /// fields. A `description` wins over the comment, also when it is empty.
+    pub docs: bool = false,
+}
+
+/// Like `ObjectAttrs`. `one_of: true` on the type requires exactly one member,
+/// so every exposed field must be an `Option`.
+pub struct InputAttrs {
+    pub id: bool = false,
+    pub expose: bool = false,
+    pub scalar: str = "",
+    pub description: str = "",
+    /// The deprecation reason. The field must be an `Option`.
+    pub deprecated: str = "",
+    pub one_of: bool = false,
+    pub docs: bool = false,
+}
+
+@deriver(graft.derive_object, attrs: graft.ObjectAttrs, outputs: ["default", "impl graft.QueryOutput for {T}"], uses: [
+    graft.describe_field, graft.describe_object, graft.encode_output,
+    graft.encode_id, graft.encode_optional_id, graft.derived_field,
+    graft.Property, graft.projected, graft.string_value, graft.bool_value,
+    graft.id_value, graft.int_value, graft.optional_value, graft.json_value,
+    graft.QueryOutput, graft.model_output, graft.project_output,
+    graft.documented_field, graft.documented_object,
+    graft.float_value, graft.optional_float, graft.enum_field,
+])
+pub trait Object {
+    fn description() -> ObjectType
+    fn scalar_json(row: Self) -> Vec<str>
+    fn project(row: Self) -> std.json.Value
+}
+
+pub fn describe_field(name: str, scalar: str, required: bool) -> Field {
+    Field { name: name.clone(), ty: TypeRef { name: scalar.clone(), required } }
+}
+
+pub fn derived_field(move field: Field, move variants: Vec<str>, string_backed: bool) -> Field {
+    field.variants = move variants
+    field.string_backed = string_backed
+    field
+}
+
+/// Give a field the values and documentation of a derived enum.
+pub fn enum_field<E: Enum>(move field: Field) -> Field {
+    let def = E.enum_type()
+    field.variants = def.values.clone()
+    field.enum_type = .Some(def)
+    field
+}
+
+pub fn enum_input<E: Enum>(move input: Input) -> Input {
+    let def = E.enum_type()
+    input.variants = def.values.clone()
+    input.enum_type = .Some(def)
+    input
+}
+
+pub fn derived_input(name: str, scalar: str, required: bool, move variants: Vec<str>) -> Input {
+    let field = describe_input_field(name, scalar, required)
+    field.variants = move variants
+    field
+}
+
+// Derived code passes an empty string for "none".
+priv fn given(text: str) -> Option<str> {
+    if text.is_empty() { return .None }
+    .Some(text.clone())
+}
+
+pub fn documented_field(move field: Field, description: str, deprecated: str) -> Field {
+    field.description = given(description)
+    field.deprecated = given(deprecated)
+    field
+}
+
+pub fn documented_input(move input: Input, description: str, deprecated: str) -> Input {
+    input.description = given(description)
+    input.deprecated = given(deprecated)
+    input
+}
+
+pub fn documented_object(move object: ObjectType, description: str) -> ObjectType {
+    object.description = given(description)
+    object
+}
+
+pub fn documented_input_type(move object: InputObject, description: str, one_of: bool) -> InputObject {
+    object.description = given(description)
+    object.one_of = one_of
+    object
+}
+
+pub fn describe_object(name: str, move fields: Vec<Field>) -> ObjectType {
+    ObjectType { name: name.clone(), fields }
+}
+
+pub fn encode_output<T: std.Json>(value: T) -> str {
+    std.json.encode(value)
+}
+
+pub fn encode_id(value: i64) -> str {
+    std.json.encode("$value")
+}
+
+pub fn encode_optional_id(value: Option<i64>) -> str {
+    if value is .Some(id) { return encode_id(id) }
+    "null"
+}
+
+/// An input whose Blood type derives `InputType`. Register that type's
+/// `input_type()` with the schema. Only the name is read, so types may be recursive.
+pub fn nested_input<T: InputType>(name: str, required: bool) -> Input {
+    describe_input_field(name, T.input_name(), required)
+}
+
+/// Input fields have their own opt-in annotations. Output exposure is independent.
+/// The derive also reads the type as a resolver argument. Clients cannot set an
+/// unexposed member, so it must have a default or be an `Option`.
+@deriver(graft.derive_input, attrs: graft.InputAttrs, outputs: ["default", "impl graft.ArgumentValue for {T}"], uses: [
+    graft.derived_input, graft.list_argument, graft.describe_input,
+    graft.documented_input_type, graft.documented_input, graft.nested_input,
+    graft.enum_input, graft.read_argument, graft.read_json_argument,
+    graft.ArgumentValue, graft.has_member, std.Option,
+])
+pub trait InputType {
+    fn input_type() -> InputObject
+
+    /// Must equal `input_type().name`. Override it when a hand-written type
+    /// refers to itself.
+    fn input_name() -> str { Self.input_type().name.clone() }
+}
+
+/// A boxed input is the same GraphQL type, so a type may hold itself.
+impl<T: InputType> InputType for Box<T> {
+    fn input_type() -> InputObject { T.input_type() }
+    fn input_name() -> str { T.input_name() }
+}
+
+pub fn has_member(args: std.json.Value, name: str) -> bool {
+    args.get_view(name).is_some()
+}
+
+pub fn describe_input_field(name: str, scalar: str, required: bool) -> Input {
+    Input { name: name.clone(), ty: TypeRef { name: scalar.clone(), required } }
+}
+
+pub fn describe_input(name: str, move fields: Vec<Input>) -> InputObject {
+    InputObject { name: name.clone(), fields }
+}
+
+pub fn derive_input(s: std.meta.Schema) -> std.meta.DerivePlan {
+    derive_shape(s, .Input)
+}
+
+pub fn derive_object(s: std.meta.Schema) -> std.meta.DerivePlan {
+    derive_shape(s, .Object)
+}
+
+@derive(Copy)
+priv enum Shape { Object, Input, Arguments }
+
+priv fn wrapped(s: std.meta.Schema, ty: std.meta.Ty, path: str) -> Option<std.meta.Ty> {
+    let .Named { def, args } = s.types[ty.id] else { return .None }
+    let named = std.meta.def_info(s, def)
+    if named.generic_path != path && named.path != path { return .None }
+    if args.len() == 1 { return .Some(args[0]) }
+    if named.type_args.len() == 1 { return .Some(named.type_args[0]) }
+    .None
+}
+
+/// What a derive publishes about one element.
+priv struct Notes {
+    priv description: str,
+    priv deprecated: str = "",
+}
+
+// Comments may hold internal remarks, so `docs: true` on the type must publish them.
+priv fn read_notes(attrs: Vec<std.meta.AttrArg>, doc: str, docs: bool) -> Notes fails { std.meta.Refused } {
+    let deprecated = std.meta.attr_str(attrs, "deprecated", "")?
+    if deprecated.is_empty() && std.meta.has_attr(attrs, "deprecated")? {
+        fail std.meta.Refused { field: "", reason: "expected a deprecation reason" }
+    }
+    let fallback = if docs { doc.trim().clone() } else { "" }
+    Notes { description: std.meta.attr_str(attrs, "description", fallback)?, deprecated }
+}
+
+// Each type accepts its own attributes in its header.
+priv fn check_header(shape: Shape, header: Vec<std.meta.AttrArg>) fails { std.meta.Refused } {
+    for a in header {
+        let known = match shape {
+            .Object => a.key == "description" || a.key == "docs",
+            .Input => a.key == "description" || a.key == "docs" || a.key == "one_of",
+            .Arguments => a.key == "docs",
+        }
+        if known { continue }
+        let reason = match shape {
+            _ if a.key == "deprecated" => "a type cannot be deprecated: deprecate the fields that use it",
+            .Object => "only description and docs belong on the type",
+            .Input => "only description, docs and one_of belong on the type",
+            .Arguments if a.key == "description" => "an argument record is not part of the schema: describe its fields",
+            .Arguments => "only docs belongs on the type",
+        }
+        fail std.meta.Refused { field: "", reason }
+    }
+}
+
+// Exposure is never implied by documentation, and an explicit false wins.
+priv fn exposed(shape: Shape, attrs: Vec<std.meta.AttrArg>) -> bool fails { std.meta.Refused } {
+    if shape is .Arguments { return true }
+    if std.meta.has_attr(attrs, "expose")? { return std.meta.attr_bool(attrs, "expose")? }
+    if std.meta.attr_bool(attrs, "id")? || std.meta.attr_str(attrs, "scalar", "")? != "" { return true }
+    if std.meta.has_attr(attrs, "description")? || std.meta.has_attr(attrs, "deprecated")? {
+        fail std.meta.Refused { field: "", reason: "documentation does not expose a field: add expose: true, or expose: false to keep it out" }
+    }
+    false
+}
+
+// Build the record, then overwrite each default whose member the client sent.
+priv fn filled_struct(mut b: std.meta.Builder, s: std.meta.Schema, move bindings: Vec<std.meta.FieldInit>, defaulted: Vec<std.meta.FieldInit>, row: std.meta.Expr) -> std.meta.Expr fails { std.meta.Refused } {
+    let model = std.meta.named_ty(mut b, s.target)
+    let bound = std.meta.push_expr(mut b, .StructInit { ty: s.target, type_args: [], fields: bindings })
+    if !defaulted.is_empty() {
+        let item = std.meta.local(mut b, "item")
+        let steps: Vec<std.meta.Expr> = []
+        for d in defaulted {
+            let place = std.meta.field_expr(mut b, item, d.name)
+            let set = std.meta.push_expr(mut b, .Assign { place, value: d.value })
+            steps.push(quote { if $(std.meta.declared_use(s, "graft.has_member")?)($row, $(d.name)) { $set } })
+        }
+        let filled = std.meta.block_tail(mut b, steps, item)
+        bound = std.meta.let_expr(mut b, "item", model, bound, filled)
+    }
+    bound
+}
+
+priv fn derive_shape(s: std.meta.Schema, shape: Shape) -> std.meta.DerivePlan {
+    shape_plan(s, shape) catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn shape_plan(s: std.meta.Schema, shape: Shape) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let input = !(shape is .Object)
+    let bindings: Vec<std.meta.FieldInit> = []
+    let info = std.meta.def_info(s, s.target)
+    let fields = match info.shape {
+        .Struct { linear: false, fields } => fields,
+        _ => return .Refuse { field: "", reason: "expected a non-linear struct" },
+    }
+    let header = std.meta.def_attrs(s, s.target)
+    check_header(shape, header)?
+    let docs = std.meta.attr_bool(header, "docs")?
+    let about = read_notes(header, info.doc, docs)?
+    let one_of = std.meta.attr_bool(header, "one_of")?
+    let b = std.meta.builder(s)
+    let specs: Vec<std.meta.Expr> = []
+    let values: Vec<std.meta.Expr> = []
+    let properties: Vec<std.meta.Expr> = []
+    // Members that keep their declared default when the client omits them.
+    let defaulted: Vec<std.meta.FieldInit> = []
+    let row = std.meta.param(mut b, 0)
+    for f in fields {
+        let name = f.name.clone()
+        let expose = exposed(shape, f.attrs) catch {
+            std.meta.Refused { reason, .. } => fail std.meta.Refused { field: name.clone(), reason },
+        }
+        if std.meta.has_attr(f.attrs, "one_of")? || std.meta.has_attr(f.attrs, "docs")? {
+            return .Refuse { field: name, reason: if input { "docs and one_of belong on the type" } else { "docs belongs on the type" } }
+        }
+        let has_default = !(f.default is .Required)
+        if !expose {
+            // Clients cannot set this member, so the binding must know its value.
+            if input && !has_default {
+                if wrapped(s, f.ty, "std.Option").is_none() {
+                    return .Refuse { field: name, reason: "an unexposed input member needs a default, because clients cannot set it" }
+                }
+                let none = std.meta.enum_unit(mut b, std.meta.declared_use(s, "std.Option")?, "None")
+                bindings.push(std.meta.FieldInit { name, value: none })
+            }
+            continue
+        }
+        let id = std.meta.attr_bool(f.attrs, "id")?
+        let custom = std.meta.attr_str(f.attrs, "scalar", "")?
+        if f.name.starts_with("__") || (custom != "" && (id || builtin(custom))) {
+            return .Refuse { field: f.name.clone(), reason: "reserved field or conflicting scalar mapping" }
+        }
+        let ty = f.ty
+        let wrappers: Vec<bool> = []
+        let required = true
+        loop {
+            required = true
+            if wrapped(s, ty, "std.Option") is .Some(inner) {
+                required = false
+                ty = inner
+            }
+            if !input { break }
+            let .Some(item) = wrapped(s, ty, "std.Vec") else { break }
+            wrappers.push(required)
+            ty = item
+        }
+        let nested = false
+        let unit_enum = false
+        let string_backed = s.types[ty.id] is .Str
+        let scalar = match s.types[ty.id] {
+            .Str if !id => if custom == "" { "String" } else { custom.clone() },
+            .Scalar { kind: .I64 } if id => "ID",
+            .Str if id && shape is .Arguments => "ID",
+            .Named { def, .. } if !id && custom == "" => {
+                let named = std.meta.def_info(s, def)
+                nested = input && named.shape is .Struct { linear: false, .. }
+                unit_enum = !nested
+                if unit_enum {
+                    let .Enum { linear: false, variants } = named.shape else {
+                        return .Refuse { field: f.name.clone(), reason: "expected a unit enum" }
+                    }
+                    for v in variants {
+                        if v.private || !v.fields.is_empty() {
+                            return .Refuse { field: f.name.clone(), reason: "expected public unit variants" }
+                        }
+                    }
+                }
+                named.name.clone()
+            },
+            .Bool if !id => if custom == "" { "Boolean" } else { custom.clone() },
+            .Scalar { .. } if custom != "" => custom.clone(),
+            .Scalar { kind: .I32 } if !id && custom == "" => "Int",
+            .Scalar { kind: .F64 } if !id && custom == "" => "Float",
+            _ => return .Refuse { field: f.name.clone(), reason: "expected str, bool, i32, f64, explicit i64 ID, unit enum, custom scalar or Option of one" },
+        }
+        let notes = read_notes(f.attrs, f.doc, docs) catch {
+            std.meta.Refused { reason, .. } => fail std.meta.Refused { field: name.clone(), reason },
+        }
+        let noted = notes.description != "" || notes.deprecated != ""
+        if input {
+            let optional = if wrappers.is_empty() { !required } else { !wrappers[0] }
+            if !optional && (one_of || notes.deprecated != "") {
+                return .Refuse { field: name, reason: "a deprecated input or a one_of member must be an Option" }
+            }
+            // A codec may map any number type, and JSON reads them all.
+            let direct = custom == "" || !(s.types[ty.id] is .Scalar { .. })
+            let reader = std.meta.declared_use(s, if direct { "graft.read_argument" } else { "graft.read_json_argument" })?
+            let value: std.meta.Expr = quote { $reader::<$(f.ty)>($row, $name)? }
+            let binding = std.meta.FieldInit { name: name.clone(), value }
+            if has_default { defaulted.push(binding) } else { bindings.push(binding) }
+            let spec: std.meta.Expr = quote { $(s.uses[0])($name, $scalar, $required, []) }
+            if unit_enum { spec = quote { $(std.meta.declared_use(s, "graft.enum_input")?)::<$ty>($spec) } }
+            if nested { spec = quote { $(std.meta.declared_use(s, "graft.nested_input")?)::<$ty>($name, $required) } }
+            while !wrappers.is_empty() {
+                let outer = wrappers.pop() ?? false
+                spec = quote { $(s.uses[1])($spec, $outer) }
+            }
+            if noted { spec = quote { $(std.meta.declared_use(s, "graft.documented_input")?)($spec, $(notes.description), $(notes.deprecated)) } }
+            specs.push(spec)
+            continue
+        }
+        let spec: std.meta.Expr = quote { $(s.uses[5])($(s.uses[0])($name, $scalar, $required), [], $string_backed) }
+        if unit_enum { spec = quote { $(s.uses[21])::<$ty>($spec) } }
+        if noted { spec = quote { $(s.uses[17])($spec, $(notes.description), $(notes.deprecated)) } }
+        specs.push(spec)
+        let direct = match s.types[ty.id] {
+            .Str => 8u64,
+            .Bool => 9u64,
+            .Scalar { kind: .I64 } if id => 10u64,
+            .Scalar { kind: .I32 } => 11u64,
+            .Scalar { kind: .F64 | .F32 } => if required { 19u64 } else { 20u64 },
+            _ => 13u64,
+        }
+        let convert = s.uses[direct]
+        let value: std.meta.Expr = if required || direct >= 13 {
+            quote { $convert($row.$(f.name)) }
+        } else {
+            let pointer = std.meta.push_expr(mut b, .Def { target: convert })
+            quote { $(s.uses[12])($row.$(f.name), $pointer) }
+        }
+        properties.push(quote { $(s.uses[6]) { name: $name, value: $value } })
+        let converter = if !id { s.uses[2] } else if required { s.uses[3] } else { s.uses[4] }
+        values.push(quote { $converter($row.$(f.name)) })
+    }
+    if shape is .Arguments {
+        let args: std.meta.Expr = quote { [..$specs] }
+        let bind = filled_struct(mut b, s, move bindings, defaulted, row)?
+        return std.meta.emit(b, [
+            std.meta.ImplFn { name: "arguments", overflow: .Default, body: args },
+            std.meta.ImplFn { name: "bind", overflow: .Default, body: bind },
+        ])
+    }
+    let describe = if input { s.uses[2] } else { s.uses[1] }
+    let description: std.meta.Expr = quote { $describe($(info.name), [..$specs]) }
+    if input {
+        if about.description != "" || one_of {
+            description = quote { $(s.uses[3])($description, $(about.description), $one_of) }
+        }
+        if specs.is_empty() { return .Refuse { field: "", reason: "mark at least one input field" } }
+        let model = std.meta.named_ty(mut b, s.target)
+        let named: std.meta.Expr = quote { $(info.name) }
+        let bound = filled_struct(mut b, s, move bindings, defaulted, row)?
+        // The value, or `.None` when one member does not fit.
+        let option = std.meta.declared_use(s, "std.Option")?
+        let some: std.meta.Expr = quote { $option.Some($bound) }
+        let none = std.meta.enum_unit(mut b, option, "None")
+        let other = std.meta.wild_pat(mut b)
+        let arm = std.meta.arm(mut b, other, none)
+        let read = std.meta.push_expr(mut b, .Try { body: some, arms: [arm], pass_on: false })
+        return std.meta.items(b, [
+            .Impl { trait_def: s.trait_def, self_type: model, fns: [
+                std.meta.ImplFn { name: "input_type", overflow: .Default, body: description },
+                std.meta.ImplFn { name: "input_name", overflow: .Default, body: named },
+            ] },
+            .Impl { trait_def: std.meta.declared_use(s, "graft.ArgumentValue")?, self_type: model, fns: [
+                std.meta.ImplFn { name: "read", overflow: .Default, body: read },
+            ] },
+        ])
+    }
+    if about.description != "" { description = quote { $(s.uses[18])($description, $(about.description)) } }
+    let projection: std.meta.Expr = quote { $(s.uses[7])([..$properties]) }
+    let values_body: std.meta.Expr = quote { [..$values] }
+    let model = std.meta.named_ty(mut b, s.target)
+    let output_type: std.meta.Expr = quote { $(s.uses[15])::<$model>($(info.path)) }
+    let output: std.meta.Expr = quote { $(s.uses[16])::<$model>($row) }
+    std.meta.items(b, [
+        .Impl { trait_def: s.trait_def, self_type: model, fns: [
+            std.meta.ImplFn { name: "description", overflow: .Default, body: description },
+            std.meta.ImplFn { name: "project", overflow: .Default, body: projection },
+            std.meta.ImplFn { name: "scalar_json", overflow: .Default, body: values_body },
+        ] },
+        .Impl { trait_def: s.uses[14], self_type: model, fns: [
+            std.meta.ImplFn { name: "output_type", overflow: .Default, body: output_type },
+            std.meta.ImplFn { name: "output", overflow: .Default, body: output },
+        ] },
+    ])
+}

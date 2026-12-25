@@ -1,0 +1,33 @@
+namespace graphed
+
+/// Trusted application predicates use alias t and bound values. Deny is the
+/// empty relation. An empty predicate is never treated as permission.
+pub enum RowScope {
+    Deny,
+    All,
+    Where { predicate: sql.Query },
+}
+
+pub service SqlAccess {
+    fn rows(model: str) -> RowScope from {}
+}
+
+/// Explicit opt-in for public datasets and trusted test fixtures.
+pub layer Unrestricted: graft.Access, SqlAccess {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+    fn rows(model: str) -> RowScope { .All }
+}
+
+priv fn scoped_where(base: sql.Query, scope: RowScope) -> sql.Query fails { sql.Error } {
+    if base.is_empty() || !base.is_ok() { fail .Usage }
+    match scope {
+        .All => sql"WHERE ($base)",
+        .Deny => sql"WHERE ($base) AND FALSE",
+        .Where { predicate } => {
+            if predicate.is_empty() || !predicate.is_ok() { fail .Usage }
+            sql"WHERE ($base) AND ($predicate)"
+        },
+    }
+}

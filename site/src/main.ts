@@ -91,6 +91,7 @@ function batches(engine: Engine) {
   const range = $<HTMLInputElement>("#count")
   const show = () => {
     $("#count-value").textContent = range.value
+    range.parentElement!.style.setProperty("--at", String(range.valueAsNumber - 1))
     $("#calls").innerHTML = calls(engine.run(batching(Number(range.value))))
   }
   range.disabled = false

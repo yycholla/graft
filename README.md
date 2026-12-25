@@ -978,9 +978,47 @@ provide { MemberReads, TenantWrites(tenant), SqlTransaction, NoteGraph.Routes, P
 - Update and delete also apply `SqlAccess` and skip soft-deleted rows. A missing row and a row outside the scope both report `Not found`.
 - The policy does not check rows referenced by a foreign key. Validate those in the predicate or with a composite foreign key.
 
+### Many rows and upserts
+
+Four more kinds of write change several rows, or either create or update one row. Each is one statement that changes everything or nothing.
+
+```blood
+@PgGraph(write: "createMany") pub createNotes: NoteRow,
+@PgGraph(write: "updateMany", limit: 200) pub updateNotes: NoteRow,
+@PgGraph(write: "deleteMany") pub deleteNotes: NoteRow,
+@PgGraph(write: "upsert", conflict: "tenantId,slug") pub saveNote: NoteRow,
+```
+
+```graphql
+createNotes(input: [NoteRowCreateInput!]!): [NoteRow!]
+updateNotes(filter: NoteRowFilter!, input: NoteRowUpdateInput!): NoteRowBatch
+deleteNotes(filter: NoteRowFilter!): NoteRowBatch
+saveNote(input: NoteRowCreateInput!): NoteRow
+
+type NoteRowBatch { count: Int!  items: [NoteRow!]! }
+```
+
+The policy must also allow the kind. The default is no, so a policy from before these writes refuses them with `FORBIDDEN`.
+
+```blood
+fn broad(model: str, write: BroadWrite) -> bool { model == "NoteRow" && write != .DeleteMany }
+```
+
+- `write_rows` then runs once per statement, with `.Create`, `.Update` or `.Delete`. An upsert asks for both `.Create` and `.Update` and needs both. Check that your policy understands `args`: `input` is a list for `createMany`, and a `filter` replaces the row keys. A predicate that counts stored rows does not see the other rows of the same statement.
+- `assign` also runs once per statement. Only `key` columns of `createMany` get a value for each row.
+- One write changes at most 1,000 rows. Set `limit` from 1 to 10,000 to change that. More rows report `LIMIT_EXCEEDED` and change nothing. The [request limits](#request-limits) apply as well.
+- `createMany` returns rows in input order and needs PostgreSQL 17 or later. All rows must give the same fields, because an omitted field takes the database default. One refused row refuses all of them.
+- `updateMany` and `deleteMany` need a column with `filter: true` or a `filterable` relationship. `SqlAccess.queryable` applies to the [filter](#filters-sorting-and-cursors) as it does for reads. Rows outside the read or write scope do not match and are not counted. If the change would move any row out of the write scope, nothing changes and the write reports `Forbidden`.
+- A filter that matches every row by its form, such as `{}` or `{not: {or: []}}`, reports `BAD_USER_INPUT`. Graft does not recognize every such condition, for example `{or: [{points: {gt: 0}}, {points: {lte: 0}}]}`. The limit still applies.
+- `conflict` names the Blood fields of a unique index. Each must be required and set on create. With `deleted` set, the index may cover only live rows (`WHERE deleted_at IS NULL`), so that a deleted row does not block a new one. An upsert never restores a deleted row.
+- On a conflict, an upsert changes the given fields that have `update: true`, and the columns assigned on update. Other given fields only apply to a new row.
+- The stored row must be readable and inside the update scope. Otherwise the upsert reports `Forbidden`, without saying whether the row belongs to someone else, is deleted or was refused. The caller can still conclude that the value is taken. Put the tenant column into the unique index to prevent that. A conflict with any other unique index reports `CONFLICT`.
+
+[Offline tests](pkg/graphed/broad_tests.blood) and the [live check](tools/writes.blood.in) cover two tenants, rollback, order, limits and races.
+
 ### Behavior
 
-- Each write is one statement with a single bound JSON object for input values. PostgreSQL casts them to the table's column types. Other SQL text comes from validated identifiers and trusted predicates.
+- Each write is one statement with a single bound JSON object for input values, or a list of them for `createMany`. An upsert binds a second object with its changes. PostgreSQL casts them to the table's column types. Other SQL text comes from validated identifiers and trusted predicates.
 - Writes return the stored row through `RETURNING`, and selections can include relationships.
 - With `deleted` set, delete stores `now()` in that column. Otherwise it removes the row.
 - Failures are nullable field errors: `Constraint violation` with the code `CONFLICT` for unique, foreign key and check failures, and `Database write failed` with `DATABASE_ERROR` for other database errors. A write that matches no permitted row reports `Not found` with `NOT_FOUND`. Use `execute_atomic` to roll back the whole operation on any error.

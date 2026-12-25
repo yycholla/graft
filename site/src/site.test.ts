@@ -3,6 +3,7 @@ import {readers, record} from "../records"
 import {access, batching, examples, mutation, snoop} from "./demos"
 import {Engine} from "./engine"
 import {highlight} from "./highlight"
+import {bough, grow, limb, stamp} from "./limb"
 import {stalk, stalker, WAIT} from "./stalker"
 import {lines, snooping} from "./parts"
 import {fields, graft, prune} from "./query"
@@ -40,7 +41,7 @@ test("the same filter finds only what each reader may read, on PostgreSQL", asyn
   expect(ada).toEqual(["Cox's Orange Pippin"])
   expect(head).toEqual(["Cox's Orange Pippin", "Bramley's Seedling", "Egremont Russet"])
   // The page marks the policy in the SQL, and shows every tree it knows of.
-  expect(snooping(answers[1]!).sql).toContain('<b class="stamp">AND (t.author = $2)</b>')
+  expect(snooping(answers[1]!).sql).toMatch(/<b class="stamp">AND \(t\.author = \$2\)<svg/)
   expect(snooping(answers[1]!).table.match(/not found/g)!.length).toBe(2)
   expect(snooping(answers[2]!).table).not.toContain("not found")
   const {text} = answers[1]!.sql[0]!
@@ -77,6 +78,19 @@ test("parentheses, strings and comments do not confuse the field finder", () => 
 test("highlighting keeps the text", () => {
   const text = `@derive(a.B) fn x() -> str { "<&>" } // done`
   expect(highlight(text, "blood").replace(/<\/?i[^>]*>/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&")).toBe(text)
+})
+
+test("branches keep their shape, and every highlight and tab gets one", () => {
+  expect(stamp("saved")).toBe(stamp("saved"))
+  expect(limb("null", true, "a")).not.toBe(limb("null", true, "b"))
+  for (let n = 1; n <= 200; n++) {
+    const text = n.toString(36).repeat(1 + n % 14)
+    for (const cut of [false, true]) expect(limb(text, cut)).toMatch(/^<svg [^>]+>(<path[^>]* d="(M\d+ \d+h\d+v1h-\d+z)+"\/>)+<\/svg>$/)
+  }
+  expect(bough("modes", ["one", "two"]).join("")).not.toContain("NaN")
+  const page = grow('<a class="stamp" href="#x">roots</a> <div class="tabs" role="tablist" id="t"><button>a</button><button>b</button></div>')
+  expect(page).toContain(`roots${limb("roots")}</a>`)
+  expect(page.match(/class="bough"/g)!.length).toBe(2)
 })
 
 test("the forest fills its frame, and fog clears where the cursor was", () => {

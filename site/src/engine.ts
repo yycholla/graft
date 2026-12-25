@@ -8,6 +8,8 @@ export type Report = {
   calls: {field: string; parents: number}[]
   unions: {tree: number; variety: string}[]
 }
+export type Found = {id: number; variety: string}[]
+export type Search = {body: Body; sql: {text: string; values: string[]}[]}
 export type Branch = {
   path: string; label: string; value: string
   kind: "limb" | "fruit" | "cut" | "trunk" | "root"
@@ -24,6 +26,7 @@ type Exports = {
   blood_alloc(size: number, align: number): number
   blood_free(at: number, size: number): void
   orchard_run(q: number, ql: number, v: number, vl: number, w: number, wl: number, atomic: number, out: number, cap: number): number
+  orchard_search(q: number, ql: number, w: number, wl: number, r: number, rl: number, out: number, cap: number): number
   orchard_sdl(out: number, cap: number): number
   orchard_grow(data: number, len: number, w: number, h: number, reach: number, out: number, cap: number): number
   orchard_print(b: number, bl: number, w: number, px: number, pl: number, d: number, dl: number, l: number, ll: number): void
@@ -76,6 +79,12 @@ export class Engine {
   run(query: string, {variables = "{}", viewer = "" as Viewer, atomic = false} = {}): Report {
     return JSON.parse(this.ask([query, variables, viewer], (a, out) =>
       this.x.orchard_run(a[0]!, a[1]!, a[2]!, a[3]!, a[4]!, a[5]!, atomic ? 1 : 0, out, REPLY)))
+  }
+
+  /** Asks the PostgreSQL graph. `rows` is what the database answers. */
+  search(query: string, viewer: Viewer, rows: Found = []): Search {
+    return JSON.parse(this.ask([query, viewer, JSON.stringify(rows)], (a, out) =>
+      this.x.orchard_search(a[0]!, a[1]!, a[2]!, a[3]!, a[4]!, a[5]!, out, REPLY)))
   }
 
   sdl() { return this.ask([], (_, out) => this.x.orchard_sdl(out, REPLY)) }

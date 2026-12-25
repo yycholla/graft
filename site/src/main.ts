@@ -1,8 +1,8 @@
-import {access, batching, chips, examples, mutation, type Example} from "./demos"
-import {Engine, type Json, type Viewer} from "./engine"
+import {access, batching, chips, examples, mutation, snoop, type Example} from "./demos"
+import {Engine, type Found, type Json, type Viewer} from "./engine"
 import {highlight, type Lang} from "./highlight"
 import {night} from "./night"
-import {calls, orchard, problems, response} from "./parts"
+import {calls, orchard, problems, response, snooping} from "./parts"
 import {fields, graft, prune} from "./query"
 import {Tree} from "./tree"
 
@@ -102,6 +102,16 @@ function policies(engine: Engine) {
   tabs($("#viewers"), who => { $("#orchard").innerHTML = orchard(all, engine.run(access, {viewer: who as Viewer})) })
 }
 
+function filters(engine: Engine) {
+  // The build ran each reader's SQL on PostgreSQL and left the rows here.
+  const found: Record<string, Found> = JSON.parse($("#found").textContent!)
+  tabs($("#readers"), who => {
+    const {table, sql} = snooping(engine.search(snoop, who as Viewer, found[who]))
+    $("#snoop").innerHTML = table
+    $("#snoop-sql").innerHTML = sql
+  })
+}
+
 function mutations(engine: Engine) {
   const old = Array.from({length: 7}, (_, i) => [i, [i]])
   const trees = [1, 3].map(id => ({id, tree: new Tree(engine, $(`#graft-${id}`), {labels: 0, reach: .36})}))
@@ -145,7 +155,7 @@ try {
   const engine = await Engine.load(await reply.arrayBuffer())
   night(engine, $<HTMLCanvasElement>("#night"), $<HTMLButtonElement>("#still"))
   await document.fonts.ready
-  for (const demo of [hero, batches, policies, mutations]) demo(engine)
+  for (const demo of [hero, batches, policies, filters, mutations]) demo(engine)
   document.documentElement.dataset.live = ""
 } catch (error) {
   console.error(error)

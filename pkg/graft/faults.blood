@@ -12,6 +12,12 @@ pub const OPERATION_FAILED: str = "OPERATION_RESOLUTION_FAILURE"
 pub const BAD_USER_INPUT: str = "BAD_USER_INPUT"
 /// The transport could not read the request.
 pub const BAD_REQUEST: str = "BAD_REQUEST"
+/// The server does not know the hash of a persisted query. Send its text too.
+pub const PERSISTED_QUERY_NOT_FOUND: str = "PERSISTED_QUERY_NOT_FOUND"
+/// The endpoint does not look up persisted queries. Send the text only.
+pub const PERSISTED_QUERY_NOT_SUPPORTED: str = "PERSISTED_QUERY_NOT_SUPPORTED"
+/// The endpoint runs only documents that the application listed.
+pub const PERSISTED_QUERY_NOT_IN_LIST: str = "PERSISTED_QUERY_NOT_IN_LIST"
 /// The access policy refused.
 pub const FORBIDDEN: str = "FORBIDDEN"
 /// The row does not exist, or the caller may not know that it does.

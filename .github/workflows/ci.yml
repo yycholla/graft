@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BLOOD_NO_VERDICT_CACHE: 1
+
+jobs:
+  verify:
+    name: Verify and ratchet
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: ./.github/actions/blood
+      - run: blood run gdev.main -- verify
+
+  postgres:
+    name: Live PostgreSQL
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: ./.github/actions/blood
+      - run: docker compose -f tools/compose.yml up -d --wait
+      - run: tools/check-writes.sh
+      - run: python3 tools/check-server.py
+        if: ${{ !cancelled() }}
+      - run: python3 tools/check-live.py
+        if: ${{ !cancelled() }}
+      - run: docker compose -f tools/compose.yml logs
+        if: failure()
+
+  streams:
+    name: HTTP subscriptions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: ./.github/actions/blood
+      - run: python3 tools/check-streams.py
+
+  site:
+    name: Website
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run: {working-directory: site}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: ./.github/actions/blood
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+        with: {working_directory: site}
+      - run: bun install --frozen-lockfile
+      - run: bun run build
+      - run: bun run check
+      - run: bun test
+
+  explorer:
+    name: Desktop explorer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      WGPU_VERSION: v29.0.1.1
+      WGPU_SHA256: 95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: ./.github/actions/blood
+      - name: Install window libraries
+        run: |
+          sudo apt-get update
+          # Blood's ui package uses #embed, which needs Clang 19.
+          sudo apt-get install -y --no-install-recommends clang-19 libwayland-dev libxkbcommon-dev libxcb1-dev \
+            libxcb-randr0-dev libharfbuzz-dev libfontconfig-dev libfreetype-dev libdbus-1-dev
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/wgpu.zip" \
+            "https://github.com/gfx-rs/wgpu-native/releases/download/$WGPU_VERSION/wgpu-linux-x86_64-release.zip"
+          echo "$WGPU_SHA256  $RUNNER_TEMP/wgpu.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/wgpu.zip" -d "$HOME/.local/wgpu-native"
+          echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
+      - run: apps/explorer/build
+      - run: apps/explorer/build --app examples/library
+      # Blood leaves out window libraries that it cannot find, and still builds.
+      - name: Check that the window is linked in
+        run: |
+          for program in graft-explorer graft-library; do
+            for library in wgpu_native wayland-client xcb xkbcommon harfbuzz fontconfig freetype; do
+              readelf -d ".blood/$program" | grep -q "lib$library\.so" || { echo "$program lacks $library"; exit 1; }
+            done
+          done

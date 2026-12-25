@@ -233,12 +233,19 @@ priv fn proposed_check(payload: str, allowed: RowScope) -> sql.Query fails { sql
     sql"EXISTS (SELECT 1 FROM jsonb_populate_record(t.*, $payload::jsonb) AS t $check)"
 }
 
-// jsonb_populate_record casts each value to the table's own column type, so
-// UUID, enum and timestamp columns need no per-column cast.
+/// A row of the table with only nulls, for jsonb_populate_record to fill in. It
+/// casts each value to the table's own column type, so UUID, enum and timestamp
+/// columns need no per-column cast.
+///
+/// `NULL::table` would do the same, but PostgreSQL then checks the columns that
+/// are left out too, and refuses a null in a NOT NULL domain. The expression
+/// reads nothing, so the role needs no privilege for it.
+priv fn blank_row(relation: str) -> sql.Query { sql.frag("ROW((NULL::$relation).*)::$relation") }
+
 priv fn write_query<T: PgModel>(plan: WritePlan, action: WriteAction, visible: RowScope, allowed: RowScope) -> sql.Query fails { sql.Error } {
     let relation = sql.frag(PgModel.pg_relation<T>())
     let payload = plan.payload
-    let row = sql"jsonb_populate_record(NULL::$relation, $payload::jsonb)"
+    let row = sql"jsonb_populate_record(${blank_row(PgModel.pg_relation<T>())}, $payload::jsonb)"
     let returning = sql.frag("RETURNING ${PgModel.pg_projection<T>()}")
     if action == .Create {
         let check = scoped_where(sql"TRUE", allowed)?

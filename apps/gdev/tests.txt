@@ -385,7 +385,7 @@ graphed.a generated graph publishes enum documentation
 graphed.a hard delete gives no event because no policy can be checked
 graphed.a matching database gives no problems in four bound statements
 graphed.a missing table is reported once and hides nothing else
-graphed.a not-null domain breaks filters and writes that leave it out
+graphed.a not-null domain matters only to a create without a default
 graphed.a policy without a topic refuses the subscription
 graphed.a refused column fails only where a query selects it
 graphed.a root and a relationship with one page type count separately

@@ -1169,7 +1169,7 @@ fn broad(model: str, write: BroadWrite) -> bool { model == "NoteRow" && write !=
 
 ### Behavior
 
-- Each write is one statement with a single bound JSON object for input values, or a list of them for `createMany`. An upsert binds a second object with its changes. PostgreSQL casts them to the table's column types. Other SQL text comes from validated identifiers and trusted predicates.
+- Each write is one statement with a single bound JSON object for input values, or a list of them for `createMany`. An upsert binds a second object with its changes. PostgreSQL casts them to the table's column types. Columns that an input leaves out are not checked, so a `NOT NULL` domain behaves like `NOT NULL` on the column. Other SQL text comes from validated identifiers and trusted predicates.
 - Writes return the stored row through `RETURNING`, and selections can include relationships.
 - With `deleted` set, delete stores `now()` in that column. Otherwise it removes the row.
 - Failures are nullable field errors: `Constraint violation` with the code `CONFLICT` for unique, foreign key and check failures, and `Database write failed` with `DATABASE_ERROR` for other database errors. A write that matches no permitted row reports `Not found` with `NOT_FOUND`. Use `execute_atomic` to roll back the whole operation on any error.
@@ -1207,7 +1207,6 @@ Each `PgProblem` has a `severity`, the `owner` and `field` in the graph, and a `
 | Error | Keys, filters and orders that PostgreSQL cannot compare without a cast. |
 | Error | Creates that leave out a `NOT NULL` column without a default, and writes to generated columns or read-only views. |
 | Error | Missing `USAGE`, `SELECT`, `INSERT`, `UPDATE` or `DELETE`, for the table or for each column. |
-| Error | Filters, cursors, writes and watches on a table with a `NOT NULL` domain that they leave out. PostgreSQL refuses the partial rows they are built from, even with a default. |
 | Warning | A `key` without a unique index, and relationship keys that no index starts with. |
 | Warning | Types that only fit some values, such as `bigint` read as `i32`. |
 

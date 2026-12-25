@@ -76,8 +76,6 @@ priv struct LiveColumn {
     priv oid: i64,
     priv builtin: bool,
     priv texty: bool,
-    // The type is a NOT NULL domain.
-    priv strict: bool,
     priv required: bool,
     priv filled: bool,
     priv fixed: bool,
@@ -218,9 +216,7 @@ priv fn check_routes(routes: Vec<PgRoute>) -> Vec<PgProblem> needs { sql.Db } fa
     let seen: Set<str> = Set.new()
     for route in routes {
         if seen.insert(route.model.name.clone()) { check_model(mut report, catalog, route) }
-        if broad_write(route.spec.write) is .Some(kind) { check_broad(mut report, catalog, route, kind) } else if write_action(route.spec.write) is .Some(action) { check_write(mut report, catalog, route, action) } else if route.spec.watch {
-            check_partial(mut report, catalog, table_id(route.relation), key_columns(route), route.spec.owner, route.spec.name, "reading a changed row")
-        } else {
+        if broad_write(route.spec.write) is .Some(kind) { check_broad(mut report, catalog, route, kind) } else if write_action(route.spec.write) is .Some(action) { check_write(mut report, catalog, route, action) } else if !route.spec.watch {
             check_read(mut report, catalog, route)
             if route.spec.owner != route.spec.query { check_edge(mut report, catalog, route, routes) }
         }
@@ -282,7 +278,7 @@ priv fn read_catalog(names: str) -> Catalog needs { sql.Db } fails { sql.Error }
     // System columns can be read too, but are never written.
     let columns = sql"""
         SELECT w.schema || '.' || w.relation AS id, a.attname::text AS name, format_type(a.atttypid, a.atttypmod) AS shown,
-            b.oid::bigint AS oid, b.builtin, b.texty, b.strict,
+            b.oid::bigint AS oid, b.builtin, b.texty,
             a.attnotnull OR b.strict OR EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k WHERE k.conrelid = c.oid AND k.contype = 'c'
                 AND k.convalidated AND k.conkey = ARRAY[a.attnum]
                 AND pg_get_expr(k.conbin, k.conrelid) = '(' || quote_ident(a.attname) || ' IS NOT NULL)') AS required,
@@ -452,7 +448,6 @@ priv fn check_model(mut r: Report, c: Catalog, route: PgRoute) {
         if live.required { r.add(.Error, model, "", "$id.${route.deleted} is never null, so `deleted` hides every row") }
     }
     for column in route.columns {
-        if column.filter { check_partial(mut r, c, id, [column.column.clone()], model, column.name, "this filter") }
         if !column.filter && !column.sort && !column.group && !column.aggregate { continue }
         let .Some(live) = c.columns.lookup("$id.${column.column}") else { continue }
         if column.filter || column.sort || column.group {
@@ -466,16 +461,6 @@ priv fn check_model(mut r: Report, c: Catalog, route: PgRoute) {
         }
     }
     check_unique(mut r, c, route, id, key_columns(route))
-}
-
-// Values reach their column types through jsonb_populate_record, which refuses to
-// leave a NOT NULL domain empty, whatever the default of the column is.
-priv fn check_partial(mut r: Report, c: Catalog, id: str, supplied: Vec<str>, owner: str, field: str, what: str) {
-    for name in c.columns.keys_view() {
-        let .Some(live) = c.columns.lookup(name) else { continue }
-        if live.id != id || !live.strict || supplied.contains(live.name) { continue }
-        r.add(.Error, owner, field, "$id.${live.name} has the NOT NULL domain ${live.shown}, so $what fails. Put NOT NULL on the column instead")
-    }
 }
 
 priv fn key_columns(route: PgRoute) -> Vec<str> {
@@ -599,7 +584,6 @@ priv fn check_read(mut r: Report, c: Catalog, route: PgRoute) {
         let .Some(live) = read_column(mut r, c, id, term.column, spec.need(", which `order` names")) else { continue }
         r.compare(live.oid, live.oid, spec.owner, spec.name, "`order` names $id.${term.column}, but PostgreSQL cannot sort values of type ${live.shown}")
     }
-    if spec.cursors { check_partial(mut r, c, id, [], spec.owner, spec.name, "a page after or before a cursor") }
     if spec.filter != "" && read_column(mut r, c, id, spec.column, spec.need(", which `column` names")) is .Some(live) {
         r.compare(live.oid, BOOL, spec.owner, spec.name, "`filter` needs a boolean column, but $id.${spec.column} has type ${live.shown}")
     }
@@ -737,13 +721,6 @@ priv fn check_write(mut r: Report, c: Catalog, route: PgRoute, action: WriteActi
         r.add(.Error, spec.owner, spec.name, "PostgreSQL does not accept $verb on $id, because it is a view or foreign table without support for it")
         return
     }
-    let supplied = if action == .Create { [] } else { key_columns(route) }
-    if action == .Create {
-        for column in route.columns {
-            if column.assign_create || (column.create && column.required && !column.optional) { supplied.push(column.column.clone()) }
-        }
-    }
-    check_partial(mut r, c, id, supplied, spec.owner, spec.name, "this write")
     if action == .Delete {
         check_delete(mut r, c, route, table)
         return

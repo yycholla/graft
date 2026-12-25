@@ -93,10 +93,10 @@ priv fn read_change<T: PgModel + sql.Row + std.Json + graft.Object>(notice: std.
     }
     let model = graft.Object.description<T>().name
     let scoped = scoped_where(state, SqlAccess.rows(model))?
-    let relation = sql.frag(PgModel.pg_relation<T>())
+    let blank = blank_row(PgModel.pg_relation<T>())
     let text = std.json.encode(payload.finish())
     let on = sql.frag(std.text.join(same, " AND "))
-    let rows = pg_select<T>(sql"JOIN jsonb_populate_record(NULL::$relation, $text::jsonb) AS n ON $on $scoped").query_as<T>()?
+    let rows = pg_select<T>(sql"JOIN jsonb_populate_record($blank, $text::jsonb) AS n ON $on $scoped").query_as<T>()?
     // The row changed again or is out of scope. A later change has its own notification.
     if rows.is_empty() { return .None }
     if rows.len() > 1 { fail .Usage }

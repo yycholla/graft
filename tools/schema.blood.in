@@ -117,6 +117,13 @@ priv struct BadLabel {
 priv struct ParcelRow {
     @graft.Object(id: true) @PgModel(key: true, create: true) pub id: i64,
     @graft.Object(expose: true) @PgModel(create: true, update: true, filter: true) pub title: str,
+    @graft.Object(expose: true) @PgModel(filter: true) pub code: str,
+}
+
+// Scoped, so that writes also check the proposed row.
+priv layer ParcelWrites: SqlWrite {
+    fn write_rows(model: str, action: WriteAction, args: std.json.Value) -> RowScope { .Where { predicate: sql"t.id > 0" } }
+    fn broad(model: str, write: BroadWrite) -> bool { true }
 }
 
 @derive(PgGraph)
@@ -125,6 +132,10 @@ priv struct ParcelGraph {
     @PgGraph(write: "create") pub createParcel: ParcelRow,
     @PgGraph(write: "update") pub updateParcel: ParcelRow,
     @PgGraph(write: "delete") pub deleteParcel: ParcelRow,
+    @PgGraph(write: "createMany") pub createParcels: ParcelRow,
+    @PgGraph(write: "updateMany") pub updateParcels: ParcelRow,
+    @PgGraph(write: "deleteMany") pub deleteParcels: ParcelRow,
+    @PgGraph(write: "upsert", conflict: "id") pub putParcel: ParcelRow,
     @PgGraph(watch: true) pub parcelChanged: ParcelRow,
 }
 
@@ -216,40 +227,38 @@ test "live generated schema check reports each mistake" {
     }
 }
 
-test "live generated schema check knows what a not-null domain breaks" {
+// Every statement here leaves out the column with the NOT NULL domain.
+test "live generated statements work beside a not-null domain" {
     provide { std.sys.Host } {
         let url = std.sys.Env.var("GRAPHED_WRITE_URL") ?? ""
-        let why = "verify.parcels.code has the NOT NULL domain verify.code, so"
-        let fix = "fails. Put NOT NULL on the column instead"
-        assert problems_of<ParcelGraph>(url)? == """
-            error: Mutation.createParcel: $why this write $fix
-            error: Mutation.deleteParcel: $why this write $fix
-            error: Mutation.updateParcel: $why this write $fix
-            error: ParcelRow.title: $why this filter $fix
-            error: Query.parcels: $why a page after or before a cursor $fix
-            error: Subscription.parcelChanged: $why reading a changed row $fix
-            """
+        assert problems_of<ParcelGraph>(url)? == ""
         let r = ParcelGraph.pg_schema()?
         let pool = sql.pg.Pool.open_url(url)?
         defer pool.close()
-        provide { sql.pg.Pooled(pool), Unrestricted, UnrestrictedWrites, ParcelGraph.Routes, PgResolver } {
-            let page = r.execute("{parcels{items{title} pageInfo{endCursor}}}", "{}")?
+        provide { sql.pg.Pooled(pool), Unrestricted, ParcelWrites, ParcelGraph.Routes, PgResolver } {
+            let page = r.execute("{parcels(first:1){items{title} pageInfo{endCursor}}}", "{}")?
             assert page.contains(r#""title":"A""#)
             let cursor = std.json.decode<std.json.Value>(page)?.get("data")?.get("parcels")?.get("pageInfo")?.get("endCursor")?.as_str() ?? ""
-            for query in [
-                r#"{parcels(filter:{title:{eq:"A"}}){items{id}}}"#,
-                "{parcels(after:\"$cursor\"){items{id}}}",
-                r#"mutation {createParcel(input:{id:"2",title:"B"}){id}}"#,
-                r#"mutation {updateParcel(id:"1",input:{title:"B"}){id}}"#,
-                r#"mutation {deleteParcel(id:"1"){id}}"#,
-            ] {
-                assert !r.execute(query, "{}")?.contains(r#""data":{"parcels":{"items":["#)
-                assert r.execute(query, "{}")?.contains(r#""errors":[{"message":""#)
+            let made = r#"{"id":"2","title":"B","code":"x"}"#
+            assert r.execute(r#"mutation {createParcel(input:{id:"2",title:"B"}){id title code}}"#, "{}")? == "{\"data\":{\"createParcel\":$made}}"
+            for filter in [r#"title:{eq:"B"}"#, r#"title:{in:["B","C"]}"#, r#"title:{ne:"A"}"#, r#"not:{title:{lt:"B"}}"#, r#"title:{eq:"B"},code:{eq:"x"}"#] {
+                assert r.execute("{parcels(filter:{$filter}){items{id title code}}}", "{}")? == "{\"data\":{\"parcels\":{\"items\":[$made]}}}"
+            }
+            assert r.execute("{parcels(after:\"$cursor\"){items{id title code}}}", "{}")? == "{\"data\":{\"parcels\":{\"items\":[$made]}}}"
+            assert r.execute(r#"mutation {updateParcel(id:"2",input:{title:"C"}){title code}}"#, "{}")? == r#"{"data":{"updateParcel":{"title":"C","code":"x"}}}"#
+            assert r.execute(r#"mutation {createParcels(input:[{id:"4",title:"D"},{id:"3",title:"D"}]){id code}}"#, "{}")? == r#"{"data":{"createParcels":[{"id":"4","code":"x"},{"id":"3","code":"x"}]}}"#
+            assert r.execute(r#"mutation {updateParcels(filter:{title:{eq:"D"}},input:{title:"E"}){count items{title code}}}"#, "{}")? == r#"{"data":{"updateParcels":{"count":2,"items":[{"title":"E","code":"x"},{"title":"E","code":"x"}]}}}"#
+            assert r.execute(r#"mutation {deleteParcels(filter:{title:{eq:"E"}}){count}}"#, "{}")? == r#"{"data":{"deleteParcels":{"count":2}}}"#
+            for title in ["F", "G"] {
+                assert r.execute("mutation {putParcel(input:{id:\"2\",title:\"$title\"}){title code}}", "{}")? == "{\"data\":{\"putParcel\":{\"title\":\"$title\",\"code\":\"x\"}}}"
             }
             provide { sql.ReadOnly } {
-                let notice = std.json.decode<std.json.Value>(r#"{"action":"UPDATED","key":{"id":1}}"#)?
-                assert (try read_change<ParcelRow>(notice)).is_err()
+                let notice = std.json.decode<std.json.Value>(r#"{"action":"UPDATED","key":{"id":2}}"#)?
+                assert read_change<ParcelRow>(notice)?.is_some()
             }
+            assert r.execute(r#"mutation {deleteParcel(id:"2"){id}}"#, "{}")? == r#"{"data":{"deleteParcel":{"id":"2"}}}"#
+            // The domain still refuses a null that a statement does supply.
+            assert (try sql"UPDATE verify.parcels SET code = NULL".exec()).is_err()
         }
     }
 }

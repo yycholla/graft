@@ -177,6 +177,7 @@ priv fn returned_names<T: sql.Row>() -> sql.Query { quoted(sql.Row.columns<T>(),
 // the stored row, since a key made by the database is not known before.
 priv fn create_many_query<T: PgModel + sql.Row>(rows: NewRows, allowed: RowScope) -> sql.Query fails { sql.Error } {
     let relation = sql.frag(PgModel.pg_relation<T>())
+    let blank = blank_row(PgModel.pg_relation<T>())
     let payload = rows.payload
     let check = match allowed {
         .Where { predicate } => {
@@ -187,7 +188,7 @@ priv fn create_many_query<T: PgModel + sql.Row>(rows: NewRows, allowed: RowScope
         .Deny => sql"FALSE",
     }
     let names = quoted(rows.columns, "")
-    let proposed = sql"SELECT i.\"#n\", $check AS \"#ok\", ${quoted(rows.columns, "t.")} FROM jsonb_array_elements($payload::jsonb) WITH ORDINALITY AS i(\"#item\", \"#n\") CROSS JOIN LATERAL jsonb_populate_record(NULL::$relation, i.\"#item\") AS t"
+    let proposed = sql"SELECT i.\"#n\", $check AS \"#ok\", ${quoted(rows.columns, "t.")} FROM jsonb_array_elements($payload::jsonb) WITH ORDINALITY AS i(\"#item\", \"#n\") CROSS JOIN LATERAL jsonb_populate_record($blank, i.\"#item\") AS t"
     // One refused row leaves nothing to insert.
     let source = sql"SELECT * FROM \"#rows\" WHERE (SELECT bool_and(\"#ok\") FROM \"#rows\")"
     let merge = sql"MERGE INTO $relation AS t USING ($source) AS n ON FALSE WHEN NOT MATCHED THEN INSERT ($names) VALUES (${quoted(rows.columns, "n.")}) RETURNING n.\"#n\", ${sql.frag(PgModel.pg_projection<T>())}"
@@ -219,6 +220,7 @@ priv fn create_many<T: PgModel + sql.Row + std.Json>(t: Target, spec: PgGraphAtt
 // other cases the statement returns nothing, whatever the reason was.
 priv fn upsert_query<T: PgModel>(target: Vec<str>, created: Vec<Cell>, changed: Vec<Cell>, visible: RowScope, creates: RowScope, updates: RowScope) -> sql.Query fails { sql.Error } {
     let relation = sql.frag(PgModel.pg_relation<T>())
+    let blank = blank_row(PgModel.pg_relation<T>())
     let payload = std.json.encode(cells_json(created))
     let changes = std.json.encode(cells_json(changed))
     let columns = cell_columns(created)
@@ -229,11 +231,11 @@ priv fn upsert_query<T: PgModel>(target: Vec<str>, created: Vec<Cell>, changed: 
     let set = sql"${sql.ident(target[0])} = t.${sql.ident(target[0])}"
     if !changed.is_empty() {
         let names = cell_columns(changed)
-        set = sql"(${quoted(names, "")}) = (SELECT ${quoted(names, "n.")} FROM jsonb_populate_record(NULL::$relation, $changes::jsonb) AS n)"
+        set = sql"(${quoted(names, "")}) = (SELECT ${quoted(names, "n.")} FROM jsonb_populate_record($blank, $changes::jsonb) AS n)"
     }
     let stored = stored_where(sql"TRUE", deleted, visible, updates)?
     if updates is .Where { .. } { stored = sql"$stored AND ${proposed_check(changes, updates)?}" }
-    let insert = sql"INSERT INTO $relation AS t (${quoted(columns, "")}) SELECT ${quoted(columns, "t.")} FROM jsonb_populate_record(NULL::$relation, $payload::jsonb) AS t ${scoped_where(sql"TRUE", creates)?}"
+    let insert = sql"INSERT INTO $relation AS t (${quoted(columns, "")}) SELECT ${quoted(columns, "t.")} FROM jsonb_populate_record($blank, $payload::jsonb) AS t ${scoped_where(sql"TRUE", creates)?}"
     sql"$insert ON CONFLICT (${quoted(target, "")})$live DO UPDATE SET $set $stored RETURNING ${sql.frag(PgModel.pg_projection<T>())}"
 }
 
@@ -314,6 +316,7 @@ impl<T: sql.Row> sql.Row for Changed<T> {
 // conditions, and PostgreSQL checks them again on a row that changed meanwhile.
 priv fn change_many_query<T: PgModel + sql.Row>(t: Target, action: WriteAction, filter: sql.Query, cells: Vec<Cell>, most: u64, visible: RowScope, allowed: RowScope) -> sql.Query fails { sql.Error } {
     let relation = sql.frag(t.relation)
+    let blank = blank_row(t.relation)
     let payload = std.json.encode(cells_json(cells))
     let matched = stored_where(sql"($filter)", t.deleted, visible, allowed)?
     let kept = if action == .Update && allowed is .Where { .. } { proposed_check(payload, allowed)? } else { sql"TRUE" }
@@ -323,7 +326,7 @@ priv fn change_many_query<T: PgModel + sql.Row>(t: Target, action: WriteAction, 
     let change = if action == .Update {
         let sets: Vec<str> = []
         for cell in cells { sets.push("\"${cell.column}\" = n.\"${cell.column}\"") }
-        sql"UPDATE $relation AS t SET ${sql.frag(std.text.join(sets, ", "))} FROM jsonb_populate_record(NULL::$relation, $payload::jsonb) AS n"
+        sql"UPDATE $relation AS t SET ${sql.frag(std.text.join(sets, ", "))} FROM jsonb_populate_record($blank, $payload::jsonb) AS n"
     } else if t.deleted != "" {
         sql"UPDATE $relation AS t SET ${sql.ident(t.deleted)} = now()"
     } else { sql"DELETE FROM $relation AS t" }

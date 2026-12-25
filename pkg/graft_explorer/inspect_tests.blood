@@ -1,0 +1,64 @@
+namespace graft.explorer
+
+// `|` marks the caret.
+priv fn seen(marked: str) -> Sight {
+    let at = marked.find("|") catch { NotFound {} => 0 }
+    sight(Book.new(sample_schema()), marked.replace("|", ""), at)
+}
+priv fn labels(s: Sight) -> str { std.text.join(s.offers.map({ o => o.label.clone() }), " ") }
+
+test "offers follow the type at the caret, also in unfinished text" {
+    for (marked, expected) in [
+        ("{ | }", "notes members find __typename"),
+        ("{ no|", "notes"),
+        ("{ notes { items { | } } }", "id title body state author __typename"),
+        ("{ notes { items { a|", "author"),
+        ("{ find { | } }", "... on Note ... on Member __typename"),
+        ("{ find { ... on Member { e| } } }", "email"),
+        ("{ notes(|) { totalCount } }", "limit offset"),
+        ("{ notes(limit: 3, |", "offset"),
+        ("query($$big: Int) { notes(limit: $$|) }", "$$big"),
+        ("mutation { u|", "updateNote"),
+        ("fragment F on Note { t| }", "title"),
+        ("{ notes # no|te", ""),
+        ("|", ""),
+    ] {
+        assert labels(seen(marked)) == expected
+    }
+}
+
+test "the caret names the field and argument under it" {
+    let s = seen("{ notes { items { aut|hor { id } } } }")
+    assert s.signature == "Note.author: Member" && s.path == "notes.items.author"
+    assert seen("{ no|tes }").signature == "Query.notes(limit: Int = 10, offset: Int): NotePage!"
+    assert seen("{ no|tes }").description == "Notes, newest first."
+    assert seen("{ notes(limit: 1|) { totalCount } }").signature == "limit: Int = 10"
+}
+
+test "problems point at the mistake and offer the nearest name" {
+    let b = Book.new(sample_schema())
+    let d = Draft { query: "# é\n{ notes { items { id writer: autor { id } } } }" }
+    let found = problems(b, d, .None)
+    assert found.len() == 1
+    let .Some(span) = found[0].span else { assert false }
+    assert d.query[span.at..span.end] == "autor"
+    assert found[0].message == "Unknown field autor" && found[0].repair == .Some("author")
+    assert found[0].line == 2 && found[0].column == 30
+    let fixed = d.accept(span, Offer { label: "", detail: "", text: "author" })
+    assert problems(b, fixed, .None).is_empty()
+}
+
+test "missing and malformed variables are problems too" {
+    let b = Book.new(sample_schema())
+    let query = "query($$l: Int!) { members(limit: $$l) { id } }"
+    assert problems(b, Draft { query: query.clone(), variables: "{\"l\": 2}" }, .None).is_empty()
+    assert problems(b, Draft { query: query.clone() }, .None)[0].message == "Invalid variable l"
+    assert problems(b, Draft { query: query.clone(), variables: "[1]" }, .None)[0].message == "Variables must be a JSON object"
+}
+
+test "only near names are repairs" {
+    let names: Vec<str> = ["title", "author", "id"]
+    assert nearest("tilte", names) == .Some("title")
+    assert nearest("Author", names) == .Some("author")
+    assert nearest("completely", names) is .None
+}

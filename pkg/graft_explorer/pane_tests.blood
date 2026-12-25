@@ -1,0 +1,95 @@
+namespace graft.explorer
+
+// `|` marks the caret, and `[` an anchor before it.
+priv fn at(marked: str) -> Pane {
+    let caret = marked.find("|") catch { NotFound {} => 0 }
+    Pane { text: marked.replace("|", ""), caret, anchor: caret }
+}
+priv fn mark(p: Pane) -> str { "${p.text[0..p.caret]}|${p.text[p.caret..p.text.len()]}" }
+
+test "keys edit as people expect" {
+    for (before, stroke, after) in [
+        ("{|}", Stroke.Enter, "{\n  |\n}"),
+        ("  a|b", .Enter, "  a\n  |b"),
+        ("|  a", .Enter, "\n|  a"),
+        ("(|)", .Backspace, "|"),
+        ("    |x", .Backspace, "  |x"),
+        ("é|", .Backspace, "|"),
+        ("ab cd|", .WordBackspace, "ab |"),
+        ("|é b", .Delete, "| b"),
+        ("  no|te", .Home, "  |note"),
+        ("  |note", .Home, "|  note"),
+        ("ab|\nc\nabc", .Down, "ab\nc|\nabc"),
+        ("ab|", .Down, "ab|"),
+        ("a|b", .Up, "|ab"),
+        ("  a|", .Comment, "  # a|"),
+        ("  # a|", .Comment, "  a|"),
+        ("  a|", .Outdent, "a|"),
+        ("a |b_c d", .WordRight, "a b_c| d"),
+    ] {
+        let p = at(before)
+        let changed = p.press(stroke, false)
+        assert mark(p) == after
+        assert changed == (p.text != before.replace("|", ""))
+    }
+}
+
+test "Down remembers its column over a short line" {
+    let p = at("abcd|\nx\nabcd")
+    let _ = p.press(.Down, false)
+    let _ = p.press(.Down, false)
+    assert mark(p) == "abcd\nx\nabcd|"
+}
+
+test "brackets pair, close over themselves and wrap a selection" {
+    let p = at("a|")
+    p.type_text("(")
+    assert mark(p) == "a(|)"
+    p.type_text(")")
+    assert mark(p) == "a()|"
+    let q = Pane { text: "a b", caret: 3, anchor: 2 }
+    q.type_text("{")
+    assert q.text == "a {b}" && q.selected() == "b"
+    // A quote after a word is an ordinary quote.
+    let r = at("a|b")
+    r.type_text("\"")
+    assert mark(r) == "a\"|b"
+}
+
+test "selected lines indent and outdent together" {
+    let p = Pane { text: "a\n\nb\nc", caret: 4, anchor: 0 }
+    let _ = p.press(.Indent, false)
+    assert p.text == "  a\n\n  b\nc"
+    let _ = p.press(.Outdent, false)
+    assert p.text == "a\n\nb\nc"
+}
+
+test "a read-only pane moves and copies but never changes" {
+    let p = Pane { text: "abc", read_only: true }
+    p.type_text("x")
+    for s in [Stroke.Enter, .Backspace, .Delete, .Indent, .Comment] { assert !p.press(s, false) }
+    let _ = p.press(.All, false)
+    assert p.selected() == "abc" && p.text == "abc"
+}
+
+test "scrolling follows the caret and stops at the ends" {
+    let p = Pane { text: std.text.join(Vec.filled<str>(50, "x"), "\n"), height: 100.0 }
+    let _ = p.press(.Bottom, false)
+    assert p.top > 800.0
+    p.scroll(0.0, 9999.0)
+    let deepest = p.top
+    assert deepest == 50.0 * LINE + 16.0 - 100.0
+    let _ = p.press(.Top, false)
+    assert p.top == 0.0
+}
+
+test "no key sequence leaves the caret inside a character" {
+    let p = at("{ é: notes(a: \"ü\") {\n  ñ|\n} }")
+    for round in 0..4 {
+        for s in [Stroke.Left, .Up, .WordLeft, .Right, .Backspace, .Down, .Enter, .End, .Delete, .WordRight, .Indent, .Home, .Outdent, .WordDelete, .Comment, .PageDown, .PageUp] {
+            let _ = p.press(s, round % 2 == 1)
+            assert p.text.is_char_boundary(p.caret) && p.text.is_char_boundary(p.anchor)
+            p.type_text("é")
+        }
+    }
+}

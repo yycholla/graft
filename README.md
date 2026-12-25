@@ -9,9 +9,12 @@ Graft is a GraphQL library for Blood 0.0.22. It implements queries, mutations an
 | [pkg/graft](pkg/graft/) | Schema registry, derives, parsing, input coercion, access checks and batched execution |
 | [pkg/graphed](pkg/graphed/) | SQL adapters, PostgreSQL graph generation and two-model example |
 | [pkg/graft_http](pkg/graft_http/) | GraphQL over HTTP endpoint for Blood's `http` server |
+| [pkg/graft_explorer](pkg/graft_explorer/) | The explorer's logic, with its [HTTP client](pkg/graft_explorer_remote/) and [window](pkg/graft_explorer_window/) in packages of their own |
+| [apps/explorer](apps/explorer/) | A desktop window for browsing a schema, building requests and running them |
 | [examples/server](examples/server/main.blood) | A runnable authenticated HTTP server |
 | [examples/notes](examples/notes/main.blood) | A multi-tenant PostgreSQL server with sessions, per-user policies and transactions |
 | [examples/viewer](examples/viewer/main.blood) | A runnable consumer with only `graft` as a dependency |
+| [examples/library](examples/library/main.blood) | A program that opens the explorer on its own schema, with no server |
 | [apps/gdev](apps/gdev/main.blood) | Local and CI verification |
 | [site](site/README.md) | The website, which runs Graft in the browser as WebAssembly |
 | [tools](tools/) | Live PostgreSQL checks |
@@ -81,7 +84,7 @@ blood show --expanded graphed.Author
 
 ## Scope
 
-This is a library milestone inspired by [Seaography](https://github.com/SeaQL/seaography). The HTTP endpoint covers one request per response, without subscriptions, batching or a schema browser. The two-model SQL adapter reads complete rows. Applications supply access policies and result-size limits. Use trusted fixtures. The live checks use only a disposable local database. Blood 0.0.22’s PostgreSQL authentication and TLS stack is pre-alpha and unaudited. Do not use it in production.
+This is a library milestone inspired by [Seaography](https://github.com/SeaQL/seaography). The HTTP endpoint covers one request per response, without subscriptions, batching or a schema browser in the web browser. The [explorer](apps/explorer/) is a separate desktop program. The two-model SQL adapter reads complete rows. Applications supply access policies and result-size limits. Use trusted fixtures. The live checks use only a disposable local database. Blood 0.0.22’s PostgreSQL authentication and TLS stack is pre-alpha and unaudited. Do not use it in production.
 
 ## General resolver engine
 

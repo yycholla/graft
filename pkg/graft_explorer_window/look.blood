@@ -1,0 +1,146 @@
+// The colors, ink textures and small parts that every view shares. The stamp
+// and the underline are printed the way Graft's website prints its tree.
+namespace graft.explorer.window
+
+priv fn grey(n: u8) -> ui.Color { ui.Color.srgb(n, n, n, 1.0) }
+priv fn blood() -> ui.Color { ui.Color.srgb(245, 46, 73, 1.0) }
+priv fn green() -> ui.Color { ui.Color.srgb(116, 220, 163, 1.0) }
+
+priv const TEXT: u8 = 222
+priv const SOFT: u8 = 158
+priv const RULE: u8 = 34
+
+priv fn font(size: f32) -> ui.Font { ui.Font.sized(size, ui.FACE_USER) }
+
+/// Textures that belong to one window.
+@derive(Copy)
+priv struct Kit {
+    priv stamp: ui.ImageId = ui.ImageId.none(),
+    priv bright: ui.ImageId = ui.ImageId.none(),
+    priv underline: ui.ImageId = ui.ImageId.none(),
+}
+
+priv fn noise(x: u64, y: u64, seed: u64) -> u64 {
+    let n = (x * 1723 + y * 7919 + seed * 127) % 65521
+    (n * n * 193 + 31 * n) % 65521
+}
+
+// Worn edges around a solid middle, so the label stays easy to read.
+priv fn stamp_pixels(seed: u64, bright: bool) -> Vec<u8> {
+    let pixels = Vec.with_capacity<u8>(108 * 28 * 4)
+    for y in 0..28 { for x in 0..108 {
+        let grain = noise(x, y, seed)
+        let edge = std.num.min(y, 27 - y)
+        let side = std.num.min(x, 107 - x)
+        let cut = (noise(x / 9, y / 14, seed) % 4 + noise(x / 3, y / 14, seed + 3) % 2) / 2
+        let worn = edge < cut || side < noise(x / 54, y / 3, seed) % 2
+        pixels.push(if bright { 255 } else { (223 + grain % 15).to_u8() })
+        pixels.push(if bright { 48 } else { (12 + grain % 12).to_u8() })
+        pixels.push(if bright { 74 } else { (48 + grain % 14).to_u8() })
+        pixels.push(if worn { 0 } else if edge <= 1 && grain % 13 == 0 { 135 } else { 255 })
+    } }
+    pixels
+}
+
+// One stroke with stepped edges and a slightly raised middle.
+priv fn underline_pixels() -> Vec<u8> {
+    let pixels = Vec.with_capacity<u8>(72 * 5 * 4)
+    for y in 0..5 { for x in 0..72 {
+        let grain = noise(x, y, 11)
+        let top: u64 = if x >= 29 && x < 43 { 0 } else if x >= 6 && x < 13 { 2 } else { 1 }
+        let bottom: u64 = if x >= 8 && x < 23 { 4 } else if x >= 33 && x < 46 { 2 } else { 3 }
+        pixels.push((214 + grain % 15).to_u8())
+        pixels.push(10)
+        pixels.push(48)
+        pixels.push(if y < top || y > bottom { 0 } else if (y == top || y == bottom) && grain % 8 == 0 { 170 } else { 255 })
+    } }
+    pixels
+}
+
+priv fn kit(mut window: ui.Window) -> Kit needs { ui.WindowHost } {
+    Kit {
+        stamp: window.upload_image(stamp_pixels(7, false), 108, 28),
+        bright: window.upload_image(stamp_pixels(29, true), 108, 28),
+        underline: window.upload_image(underline_pixels(), 72, 5),
+    }
+}
+
+priv fn say(mut v: ui.View<Msg>, key: str, text: str, size: f32, color: ui.Color) {
+    v.text(key, text, v.style(ui.Style { font: font(size), color: .Some(color) }))
+}
+
+// Text that gives way before its neighbors do.
+priv fn clipped(mut v: ui.View<Msg>, key: str, text: str, size: f32, color: ui.Color, width: f32) {
+    let f = font(size)
+    let cell = std.num.max(1.0, v.measure_text("0000000000", f) / 10.0)
+    say(mut v, key, shortened(text, (std.num.max(0.0, width) / cell).to_u64()), size, color)
+}
+
+priv fn shortened(text: str, cells: u64) -> str {
+    let n: u64 = 0
+    let i: u64 = 0
+    let cut: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '\n' { break }
+        if c < 0x80 || c >= 0xc0 { if n + 1 == cells { cut = i }; n += 1 }
+        i += 1
+    }
+    if n <= cells && i == text.len() { return text.clone() }
+    if cells == 0 { return "" }
+    if n < cells { return "${text[0..i]}…" }
+    "${text[0..cut]}…"
+}
+
+priv fn stamp(mut v: ui.View<Msg>, k: Kit, key: str, label: str, msg: Msg) {
+    let f = font(12.0)
+    let text = std.text.ascii_upper_str(label)
+    let width = v.measure_text(text, f) + 22.0
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(28.0) }) { mut v =>
+        let id = if v.hover_within(v.scope_id()) { k.bright } else { k.stamp }
+        if id.is_none() { v.rect("ink", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(blood()) }) }) }
+        else { v.image("ink", ui.Size { w: width, h: 28.0 }, id) }
+        v.row("label", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.text("text", text, v.style(ui.Style { font: f, color: .Some(grey(5)) }))
+        }
+    }
+    v.on_click(msg.clone())
+}
+
+// A word that acts. It brightens under the pointer.
+priv fn word(mut v: ui.View<Msg>, key: str, label: str, color: ui.Color, msg: Msg) {
+    let style = v.style(ui.Style { hover_bg: .Some(grey(30)) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, pad: ui.Insets.xy(7.0, 0.0), style }) { mut v =>
+        v.text("t", label, v.style(ui.Style { font: font(12.5), color: .Some(color), hover_color: .Some(grey(250)), inherit_hover: true }))
+    }
+    v.on_click(msg.clone())
+}
+
+priv fn tab(mut v: ui.View<Msg>, k: Kit, key: str, label: str, on: bool, msg: Msg) {
+    let f = font(13.0)
+    let width = v.measure_text(label, f)
+    v.stack(key, ui.Box { w: .Fixed(width + 16.0), h: .Fixed(32.0) }) { mut v =>
+        v.row("t", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.text("t", label, v.style(ui.Style { font: f, color: .Some(grey(if on { 240 } else { SOFT })), hover_color: .Some(grey(250)), inherit_hover: true }))
+        }
+        if on {
+            v.col("u", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: 8.0, right: 8.0, top: 0.0, bottom: 2.0 } }) { mut v =>
+                if k.underline.is_none() { v.rect("ink", ui.Box { h: .Fixed(2.0), style: v.style(ui.Style { bg: .Some(blood()) }) }) }
+                else { v.image("ink", ui.Size { w: width, h: 5.0 }, k.underline) }
+            }
+        }
+    }
+    v.on_click(msg.clone())
+}
+
+priv fn rule(mut v: ui.View<Msg>, key: str) { v.rect(key, ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(grey(RULE)) }) }) }
+priv fn upright(mut v: ui.View<Msg>, key: str) { v.rect(key, ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(grey(RULE)) }) }) }
+priv fn gap(mut v: ui.View<Msg>, key: str, w: f32) { v.rect(key, ui.Box { w: .Fixed(w), h: .Fixed(1.0) }) }
+
+// Square like the printed dots. A filled one is in the query.
+priv fn tick(mut v: ui.View<Msg>, key: str, on: bool) {
+    let style = v.style(ui.Style { bg: .Some(if on { blood() } else { grey(14) }), border: .Some(if on { blood() } else { grey(92) }), border_w: 1.0, hover_border: .Some(grey(220)), inherit_hover: true })
+    v.row(key, ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), align: .Center, justify: .Center, style }) { mut v =>
+        if on { v.rect("in", ui.Box { w: .Fixed(4.0), h: .Fixed(4.0), style: v.style(ui.Style { bg: .Some(grey(8)) }) }) }
+    }
+}

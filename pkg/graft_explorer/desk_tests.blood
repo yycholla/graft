@@ -1,0 +1,120 @@
+namespace graft.explorer
+
+@derive(graft.Query)
+priv service Shop {
+    fn hello(input: Who) -> str
+    fn broken() -> Result<Option<str>, str>
+}
+@derive(graft.Arguments)
+priv struct Who { pub name: str }
+priv layer Shop.Open: Shop {
+    fn hello(input: Who) -> str { "hi ${input.name}" }
+    fn broken() -> Result<Option<str>, str> { .Err("Out of stock") }
+}
+
+// Carries out effects as a window would, with answers from `Shop`.
+priv fn settle(mut s: Desk) needs { Endpoint } {
+    loop {
+        let .Some(first) = s.next_effect() else { return }
+        if first is .Send { call } { if Endpoint.send(call) is .Some(answer) { s.update(.Ready { answer }) } }
+    }
+}
+
+test "a desk learns its schema, builds a query, runs it and remembers it" {
+    provide { std.sys.Clock.Live, graft.Unrestricted, Shop.Open, Shop.Routes, Endpoint.Local("shop", Shop.schema()?) } {
+        let s = Desk.new(Endpoint.label())
+        assert s.link is .Asking && s.waiting()
+        settle(mut s)
+        assert s.link is .Open && !s.waiting()
+        s.update(.ToggleField { path: "hello" })
+        assert s.query.text == "query Hello($$name: String!) {\n  hello(name: $$name)\n}\n"
+        s.update(.SetValue { path: "hello", name: "name", text: "Ada" })
+        assert s.variables.text == "{\n  \"name\": \"Ada\"\n}" && s.problems.is_empty()
+        s.update(.Run)
+        assert s.pending is .Some(_)
+        settle(mut s)
+        assert s.reply.text == "{\n  \"data\": {\n    \"hello\": \"hi Ada\"\n  }\n}" && s.errors.is_empty()
+        assert s.past.len() == 1 && s.past[0].title == "Hello"
+        s.update(.ToggleField { path: "broken" })
+        s.update(.Run)
+        settle(mut s)
+        assert s.errors == ["Out of stock at broken"]
+        assert s.past.len() == 2 && s.past[0].failed && !s.past[1].failed
+        s.update(.Restore { at: 1 })
+        assert !s.query.text.contains("broken")
+        s.update(.Undo)
+        assert s.query.text.contains("broken")
+    }
+}
+
+test "typing offers names, and one undo takes back the whole word" {
+    provide { std.sys.Clock.Live, graft.Unrestricted, Shop.Open, Shop.Routes, Endpoint.Local("shop", Shop.schema()?) } {
+        let s = Desk.new("shop")
+        settle(mut s)
+        s.update(.Type { pane: .Query, text: "{" })
+        assert s.query.text == "{}" && !s.offering
+        s.update(.Type { pane: .Query, text: "b" })
+        s.update(.Type { pane: .Query, text: "r" })
+        assert s.offering && s.sight.offers[0].label == "broken"
+        s.update(.Press { pane: .Query, stroke: .Enter, extend: false })
+        assert s.query.text == "{broken}" && !s.offering && s.problems.is_empty()
+        s.update(.Undo)
+        assert s.query.text == "{br}"
+        s.update(.Undo)
+        assert s.query.text == ""
+        s.update(.Redo)
+        s.update(.Redo)
+        assert s.query.text == "{broken}"
+    }
+}
+
+test "a mistake can be visited and repaired" {
+    provide { std.sys.Clock.Live, graft.Unrestricted, Shop.Open, Shop.Routes, Endpoint.Local("shop", Shop.schema()?) } {
+        let s = Desk.new("shop")
+        settle(mut s)
+        s.update(.Pasted { pane: .Query, text: "{ brokn }" })
+        assert s.problems.len() == 1 && s.problems[0].repair == .Some("broken")
+        s.update(.Visit { at: 0 })
+        assert s.query.selected() == "brokn"
+        s.update(.Repair { at: 0 })
+        assert s.query.text == "{ broken }" && s.problems.is_empty()
+    }
+}
+
+test "a server that refuses says what to do, and an older one is asked again" {
+    let s = Desk.new("x")
+    let _ = s.next_effect()
+    s.update(.Ready { answer: Answer { id: 1, status: 401, body: "{\"errors\":[{\"message\":\"no\"}]}" } })
+    let .Refused { message } = s.link else { assert false }
+    assert message.contains("GRAFT_TOKEN") && s.outbox.is_empty()
+    s.update(.Reload)
+    let _ = s.next_effect()
+    s.update(.Ready { answer: Answer { id: 2, status: 400, body: "{\"errors\":[{\"message\":\"Cannot query field isOneOf\"}]}" } })
+    let .Some(.Send { call }) = s.next_effect() else { assert false }
+    assert call.query == graft.INTROSPECTION_2018
+    s.update(.Ready { answer: Answer { id: call.id, status: 200, body: "<html>" } })
+    assert s.link is .Refused { message: "The answer is not a GraphQL schema. Check the address." }
+}
+
+test "a late answer to an earlier question changes nothing" {
+    let s = Desk.new("x")
+    s.update(.Type { pane: .Query, text: "x" })
+    s.update(.Run)
+    s.update(.Run)
+    let now = s.pending
+    s.update(.Ready { answer: Answer { id: 2, body: "{\"data\":1}" } })
+    assert s.pending == now && s.answer is .None
+}
+
+test "headers are read line by line, and comments are left out" {
+    let s = Desk.new("x")
+    s.update(.Pasted { pane: .Headers, text: "# note: no\nX-Trace: a:b\n\nbad\n Accept :x" })
+    assert s.header_list() == [("X-Trace", "a:b"), ("Accept", "x")]
+}
+
+test "search finds types and fields, with prefixes first" {
+    let b = Book.new(sample_schema())
+    assert found(b, "note.t") == ["Note.title"]
+    assert found(b, "email") == ["Member.email"]
+    assert found(b, "Note")[0] == "Query.notes" && found(b, "note").contains("NoteInput")
+}

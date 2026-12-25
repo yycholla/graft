@@ -417,6 +417,15 @@ priv fn parse_value(mut p: Parser, depth: u64, constant: bool) -> std.json.Value
     }
 }
 
+/// One constant value and nothing else, such as an introspected default.
+priv fn parse_literal(text: str) -> std.json.Value fails { QueryError } {
+    let p = Parser { source: text.clone() }
+    let value = parse_value(mut p, 0, true)?
+    p.skip()
+    if !p.done() { fail .Syntax }
+    value
+}
+
 priv fn parse_arguments(mut p: Parser, constant: bool) -> Vec<Argument> fails { QueryError } {
     let out: Vec<Argument> = []
     if !p.take('(') { return out }

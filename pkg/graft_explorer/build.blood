@@ -1,0 +1,455 @@
+// Edits a query the way a person would: by changing only the text that has to
+// change, so comments, aliases and layout elsewhere stay as they were.
+namespace graft.explorer
+
+pub struct Draft {
+    pub query: str = "",
+    /// JSON text. It may be blank.
+    pub variables: str = "",
+    /// Byte offset in `query`.
+    pub caret: u64 = 0,
+    /// What the last edit could not do.
+    pub note: str = "",
+}
+
+priv struct Splice { priv at: u64, priv end: u64, priv text: str }
+
+priv fn spliced(source: str, splices: Vec<Splice>) -> str {
+    let order = splices.clone()
+    order.sort_by({ a, b => a.at.cmp(b.at) })
+    let out = ""
+    let at: u64 = 0
+    for s in order {
+        if s.at < at { continue }
+        out.push(source[at..s.at])
+        out.push(s.text)
+        at = s.end
+    }
+    out.push(source[at..source.len()])
+    out
+}
+
+priv struct NewVariable { priv name: str, priv ty: graft.TypeRef, priv value: std.json.Value }
+
+// What one edit adds outside the selection sets.
+priv struct Additions { priv taken: Vec<str> = [], priv variables: Vec<NewVariable> = [] }
+
+/// The operation that edits apply to: the one at the caret if it has the right
+/// kind, or else the first of that kind.
+pub fn Draft.block(d: Draft, o: Outline, keyword: str) -> Option<u64> {
+    if o.block_at(d.caret) is .Some(i) { if o.blocks[i].keyword == keyword { return .Some(i) } }
+    for i in 0..o.blocks.len() { if o.blocks[i].keyword == keyword { return .Some(i) } }
+    .None
+}
+
+pub fn Draft.has(d: Draft, keyword: str, path: str) -> bool {
+    let o = outline(d.query)
+    let .Some(block) = d.block(o, keyword) else { return false }
+    o.find(block, path) is .Some(_)
+}
+
+priv fn capital(name: str) -> str {
+    if name.is_empty() { return "" }
+    let head = name[0..1].clone()
+    "${std.text.ascii_upper_str(head)}${name[1..name.len()]}"
+}
+
+priv fn free_name(taken: Vec<str>, field: str, arg: str) -> str {
+    if !taken.contains(arg) { return arg.clone() }
+    let long = "$field${capital(arg)}"
+    let name = long.clone()
+    let n: u64 = 2
+    while taken.contains(name) { name = "$long$n"; n += 1 }
+    name
+}
+
+/// A value to start from: the default, the first choice, or an empty value.
+pub fn Book.sample(b: Book, ty: graft.TypeRef, fallback: Option<std.json.Value>, depth: u64) -> std.json.Value {
+    if fallback is .Some(v) { return v.clone() }
+    if !ty.lists.is_empty() { return .List { items: std.buf.new<std.json.Value>() } }
+    match ty.name {
+        // One rather than zero: a required count of zero returns nothing.
+        "Int" | "Float" => return std.json.Value.from_i64(1),
+        "Boolean" => return .Bool { value: false },
+        _ => {},
+    }
+    let values = b.choices(ty.name)
+    if !values.is_empty() { return .Str { value: values[0].clone() } }
+    if depth < 6 { if b.input(ty.name) is .Some(def) {
+        let out = std.json.object()
+        for i in 0..def.fields.len() {
+            let f = def.fields[i]
+            if (f.ty.non_null() && f.fallback is .None) || (def.one_of && i == 0) { out.push(f.name, b.sample(f.ty, .None, depth + 1)) }
+        }
+        return out.finish()
+    } }
+    .Str { value: "" }
+}
+
+priv fn bind(b: Book, mut more: Additions, field: str, arg: graft.Input) -> str {
+    let name = free_name(more.taken, field, arg.name)
+    more.taken.push(name.clone())
+    more.variables.push(NewVariable { name: name.clone(), ty: arg.ty.clone(), value: b.sample(arg.ty, arg.fallback, 0) })
+    "${arg.name}: $$$name"
+}
+
+// The field to select when a composite field is ticked but nothing below it is.
+priv fn first_leaf(b: Book, owner: str) -> str {
+    let found = ""
+    for f in b.fields(owner) {
+        if b.composite(f.ty.name) || f.args.any({ a => a.ty.non_null() && a.fallback is .None }) { continue }
+        if f.name == "id" { return "id" }
+        if found.is_empty() { found = f.name.clone() }
+    }
+    if found.is_empty() { "__typename" } else { found }
+}
+
+// Writes `steps[at..]` as nested selections. `arg` belongs to the last step.
+priv fn written(b: Book, mut more: Additions, owner: str, steps: Vec<str>, at: u64, arg: str, pad: str, inline: bool) -> str {
+    let step = steps[at].clone()
+    let out = ""
+    let inner = ""
+    if step.starts_with("<") {
+        inner = step[1..step.len() - 1].clone()
+        out = "... on $inner"
+    } else {
+        out = step.clone()
+        if b.field(owner, step) is .Some(f) {
+            inner = f.ty.name.clone()
+            let args: Vec<str> = []
+            for a in f.args {
+                if (a.ty.non_null() && a.fallback is .None) || (at + 1 == steps.len() && a.name == arg) { args.push(bind(b, mut more, step, a)) }
+            }
+            if !args.is_empty() { out.push("(${std.text.join(args, ", ")})") }
+        }
+    }
+    let below = steps.clone()
+    if at + 1 == steps.len() {
+        if !b.composite(inner) { return out }
+        below.push(first_leaf(b, inner))
+    }
+    let deeper = "$pad  "
+    let body = written(b, mut more, inner, below, at + 1, arg, deeper, inline)
+    if inline { "$out { $body }" } else { "$out {\n$deeper$body\n$pad}" }
+}
+
+priv fn line_start(s: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && s.byte(i - 1) != '\n' { i -= 1 }
+    i
+}
+
+// The white space that begins the line holding `at`.
+priv fn indent_at(s: str, at: u64) -> str {
+    let from = line_start(s, at)
+    let i = from
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+    s[from..i].clone()
+}
+
+// After the last token or comment inside a range.
+priv fn content_end(s: str, body: Span) -> u64 {
+    let end = body.at
+    for t in tokens(s[body.at..body.end]) { end = body.at + t.end }
+    end
+}
+
+priv fn define(source: str, block: Block, more: Additions, mut out: Vec<Splice>) {
+    if more.variables.is_empty() { return }
+    let text = std.text.join(more.variables.map({ v => "$$${v.name}: ${v.ty.sdl()}" }), ", ")
+    if block.variables is .Some(span) {
+        let at = content_end(source, span)
+        out.push(Splice { at, end: at, text: if at == span.at { text } else { ", $text" } })
+    } else if block.shorthand {
+        out.push(Splice { at: block.head_end, end: block.head_end, text: "query ($text) " })
+    } else {
+        out.push(Splice { at: block.head_end, end: block.head_end, text: "($text)" })
+    }
+}
+
+priv fn with_values(d: Draft, more: Additions) -> (str, str) {
+    let json = d.variables.clone()
+    let note = ""
+    for v in more.variables {
+        if assigned(json, v.name, v.value) is .Some(next) { json = next }
+        else { note = "Variables are not a JSON object, so $$${v.name} has no value yet" }
+    }
+    (json, note)
+}
+
+/// Sets one variable. `.None` means that the text is not a JSON object.
+pub fn assigned(json: str, name: str, value: std.json.Value) -> Option<str> {
+    let .Some((keys, values)) = members_of(json) else { return .None }
+    let out = std.json.object()
+    let found = false
+    for i in 0..keys.len() {
+        if keys[i] == name { found = true; out.push(name, value) } else { out.push(keys[i], values[i]) }
+    }
+    if !found { out.push(name, value) }
+    .Some(pretty(out.finish()))
+}
+
+priv fn pretty(v: std.json.Value) -> str {
+    let raw = std.json.encode(v)
+    std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw }
+}
+
+/// The members of a JSON object, or of blank text.
+pub fn members_of(json: str) -> Option<(Vec<str>, Vec<std.json.Value>)> {
+    let keys: Vec<str> = []
+    let out: Vec<std.json.Value> = []
+    if json.trim().is_empty() { return .Some((keys, out)) }
+    let .Ok(v) = try std.json.decode<std.json.Value>(json) else { return .None }
+    let .Object { keys: names, values } = v else { return .None }
+    for i in 0..names.len() {
+        keys.push(names[i].clone())
+        out.push(values[i].clone())
+    }
+    .Some((keys, out))
+}
+
+// Adds a field with whatever parents it lacks, and one argument if `arg` names one.
+priv fn add(b: Book, d: Draft, keyword: str, path: str, arg: str) -> Draft {
+    let steps: Vec<str> = path.split(".").map({ s => s.clone() })
+    let .Some(root) = b.root_type(keyword) else { return d.clone() }
+    let o = outline(d.query)
+    let more = Additions {}
+    let found = d.block(o, keyword)
+    let next = d.clone()
+    let query = ""
+    if found is .Some(at) && o.blocks[at].body is .Some(whole) {
+        let block = o.blocks[at].clone()
+        more.taken = block.defs.map({ v => v.name.clone() })
+        // The deepest selection that exists already.
+        let depth: u64 = 0
+        let owner = root.clone()
+        let here: Option<Pick> = .None
+        let known = ""
+        for i in 0..steps.len() {
+            let longer = joined(known, steps[i])
+            let .Some(p) = o.find(at, longer) else { break }
+            here = .Some(o.picks[p].clone())
+            known = longer
+            depth = i + 1
+            owner = b.type_at(keyword, known) ?? ""
+        }
+        if depth == steps.len() { return next }
+        let edits: Vec<Splice> = []
+        let body: Option<Span> = if here is .Some(p) { p.body } else { .Some(whole) }
+        if body is .Some(span) {
+            let end = content_end(d.query, span)
+            // The closing brace of a one-line set stays on its line.
+            let inline = end > span.at && !d.query[span.at..span.end].contains("\n")
+            let parent_pad = indent_at(d.query, if here is .Some(p) { p.span.at } else { block.span.at })
+            let pad = "$parent_pad  "
+            for p in o.picks {
+                if p.span.at >= span.at && p.span.end <= span.end {
+                    if d.query[line_start(d.query, p.span.at)..p.span.at].trim().is_empty() { pad = indent_at(d.query, p.span.at) }
+                    break
+                }
+            }
+            let text = written(b, mut more, owner, steps, depth, arg, pad, inline)
+            if inline { edits.push(Splice { at: end, end, text: " $text" }) }
+            else {
+                // Keep a final line break that is there, and add one that is not.
+                let closed = d.query[end..span.end].contains("\n")
+                edits.push(Splice { at: end, end: if closed { end } else { span.end }, text: "\n$pad$text${if closed { "" } else { "\n$parent_pad" }}" })
+            }
+        } else if here is .Some(p) {
+            let pad = indent_at(d.query, p.span.at)
+            let deeper = "$pad  "
+            let text = written(b, mut more, owner, steps, depth, arg, deeper, false)
+            edits.push(Splice { at: p.head_end, end: p.head_end, text: " {\n$deeper$text\n$pad}" })
+        }
+        define(d.query, block, more, mut edits)
+        query = spliced(d.query, edits)
+    } else {
+        let text = written(b, mut more, root, steps, 0, arg, "  ", false)
+        let vars = if more.variables.is_empty() { "" } else { "(${std.text.join(more.variables.map({ v => "$$${v.name}: ${v.ty.sdl()}" }), ", ")})" }
+        let before = d.query.trim_end().clone()
+        // A second operation needs both to have names.
+        let gap = if before.is_empty() { "" } else { "\n\n" }
+        query = "$before$gap$keyword ${capital(steps[0])}$vars {\n  $text\n}\n"
+        next.caret = before.len() + gap.len()
+    }
+    let (variables, note) = with_values(d, more)
+    next.query = query
+    next.variables = variables
+    next.note = note
+    let after = outline(next.query)
+    if next.block(after, keyword) is .Some(i) { if after.find(i, path) is .Some(p) { next.caret = after.picks[p].name_span.end } }
+    next
+}
+
+// Removes one item from a comma separated list, and an emptied list with its parentheses.
+priv fn drop_item(list: Span, items: Vec<Span>, at: u64) -> Splice {
+    if items.len() == 1 { return Splice { at: list.at - 1, end: list.end + 1, text: "" } }
+    if at > 0 { return Splice { at: items[at - 1].end, end: items[at].end, text: "" } }
+    Splice { at: items[0].at, end: items[1].at, text: "" }
+}
+
+priv fn mentions(source: str, o: Outline, name: str) -> bool {
+    for t in tokens(source) {
+        if !(t.kind is .Variable) || source[t.at + 1..t.end] != name { continue }
+        let defining = false
+        for b in o.blocks { for v in b.defs { if v.span.at == t.at { defining = true } } }
+        if !defining { return true }
+    }
+    false
+}
+
+// Takes out the variables that the last edit left without a use.
+priv fn tidy(before: Draft, after: Draft) -> Draft {
+    let next = after.clone()
+    let was = outline(before.query)
+    for b in was.blocks { for v in b.defs {
+        if !mentions(before.query, was, v.name) { continue }
+        let o = outline(next.query)
+        if mentions(next.query, o, v.name) { continue }
+        for block in o.blocks {
+            let .Some(list) = block.variables else { continue }
+            for i in 0..block.defs.len() {
+                if block.defs[i].name != v.name { continue }
+                let cut = drop_item(list, block.defs.map({ d => d.span }), i)
+                if cut.at > 0 && cut.at < list.at && next.query.byte(cut.at - 1) == ' ' { cut.at -= 1 }
+                if next.caret >= cut.end { next.caret -= cut.end - cut.at }
+                next.query = spliced(next.query, [cut])
+                break
+            }
+        }
+        if members_of(next.variables) is .Some((keys, values)) {
+            if keys.contains(v.name) {
+                let out = std.json.object()
+                for i in 0..keys.len() { if keys[i] != v.name { out.push(keys[i], values[i]) } }
+                next.variables = if keys.len() == 1 { "{}" } else { pretty(out.finish()) }
+            }
+        }
+    } }
+    next
+}
+
+// A range together with the space that would be left behind.
+priv fn whole_lines(s: str, span: Span) -> Span {
+    let from = line_start(s, span.at)
+    let to = span.end
+    while to < s.len() && (s.byte(to) == ' ' || s.byte(to) == '\t' || s.byte(to) == ',') { to += 1 }
+    let alone = s[from..span.at].trim().is_empty() && (to == s.len() || s.byte(to) == '\n')
+    if alone { return Span { at: from, end: if to < s.len() { to + 1 } else { to } } }
+    let at = span.at
+    while at > 0 && (s.byte(at - 1) == ' ' || s.byte(at - 1) == ',') { at -= 1 }
+    Span { at, end: span.end }
+}
+
+priv fn remove(d: Draft, o: Outline, index: u64) -> Draft {
+    // An empty selection set is an error, so an only child takes its parents along.
+    let at = index
+    let block = o.blocks[o.picks[index].operation].clone()
+    let whole = false
+    loop {
+        let body = if o.picks[at].parent is .Some(up) { o.picks[up].body } else { block.body }
+        let .Some(span) = body else { break }
+        let own = o.picks[at].span
+        let others = false
+        for t in tokens(d.query[span.at..span.end]) {
+            if t.kind is .Comment { continue }
+            if span.at + t.at < own.at || span.at + t.at >= own.end { others = true }
+        }
+        if others { break }
+        if o.picks[at].parent is .Some(up) { at = up } else { whole = true; break }
+    }
+    let cut = whole_lines(d.query, if whole { block.span } else { o.picks[at].span })
+    let next = d.clone()
+    next.query = spliced(d.query, [Splice { at: cut.at, end: cut.end, text: "" }])
+    if next.query.trim().is_empty() { next.query = "" }
+    next.caret = std.num.min(cut.at, next.query.len())
+    // Stay at the end of the line above, in the set that the field left.
+    if next.caret > 0 && !whole { next.caret -= 1 }
+    next
+}
+
+/// Ticks or unticks a field. Parents and required arguments come with it, and
+/// emptied parents and unused variables go with it.
+pub fn Draft.toggle_field(d: Draft, b: Book, keyword: str, path: str) -> Draft {
+    let o = outline(d.query)
+    if d.block(o, keyword) is .Some(block) {
+        if o.find(block, path) is .Some(i) { return settled(tidy(d, remove(d, o, i))) }
+    }
+    settled(add(b, d, keyword, path, ""))
+}
+
+priv fn settled(move d: Draft) -> Draft {
+    d.caret = d.query.floor_char_boundary(std.num.min(d.caret, d.query.len()))
+    d
+}
+
+/// Ticks or unticks an argument. A ticked argument becomes a variable.
+pub fn Draft.toggle_argument(d: Draft, b: Book, keyword: str, path: str, arg: str) -> Draft {
+    let o = outline(d.query)
+    let .Some(block) = d.block(o, keyword) else { return settled(add(b, d, keyword, path, arg)) }
+    let .Some(i) = o.find(block, path) else { return settled(add(b, d, keyword, path, arg)) }
+    let p = o.picks[i].clone()
+    let next = d.clone()
+    for n in 0..p.args.len() {
+        if p.args[n].name != arg { continue }
+        let .Some(list) = p.arguments else { break }
+        next.query = spliced(d.query, [drop_item(list, p.args.map({ a => a.span }), n)])
+        next.caret = p.name_span.end
+        return settled(tidy(d, next))
+    }
+    let .Some((owner, name)) = b.owner_at(keyword, path) else { return next }
+    let .Some(f) = b.field(owner, name) else { return next }
+    let more = Additions { taken: o.blocks[block].defs.map({ v => v.name.clone() }) }
+    let edits: Vec<Splice> = []
+    for a in f.args {
+        if a.name != arg { continue }
+        let text = bind(b, mut more, name, a)
+        if p.arguments is .Some(list) {
+            let at = content_end(d.query, list)
+            edits.push(Splice { at, end: at, text: if at == list.at { text } else { ", $text" } })
+        } else { edits.push(Splice { at: p.name_span.end, end: p.name_span.end, text: "($text)" }) }
+    }
+    define(d.query, o.blocks[block], more, mut edits)
+    let (variables, note) = with_values(d, more)
+    next.query = spliced(d.query, edits)
+    next.variables = variables
+    next.note = note
+    let after = outline(next.query)
+    if next.block(after, keyword) is .Some(at) { if after.find(at, path) is .Some(q) { next.caret = after.picks[q].name_span.end } }
+    settled(next)
+}
+
+/// How a query fills an argument.
+pub enum Filling {
+    Absent,
+    /// The variable's name and its value as text. Strings have no quotes.
+    Variable { name: str, text: str },
+    /// Written in the query.
+    Literal { text: str },
+}
+
+pub fn filling(d: Draft, o: Outline, pick: Pick, arg: str) -> Filling {
+    for a in pick.args {
+        if a.name != arg { continue }
+        let text = d.query[a.value.at..a.value.end].clone()
+        if !text.starts_with("$$") || text.len() < 2 { return .Literal { text } }
+        let name = text[1..text.len()].clone()
+        let .Some((keys, values)) = members_of(d.variables) else { return .Variable { name, text: "" } }
+        for i in 0..keys.len() { if keys[i] == name {
+            return .Variable { name, text: match values[i] { .Str { value } => value.clone(), _ => std.json.encode(values[i]) } }
+        } }
+        return .Variable { name, text: "" }
+    }
+    .Absent
+}
+
+/// Types a value for an argument that a variable fills.
+pub fn Draft.set_value(d: Draft, b: Book, ty: graft.TypeRef, variable: str, text: str) -> Draft {
+    let textual = ty.lists.is_empty() && ty.name != "Int" && ty.name != "Float" && ty.name != "Boolean" && b.input(ty.name) is .None
+    let value: std.json.Value = .Str { value: text.clone() }
+    if !textual { if (try std.json.decode<std.json.Value>(text)) is .Ok(v) { value = v } }
+    let next = d.clone()
+    next.note = ""
+    if assigned(d.variables, variable, value) is .Some(json) { next.variables = json }
+    else { next.note = "Variables are not a JSON object" }
+    next
+}

@@ -1,0 +1,53 @@
+namespace graft.explorer
+
+test "a type's fields grow in order and red follows the query" {
+    let b = Book.new(sample_schema())
+    let d = Draft {}.toggle_field(b, "query", "notes.items.title")
+    let g = schema_grove(b, d, "query", "", 700.0, 600.0, 200.0)
+    let named = g.branches.filter({ x => !(x.kind is .Root) }).map({ x => x.path.clone() })
+    assert named == ["query:", "query:notes", "query:notes.totalCount", "query:notes.items", "query:members", "query:members.id", "query:members.name", "query:members.email", "query:members.notes", "query:find", "query:find.<Note>", "query:find.<Member>"]
+    assert g.branches.filter({ x => x.red }).map({ x => x.steps() }) == ["notes", "notes.items"]
+    assert g.branches[0].label == "Query" && g.hidden == 0
+    let up = schema_grove(b, d, "query", "notes.items", 700.0, 600.0, 200.0)
+    assert up.branches[0].label == "Note"
+    assert up.branches.filter({ x => x.red }).map({ x => x.steps() }) == ["notes.items.title"]
+}
+
+test "tips on one side never share a line" {
+    let b = Book.new(sample_schema())
+    for perch in ["", "notes", "notes.items", "find"] {
+        let g = schema_grove(b, Draft {}, "query", perch, 700.0, 400.0, 200.0)
+        let tips = g.branches.filter { x => x.kind is .Fruit | .Cut }
+        for i in 0..tips.len() { for j in 0..i {
+            let same = (tips[i].shape.x1 < 350.0) == (tips[j].shape.x1 < 350.0)
+            assert !same || std.f32.abs(tips[i].shape.y1 - tips[j].shape.y1) >= 13.0
+        } }
+    }
+}
+
+test "a response tree keeps null apart from values and counts what it hides" {
+    let items = std.text.join(Vec.filled<str>(60, "1"), ",")
+    let v = std.json.decode<std.json.Value>("{\"a\":null,\"b\":[$items]}")?
+    let g = response_grove(v, 500.0, 500.0, 100.0)
+    assert g.hidden == 17
+    assert g.branches[1].kind is .Cut
+    assert g.branches[0].kind is .Trunk
+    let stump = response_grove(.Null, 500.0, 500.0, 100.0)
+    assert stump.branches[0].kind is .Cut
+}
+
+test "a changing tree starts at the old shape and ends at the new one" {
+    let b = Book.new(sample_schema())
+    let old = schema_grove(b, Draft {}, "query", "", 700.0, 600.0, 200.0).branches
+    let new = schema_grove(b, Draft {}, "query", "notes", 700.0, 600.0, 200.0).branches
+    let start = between(old, new, 0.0)
+    for s in start { for o in old { if o.path == s.path { assert s.shape == o.shape } } }
+    assert between(old, new, 1.0).len() == new.len()
+    let ink = printed(start, 700, 600)
+    let red = false
+    let clear = false
+    let cells: u64 = 700 * 600
+    for i in 0..cells { if ink[i * 4 + 3] == 0 { clear = true } else if ink[i * 4].to_u64() > ink[i * 4 + 1].to_u64() + 60 { red = true } }
+    // The tape on the trunk is always red.
+    assert red && clear
+}

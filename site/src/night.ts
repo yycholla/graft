@@ -11,9 +11,11 @@ const fragment = `#version 300 es
 #define GAP ${GAP.toFixed(1)}
 #define PAIRS ${PAIRS}
 #define BRUSH 1.4
+#define NIGHT .45
 precision highp float;
 uniform vec2 size, look;
 uniform float time, dusk, lift;
+uniform vec3 lamp;
 uniform sampler2D near, mid, far, brush, air, grain;
 uniform vec2 spots[PAIRS];
 out vec4 ink;
@@ -27,8 +29,9 @@ float tone(sampler2D layer, vec2 uv, float depth) {
   return texture(layer, at).r * 1.25;
 }
 // Each step back adds a tree line, then the fog in front of it.
-void stand(inout vec3 light, float t, float shine, float air) {
-  if (t > .004) light = vec3(.86, .74, .7) * t * shine * (1. + 1.5 * air);
+const vec3 BARK = vec3(.86, .74, .7), HEART = vec3(.56, .012, .045);
+void stand(inout vec3 light, float t, vec3 bark, float shine, float beam) {
+  if (t > .004) light = bark * min(1., t * shine * (NIGHT + 3.4 * beam));
 }
 void roll(inout vec3 light, vec3 glow, float amount) {
   light = mix(light, glow, clamp(amount, 0., 1.));
@@ -76,35 +79,40 @@ vec3 scene(vec2 p) {
   vec2 fray = vec2(cloud(q * 26. + time * .25), cloud(q * 26. + 9. - time * .2)) - .5;
   float open = smoothstep(.08, .8, texture(air, uv + fray * vec2(.1 / wide, .1)).r);
 
+  // The reader's flashlight: a hot middle and a soft edge.
+  float ring = length(p - lamp.xy) / (min(size.y, size.x * 1.6) * .27);
+  float beam = lamp.z * (.65 * exp(-ring * ring * 2.2) + .35 * smoothstep(1.05, .75, ring));
+
   float r = min(.235, wide * .3);
   vec2 rise = vec2(wide * mix(.7, .56, dusk), mix(.33, .6, dusk));
   float d = length(q - rise) / r;
   float halo = exp(-max(d - 1., 0.) * 1.5);
   vec3 blood = vec3(.96, .13, .22);
-  vec3 light = vec3(.055, .05, .055) + blood * .3 * halo * halo;
+  vec3 light = vec3(.03, .027, .03) + blood * .17 * halo * halo;
   if (d < 1.) {
     vec2 face = (q - rise) / r;
     float seas = smoothstep(.42, .7, cloud(face * 6. + 3.)) * .34 + smoothstep(.46, .6, cloud(face * 17. + 21.)) * .1;
-    light = blood * (1.04 - seas) * mix(.78, 1., sqrt(1. - d * d));
+    light = blood * (.72 - .8 * seas) * mix(.78, 1., sqrt(1. - d * d));
   }
 
   float bank = smoothstep(.12, .95, uv.y);
   float a = cloud(vec2(q.x * 9. - time * .22, q.y * 22.));
   float b = cloud(vec2(q.x * 6. - time * .4, q.y * 15. + 7.));
   float c = cloud(vec2(q.x * 4. - time * .62, q.y * 9. + 19.));
-  vec3 mist = mix(vec3(.25, .23, .24), vec3(.56, .13, .17), halo * .8);
+  vec3 mist = mix(vec3(.25, .23, .24), vec3(.56, .13, .17), halo * .8) * (NIGHT + .55 * beam);
   float shut = 1. - open * .94;
 
   roll(light, mist * .8, smoothstep(.45, .8, a) * .4 * shut);
-  stand(light, tone(far, uv, 1.), .16, open);
+  stand(light, tone(far, uv, 1.), BARK, .16, beam);
   roll(light, mist, (bank * .62 + smoothstep(.36, .7, a) * .55 - .12) * shut);
-  stand(light, tone(brush, uv, BRUSH), .2, open);
+  stand(light, tone(brush, uv, BRUSH), BARK, .2, beam);
   light *= 1. - .97 * hollow(p) * open;
   roll(light, mist, bank * .3 * shut);
-  stand(light, tone(mid, uv, 2.2), .3, open);
+  stand(light, tone(mid, uv, 2.2), BARK, .3, beam);
   roll(light, mist * 1.08, (bank * .6 + smoothstep(.36, .7, b) * .75 - .22) * shut);
-  stand(light, hedge(uv), .07, open);
-  stand(light, tone(near, uv, 3.2), .34, open);
+  stand(light, hedge(uv), BARK, .07, beam);
+  // The trunk on the right bleeds.
+  stand(light, tone(near, uv, 3.2), uv.x > .5 ? HEART : BARK, uv.x > .5 ? .8 : .34, beam);
   roll(light, mist * .9, (bank * .42 + smoothstep(.42, .72, c) * .5 - .26) * shut);
   return light;
 }
@@ -175,7 +183,7 @@ export function night(engine: Engine, canvas: HTMLCanvasElement, button: HTMLBut
   gl.useProgram(program)
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
   const at = (name: string) => gl.getUniformLocation(program, name)
-  const spot = {size: at("size"), look: at("look"), time: at("time"), dusk: at("dusk"), lift: at("lift")}
+  const spot = {size: at("size"), look: at("look"), time: at("time"), dusk: at("dusk"), lift: at("lift"), lamp: at("lamp")}
   const layers = Object.fromEntries(([...depths, "air", "grain"] as const).map((name, i) => {
     gl.uniform1i(at(name), i)
     return [name, {unit: i, texture: gl.createTexture()}]
@@ -195,7 +203,7 @@ export function night(engine: Engine, canvas: HTMLCanvasElement, button: HTMLBut
   let w = 0, h = 0, cols = 0, planted = 0
   let fog = new Float32Array(), air = new Uint8Array()
   let cursor: Point | undefined, last: Point | undefined, touched = -Infinity
-  let look = [0, 0], time = 40, before = 0, frame = 0
+  let look = [0, 0], glow = 0, beam: Point | undefined, time = 40, before = 0, frame = 0
   const quiet = matchMedia("(prefers-reduced-motion: reduce)")
   let still = quiet.matches
 
@@ -241,7 +249,7 @@ export function night(engine: Engine, canvas: HTMLCanvasElement, button: HTMLBut
     const cell = ROWS / h, to: Point = [goal[0] * cell, goal[1] * cell]
     // The wanderer fades in where it is, rather than cutting a path from the cursor.
     const from = last && Math.hypot(to[0] - last[0], to[1] - last[1]) < ROWS * .7 ? last : to
-    const radius = ROWS * Math.min(.19, w / h * .24)
+    const radius = ROWS * Math.min(.125, w / h * .19)
     if (still) {
       fog.fill(0)
       engine.waft(fog, cols, to, to, radius * 1.15, .001)
@@ -251,9 +259,15 @@ export function night(engine: Engine, canvas: HTMLCanvasElement, button: HTMLBut
     upload("air", cols, ROWS, air)
     const ease = still ? 0 : 1 - Math.exp(-dt * 3)
     look = [look[0]! + (goal[0] / w - .5 - look[0]!) * ease, look[1]! + (goal[1] / h - .5 - look[1]!) * ease]
+    // The light swings a little behind the hand. Alone, it is weaker.
+    const swing = still || !beam ? 1 : 1 - Math.exp(-dt * 14)
+    beam = beam ? [beam[0] + (goal[0] - beam[0]) * swing, beam[1] + (goal[1] - beam[1]) * swing] : goal
+    const power = cursor && !idle ? 1 : .6
+    glow += (power - glow) * (still ? 1 : 1 - Math.exp(-dt * 4))
     const end = Math.max(1, document.documentElement.scrollHeight - innerHeight)
     gl.uniform2f(spot.size, w, h)
     gl.uniform2f(spot.look, look[0]!, look[1]!)
+    gl.uniform3f(spot.lamp, beam[0], beam[1], glow)
     gl.uniform1f(spot.time, time)
     gl.uniform1f(spot.dusk, Math.min(1, Math.max(0, scrollY / end)))
     gl.uniform1f(spot.lift, Math.max(0, Math.min(scrollY, end - scrollY, h)) / h)

@@ -19,7 +19,7 @@ You need Blood on `PATH`, plus Clang and `wasm-ld`. `bun build.ts --page` reuses
 | [engine/tree.blood](engine/tree.blood) | Lays out a JSON response as a tree |
 | [engine/ink.blood](engine/ink.blood) | Draws it as a halftone |
 | [engine/forest.blood](engine/forest.blood) | Grows the forest and moves the fog around the cursor |
-| [src/night.ts](src/night.ts) | The shader that adds the moon and prints the forest |
+| [src/night.ts](src/night.ts) | The shader that adds the moon and the flashlight, and prints the forest |
 | [engine/run.blood](engine/run.blood) | WebAssembly exports, called by [src/engine.ts](src/engine.ts) |
 | [src/query.ts](src/query.ts) | Edits the query when you click a branch or a field |
 | [src/demos.ts](src/demos.ts) | The queries on the page |

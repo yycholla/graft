@@ -7,7 +7,7 @@ import {escape, highlight, type Lang} from "./src/highlight.ts"
 import {calls, orchard, response} from "./src/parts.ts"
 
 const here = import.meta.dir, root = `${here}/..`, dist = `${here}/dist`
-const repo = "https://github.com/yycholla/blood-graphed"
+const repo = "https://github.com/yycholla/graft"
 const wasm = `${here}/node_modules/.cache/orchard.wasm`
 
 async function engine() {

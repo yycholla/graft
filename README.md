@@ -35,6 +35,14 @@ The [workspace](workspace.blood) pins Blood 0.0.22. Run commands from the reposi
 
 The regression ratchet checks the [workspace test baseline](apps/gdev/tests.txt) during `verify`. After adding tests, run `blood run gdev.main -- ratchet` to record new passing cases. Both commands reject missing test names.
 
+From another project, add the tagged version from this repository. Every package has its own path:
+
+```sh
+blood pkg add github:yycholla/graft@v0.0.1 --path pkg/graft
+```
+
+Versions before 1.0 can change the API at any time.
+
 ## GraphQL conformance
 
 Graft implements the required parts of the [September 2025 GraphQL specification](https://spec.graphql.org/September2025/) for language, type system, introspection, validation, execution and responses. [CONFORMANCE.md](CONFORMANCE.md) lists each area, how it was checked, and every known deviation. The main ones:
@@ -1352,3 +1360,9 @@ python3 tools/check-server.py
 python3 tools/check-live.py
 docker compose -f tools/compose.yml down
 ```
+
+## License
+
+Graft is available under the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), at your option. The [website's fonts and adapted styles](site/licenses/) keep their own licenses.
+
+Unless you state otherwise, a contribution that you submit for inclusion in Graft is licensed under both, without additional terms.

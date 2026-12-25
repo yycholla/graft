@@ -20,8 +20,22 @@ uniform sampler2D near, mid, far, brush, heart, air, grain;
 uniform vec2 spots[PAIRS];
 out vec4 ink;
 
+// Smooth value noise with one unit per grain. A single fetch does the blending.
+float noise(vec2 p) {
+  vec2 i = floor(p - .5), f = p - .5 - i;
+  return texture(grain, (i + f * f * (3. - 2. * f) + .5) / 64.).r;
+}
 float cloud(vec2 p) {
-  return texture(grain, p / 64.).r * .5 + texture(grain, p / 31. + .37).r * .3 + texture(grain, p / 13. + .71).r * .2;
+  return noise(p) * .5 + noise(p * 2.06 + 23.7) * .3 + noise(p * 4.9 + 45.4) * .2;
+}
+// Rounded lumps with dark folds between them.
+float puff(vec2 p) {
+  return noise(p) * .56 + abs(noise(p * 2.1 + 11.3) * 2. - 1.) * .3 + abs(noise(p * 4.7 + 31.9) * 2. - 1.) * .14;
+}
+// How dense a bank is here, and how much moonlight reaches this side of it.
+vec2 bank(vec2 p, vec2 moonward) {
+  float here = puff(p), lit = here - puff(p + moonward * .55);
+  return vec2(smoothstep(.34, .58, here), clamp(.5 + lit * 5., .12, 2.3));
 }
 float tone(sampler2D layer, vec2 uv, float depth) {
   vec2 at = (uv - .5) * (1. - .035 * depth) + .5 + look * .012 * depth;
@@ -75,19 +89,26 @@ vec3 scene(vec2 p) {
   vec2 uv = p / size;
   float h = size.y, wide = size.x / h;
   vec2 q = p / h;
-  // The fog thins out through drifting strands instead of fading evenly. Thick
-  // strands give way last, so a few still hang in the light.
-  vec2 curl = vec2(texture(grain, (q * 7. + time * .11) / 64.).r, texture(grain, (q * 7. + 23. - time * .09) / 64.).r) - .5;
-  // A strand is a crease in the noise: thin, long and never quite straight.
-  vec2 flow = vec2(q.x * 7. - time * .4, q.y * 21. + time * .14) + curl * vec2(5., 8.);
-  float crease = 1. - abs(texture(grain, flow / 64.).r * .85 + texture(grain, flow / 25. + .4).r * .15 - .5) * 2.;
-  float thick = smoothstep(.6, .98, crease);
-  float raw = texture(air, uv + curl * vec2(.07 / wide, .07)).r;
-  float open = smoothstep(thick * .62, thick * .62 + .38, raw) * (1. - .55 * thick * thick);
-
   // The reader's flashlight: a hot middle and a soft edge.
   float ring = length(p - lamp.xy) / (min(size.y, size.x * 1.6) * .155);
   float beam = lamp.z * (.65 * exp(-ring * ring * 2.2) + .35 * smoothstep(1.05, .75, ring));
+
+  // The fog thins out through drifting strands instead of fading evenly. Thick
+  // strands give way last, so a few still hang in the light.
+  vec2 curl = vec2(noise(q * 7. + time * .11), noise(q * 7. + 23. - time * .09)) - .5;
+  // The light bends the fog: barely at its rim, then harder and harder, until
+  // the middle is wound up and torn.
+  float pull = lamp.z * exp(-ring * ring * .8);
+  pull *= pull;
+  float wind = 2.1 * pull + curl.x * 5. * pull;
+  vec2 hand = lamp.xy / h, arm = (q - hand) * mat2(cos(wind), -sin(wind), sin(wind), cos(wind));
+  vec2 bent = hand + arm * (1. + .9 * pull) + curl * .42 * pull;
+  // A strand is a crease in the noise: thin, long and never quite straight.
+  vec2 flow = vec2(bent.x * 7. - time * .4, bent.y * 17. + time * .14) + curl * vec2(5., 8.);
+  float crease = 1. - abs(noise(flow) * .85 + noise(flow * 2.5 + 26.) * .15 - .5) * 2.;
+  float thick = smoothstep(.6, .98, crease);
+  float raw = texture(air, uv + curl * vec2(.07 / wide, .07)).r;
+  float open = smoothstep(thick * .62, thick * .62 + .38, raw) * (1. - .55 * thick * thick);
 
   float r = min(.235, wide * .3);
   vec2 rise = vec2(wide * mix(.7, .56, dusk), mix(.33, .6, dusk));
@@ -101,27 +122,30 @@ vec3 scene(vec2 p) {
     light = blood * (.72 - .8 * seas) * mix(.78, 1., sqrt(1. - d * d));
   }
 
-  float bank = smoothstep(.12, .95, uv.y);
-  float a = cloud(vec2(q.x * 9. - time * .22, q.y * 22.));
-  float b = cloud(vec2(q.x * 6. - time * .4, q.y * 15. + 7.));
-  float c = cloud(vec2(q.x * 4. - time * .62, q.y * 9. + 19.));
-  vec3 mist = mix(vec3(.25, .23, .24), vec3(.56, .13, .17), halo * .8) * (NIGHT + (.25 + .95 * thick) * beam);
+  float low = smoothstep(.12, .95, uv.y);
+  vec2 moonward = normalize(rise - q + vec2(0, -.12));
+  vec2 a = bank(vec2(bent.x * 5.2 - time * .13, bent.y * 9.5), moonward);
+  vec2 b = bank(vec2(bent.x * 3.7 - time * .2, bent.y * 6.8 + 7.), moonward);
+  vec2 c = bank(vec2(bent.x * 2.6 - time * .3, bent.y * 4.7 + 19.), moonward);
+  vec3 mist = mix(vec3(.33, .305, .3), vec3(.68, .13, .17), halo * .8) * (NIGHT + (.25 + .95 * thick) * beam);
   // In the light, the haze between the strands turns clear.
   float shut = (1. - open * .96) * mix(1., .06 + .95 * thick, min(1., beam * 1.5));
+  // The moon burns through whatever drifts across it.
+  float veil = shut * mix(1., .5, smoothstep(1.5, .7, d));
 
-  roll(light, mist * .8, smoothstep(.45, .8, a) * .4 * shut);
+  roll(light, mist * a.y * .9, a.x * .62 * veil);
   stand(light, tone(far, uv, 1.), BARK, .16, beam);
-  roll(light, mist, (bank * .62 + smoothstep(.36, .7, a) * .55 - .12) * shut);
+  roll(light, mist * a.y, (low * .5 + a.x * .55 - .1) * veil);
   stand(light, tone(brush, uv, BRUSH), BARK, .2, beam);
   light *= 1. - .97 * hollow(p) * open;
-  roll(light, mist, bank * .3 * shut);
+  roll(light, mist * b.y, low * .3 * veil);
   stand(light, tone(mid, uv, 2.2), BARK, .3, beam);
   // One tree bleeds.
   stand(light, tone(heart, uv, 2.2), HEART, .8, beam);
-  roll(light, mist * 1.08, (bank * .6 + smoothstep(.36, .7, b) * .75 - .22) * shut);
+  roll(light, mist * b.y * 1.15, (low * .45 + b.x * .75 - .2) * veil);
   stand(light, hedge(uv), BARK, .07, beam);
   stand(light, tone(near, uv, 3.2), BARK, .34, beam);
-  roll(light, mist * .9, (bank * .42 + smoothstep(.42, .72, c) * .5 - .26) * shut);
+  roll(light, mist * c.y * 1.2, (low * .5 + c.x * .7 - .3) * veil);
   return light;
 }
 
@@ -185,9 +209,9 @@ export function night(engine: Engine, canvas: HTMLCanvasElement, button: HTMLBut
     gl.attachShader(program, shader)
   }
   gl.linkProgram(program)
-  // Drawing nothing leaves an opaque canvas, so give the painted moon back.
-  const quit = (why: string | null) => { console.error("The forest could not be drawn.", why); canvas.hidden = true }
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return quit(gl.getProgramInfoLog(program))
+  // Drawing nothing leaves an opaque canvas, so uncover the painted moon behind it.
+  const quit = (why: string) => { console.error("The forest could not be drawn.", why); canvas.hidden = true }
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return quit([gl.getProgramInfoLog(program), ...gl.getAttachedShaders(program)!.map(s => gl.getShaderInfoLog(s))].join("\n"))
   gl.useProgram(program)
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
   const at = (name: string) => gl.getUniformLocation(program, name)

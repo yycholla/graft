@@ -11,8 +11,8 @@
   color-scheme: dark; accent-color: var(--blood);
 }
 * { box-sizing: border-box }
-html { scroll-behavior: smooth; -webkit-text-size-adjust: 100% }
-body { margin: 0; overflow-x: clip; background: var(--ground); color: var(--bone); font: 15px/1.6 OpenMono, ui-monospace, monospace; font-variant-ligatures: none }
+html { background: var(--ground) radial-gradient(circle at 70% 34%, #8d0f25 0 min(21vh, 26vw), #2a070d calc(min(21vh, 26vw) + 1px), #090909 60vh) fixed; scroll-behavior: smooth; -webkit-text-size-adjust: 100% }
+body { margin: 0; overflow-x: clip; color: var(--bone); font: 15px/1.6 OpenMono, ui-monospace, monospace; font-variant-ligatures: none }
 [hidden] { display: none !important }
 .defs { position: absolute }
 p, h1, h2, pre, figure, ul, ol, dl, dd { margin: 0; padding: 0 }
@@ -37,7 +37,7 @@ a.stamp:hover::before { background: #ff5268 }
 .tabs [aria-selected=true]::after { content: ""; position: absolute; inset: auto 0 -2px; height: 3px; background: var(--blood); filter: url(#worn) }
 
 /* The forest stays put while the page scrolls over it. Without WebGL only the moon is left. */
-.night { position: fixed; z-index: -1; inset: 0; width: 100%; height: 100%; image-rendering: pixelated; background: radial-gradient(circle at 70% 34%, #8d0f25 0 min(21vh, 26vw), #2a070d calc(min(21vh, 26vw) + 1px), #090909 60vh) }
+.night { position: fixed; z-index: -1; inset: 0; width: 100%; height: 100%; image-rendering: pixelated }
 .dusk { display: grid; align-items: end; min-height: 92vh; min-height: 92svh; max-width: 1440px; margin: auto; padding: 24px var(--edge) clamp(40px, 9vh, 96px) }
 .pitch { display: grid; gap: 1.1rem; justify-items: start; max-width: 62ch }
 /* Darkness behind the words, so that no dot crosses a letter. */

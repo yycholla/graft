@@ -79,6 +79,7 @@ priv fn send(status: u16, media: str, move body: str) -> http.Response {
 priv fn answer(r: graft.Registry, call: Call, result: Result<str, graft.QueryError>) -> http.Response {
     match result {
         .Ok(body) => {
+            if call.media == EVENTS { return send(200, EVENTS, "${event_text(body)}$COMPLETE") }
             // Data is an object or null, so only an errors list ends in a bracket.
             let partial = body.ends_with("]}") || body.starts_with("{\"errors\"")
             // The draft recommends 294 only beside the media type that defines it.
@@ -121,8 +122,9 @@ priv fn read_call(req: http.Request) -> Result<Call, Refusal> {
         .None => GRAPHQL,
         .Some(accept) => {
             let best = negotiate(accept)
+            if best == "" && accepts_events(accept) { best = EVENTS }
             if best == "" {
-                return .Err(Refusal { status: 406, message: "Accept $GRAPHQL or $JSON", media: JSON })
+                return .Err(Refusal { status: 406, message: "Accept $GRAPHQL, $JSON or $EVENTS", media: JSON })
             }
             best
         },

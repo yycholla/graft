@@ -9,36 +9,70 @@ priv service Board {
     fn messages() -> Vec<str>
     @graft.mutation
     fn post(input: Message) -> Result<Option<str>, str>
+    @graft.subscription(name: "posted")
+    fn watch() -> Result<graft.Stream<str>, str>
+}
+
+// The messages, shared by all threads.
+priv shareable service Store {
+    fn all() -> Vec<str>
+    fn add(line: str)
+}
+
+priv layer Store.Memory: Store {
+    let lines: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    fn all() -> Vec<str> { lines.with { ls => ls.clone() } }
+    fn add(line: str) { lines.with { mut ls => ls.push(line.clone()) } }
 }
 
 // One request's view of the shared board. The user comes from authentication.
-priv layer Board.Session(user: str, notes: std.sync.Shared<std.sync.Mutex<Vec<str>>>): Board {
+priv layer Board.Session(user: str): Board, graft.EventFeed needs { Store, graft.Topics } {
     fn viewer() -> str { user.clone() }
-    fn messages() -> Vec<str> { std.sync.Shared.with_mutex(notes, { ns => ns.clone() }) }
+    fn messages() -> Vec<str> { Store.all() }
     fn post(input: Message) -> Result<Option<str>, str> {
         if input.text.is_empty() { return .Err("text is empty") }
         let line = "$user: ${input.text}"
-        std.sync.Shared.with_mutex(notes, { mut ns => ns.push(line.clone()) })
+        Store.add(line)
+        let _ = graft.Topics.publish("posted", graft.event("posted", line))
         .Ok(.Some(line))
     }
+    fn watch() -> Result<graft.Stream<str>, str> {
+        let .Some(id) = graft.Topics.listen("posted") else { return .Err("Too many subscribers") }
+        .Ok(graft.Stream { id })
+    }
+    fn next(stream: u64) -> graft.SourceEvent { graft.Topics.next(stream) }
+    fn close(stream: u64) { graft.Topics.close(stream) }
 }
 
 // Replace the single shared token with your own session lookup.
-priv layer Api(registry: graft.Registry, token: str): http.App {
-    let notes: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+priv fn sign_in(req: http.Request, token: str) -> Option<str> {
+    if token.is_empty() || !std.crypto.ct_eq(req.bearer() ?? "", token) { return .None }
+    .Some("ada")
+}
 
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        graft.http.routes(mut b, "/graphql", 0, 1)?
+priv fn unauthorized() -> http.Response {
+    http.Response.error_json(401, "unauthorized", "Send a bearer token").with_header("WWW-Authenticate", "Bearer")
+}
+
+priv layer Api(token: str): http.WorkerHandler, graft.http.StreamHandler needs { Store, graft.Topics, graft.http.Streams } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let .Some(user) = sign_in(req, token) else { return .Reply(unauthorized()) }
+        let .Ok(registry) = try Board.schema() else { return .Reply(http.Response.status(500)) }
+        if graft.http.start(registry, meta, req) is .Some(outcome) { return outcome }
+        provide { graft.Unrestricted, Board.Session(user), Board.Routes } {
+            .Reply(graft.http.respond(registry, req))
+        }
     }
 
-    fn handle(mut req: http.Request) -> http.Response {
-        if http.unmatched_response(req) is .Some(answer) { return answer }
-        let supplied = req.bearer() ?? ""
-        if token.is_empty() || !std.crypto.ct_eq(supplied, token) {
-            return http.Response.error_json(401, "unauthorized", "Send a bearer token").with_header("WWW-Authenticate", "Bearer")
+    // Runs on the thread of one subscription, which signs in for itself.
+    fn stream(meta: http.RequestMeta, req: http.Request, out: graft.http.EventStream) {
+        let .Some(user) = sign_in(req, token) else {
+            graft.http.Streams.refuse(out, move unauthorized())
+            return
         }
-        provide { graft.Unrestricted, Board.Session("ada", notes), Board.Routes } {
-            graft.http.respond(registry, req)
+        let .Ok(registry) = try Board.schema() else { return }
+        provide { graft.Unrestricted, Board.Session(user), Board.Routes, Board.Streams } {
+            graft.http.stream(registry, req, out)
         }
     }
 }
@@ -50,10 +84,21 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("Set GRAFT_TOKEN to the bearer token clients must send")
             return 2
         }
-        let .Ok(registry) = try Board.schema() else { return 1 }
-        provide { Api(registry, token) } {
-            serve() catch { _ => {
-                std.sys.Stdio.eprintln("Could not serve on port 8080")
+        let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "8080") ?? 0
+        if port == 0 || port > 65535 {
+            std.sys.Stdio.eprintln("PORT must be between 1 and 65535")
+            return 2
+        }
+        if (try Board.schema()).is_err() {
+            std.sys.Stdio.eprintln("Invalid GraphQL schema")
+            return 1
+        }
+        provide {
+            std.tasks.PoolTasks, Store.Memory, graft.Topics.Memory(graft.TopicLimits {}),
+            graft.http.Streams.Threads(graft.http.StreamConfig {}), Api(token), graft.http.StreamEndpoint("/graphql"),
+        } {
+            serve(port.to_u16()) catch { _ => {
+                std.sys.Stdio.eprintln("Could not serve on port $port")
                 return 1
             } }
         }
@@ -61,23 +106,46 @@ pub fn main() -> u8 {
     0
 }
 
-priv fn serve() needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError, http.RouteConflict } {
-    let listener = http.listen(8080)?
-    defer { std.sys.Net.close(move listener) ?? () }
+priv fn serve(port: u16)
+    needs {
+        http.Exchange, http.WorkerHandler, graft.http.Streams, graft.http.StreamHandler,
+        std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio,
+    }
+    fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded }
+{
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()
-    std.sys.Stdio.eprintln("http://127.0.0.1:8080/graphql")
-    http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { port, drain_ms: 5000 })?
+    defer handle.release()
+    std.sys.Stdio.eprintln("http://127.0.0.1:$port/graphql")
+    let workers = http.WorkerConfig { workers: 4, offload: http.OffloadOptions { max_in_flight: 64 } }
+    graft.http.serve_streams(move server, workers, signals)?
+}
+
+// Runs the handler without a server or threads.
+priv layer Direct: http.App needs { http.WorkerHandler } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { graft.http.routes(mut b, "/graphql", 0, 1)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match http.WorkerHandler.handle(http.RequestMeta {}, mut req, .Buffered) {
+            .Reply(answer) => answer,
+            _ => http.Response.status(500),
+        }
+    }
 }
 
 test "server authenticates before running GraphQL" {
-    provide { Api(Board.schema()?, "secret") } {
+    provide { Store.Memory, graft.Topics.Memory(graft.TopicLimits {}), graft.http.Streams.None, Api("secret"), Direct } {
         let json = "Content-Type: application/json\r\n"
         assert http.call(.Post, "/graphql", json, r#"{"query":"{viewer}"}"#).status == 401
         assert http.call(.Post, "/graphql", "${json}Authorization: Bearer wrong\r\n", r#"{"query":"{viewer}"}"#).status == 401
-        let ok = http.call(.Post, "/graphql", "${json}Authorization: Bearer secret\r\n", r#"{"query":"{viewer}"}"#)
+        let signed = "${json}Authorization: Bearer secret\r\n"
+        let ok = http.call(.Post, "/graphql", signed, r#"{"query":"{viewer}"}"#)
         assert ok.status == 200
         assert ok.body == .Text(r#"{"data":{"viewer":"ada"}}"#)
+        let watch = r#"{"query":"subscription{posted}"}"#
+        assert http.call(.Post, "/graphql", "${json}Accept: text/event-stream\r\n", watch).status == 401
+        assert http.call(.Post, "/graphql", "${signed}Accept: text/event-stream\r\n", watch).status == 503
         assert http.call(.Delete, "/graphql").status == 405
         assert http.call(.Get, "/other").status == 404
     }

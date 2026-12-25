@@ -1,0 +1,311 @@
+namespace graft.http
+
+@derive(graft.Arguments)
+priv struct Room { pub room: str }
+
+@derive(graft.Arguments)
+priv struct Line {
+    pub room: str,
+    pub text: str,
+}
+
+@derive(graft.Query)
+priv service Radio {
+    fn ok() -> str
+    // Returns how many streams received the line.
+    @graft.mutation
+    fn say(input: Line) -> Option<i32>
+    @graft.subscription(name: "said")
+    fn listen(input: Room) -> Result<graft.Stream<str>, str>
+}
+
+// "bye" ends a stream, "!" fails it and "+" makes a large event. A closed room refuses to open.
+priv layer Radio.Live: Radio, graft.EventFeed needs { graft.Topics } {
+    fn ok() -> str { "ok" }
+    fn say(input: Line) -> Option<i32> {
+        .Some(graft.Topics.publish(input.room, graft.event("said", input.text)).to_i32())
+    }
+    fn listen(input: Room) -> Result<graft.Stream<str>, str> {
+        if input.room == "closed" { return .Err("The room is closed") }
+        let .Some(id) = graft.Topics.listen(input.room) else { return .Err("The room is full") }
+        .Ok(graft.Stream { id })
+    }
+    fn next(stream: u64) -> graft.SourceEvent {
+        match graft.Topics.next(stream) {
+            .Value { value } => {
+                let line = std.json.encode(value)
+                if line == r#"{"said":"bye"}"# { return .Done }
+                if line == r#"{"said":"!"}"# { return .Failed { message: "The radio broke" } }
+                if line.starts_with(r#"{"said":"+"#) { return .Value { value: graft.event("said", "$line${"z".repeat(BIG)}") } }
+                .Value { value: value.clone() }
+            },
+            .Failed { message } => .Failed { message: message.clone() },
+            .Waiting => .Waiting,
+            .Done => .Done,
+        }
+    }
+    fn close(stream: u64) { graft.Topics.close(stream) }
+}
+
+priv fn signed_in(req: http.Request) -> bool { (req.bearer() ?? "") == "key" }
+
+priv layer Station: http.WorkerHandler, StreamHandler needs { graft.Topics, Streams } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let .Ok(r) = try Radio.schema() else { return .Abort }
+        if start(r, meta, req) is .Some(outcome) { return outcome }
+        if !signed_in(req) { return .Reply(http.Response.status(401)) }
+        provide { graft.Unrestricted, Radio.Live, Radio.Routes } { .Reply(respond(r, req)) }
+    }
+    fn stream(meta: http.RequestMeta, req: http.Request, out: EventStream) {
+        let .Ok(r) = try Radio.schema() else { return }
+        if !signed_in(req) {
+            Streams.refuse(out, move http.Response.status(401))
+            return
+        }
+        provide { graft.Unrestricted, Radio.Live, Radio.Streams } {
+            // Resolvers get their layers anew for each event.
+            stream_with(r, req, out, { mut s => provide { Radio.Routes } { send_next(mut s, out) } })
+        }
+    }
+}
+
+priv fn call_on(port: u16, accept: str, body: str, key: str = "key") -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    ask(port, "POST /graphql", body, "Accept: $accept\r\nAuthorization: Bearer $key\r\n")?
+}
+
+priv fn watch(room: str) -> str { "{\"query\":\"subscription{said(room:\\\"$room\\\")}\"}" }
+
+priv fn say(port: u16, room: str, text: str) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let body = "{\"query\":\"mutation{say(room:\\\"$room\\\",text:\\\"$text\\\")}\"}"
+    let answer = reply(call_on(port, JSON, body)?)?
+    answer[(answer.find("\r\n\r\n") ?? 0) + 4..].clone()
+}
+
+priv fn holds(heard: std.bytes.Bytes, from: u64, wanted: str) -> bool {
+    std.bytes.find(heard.view_of(), from, heard.len(), std.bytes.of_str(wanted)) < heard.len()
+}
+
+// Collects what arrives until `wanted` does. False when the connection ends first.
+priv fn hear(fd: std.os.Fd, mut heard: std.bytes.Bytes, wanted: str) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let from: u64 = 0
+    while !holds(heard, from, wanted) {
+        // The text can span two reads.
+        from = heard.len() - std.num.min<u64>(heard.len(), wanted.len())
+        if std.sys.Net.recv_upto(fd, mut heard, 65536)? == 0 { return false }
+    }
+    true
+}
+
+priv fn reached(n: u64) -> str { "{\"data\":{\"say\":$n}}" }
+
+// Publishes until nobody is listening, which shows that the source was closed.
+priv fn until_quiet(port: u16, room: str) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let limit = std.sys.Clock.now() + 5_000_000_000
+    let pause = std.sync.WaitFlag.new()
+    defer pause.close()
+    while std.sys.Clock.now() < limit {
+        if say(port, room, "x")? == reached(0) { return true }
+        let _ = pause.wait_timeout(20_000_000)
+    }
+    false
+}
+
+// Takes the last place and leaves again. Returns what the next client got.
+priv fn crowd(port: u16) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let b = call_on(port, "$JSON, $EVENTS", watch("b"))?
+    defer std.sys.Net.close_quiet(move b)
+    let heard = std.bytes.Bytes.new()
+    if !hear(b, mut heard, "\r\n\r\n")? { return "no head" }
+    reply(call_on(port, EVENTS, watch("b"))?)?
+}
+
+priv fn listen_in(port: u16) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let a = call_on(port, EVENTS, watch("a"))?
+    defer std.sys.Net.close_quiet(move a)
+    let heard = std.bytes.Bytes.new()
+    if !hear(a, mut heard, "\r\n\r\n")? { return "no head" }
+    let head = heard.to_str()?
+    if !head.starts_with("HTTP/1.1 200") || !head.contains("Content-Type: text/event-stream; charset=utf-8") || !head.contains("Cache-Control: no-store") { return "head: $head" }
+    if say(port, "a", "one")? != reached(1) { return "one subscriber" }
+    if !hear(a, mut heard, "event: next\ndata: {\"data\":{\"said\":\"one\"}}\n\n")? { return "first event" }
+    // Nothing is sent for a while.
+    if !hear(a, mut heard, ":\n\n")? { return "heartbeat" }
+
+    // Refused before anything opens, with ordinary responses.
+    let refusals: Vec<(str, str, str, str)> = [
+        (EVENTS, watch("a"), "wrong", "HTTP/1.1 401"),
+        (EVENTS, watch("closed"), "key", "The room is closed"),
+        (EVENTS, r#"{"query":"subscription{nothing}"}"#, "key", "nothing"),
+        (EVENTS, r#"{"query":"subscription{"}"#, "key", "HTTP/1.1 400"),
+        (JSON, watch("a"), "key", "HTTP/1.1 422"),
+        ("*/*", watch("a"), "key", "HTTP/1.1 422"),
+        ("$EVENTS;q=0, */*", watch("a"), "key", "HTTP/1.1 422"),
+    ]
+    for (accept, body, key, wanted) in refusals {
+        let answer = reply(call_on(port, accept, body, key)?)?
+        if !answer.contains(wanted) || answer.starts_with("HTTP/1.1 200") || answer.contains("event:") { return "$accept $body: $answer" }
+    }
+    // A client that lists events beside JSON still gets JSON for a query.
+    if !reply(call_on(port, "$JSON, $EVENTS", r#"{"query":"{ok}"}"#)?)?.ends_with(r#"{"data":{"ok":"ok"}}"#) { return "query as JSON" }
+    if !reply(call_on(port, EVENTS, r#"{"query":"{ok}"}"#)?)?.ends_with("\r\n\r\nevent: next\ndata: {\"data\":{\"ok\":\"ok\"}}\n\nevent: complete\ndata: \n\n") { return "query as events" }
+
+    let shed = crowd(port)?
+    if !shed.starts_with("HTTP/1.1 503") || !shed.contains("Retry-After: 5") { return "full: $shed" }
+    // Leaving closes the source and frees the place.
+    if !until_quiet(port, "b")? { return "source stayed open" }
+
+    if say(port, "a", "!")? != reached(1) { return "failing" }
+    if !hear(a, mut heard, "event: next\ndata: {\"errors\":[{\"message\":\"The radio broke\"}]}\n\nevent: complete\ndata: \n\n")? { return "failure" }
+    if hear(a, mut heard, "never")? { return "open after complete" }
+
+    let c = call_on(port, EVENTS, watch("c"))?
+    defer std.sys.Net.close_quiet(move c)
+    let c_heard = std.bytes.Bytes.new()
+    if !hear(c, mut c_heard, "\r\n\r\n")? || say(port, "c", "bye")? != reached(1) { return "third stream" }
+    if !hear(c, mut c_heard, "event: complete\ndata: \n\n")? || holds(c_heard, 0, "event: next") { return "complete" }
+    "ok"
+}
+
+// Stops the server while a stream is open.
+priv fn stay_until_stopped(port: u16, handle: http.ServerHandle) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let a = call_on(port, "text/event-stream", watch("a"))?
+    defer std.sys.Net.close_quiet(move a)
+    let heard = std.bytes.Bytes.new()
+    if !hear(a, mut heard, "\r\n\r\n")? { return "no head" }
+    let began = std.sys.Clock.now()
+    handle.shutdown()
+    if hear(a, mut heard, "event: complete")? { return "completed" }
+    if std.sys.Clock.now() - began > 3_000_000_000 { return "slow to stop" }
+    "ok"
+}
+
+// Together far more than the sockets can hold.
+priv const BIG: u64 = 400000
+priv const EVENT_COUNT: u64 = 40
+
+// A client that does not read must hold up nobody else, and then miss nothing.
+priv fn read_late(port: u16) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let a = call_on(port, "text/event-stream", watch("a"))?
+    defer std.sys.Net.close_quiet(move a)
+    let heard = std.bytes.Bytes.new()
+    if !hear(a, mut heard, "\r\n\r\n")? { return "no head" }
+    for i in 0..EVENT_COUNT {
+        if say(port, "a", "+$i.")? != reached(1) { return "event $i" }
+    }
+    if say(port, "a", "bye")? != reached(1) { return "last event" }
+    if !hear(a, mut heard, "event: complete")? { return "cut off" }
+    let body = heard.to_str()?
+    let from: u64 = 0
+    for i in 0..EVENT_COUNT { from = body.find_from("+$i.", from) ?? return "missing or out of order: $i" }
+    // Chunk sizes can split an event anywhere, but contain no z.
+    let count: u64 = 0
+    for i in 0..body.len() { if body.byte(i) == 'z' { count += 1 } }
+    if count != EVENT_COUNT * BIG { return "wrong amount of data: $count" }
+    "ok"
+}
+
+@derive(Copy)
+priv enum Script { Listen, Stop, Late }
+
+priv fn on_air(script: Script) -> str
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { std.sys.IoError }
+{
+    provide {
+        graft.Topics.Memory(graft.TopicLimits { wait_ms: 20 }), Streams.Threads(StreamConfig { streams: 2, heartbeat_ms: 50 }),
+        Station, StreamEndpoint("/graphql"),
+    } {
+        let signals = std.sys.Signals.open([.Term])?
+        defer signals.close() ?? ()
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 5000 })?
+        defer handle.release()
+        let port = handle.port()
+        let workers = http.WorkerConfig { workers: 2, offload: http.OffloadOptions { max_in_flight: 8 } }
+        scope {
+            let client = fork {
+                let said = try {
+                    match script {
+                        .Listen => listen_in(port)?,
+                        .Stop => stay_until_stopped(port, handle)?,
+                        .Late => read_late(port)?,
+                    }
+                } catch {
+                    std.sys.IoError { kind, .. } => "client failed: $kind",
+                    std.Malformed { .. } => "reply is not UTF-8",
+                }
+                handle.shutdown()
+                said
+            }
+            let served: Option<()> = try serve_streams(move server, workers, signals)
+            let said = std.tasks.Task.join_ok(move client)
+            if served.is_some() { said } else { "server failed" }
+        }
+    }
+}
+
+test "subscriptions stream events, refuse with ordinary responses and free their place" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test,
+    } {
+        assert on_air(.Listen)? == "ok"
+    }
+}
+
+test "stopping the server ends open subscriptions without completing them" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test,
+    } {
+        assert on_air(.Stop)? == "ok"
+    }
+}
+
+test "a client that reads late holds up nobody and misses nothing" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test,
+    } {
+        assert on_air(.Late)? == "ok"
+    }
+}
+
+test "only a client that names event streams accepts them" {
+    for accept in ["text/event-stream", "application/json, TEXT/Event-Stream; charset=utf-8", "text/event-stream;q=0.1"] { assert accepts_events(accept) }
+    for accept in ["", "*/*", "text/*", "text/event-stream;q=0", "text/event-stream;q=x", "application/json"] { assert !accepts_events(accept) }
+}
+
+priv fn request() -> http.Request {
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    let head = http.RequestHead {
+        method: .Get, target: std.bytes.Span { off: 4, len: 1 }, path_len: 1, minor: 1, headers: std.bytes.Span { off: 16, len: 9 },
+        header_count: 1, content_length: 0, chunked: false, keep_alive: true,
+    }
+    http.Request { head, body_span: std.bytes.Span { off: 0, len: 0 }, rx: move wire }
+}
+
+test "a place is freed when the client left before its stream was collected" {
+    let s = Seats { all: [Seat {}] }
+    let id = admit(mut s, 7, http.RequestMeta {}, request())
+    assert id != 0
+    assert admit(mut s, 8, http.RequestMeta {}, request()) == 0
+    s.all[0].phase = .Open
+    s.all[0].opened_at = 1000
+    assert !give_up_thread(mut s.all[0], 1000 + PICKUP_MS - 1)
+    // A clock reading from another thread can be slightly older.
+    assert !abandoned(s.all[0], 999)
+    assert give_up_thread(mut s.all[0], 1000 + PICKUP_MS)
+    let next = admit(mut s, 8, http.RequestMeta {}, request())
+    assert next != 0 && next != id
+    assert seat_answer(mut s.all[0], id) is .Gone
+
+    // Once collected, only the event loop can end it.
+    s.all[0].phase = .Open
+    let out = std.bytes.Bytes.new()
+    let (step, _) = read_seat(mut s.all[0], mut out)
+    assert step == .Wait
+    assert !abandoned(s.all[0], std.u64.MAX)
+    assert leave_seat(mut s, 7).is_none()
+    assert leave_seat(mut s, 8) == .Some(0)
+    assert admit(mut s, 9, http.RequestMeta {}, request()) == 0
+    assert give_up_thread(mut s.all[0], 0)
+    assert admit(mut s, 9, http.RequestMeta {}, request()) != 0
+}

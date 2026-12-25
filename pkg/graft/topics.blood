@@ -1,0 +1,130 @@
+// An in-memory source of events for subscriptions in one server process.
+namespace graft
+
+/// Delivers published events to the subscribers of a topic. Build topic names
+/// from trusted values such as the caller's tenant. Whoever may listen to a
+/// topic receives its events before any field is read.
+pub shareable service Topics {
+    /// Queue `value` for every current subscriber and return how many there are.
+    /// Never waits. Publish after a write is committed, not from inside it.
+    fn publish(topic: str, value: std.json.Value) -> u64
+    /// Subscribe to later events. `.None` when every place is taken.
+    fn listen(topic: str) -> Option<u64>
+    /// Serves `EventFeed.next`.
+    fn next(stream: u64) -> SourceEvent
+    /// Serves `EventFeed.close`.
+    fn close(stream: u64)
+}
+
+@derive(Copy)
+pub struct TopicLimits {
+    /// Most streams open at once, over all topics.
+    pub subscribers: u64 = 256,
+    /// Most events waiting for one subscriber. One that falls further behind
+    /// receives those events, and then its stream fails.
+    pub waiting: u64 = 100,
+    /// How long `next` waits before it returns `Waiting`.
+    pub wait_ms: u64 = 250,
+}
+
+priv struct Listener {
+    // Zero when the place is free.
+    priv id: u64 = 0,
+    priv uses: u64 = 0,
+    priv topic: str = "",
+    priv events: Vec<std.json.Value> = [],
+    // Events before this one were delivered.
+    priv from: u64 = 0,
+    priv behind: bool = false,
+}
+
+priv fn Listener.take(mut l: Listener) -> Option<SourceEvent> {
+    if l.from < l.events.len() {
+        let value = std.mem.replace<std.json.Value>(mut l.events[l.from], .Null)
+        l.from += 1
+        if l.from == l.events.len() {
+            l.events.clear()
+            l.from = 0
+        }
+        return .Some(.Value { value })
+    }
+    if l.behind { return .Some(.Failed { message: "The subscriber fell too far behind" }) }
+    .None
+}
+
+pub layer Topics.Memory(limits: TopicLimits): Topics {
+    let places: std.sync.Mutex<Vec<Listener>> = empty_places(limits)
+    // One per place. A permit means that the place may have an event.
+    let signals: Vec<std.sync.Semaphore> = closed_signals(limits)
+
+    fn publish(topic: str, value: std.json.Value) -> u64 {
+        let reached = places.with { mut ls => {
+            let found: Vec<u64> = []
+            for i in 0..ls.len() {
+                if ls[i].id == 0 || ls[i].topic != topic { continue }
+                found.push(i)
+                if ls[i].behind { continue }
+                if ls[i].events.len() - ls[i].from >= limits.waiting {
+                    ls[i].behind = true
+                } else {
+                    ls[i].events.push(value.clone())
+                }
+            }
+            found
+        } }
+        for i in reached { signals[i].release(1) }
+        reached.len()
+    }
+
+    fn listen(topic: str) -> Option<u64> {
+        places.with { mut ls => {
+            for i in 0..ls.len() {
+                if ls[i].id != 0 { continue }
+                // Never repeats an id, so a stale one cannot reach a new subscriber.
+                let uses = ls[i].uses + 1
+                let id = uses * ls.len() + i
+                ls[i] = Listener { id, uses, topic: topic.clone() }
+                return .Some(id)
+            }
+            .None
+        } }
+    }
+
+    fn next(stream: u64) -> SourceEvent {
+        if limits.subscribers == 0 { return .Done }
+        let i = stream % limits.subscribers
+        // A permit can be left over from an event that was already taken.
+        for round in 0..2 {
+            let (open, event) = places.with { mut ls => {
+                if stream == 0 || ls[i].id != stream { (false, Option<SourceEvent>.None) } else { (true, ls[i].take()) }
+            } }
+            if !open { return .Done }
+            if event is .Some(found) { return found }
+            if round == 0 { let _ = signals[i].acquire_timeout(1, pause(limits.wait_ms)) }
+        }
+        .Waiting
+    }
+
+    fn close(stream: u64) {
+        if limits.subscribers == 0 { return }
+        let i = stream % limits.subscribers
+        places.with { mut ls => {
+            if ls[i].id == stream { ls[i] = Listener { uses: ls[i].uses } }
+        } }
+    }
+}
+
+priv fn empty_places(limits: TopicLimits) -> std.sync.Mutex<Vec<Listener>> {
+    let out: Vec<Listener> = []
+    for _ in 0..limits.subscribers { out.push(Listener {}) }
+    std.sync.Mutex.new(move out)
+}
+
+priv fn closed_signals(limits: TopicLimits) -> Vec<std.sync.Semaphore> {
+    let out: Vec<std.sync.Semaphore> = []
+    for _ in 0..limits.subscribers { out.push(std.sync.Semaphore.new(0)) }
+    out
+}
+
+// Clamped, because the multiplication could overflow.
+priv fn pause(ms: u64) -> std.time.Duration { std.time.nanos(std.num.min<u64>(ms, 60000) * 1000000) }

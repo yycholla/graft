@@ -3,6 +3,7 @@ graft.a document that repeats shared fragments validates in bounded time
 graft.a read-only request cannot reach the mutation root through other types
 graft.a shared fragment reports its error once
 graft.a type header accepts only its own attributes
+graft.a waiting source keeps the subscription open
 graft.abstract fields check concrete policies and compact mixed list error paths
 graft.access policy can reject schema discovery through aliases and fragments
 graft.argument records keep their defaults only when the client omits them
@@ -57,13 +58,22 @@ graft.http.Status Codes SHOULD: oversized requests are 413, 414 and 431
 graft.http.Status Codes SHOULD: parameters of the wrong shape are 422
 graft.http.Status Codes SHOULD: variables that cannot be coerced are 422
 graft.http.Validation SHOULD: an invalid document is 422 with every error
+graft.http.a client that reads late holds up nobody and misses nothing
+graft.http.a place is freed when the client left before its stream was collected
 graft.http.access denial maps to 403 without resolver calls
 graft.http.atomic endpoint rolls back and hides commit failures
 graft.http.damaged requests always get a response
 graft.http.media types are negotiated in both directions
+graft.http.only a client that names event streams accepts them
 graft.http.request errors use the recommended status codes before any resolver
 graft.http.slow requests leave the server responsive and overload is refused
+graft.http.stopping the server ends open subscriptions without completing them
 graft.http.subscriptions are refused with 422 before anything runs
+graft.http.subscriptions stream events, refuse with ordinary responses and free their place
+graft.http.topics deliver in order to their own subscribers and never reuse a stream id
+graft.http.topics end a subscriber that falls behind after its waiting events
+graft.http.topics wake a waiting subscriber on another thread
+graft.http.topics without places refuse every subscriber
 graft.inferred enums keep their documentation
 graft.input object defaults and required cycles
 graft.invalid enum definitions and leaf type collisions fail registration
@@ -79,6 +89,7 @@ graft.nested inputs use the published name of a hand-written type
 graft.non-null violation bubbles to the operation root
 graft.omission and explicit null have different semantics
 graft.only id, scalar and expose expose a field
+graft.operation kind follows the chosen operation
 graft.parse input values
 graft.prepare variables
 graft.prepared execution isolates loader edits and rechecks the active policy

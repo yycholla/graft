@@ -37,7 +37,7 @@ Graft implements the required parts of the [September 2025 GraphQL specification
 
 - `execute_atomic` and `respond_atomic` return `data: null` when any field of a mutation fails, because the writes were rolled back. The specification would keep the other fields. Use `execute` or `respond` for that behavior.
 - Schemas are built in Blood code. Graft prints SDL but does not read it.
-- Subscriptions run in the library. The HTTP endpoint refuses them, because it has no streaming transport.
+- Subscriptions run in the library and over HTTP as [Server-Sent Events](#subscriptions-over-http). There is no WebSocket transport.
 
 Run `blood run gdev.main -- spec` to check the [conformance suite](pkg/graft/conformance_tests.blood) alone. `core` and `verify` run it with the other tests, most of which name the section they cover. No downloads are needed.
 
@@ -80,7 +80,7 @@ blood show --expanded graphed.Author
 
 ## Scope
 
-This is a library milestone inspired by [Seaography](https://github.com/SeaQL/seaography). The HTTP endpoint covers one request per response, without subscriptions, batching or a schema browser. The two-model SQL adapter reads complete rows. Applications supply access policies and result-size limits. Use trusted fixtures. The direct PostgreSQL comparison uses only the disposable local database. Blood 0.0.22’s PostgreSQL authentication and TLS stack is pre-alpha and unaudited. Do not use it in production.
+This is a library milestone inspired by [Seaography](https://github.com/SeaQL/seaography). The HTTP endpoint covers queries, mutations and event streams, without WebSockets, batching or a schema browser. The two-model SQL adapter reads complete rows. Applications supply access policies and result-size limits. Use trusted fixtures. The direct PostgreSQL comparison uses only the disposable local database. Blood 0.0.22’s PostgreSQL authentication and TLS stack is pre-alpha and unaudited. Do not use it in production.
 
 ## General resolver engine
 
@@ -361,16 +361,24 @@ defer { graft.Subscription.cancel(move s) }
 match s.next() {
     .Response { body } => send(body),
     .Failed { message } => stop(message),
-    .Done => (),
+    .Waiting | .Done => (),
 }
 ```
 
-- Implement `graft.EventFeed` to supply events and close streams. Build each event with `graft.event("said", message)`, using the GraphQL field name. Provide the generated `Rooms.Streams` and `Rooms.Routes` layers. Hand-built schemas implement `graft.EventSource` instead.
+- Implement `graft.EventFeed` to supply events and close streams. Its `next` waits for an event. When there is none, return `Waiting` at least about once a second, because nothing can cancel a call that waits.
+- Build each event with `graft.event("said", message)`, using the GraphQL field name. Provide the generated `Rooms.Streams` and `Rooms.Routes` layers. Hand-built schemas implement `graft.EventSource` instead.
 - Every event runs the whole selection and gives a complete response. An error in one event does not end the stream.
 - `cancel` closes the source. The compiler requires it on every path, and the source closes exactly once.
 - `Access` is asked before the source opens and again for each event, so revoked access stops the data.
 - `run_subscription` sends every response to a `graft.EventSink` until the stream ends or the sink returns false.
 - `subscribe` fails with a `RequestError`. Send `graft.refusal([error])` to the client. See the [tests](pkg/graft/subscribe_tests.blood).
+
+[`graft.Topics`](pkg/graft/topics.blood) is an in-memory source for one server process. Mutations call `Topics.publish(topic, value)`, and a feed forwards `next` and `close` to it after `Topics.listen(topic)`.
+
+- Build topic names from trusted values, such as the caller's tenant.
+- Publish after a write is committed. An event published inside a transaction is sent even if the transaction rolls back.
+- A subscriber may have 100 events waiting. One that falls further behind gets those events, and then its stream fails.
+- Events do not reach other server processes and are lost on a restart. For that, implement `EventFeed` over a message broker or PostgreSQL notifications.
 
 ## Preloading batches
 
@@ -566,7 +574,7 @@ layer Api(registry: graft.Registry): http.App {
 | 400 | Invalid JSON, Unicode, query string or GraphQL syntax |
 | 403 | Refused by `Access.select_field` |
 | 405, 406, 415 | Wrong method, response type or request type |
-| 422 | Malformed parameters, failed validation, operation selection or variable coercion, a limit reached before execution, or a subscription |
+| 422 | Malformed parameters, failed validation, operation selection or variable coercion, a limit reached before execution, or a subscription without an event stream |
 | 500 | Failed transaction or inconsistent schema. After a failed commit the write may still have been applied |
 
 - Refused requests list every problem as `{"errors":[{"message":"...","locations":[...]}]}`. Messages come from `QueryError.message` and name only client input and schema elements. Blood's HTTP server answers damaged, oversized and excess requests itself, in plain text.
@@ -599,6 +607,57 @@ Provide it with `std.tasks.PoolTasks` and `graft.http.WorkerEndpoint("/graphql")
 - Workers are shared by all callers, so one caller's slow queries can occupy all of them. Add per-user limits in your application.
 
 [Tests](pkg/graft_http/endpoint_tests.blood) cover the protocol rules and check that damaged requests always get a response. A [socket test](pkg/graft_http/serve_tests.blood) covers slow requests, overload and shutdown.
+
+### Subscriptions over HTTP
+
+[`graft.http.serve_streams`](pkg/graft_http/serve.blood) also runs subscriptions. It sends them as Server-Sent Events in the distinct connections mode of the [GraphQL over SSE protocol](https://github.com/enisdenjo/graphql-sse/blob/master/PROTOCOL.md), one request per subscription. The `graphql-sse` client works with it, as does a browser's `EventSource` with GET.
+
+```sh
+curl -NG http://127.0.0.1:8080/graphql --data-urlencode 'query=subscription { posted }' \
+  -H 'Authorization: Bearer secret' -H 'Accept: text/event-stream'
+```
+
+Offer each request to `start`, and implement `graft.http.StreamHandler` beside `http.WorkerHandler`:
+
+```blood
+layer Api(token: str): http.WorkerHandler, graft.http.StreamHandler needs { Store, graft.Topics, graft.http.Streams } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let .Some(user) = sign_in(req, token) else { return .Reply(unauthorized()) }
+        let .Ok(registry) = try Board.schema() else { return .Reply(http.Response.status(500)) }
+        if graft.http.start(registry, meta, req) is .Some(outcome) { return outcome }
+        provide { graft.Unrestricted, Board.Session(user), Board.Routes } {
+            .Reply(graft.http.respond(registry, req))
+        }
+    }
+
+    fn stream(meta: http.RequestMeta, req: http.Request, out: graft.http.EventStream) {
+        let .Some(user) = sign_in(req, token) else {
+            graft.http.Streams.refuse(out, move unauthorized())
+            return
+        }
+        let .Ok(registry) = try Board.schema() else { return }
+        provide { graft.Unrestricted, Board.Session(user), Board.Routes, Board.Streams } {
+            graft.http.stream(registry, req, out)
+        }
+    }
+}
+```
+
+Provide `graft.http.Streams.Threads(graft.http.StreamConfig {})` before it, and `graft.http.StreamEndpoint("/graphql")` in place of `WorkerEndpoint`. The [example server](examples/server/main.blood) shows the complete setup.
+
+- A subscription needs `text/event-stream` by name in `Accept`. Otherwise it gets 422. A query from a client that accepts nothing else is answered as one event.
+- Each event is `event: next` with a complete response as its data. `event: complete` ends the stream. Requests refused before the source opens get the ordinary JSON errors and status codes.
+- `StreamConfig.streams` limits open subscriptions, 64 by default. The next client gets 503 with Retry-After. **Each open subscription holds a thread**, so this suits hundreds, not thousands. `serve_streams` refuses to start with more threads than Blood allows, which was about 190 for workers and streams together on a 16-core computer.
+- Open subscriptions never hold a query worker. A slow client delays only its own stream, which stops taking events while 64 KiB is unread.
+- `sign_in` runs once per subscription, so a session that ends later does not end the stream. `Access` is asked again for each event. Look the session up there, or in `EventFeed.next`, if streams must end with it.
+- `stream_with` runs your own step for each event. Use it for layers that must start anew every time, such as `sql.QueryBudget`.
+- When a client leaves, its source is closed after `next` returns. When the server stops, streams end without `complete`, and clients reconnect. They miss the events in between.
+- An idle stream gets a comment every 15 seconds. Turn off response buffering in your reverse proxy.
+- `graphql-sse` also retries refused requests, five times by default. Set its `retryAttempts` if errors should appear at once.
+- Browsers open at most six HTTP/1.1 connections to one host, and each subscription uses one. A reverse proxy with HTTP/2 avoids that.
+- For your own `http.Exchange`, forward `pull` and `on_close` as `StreamEndpoint` does.
+
+[Socket tests](pkg/graft_http/stream_tests.blood) cover the protocol, slow clients and shutdown. `python3 tools/check-streams.py` drives the example server with thousands of clients that leave at awkward moments.
 
 ## Generated PostgreSQL graphs
 

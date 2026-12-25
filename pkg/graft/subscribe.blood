@@ -8,7 +8,8 @@ pub service EventSource {
     /// Start the stream for one root field and return its id. The arguments are
     /// already coerced. An error is a public message, and no stream is left open.
     fn open(field: str, args: std.json.Value) -> Result<u64, str>
-    /// Wait for the next event. To let another thread cancel, make this return `Done`.
+    /// Wait for the next event. Return `Waiting` at least about once a second
+    /// when there is none, because the caller cannot cancel a call that waits.
     fn next(stream: u64) -> SourceEvent
     /// Called exactly once for every stream that opened.
     fn close(stream: u64)
@@ -20,12 +21,16 @@ pub enum SourceEvent {
     Value { value: std.json.Value },
     /// The stream ends with an error. The message is public.
     Failed { message: str },
+    /// Nothing happened yet. The stream stays open.
+    Waiting,
     Done,
 }
 
 /// What a subscriber receives. The stream has ended after `Failed` and `Done`.
+/// After `Waiting`, cancel or call `next` again.
 pub enum SubscriptionEvent {
     Response { body: str },
+    Waiting,
     Failed { message: str },
     Done,
 }
@@ -100,6 +105,7 @@ pub fn Subscription.next(mut s: Subscription) -> SubscriptionEvent needs { Acces
             .Err(error) => .Failed { message: error.message() },
         },
         .Failed { message } => .Failed { message: message.clone() },
+        .Waiting => return .Waiting,
         .Done => .Done,
     }
     s.stream = .None
@@ -127,6 +133,7 @@ pub fn Registry.run_subscription(r: Registry, source: str, operation_name: Optio
     loop {
         match s.next() {
             .Response { body } => { if !EventSink.send(body) { break } },
+            .Waiting => (),
             .Failed { message } => {
                 result = .Err(message.clone())
                 break

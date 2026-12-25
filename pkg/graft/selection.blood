@@ -260,6 +260,14 @@ priv fn bind_fields(r: Registry, doc: Document, mut work: Expansion, mut vars: V
     }
 }
 
+/// What the chosen operation does, without validating it. `.None` when the
+/// document does not parse or no single operation is chosen.
+pub fn Registry.operation_kind(r: Registry, source: str, operation_name: Option<str>) -> Option<OperationKind> {
+    let .Ok(doc) = parse_document(source, r.limits) else { return .None }
+    let .Ok(index) = try select_operation(doc, operation_name) else { return .None }
+    .Some(doc.operations[index].kind)
+}
+
 pub struct BoundField {
     pub owner: str,
     pub on_types: Vec<str>,

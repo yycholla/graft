@@ -42,10 +42,10 @@ priv layer DeskWorker: http.WorkerHandler needs { Gate } {
     }
 }
 
-priv fn ask(port: u16, head: str, body: str = "") -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn ask(port: u16, head: str, body: str = "", headers: str = "") -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
     let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)?
     errdefer std.sys.Net.close_quiet(move fd)
-    std.sys.Net.send(fd, "$head HTTP/1.1\r\nHost: local\r\nConnection: close\r\n${TYPE}Content-Length: ${body.len()}\r\n\r\n$body")?
+    std.sys.Net.send(fd, "$head HTTP/1.1\r\nHost: local\r\nConnection: close\r\n${TYPE}${headers}Content-Length: ${body.len()}\r\n\r\n$body")?
     move fd
 }
 

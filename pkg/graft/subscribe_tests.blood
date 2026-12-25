@@ -206,3 +206,44 @@ test "spec 6.2.3 derived services declare typed subscription fields" {
         assert r.execute("{ok}", "{}")? == r#"{"data":{"ok":"ok"}}"#
     }
 }
+
+test "operation kind follows the chosen operation" {
+    let r = Registry.build(chat())?
+    let q = "query A {ok} subscription B {ticks}"
+    assert r.operation_kind(q, .Some("A")) == .Some(.Query)
+    assert r.operation_kind(q, .Some("B")) == .Some(.Subscription)
+    assert r.operation_kind(q, .None).is_none()
+    assert r.operation_kind("subscription {", .None).is_none()
+}
+
+// Waits twice, gives one event, waits again and ends.
+priv layer Slow: EventSource, EventSink, Resolver {
+    let turn: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn open(field: str, args: std.json.Value) -> Result<u64, str> { .Ok(1) }
+    fn next(stream: u64) -> SourceEvent {
+        match turn.fetch_add(1, .Relaxed) {
+            0 | 1 | 3 => .Waiting,
+            2 => .Value { value: parse_json("{\"ticks\":7}") },
+            _ => .Done,
+        }
+    }
+    fn close(stream: u64) {}
+    fn send(response: str) -> bool { response == "{\"data\":{\"ticks\":7}}" }
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> { properties(field, parents) }
+}
+
+test "a waiting source keeps the subscription open" {
+    let r = Registry.build(chat())?
+    provide { Unrestricted, Slow } {
+        assert r.run_subscription("subscription {ticks}", .None, "{}")?.is_ok()
+    }
+    provide { Unrestricted, Slow } {
+        let s = r.subscribe("subscription {ticks}", .None, "{}")?
+        assert s.next() is .Waiting
+        assert s.next() is .Waiting
+        assert s.next() is .Response { body } && body == "{\"data\":{\"ticks\":7}}"
+        assert s.next() is .Waiting
+        assert s.next() is .Done
+        Subscription.cancel(move s)
+    }
+}

@@ -440,6 +440,8 @@ graphed.a not-null domain matters only to a create without a default
 graphed.a number that JSON cannot hold is a field error and not null
 graphed.a page accepts every cursor that it hands out
 graphed.a plain relationship list hands out a bounded number of rows
+graphed.a policy borrows the row without its children
+graphed.a policy sees null when the row is missing
 graphed.a policy without a topic refuses the subscription
 graphed.a refused column fails only where a query selects it
 graphed.a related row without a parent is an error
@@ -503,6 +505,7 @@ graphed.hidden fields fail before SQL and scalar queries skip posts
 graphed.introspection alone reads no SQL and mixed roots retain order and concrete types
 graphed.link
 graphed.loaded SQL rows use Graft leaf completion and aliased error paths
+graphed.loaded rows keep nulls and report each missing value in order
 graphed.merge selections and reject invalid documents
 graphed.missing or null assigned values cancel the write without naming the column
 graphed.missing privileges name the columns
@@ -535,6 +538,7 @@ graphed.related rows are filtered with their own policy and soft delete
 graphed.relationship filters describe one and many
 graphed.relationship pages share the root's page type
 graphed.scope cannot be widened by an OR filter or empty policy
+graphed.selecting more fields does not copy every row again
 graphed.service batches SQL and never emits hidden join keys
 graphed.shared root batches preserve public policy rows and enforce child field denial
 graphed.single object requires exactly one row

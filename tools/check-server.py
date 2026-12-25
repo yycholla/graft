@@ -324,6 +324,9 @@ def scenarios(server):
           {"noteStats": [{"key": {"authorId": who}, "count": 1} for who in (ADA, LIN)]})
     check("stats of another tenant", send(stats, token="eve-token")[1]["data"],
           {"noteStats": [{"key": {"authorId": EVE}, "count": 1}]})
+    today = psql("SELECT to_char(now() AT TIME ZONE 'Asia/Tokyo', 'YYYY-MM')", DB) + "-01"
+    check("stats per month", send('{noteStats(groupBy:[createdAtMonth],timeZone:"Asia/Tokyo"){key{createdAtMonth} count}}')[1]["data"],
+          {"noteStats": [{"key": {"createdAtMonth": today}, "count": 2}]})
     newest = "SELECT to_char(max(created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS') FROM notes WHERE tenant_id = 1 AND deleted_at IS NULL"
     total = send("{noteStats{count max{createdAt}}}")[1]["data"]["noteStats"]
     check("stats without groups", [(row["count"], row["max"]["createdAt"][:19]) for row in total], [(2, psql(newest, DB))])

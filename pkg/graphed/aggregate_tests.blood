@@ -9,7 +9,7 @@ pub struct SaleRow {
     @graft.Object(scalar: "Money") @PgModel(aggregate: true) pub amount: Option<i64>,
     @graft.Object(expose: true) @PgModel(filter: true, aggregate: true) pub units: i32,
     @graft.Object(expose: true) @PgModel(filter: true, aggregate: true, group: true) pub price: Option<f64>,
-    @graft.Object(scalar: "DateTime") @PgModel(aggregate: true, group: true, format: "utc") pub sold: Option<str>,
+    @graft.Object(scalar: "DateTime") @PgModel(aggregate: true, group: true, format: "utc", periods: "day,week,month,year") pub sold: Option<str>,
     @graft.Object(expose: true) @PgModel(group: true) pub paid: bool,
     @PgModel(aggregate: true, group: true, filter: true) pub margin: Option<i32>,
     @PgModel(column: "shop_id") pub shopId: Option<i64>,
@@ -84,12 +84,17 @@ priv fn sale_values(count: i64, price: sql.Val) -> Vec<sql.Val> {
 
 test "aggregates describe only columns that opted in" {
     let sdl = sale_schema()?.sdl()
-    let args = "filter: SaleRowFilter, groupBy: [SaleRowGroupColumn!], orderBy: [SaleRowAggregateOrder!], limit: Int, offset: Int"
-    assert sdl.contains("saleStats($args): [SaleRowAggregate!]!")
-    assert sdl.contains("stats($args): [SaleRowAggregate!]!")
+    for name in ["saleStats", "stats"] {
+        let args = sdl.split("\n  $name(")[1].split("[SaleRowAggregate!]!")[0]
+        for arg in ["filter: SaleRowFilter", "groupBy: [SaleRowGroupColumn!]", "orderBy: [SaleRowAggregateOrder!]", "timeZone: String! = \"UTC\"", "limit: Int", "offset: Int"] {
+            assert args.contains(arg)
+        }
+    }
+    // Only a model with periods needs a time zone.
+    assert !sdl.split("\n  shopStats")[1].split("\n")[0].contains("timeZone")
     assert sdl.split("type SaleRowAggregate ").len() == 2
     for (name, fields) in [
-        ("type SaleRowKey ", "place: String, level: Level, price: Float, sold: DateTime, paid: Boolean, margin: Int"),
+        ("type SaleRowKey ", "place: String, level: Level, price: Float, sold: DateTime, soldDay: String, soldWeek: String, soldMonth: String, soldYear: String, paid: Boolean, margin: Int"),
         ("type SaleRowSum ", "amount: String, units: String, price: Float, margin: String"),
         ("type SaleRowAvg ", "amount: Float, units: Float, price: Float, margin: Float"),
         ("type SaleRowMin ", "place: String, level: Level, amount: Money, units: Int, price: Float, sold: DateTime, margin: Int"),
@@ -99,6 +104,7 @@ test "aggregates describe only columns that opted in" {
         for field in fields.split(", ") { assert body.contains("$field\n") }
         assert body.split(": ").len() == fields.split(": ").len()
     }
+    assert sdl.contains("enum SaleRowGroupColumn") && sdl.contains("soldMonth\n")
     // A model without opted-in columns can only be counted.
     assert sdl.contains("shopStats: [ShopRowAggregate!]!")
     assert sdl.split("type ShopRowAggregate ")[1].split("}")[0].split(": ").len() == 2
@@ -179,6 +185,11 @@ test "refused aggregates never reach SQL" {
             ("filter:{margin:{gt:1}}", "Forbidden"),
             ("filter:{not:null}", "A filter cannot be null"),
             ("groupBy:[place],orderBy:[{key:{level:ASC}}]", "level is not in groupBy"),
+            ("groupBy:[soldDay],timeZone:\"\"", "timeZone needs a name such as UTC or Europe/Berlin"),
+            ("groupBy:[soldDay],timeZone:\"ABC+3\"", "timeZone needs a name such as UTC or Europe/Berlin"),
+            ("groupBy:[soldDay],timeZone:\"a/b' --\"", "timeZone needs a name such as UTC or Europe/Berlin"),
+            ("groupBy:[soldDay],orderBy:[{key:{sold:ASC}}]", "sold is not in groupBy"),
+            ("groupBy:[soldDay],orderBy:[{key:{soldMonth:ASC}}]", "soldMonth is not in groupBy"),
             ("limit:-1", "limit cannot be negative"),
             ("offset:-1", "offset cannot be negative"),
         ] {
@@ -194,6 +205,43 @@ test "refused aggregates never reach SQL" {
             assert (try r.execute("{saleStats{$field}}", "{}")).is_err()
         }
     }
+}
+
+test "periods group in the given time zone" {
+    let r = sale_schema()?
+    provide { sql.Recorder(.Postgres), Seller(7, false), SaleGraph.Routes, PgResolver } {
+        let row = sale_values(2, .Null)
+        let values: Vec<sql.Val> = [row[0].clone(), .Text("2026-01-01")]
+        for i in 1..row.len() { values.push(row[i].clone()) }
+        sql.RecorderCtrl.push_rows(records([values]))
+        let answer = r.execute("{saleStats(groupBy:[soldMonth],timeZone:\"Europe/Berlin\",orderBy:[{key:{soldMonth:DESC}}]){key{soldMonth} count}}", "{}")?
+        assert answer == r#"{"data":{"saleStats":[{"key":{"soldMonth":"2026-01-01"},"count":2}]}}"#
+        let (text, params) = last_statement()
+        let month = r##"date_trunc('month', t."sold"::timestamptz AT TIME ZONE "#zone".name)"##
+        assert text.contains("to_char($month, 'YYYY-MM-DD')") && text.contains("GROUP BY $month ORDER BY $month DESC LIMIT")
+        assert !text.contains("Berlin") && params[0] == .Text("Europe/Berlin")
+        // Other statements need no zone.
+        let _ = r.execute("{saleStats(groupBy:[sold]){count}}", "{}")?
+        assert !last_statement().0.contains("#zone")
+    }
+    // The policy is asked for the column.
+    provide { sql.Recorder(.Postgres), NoDates, SaleGraph.Routes, PgResolver } {
+        assert r.execute("{saleStats(groupBy:[soldDay]){count}}", "{}")?.contains("\"message\":\"Forbidden\"")
+        assert statements().is_empty()
+    }
+}
+
+priv layer NoDates: graft.Access, SqlAccess {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+    fn rows(model: str) -> RowScope { .All }
+    fn queryable(model: str, field: str) -> bool { field != "sold" }
+}
+
+test "a column names each period once" {
+    for good in ["day", "month,day", "day,week,month,year"] { assert valid_periods(good) }
+    for bad in ["", "hour", "day,day", "day, month", "day,", "Day"] { assert !valid_periods(bad) }
 }
 
 test "a denied model has nothing to count" {

@@ -379,6 +379,7 @@ graphed.a bulk create assigns keys for each row and other values once
 graphed.a bulk create is one ordered statement with one payload
 graphed.a change is read again under the subscriber's policy
 graphed.a change that the subscriber may not see gives no event
+graphed.a column names each period once
 graphed.a denied model has nothing to count
 graphed.a failed read or a lost connection interrupts the stream
 graphed.a generated graph publishes enum documentation
@@ -450,6 +451,7 @@ graphed.opted-in columns get filter and order types
 graphed.page aliases authorize only selected parents and skip empty relationship reads
 graphed.pagination variables and aliases share one SQL read
 graphed.parents without a key get an empty page
+graphed.periods group in the given time zone
 graphed.pg.only objects with a topic are forwarded
 graphed.plain relationship lists accept a limit
 graphed.postgres resolver keeps driver failures private

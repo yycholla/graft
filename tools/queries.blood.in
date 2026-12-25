@@ -379,6 +379,47 @@ test "live generated aggregates match plain SQL" {
     }
 }
 
+test "live generated aggregates by period follow the time zone" {
+    provide { std.sys.Host } {
+        let r = sale_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            stock_sales()?
+            // Berlin has 23 hours on 29 March 2026, and midnight there is 22:00 or 23:00 in UTC.
+            let times = r#"["2025-12-31T22:59:59.999999Z","2025-12-31T23:00:00Z","2026-03-28T22:59:59Z","2026-03-28T23:00:00Z","2026-03-29T21:59:59Z","2026-03-29T22:00:00Z",null]"#
+            sql"INSERT INTO sales SELECT 2000 + n, 4, 'p', 'LOW', n, n, 1, v::timestamptz, true, n, 1, NULL FROM jsonb_array_elements_text($times::jsonb) WITH ORDINALITY AS e(v, n) ON CONFLICT DO NOTHING".exec()?
+        }
+        provide { sql.pg.Pooled(pool), sql.ReadOnly, Seller(4, false), SaleGraph.Routes, PgResolver } {
+            for (period, zone, wanted) in [
+                ("soldDay", "UTC", "2025-12-31|2|2026-03-28|2|2026-03-29|2|null|1"),
+                ("soldDay", "Europe/Berlin", "2025-12-31|1|2026-01-01|1|2026-03-28|1|2026-03-29|2|2026-03-30|1|null|1"),
+                // Weeks begin on Monday.
+                ("soldWeek", "Europe/Berlin", "2025-12-29|2|2026-03-23|3|2026-03-30|1|null|1"),
+                ("soldMonth", "Europe/Berlin", "2025-12-01|1|2026-01-01|1|2026-03-01|4|null|1"),
+                ("soldMonth", "UTC", "2025-12-01|2|2026-03-01|4|null|1"),
+                ("soldYear", "Asia/Kathmandu", "2026-01-01|6|null|1"),
+            ] {
+                let answer = r.execute("{saleStats(groupBy:[$period],timeZone:\"$zone\"){key{$period} count}}", "{}")?
+                assert flat(data_of(answer, "saleStats")?).replace(".0", "") == wanted
+            }
+            // Two periods, another column and a sort by a value.
+            let both = r.execute("{saleStats(groupBy:[soldYear,soldMonth,place],orderBy:[{count:DESC}],limit:1){key{soldYear soldMonth place} count sum{units}}}", "{}")?
+            assert flat(data_of(both, "saleStats")?).replace(".0", "") == "2026-01-01|2026-03-01|p|4|18"
+            assert r.execute("{saleStats(groupBy:[soldDay],timeZone:\"Europe/Nowhere\"){count}}", "{}")?.contains("Database read failed")
+        }
+        // Each parent has its own groups.
+        provide { sql.pg.Pooled(pool), sql.ReadOnly, Seller(1, false), SaleGraph.Routes, PgResolver } {
+            let shops = data_of(r.execute("{shops{id stats(groupBy:[soldDay],timeZone:\"America/New_York\"){key{soldDay} count}}}", "{}")?, "shops")?
+            let .List { items } = shops else { assert false }
+            for i in 0..items.len() {
+                let id = items.get(i).get("id")?.as_str() ?? ""
+                assert flat(items.get(i).get("stats")?) == plain("SELECT json_build_array(to_char(date_trunc('day', sold AT TIME ZONE 'America/New_York'), 'YYYY-MM-DD'), count(*)) AS a FROM sales WHERE shop_id = $id AND deleted_at IS NULL AND tenant_id = 1 GROUP BY date_trunc('day', sold AT TIME ZONE 'America/New_York') ORDER BY date_trunc('day', sold AT TIME ZONE 'America/New_York')")?
+            }
+        }
+    }
+}
+
 test "live generated aggregates of relationships match plain SQL" {
     provide { std.sys.Host } {
         let r = sale_schema()?

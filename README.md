@@ -8,11 +8,12 @@ Graft is a GraphQL library for Blood 0.0.22. It implements queries, mutations an
 |---|---|
 | [pkg/graft](pkg/graft/) | Schema registry, derives, parsing, input coercion, access checks and batched execution |
 | [pkg/graphed](pkg/graphed/) | SQL adapters, PostgreSQL graph generation and two-model example |
+| [pkg/graphed_pg](pkg/graphed_pg/) | PostgreSQL `LISTEN` connection that feeds subscriptions |
 | [pkg/graft_http](pkg/graft_http/) | GraphQL over HTTP endpoint for Blood's `http` server |
 | [pkg/graft_explorer](pkg/graft_explorer/) | The explorer's logic, with its [HTTP client](pkg/graft_explorer_remote/) and [window](pkg/graft_explorer_window/) in packages of their own |
 | [apps/explorer](apps/explorer/) | A desktop window for browsing a schema, building requests and running them |
 | [examples/server](examples/server/main.blood) | A runnable authenticated HTTP server |
-| [examples/notes](examples/notes/main.blood) | A multi-tenant PostgreSQL server with sessions, per-user policies and transactions |
+| [examples/notes](examples/notes/main.blood) | A multi-tenant PostgreSQL server with sessions, per-user policies, transactions and live updates |
 | [examples/viewer](examples/viewer/main.blood) | A runnable consumer with only `graft` as a dependency |
 | [examples/library](examples/library/main.blood) | A program that opens the explorer on its own schema, with no server |
 | [apps/gdev](apps/gdev/main.blood) | Local and CI verification |
@@ -41,7 +42,7 @@ Graft implements the required parts of the [September 2025 GraphQL specification
 
 - `execute_atomic` and `respond_atomic` return `data: null` when any field of a mutation fails, because the writes were rolled back. The specification would keep the other fields. Use `execute` or `respond` for that behavior.
 - Schemas are built in Blood code. Graft prints SDL but does not read it.
-- Subscriptions run in the library. The HTTP endpoint refuses them, because it has no streaming transport.
+- Subscriptions run in the library and over HTTP as [Server-Sent Events](#subscriptions-over-http). There is no WebSocket transport.
 
 Run `blood run gdev.main -- spec` to check the [conformance suite](pkg/graft/conformance_tests.blood) alone. `core` and `verify` run it with the other tests, most of which name the section they cover. No downloads are needed.
 
@@ -84,7 +85,7 @@ blood show --expanded graphed.Author
 
 ## Scope
 
-This is a library milestone inspired by [Seaography](https://github.com/SeaQL/seaography). The HTTP endpoint covers one request per response, without subscriptions, batching or a schema browser in the web browser. The [explorer](apps/explorer/) is a separate desktop program. The two-model SQL adapter reads complete rows. Applications supply access policies and result-size limits. Use trusted fixtures. The live checks use only a disposable local database. Blood 0.0.22’s PostgreSQL authentication and TLS stack is pre-alpha and unaudited. Do not use it in production.
+This is a library milestone inspired by [Seaography](https://github.com/SeaQL/seaography). The HTTP endpoint covers queries, mutations and event streams, without WebSockets, batching or a schema browser in the web browser. The [explorer](apps/explorer/) is a separate desktop program. The two-model SQL adapter reads complete rows. Applications supply access policies and result-size limits. Use trusted fixtures. The live checks use only a disposable local database. Blood 0.0.22’s PostgreSQL authentication and TLS stack is pre-alpha and unaudited. Do not use it in production.
 
 ## General resolver engine
 
@@ -92,7 +93,7 @@ This is a library milestone inspired by [Seaography](https://github.com/SeaQL/se
 
 ```blood
 priv layer Session(viewer: str): graft.Resolver {
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, graft.Fault>> {
         if owner == "Query" && field == "viewer" {
             return [.Ok(.Str { value: viewer.clone() })]
         }
@@ -113,10 +114,62 @@ test "session" {
 - Supply authenticated context through the layer. The engine calls `batch` with the owner type, schema field name, coerced arguments and all parent objects for that selection. Query roots receive one empty object. Return one result per parent in the original order. A provider may use SQL, another service or in-memory data. The [SQL example](pkg/graphed/resolver_tests.blood) groups posts with `sql.load_many`.
 - The engine flattens nested lists before resolving child fields and restores list boundaries afterwards. Sibling aliases with the same field and arguments share their raw batch. Each alias projects its own subselection. Separate branches and requests have separate caches. Providers are responsible for batching backend reads and sorting results.
 - Use `properties` only for trusted JSON-backed fields. It looks up the requested property on each parent. Hidden join keys can stay on the parent object. Only registered selections appear in responses.
-- A provider's `.Err(message)` becomes a public error with an alias-aware response path including array indices. Return safe messages. Invalid batch sizes, scalar mismatches and unexpected nulls produce field errors. A failed non-null field nulls its enclosing object or list until it reaches a nullable boundary. Requests that fail before execution raise `QueryError` instead.
+- A provider's `.Err(graft.fault(code, message))` becomes a public error with an alias-aware response path including array indices. Return safe messages, and see [Error codes](#error-codes). Invalid batch sizes, scalar mismatches and unexpected nulls produce field errors. A failed non-null field nulls its enclosing object or list until it reaches a nullable boundary. Requests that fail before execution raise `QueryError` instead.
 - Execution errors carry `path` and `locations`, with at most 16 locations each.
-- To fail one item of a list, return `Vec<Result<T, str>>` from a typed resolver, or put `graft.failed(message)` in the list. Backend JSON cannot imitate that value.
+- To fail one item of a list, return `Vec<Result<T, E>>` from a typed resolver, or put `graft.failed(error)` in the list. Backend JSON cannot imitate that value.
 - NaN and infinity become field errors.
+
+## Error codes
+
+Every error in a GraphQL response has a code in `extensions.code`. Clients should compare codes, because messages may change.
+
+```json
+{"message":"No such book","locations":[{"line":1,"column":2}],"path":["book"],"extensions":{"code":"NOT_FOUND"}}
+```
+
+| Code | Constant in `graft` | Meaning |
+|---|---|---|
+| `GRAPHQL_PARSE_FAILED` | `PARSE_FAILED` | The document has a syntax error |
+| `GRAPHQL_VALIDATION_FAILED` | `VALIDATION_FAILED` | The document does not fit the schema |
+| `OPERATION_RESOLUTION_FAILURE` | `OPERATION_FAILED` | No operation could be selected, or this kind cannot run here |
+| `BAD_USER_INPUT` | `BAD_USER_INPUT` | A variable, filter, cursor or page size cannot be used |
+| `BAD_REQUEST` | `BAD_REQUEST` | The endpoint could not read the HTTP request |
+| `FORBIDDEN` | `FORBIDDEN` | An access policy refused |
+| `NOT_FOUND` | `NOT_FOUND` | No such row, or none that the caller may change |
+| `CONFLICT` | `CONFLICT` | A database constraint refused the write |
+| `LIMIT_EXCEEDED` | `LIMIT_EXCEEDED` | The request is too large or too expensive |
+| `UNAVAILABLE` | `UNAVAILABLE` | Too many subscriptions at the moment |
+| `DATABASE_ERROR` | `DATABASE_ERROR` | A database statement failed |
+| `TRANSACTION_FAILED` | `TRANSACTION_FAILED` | The transaction failed, and the writes may or may not be stored |
+| `INTERNAL_SERVER_ERROR` | `INTERNAL` | A defect in the server, such as a null for a non-null field |
+| `APPLICATION_ERROR` | `APPLICATION_ERROR` | A resolver returned a message without a code |
+
+Implement `graft.Failure` for the error type of a service to choose its codes. They can be your own:
+
+```blood
+@derive(Copy)
+priv enum ShelfError { Missing, Taken }
+
+impl graft.Failure for ShelfError {
+    fn fault(error: ShelfError) -> graft.Fault {
+        match error {
+            .Missing => graft.fault(graft.NOT_FOUND, "No such book"),
+            .Taken => graft.fault("BOOK_TAKEN", "Someone has this book"),
+        }
+    }
+}
+
+@derive(graft.Query)
+priv service Shelf {
+    fn book(input: BookId) -> Result<Option<Book>, ShelfError>
+}
+```
+
+- `Result<T, graft.Fault>` works without a type of your own, and `Result<T, str>` gives `APPLICATION_ERROR`.
+- `QueryError.code` and `RequestError.code` give the code of a refused request. A bad value in a variable is `BAD_USER_INPUT`, and the same value written in the document is `GRAPHQL_VALIDATION_FAILED`.
+- Codes count towards the response size limit.
+
+The [tests](pkg/graft/faults_tests.blood) cover each way to choose a code.
 
 ## Request limits
 
@@ -364,17 +417,26 @@ let s = registry.subscribe(document, operation_name, variables_json)?
 defer { graft.Subscription.cancel(move s) }
 match s.next() {
     .Response { body } => send(body),
-    .Failed { message } => stop(message),
-    .Done => (),
+    .Failed { fault } => stop(fault.message),
+    .Waiting | .Done => (),
 }
 ```
 
-- Implement `graft.EventFeed` to supply events and close streams. Build each event with `graft.event("said", message)`, using the GraphQL field name. Provide the generated `Rooms.Streams` and `Rooms.Routes` layers. Hand-built schemas implement `graft.EventSource` instead.
+- Implement `graft.EventFeed` to supply events and close streams. Its `next` waits for an event. When there is none, return `Waiting` at least about once a second, because nothing can cancel a call that waits.
+- Build each event with `graft.event("said", message)`, using the GraphQL field name. Provide the generated `Rooms.Streams` and `Rooms.Routes` layers. Hand-built schemas implement `graft.EventSource` instead.
 - Every event runs the whole selection and gives a complete response. An error in one event does not end the stream.
 - `cancel` closes the source. The compiler requires it on every path, and the source closes exactly once.
 - `Access` is asked before the source opens and again for each event, so revoked access stops the data.
 - `run_subscription` sends every response to a `graft.EventSink` until the stream ends or the sink returns false.
 - `subscribe` fails with a `RequestError`. Send `graft.refusal([error])` to the client. See the [tests](pkg/graft/subscribe_tests.blood).
+
+[`graft.Topics`](pkg/graft/topics.blood) is an in-memory source for one server process. Mutations call `Topics.publish(topic, value)`, and a feed forwards `next` and `close` to it after `Topics.listen(topic)`.
+
+- Build topic names from trusted values, such as the caller's tenant.
+- Publish after a write is committed. An event published inside a transaction is sent even if the transaction rolls back.
+- A subscriber may have 100 events waiting. One that falls further behind gets those events, and then its stream fails.
+- `Topics.interrupt()` ends every stream as `Interrupted`. Call it when events may have been missed. Over HTTP the stream then ends without `complete`, so the client subscribes again.
+- Events do not reach other server processes and are lost on a restart. [PostgreSQL notifications](#live-postgresql-updates) reach every process. For another broker, publish its messages to `Topics` in the same way.
 
 ## Preloading batches
 
@@ -434,7 +496,7 @@ provide { graft.Unrestricted, Directory.Session("Ada"), Directory.Routes } {
 
 - Root operations take zero parameters or one read-only `Arguments` record. Add `@graft.Query(root: "Catalog")` to the service to rename the root. Use `@graft.field(name: "people")` on an operation to rename its field.
 - Use `str`, `bool`, `i32`, `f64`, derived objects or derived enums as results. `Option` makes its position nullable and `Vec` adds a list. `Option<Vec<Option<Viewer>>>` becomes `[Viewer]`. For custom scalar mappings on models or arguments, pass `graft.QueryOptions { codecs: [code] }` to `Directory.schema_with`.
-- Handle application failures inside the service layer and return `Result<T, str>` for a public field error. The message reaches the client. Generated operations cannot declare `fails`.
+- Handle application failures inside the service layer and return `Result<T, E>` for a public field error, where `E` is `str`, `graft.Fault` or a type with [its own codes](#error-codes). The message reaches the client. Generated operations cannot declare `fails`.
 - For a computed field, declare an operation such as `@graft.field(owner: "Viewer", name: "friends") fn friends(keys: Vec<ViewerKey>) -> Vec<Vec<Viewer>>`. Derive `Arguments` on `ViewerKey` using fields present in the public parent projection. An optional second parameter carries field arguments. Return one result per valid, authorized key in order. The outer vector represents the batch and the inner vector represents the GraphQL list. See the [generated resolver tests](pkg/graft/query_tests.blood).
 - Registration collects returned objects before linking fields. It rejects missing owners, duplicate field names and collisions with projected properties. Ordinary projected properties resolve automatically. Use the manual resolver API for abstract types and custom runtime type resolution.
 
@@ -444,7 +506,7 @@ Add `graft.object_field<Viewer>("person", false).with_args<Lookup>()` to the que
 
 ```blood
 if owner == "Query" && field == "person" {
-    return graft.object_batch<Lookup, Viewer>(args, parents) { input, _parents =>
+    return graft.object_batch<Lookup, Viewer, str>(args, parents) { input, _parents =>
         [.Ok(Viewer { id: input.id, name: viewer.clone(), internal_note: "private" })]
     }
 }
@@ -453,7 +515,7 @@ graft.properties(field, parents)
 
 - `Lookup.arguments()` produces the schema arguments. `Lookup.bind(args)?` reads coerced values, including defaults. Use `str` with `id: true` for opaque IDs. An `i64` ID must fit a signed decimal integer. A failed binding in a batch returns a field error and skips the callback.
 - `Option<T>` maps both omission and explicit null to `.None`. A field with a default, such as `pub first: Option<i32> = .Some(20)`, keeps it when the client omits the argument. Such defaults do not appear in the schema. Use the raw argument object when those cases need different behavior. `Vec<T>` and `Option` can nest in arguments and derived input objects. For example, `Vec<Option<Vec<i32>>>` maps to `[[Int!]]!`.
-- `graft.related_batch<Args, ParentKey, Output>` binds a second `Arguments` record against each authorized parent. Return one result per valid key in order. Invalid keys stay out of the callback and get individual errors. See the [batch tests](pkg/graft/typed_tests.blood).
+- `graft.related_batch<Args, ParentKey, Output, E>` binds a second `Arguments` record against each authorized parent. Return one result per valid key in order. Invalid keys stay out of the callback and get individual errors. See the [batch tests](pkg/graft/typed_tests.blood).
 - `Viewer.project(row)` and `graft.project_list(rows)` include only marked fields and stringify numeric IDs. Neither requires the entire model to implement `std.Json`. Primitive arguments and common output fields convert directly. Enums, custom numeric arguments and some output values still use JSON conversion.
 
 For existing JSON-backed resolvers, use `graft.decode_args<PageArgs>(args)?` inside a fallible helper to decode coerced arguments into a Blood type deriving `std.Json`. Return `graft.resolved(value)` for a typed result. These helpers round-trip through JSON. `resolved` reports NaN and infinity as errors except inside an `Option`, and it cannot carry `graft.failed`. Only serialize fields appropriate for the resolver boundary.
@@ -570,10 +632,10 @@ layer Api(registry: graft.Registry): http.App {
 | 400 | Invalid JSON, Unicode, query string or GraphQL syntax |
 | 403 | Refused by `Access.select_field` |
 | 405, 406, 415 | Wrong method, response type or request type |
-| 422 | Malformed parameters, failed validation, operation selection or variable coercion, a limit reached before execution, or a subscription |
+| 422 | Malformed parameters, failed validation, operation selection or variable coercion, a limit reached before execution, or a subscription without an event stream |
 | 500 | Failed transaction or inconsistent schema. After a failed commit the write may still have been applied |
 
-- Refused requests list every problem as `{"errors":[{"message":"...","locations":[...]}]}`. Messages come from `QueryError.message` and name only client input and schema elements. Blood's HTTP server answers damaged, oversized and excess requests itself, in plain text.
+- Refused requests list every problem as `{"errors":[{"message":"...","locations":[...],"extensions":{"code":"..."}}]}`, with the [codes above](#error-codes). Messages come from `QueryError.message` and name only client input and schema elements. Blood's HTTP server answers damaged, oversized and excess requests itself, in plain text.
 - Requiring JSON makes browsers send a CORS preflight before a cross-site POST. The endpoint adds no CORS headers. Use `http.Request.cors_preflight` and `apply_cors` if browsers on other origins need access.
 - Responses carry `Cache-Control: no-store` because they depend on the caller.
 - The HTTP server limits bodies to 1 MiB by default. Graft's limits on documents, variables and execution still apply. Add rate limits and resolver timeouts in your application.
@@ -603,6 +665,57 @@ Provide it with `std.tasks.PoolTasks` and `graft.http.WorkerEndpoint("/graphql")
 - Workers are shared by all callers, so one caller's slow queries can occupy all of them. Add per-user limits in your application.
 
 [Tests](pkg/graft_http/endpoint_tests.blood) cover the protocol rules and check that damaged requests always get a response. A [socket test](pkg/graft_http/serve_tests.blood) covers slow requests, overload and shutdown.
+
+### Subscriptions over HTTP
+
+[`graft.http.serve_streams`](pkg/graft_http/serve.blood) also runs subscriptions. It sends them as Server-Sent Events in the distinct connections mode of the [GraphQL over SSE protocol](https://github.com/enisdenjo/graphql-sse/blob/master/PROTOCOL.md), one request per subscription. The `graphql-sse` client works with it, as does a browser's `EventSource` with GET.
+
+```sh
+curl -NG http://127.0.0.1:8080/graphql --data-urlencode 'query=subscription { posted }' \
+  -H 'Authorization: Bearer secret' -H 'Accept: text/event-stream'
+```
+
+Offer each request to `start`, and implement `graft.http.StreamHandler` beside `http.WorkerHandler`:
+
+```blood
+layer Api(token: str): http.WorkerHandler, graft.http.StreamHandler needs { Store, graft.Topics, graft.http.Streams } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let .Some(user) = sign_in(req, token) else { return .Reply(unauthorized()) }
+        let .Ok(registry) = try Board.schema() else { return .Reply(http.Response.status(500)) }
+        if graft.http.start(registry, meta, req) is .Some(outcome) { return outcome }
+        provide { graft.Unrestricted, Board.Session(user), Board.Routes } {
+            .Reply(graft.http.respond(registry, req))
+        }
+    }
+
+    fn stream(meta: http.RequestMeta, req: http.Request, out: graft.http.EventStream) {
+        let .Some(user) = sign_in(req, token) else {
+            graft.http.Streams.refuse(out, move unauthorized())
+            return
+        }
+        let .Ok(registry) = try Board.schema() else { return }
+        provide { graft.Unrestricted, Board.Session(user), Board.Routes, Board.Streams } {
+            graft.http.stream(registry, req, out)
+        }
+    }
+}
+```
+
+Provide `graft.http.Streams.Threads(graft.http.StreamConfig {})` before it, and `graft.http.StreamEndpoint("/graphql")` in place of `WorkerEndpoint`. The [example server](examples/server/main.blood) shows the complete setup.
+
+- A subscription needs `text/event-stream` by name in `Accept`. Otherwise it gets 422. A query from a client that accepts nothing else is answered as one event.
+- Each event is `event: next` with a complete response as its data. `event: complete` ends the stream. Requests refused before the source opens get the ordinary JSON errors and status codes.
+- `StreamConfig.streams` limits open subscriptions, 64 by default. The next client gets 503 with Retry-After. **Each open subscription holds a thread**, so this suits hundreds, not thousands. `serve_streams` refuses to start with more threads than Blood allows, which was about 190 for workers and streams together on a 16-core computer.
+- Open subscriptions never hold a query worker. A slow client delays only its own stream, which stops taking events while 64 KiB is unread.
+- `sign_in` runs once per subscription, so a session that ends later does not end the stream. `Access` is asked again for each event. Look the session up there, or in the step of `stream_with` as the [notes server](examples/notes/main.blood) does, if streams must end with it.
+- `stream_with` runs your own step for each event. Use it for layers that must start anew every time, such as `sql.QueryBudget`.
+- When a client leaves, its source is closed after `next` returns. When the server stops, streams end without `complete`, and clients reconnect. They miss the events in between.
+- An idle stream gets a comment every 15 seconds. Turn off response buffering in your reverse proxy.
+- `graphql-sse` also retries refused requests, five times by default. Set its `retryAttempts` if errors should appear at once.
+- Browsers open at most six HTTP/1.1 connections to one host, and each subscription uses one. A reverse proxy with HTTP/2 avoids that.
+- For your own `http.Exchange`, forward `pull` and `on_close` as `StreamEndpoint` does.
+
+[Socket tests](pkg/graft_http/stream_tests.blood) cover the protocol, slow clients and shutdown. `python3 tools/check-streams.py` drives the example server with thousands of clients that leave at awkward moments.
 
 ## Generated PostgreSQL graphs
 
@@ -639,16 +752,116 @@ The [notes server](examples/notes/main.blood) is a complete example with its row
 
 | Declaration | Behavior |
 |---|---|
-| No `owner` | Query root returning a list. Set `page` to generate a connection with `items` and `totalCount`. Roots accept limit and offset. |
+| No `owner` | Query root returning a list. Accepts `limit` and `offset`. |
+| `page` | Return a connection type with `items` and `totalCount`, on a root or a `many` relationship. Fields of the same model that agree on `cursors` can share one type name. |
+| `cursors: true` | Replace limit and offset on a field with `page` by [cursor arguments](#filters-sorting-and-cursors). |
 | `name` | Override the GraphQL field name, for example when two owners use the same field name. |
 | `owner`, `parent`, `result` | Read a projected key from the owner and match the target's projected result key, defaulting to `id`. Use Blood field names even for renamed SQL columns. Keys can be hidden from GraphQL. |
-| `many` or `required` | Default is a nullable object. Use `many: true` for a non-null list of non-null objects, or `required: true` for a non-null object. |
+| `many` or `required` | Default is a nullable object. Use `many: true` for a non-null list of non-null objects, or `required: true` for a non-null object. `many` accepts [page arguments](#pages-within-relationships). |
 | `kind` | Defaults to `uuid`. Use `text` for text columns or `integer` for i32/i64 keys. Optional keys are supported. |
 | `through`, `via`, `target` | Join a schema-qualified bridge table on its `via` column and the target table's `target` column (default `id`). Mark the bridge result key with `@PgModel(joined: true, column: "book_id")`. |
 | `order` | Comma-separated target SQL columns, default `id`. Prefix a descending column with `-`. |
-| `filter`, `column` | Generate one optional Boolean filter on a root. The SQL column need not be part of the projection. |
+| `filterable: true` | Let filters on the owner follow this relationship. See [Filters on related rows](#filters-on-related-rows). |
+| `filter`, `column` | Generate one optional Boolean filter on a root. The SQL column need not be part of the projection. Cannot be combined with other filters on the same model. |
 
 Set `@PgModel(deleted: "deleted_at", ...)` on a row to exclude soft-deleted targets on both root and relationship reads. Registration checks owners, projected keys, key types, identifiers and field collisions before database access. It cannot verify physical database columns, foreign keys or access policies.
+
+### Filters, sorting and cursors
+
+Columns opt in on the model. Every root and `many` relationship of that model then accepts `filter` and `orderBy`.
+
+```blood
+@graft.Object(expose: true) @PgModel(filter: true, sort: true) pub title: str,
+```
+
+```graphql
+{
+  notes(
+    first: 20
+    after: "Y3Vyc29y"
+    filter: { title: { contains: "plan" }, not: { authorId: { eq: "…" } } }
+    orderBy: [{ title: ASC }, { createdAt: DESC }]
+  ) {
+    totalCount
+    items { title }
+    edges { cursor node { title } }
+    pageInfo { hasNextPage hasPreviousPage startCursor endCursor }
+  }
+}
+```
+
+| Comparison | Available for |
+|---|---|
+| `eq`, `ne`, `isNull` | Every type. `ne` also matches null. |
+| `lt`, `lte`, `gt`, `gte`, `in` | Every type except Boolean. The order is the database's. |
+| `contains`, `containsInsensitive`, `startsWith` | `String`. The text is matched as written, without wildcards. |
+
+- Conditions side by side must all hold. Combine others with `and`, `or` and `not`. `not` also matches rows for which the condition is unknown because of a null. One filter may have 100 conditions.
+- **Filtering and sorting reveal values, even if `read_field` hides them.** Implement `SqlAccess.queryable(model, field)` to refuse columns per caller. The default allows every column that opted in. The [notes server](examples/notes/main.blood) lets only administrators filter by email.
+- A null comparison is an error, so that a missing variable cannot return every row. Use `isNull`. `filter: null` means no filter.
+- Hidden columns can opt in too, and use their Blood type. Joined columns cannot, and `upper` formatted ones can only be sorted.
+- Values are bound and cast to the column's type. One that does not fit, such as a malformed UUID, reports `Database read failed`.
+- Nulls come last in ascending and first in descending order, as in PostgreSQL.
+- Filters on a relationship apply to every parent.
+
+#### Filters on related rows
+
+Mark a relationship `filterable: true` to use the related model's filter inside the owner's:
+
+```blood
+@PgGraph(owner: "NoteRow", parent: "authorId", filterable: true) pub author: MemberRow,
+```
+
+```graphql
+{
+  notes(filter: { author: { name: { eq: "Ada" } } }) { items { title } }
+  members(filter: { notes: { some: { title: { contains: "plan" } } } }) { name }
+}
+```
+
+| Relationship | Condition |
+|---|---|
+| One row | The filter itself. It holds if the related row exists and matches. `author: {}` only asks that it exists, and `not: { author: {} }` that it does not. |
+| `many` | `some`, `every` and `none` of the related rows match. `every` and `none` also hold without any rows. |
+
+- Conditions see only rows that a read would return, so `SqlAccess.rows` and soft deletes of the related model apply. A hidden row counts as missing.
+- **`SqlAccess.queryable` is asked for the relationship and for every column inside.** It receives the owner's model and the GraphQL field name, then the related model and its column. `select_field` is not asked.
+- Filters can follow several relationships in a row, including ones through a bridge table. One filter may use 10 relationships, because each can cost a scan of the related table. They count towards the 100 conditions too.
+- The key columns need types that PostgreSQL can compare without a cast, such as `uuid` with `uuid`.
+- Index the related key. With 1,000 members and 300,000 notes, finding the notes of a named author took 0.6 ms, and finding members without notes took 2.8 ms. Inside `or`, a relationship cannot narrow the rows to read, and counting such notes took 146 ms.
+
+#### Cursors
+
+Cursor pages follow the [Relay connection specification](https://relay.dev/graphql/connections.htm). Name the page type `…Connection` if your client is Relay.
+
+- The model needs a `key: true` column. Generated orders end with the key, so pages neither repeat nor skip rows that stay unchanged.
+- Use `first` with `after`, or `last` with `before`. The default is 100 rows and the most is 1,000.
+- A cursor belongs to one `orderBy`, and any other refuses it. It encodes the order values of its row, and clients can decode them. Do not sort by a secret column.
+- `totalCount` runs its own query only if it is selected.
+- `hasPreviousPage` with `first`, and `hasNextPage` with `last`, only tell whether a cursor was given.
+- Give frequent orders an index that ends with the key. A page 250,000 rows deep took 0.1 ms, against 21 ms with `offset`. In ascending order this needs a first column that the model has as a non-`Option` field.
+
+### Pages within relationships
+
+Every `many` relationship accepts `limit` and `offset`. Add `page`, and optionally `cursors`, to return a connection for each parent:
+
+```blood
+@PgGraph(owner: "MemberRow", parent: "id", result: "authorId", many: true, name: "notes",
+    page: "NoteConnection", cursors: true, order: "-created_at,id")
+pub memberNotes: NoteRow,
+```
+
+```graphql
+{ members { name notes(first: 5) { totalCount items { title } pageInfo { hasNextPage endCursor } } } }
+```
+
+- The size counts for each parent. One statement reads the pages of all parents, and one more counts them if `totalCount` is selected.
+- Every parent has its own cursors. `after` applies to all parents of the field, so continue one parent's list in a query that selects only that parent.
+- **A plain list without `limit` still returns every row.** With `page`, the default is 100 rows for each parent and the most is 1,000.
+- A paged field, including a list given `limit` or `offset`, reads at most 100,000 rows for all parents together. Beyond that it reports `Too many rows. Ask for smaller pages`.
+- Index the key together with the order, such as `(author_id, created_at DESC, id)`. PostgreSQL then reads only the start of each list. For 100 members with 3,000 notes each, the statement for five notes per member took 1.5 ms, and reading the full lists took 213 ms. Counting still visits every matching row, and took 340 ms.
+
+[Offline tests](pkg/graphed/arrange_tests.blood) check the generated SQL and refusals, also for [relationship pages](pkg/graphed/related_pages_tests.blood) and [relationship filters](pkg/graphed/related_filter_tests.blood). The [live tests](tools/queries.blood.in) page through every order in both directions, across nulls and ties, and compare the results with plain SQL. They compare filters on related rows in the same way, with and without a policy that hides some of them. They run with [check-writes.sh](#behavior).
 
 ## Generated PostgreSQL writes
 
@@ -726,13 +939,46 @@ provide { MemberReads, TenantWrites(tenant), SqlTransaction, NoteGraph.Routes, P
 - Each write is one statement with a single bound JSON object for input values. PostgreSQL casts them to the table's column types. Other SQL text comes from validated identifiers and trusted predicates.
 - Writes return the stored row through `RETURNING`, and selections can include relationships.
 - With `deleted` set, delete stores `now()` in that column. Otherwise it removes the row.
-- Failures are nullable field errors: `Constraint violation` for unique, foreign key and check failures, and `Database write failed` for the rest. Use `execute_atomic` to roll back the whole operation on any error.
+- Failures are nullable field errors: `Constraint violation` with the code `CONFLICT` for unique, foreign key and check failures, and `Database write failed` with `DATABASE_ERROR` for other database errors. A write that matches no permitted row reports `Not found` with `NOT_FOUND`. Use `execute_atomic` to roll back the whole operation on any error.
 
 [Offline tests](pkg/graphed/write_tests.blood) check the generated SQL and policies. The [live check](tools/writes.blood.in) executes the same graph against a scratch database in the [disposable PostgreSQL](#live-postgresql-checks).
 
 ```sh
 tools/check-writes.sh
 ```
+
+## Live PostgreSQL updates
+
+A `watch` field in a `PgGraph` generates a subscription for one model. PostgreSQL announces which row changed, and each subscriber then reads that row under its own policy.
+
+```blood
+@PgGraph(watch: true) pub noteChanged: NoteRow,
+```
+
+```graphql
+type Subscription {
+  noteChanged: NoteRowChange!
+}
+type NoteRowChange {
+  action: ChangeAction!   # CREATED, UPDATED or DELETED
+  id: UUID!               # every `key: true` column, which must be exposed
+  row: NoteRow            # null after DELETED
+}
+```
+
+1. Add a trigger that calls `pg_notify`. The payload is a JSON object with the `topic`, the `action`, and the `key` by database column. The [notes schema](examples/notes/schema.sql) has a complete one. Writes from any program count, and nothing is sent if the transaction rolls back.
+2. Implement [`graphed.SqlWatch`](pkg/graphed/watch.blood) in the request's policy. `topic(model)` returns the same topic from trusted session data, or `.None` to refuse.
+3. Run [`graphed.pg.listen`](pkg/graphed_pg/listen.blood) on one thread per server process, with `graft.Topics.Memory` shared by all threads.
+4. Provide `NotesGraph.Streams` with `NotesGraph.Routes` and `PgResolver` for [`stream_with`](#subscriptions-over-http).
+
+- **A notification never carries data.** `SqlAccess` and `Access` decide on the row that is read, for deletes too. A row that the policy hides gives no event. Keep row contents out of the payload, because anyone who can connect to the database can listen.
+- Name the root with `@PgGraph(subscription: "Live")` on the graph, and a field with `name`.
+- An event shows the row as it is when it is read. Two quick updates can give two events with the same content.
+- Only [soft deletes](#generated-postgresql-writes) are reported. After a hard delete no row is left to check the policy against. A row that leaves the subscriber's scope gives no event either.
+- PostgreSQL keeps nothing for a listener that is away. When the connection is lost, all streams end without `complete`. **Clients must read the current state again after they reconnect.** Subscribe first and then query, so that nothing falls in between.
+- The listener looks for notifications every 50 ms. It also notices a connection that fails silently, within about 30 seconds. Adjust `poll_ms` and `beat_ms` in `ListenConfig`.
+- Connect to PostgreSQL directly. PgBouncer in transaction mode does not deliver notifications.
+- Each event costs every subscriber at least one query. PostgreSQL also commits transactions that notify one at a time, which can limit a very busy table.
 
 ## PostgreSQL example server
 
@@ -760,12 +1006,16 @@ DATABASE_URL='postgres://notes_app:choose-one@127.0.0.1/app?sslmode=disable' blo
 
 - Eight workers with one pooled connection each run requests in [parallel](#parallel-requests), and 56 more can wait. Each statement ends after five seconds, so a blocked query cannot hold a worker for long.
 - The pool probes idle connections before reuse, so requests recover after PostgreSQL restarts.
+- Notes use [cursor pages](#filters-sorting-and-cursors) and can be filtered and sorted. Notes can be filtered by their author, and members by their notes. Members can be found by email only by administrators.
+- `subscription { noteChanged { action id row { title } } }` sends [live updates](#live-postgresql-updates) of the tenant's notes, from every server process. Up to 64 streams share four more connections, so they cannot take those of requests. One more connection listens.
+- A stream looks its session up again every five seconds. It ends if the session was revoked or the member's role changed.
 - The session [assigns](#write-permissions) the tenant and author of each new note. Clients cannot send either one.
 
-[Offline tests](examples/notes/main_tests.blood) cover sign-in and policy denials. The [live check](tools/check-server.py) starts the server against a temporary database and role in the [disposable PostgreSQL](#live-postgresql-checks). It covers cross-tenant access, rollback, concurrent requests, blocked queries, overload, dropped connections and shutdown.
+[Offline tests](examples/notes/main_tests.blood) cover sign-in, email filters and policy denials. The [live check](tools/check-server.py) starts the server against a temporary database and role in the [disposable PostgreSQL](#live-postgresql-checks). It covers cross-tenant access, cursor pages, rollback, concurrent requests, blocked queries, overload, dropped connections and shutdown. The [live update check](tools/check-live.py) runs two server processes and covers policies per subscriber, rollback, forged notifications, revoked sessions, 64 streams, and lost and silent connections.
 
 ```sh
 python3 tools/check-server.py
+python3 tools/check-live.py
 ```
 
 ## PostgreSQL resolver adapter
@@ -796,5 +1046,6 @@ The live checks need Docker. [tools/compose.yml](tools/compose.yml) starts an em
 docker compose -f tools/compose.yml up -d --wait
 tools/check-writes.sh
 python3 tools/check-server.py
+python3 tools/check-live.py
 docker compose -f tools/compose.yml down
 ```

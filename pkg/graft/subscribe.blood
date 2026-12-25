@@ -6,9 +6,10 @@ namespace graft
 /// stream an id, so one provider can serve many subscribers.
 pub service EventSource {
     /// Start the stream for one root field and return its id. The arguments are
-    /// already coerced. An error is a public message, and no stream is left open.
-    fn open(field: str, args: std.json.Value) -> Result<u64, str>
-    /// Wait for the next event. To let another thread cancel, make this return `Done`.
+    /// already coerced. An error is public, and no stream is left open.
+    fn open(field: str, args: std.json.Value) -> Result<u64, Fault>
+    /// Wait for the next event. Return `Waiting` at least about once a second
+    /// when there is none, because the caller cannot cancel a call that waits.
     fn next(stream: u64) -> SourceEvent
     /// Called exactly once for every stream that opened.
     fn close(stream: u64)
@@ -18,16 +19,27 @@ pub enum SourceEvent {
     /// The root value for one execution. The resolver receives it as the parent
     /// of the root field. See `event`.
     Value { value: std.json.Value },
-    /// The stream ends with an error. The message is public.
-    Failed { message: str },
+    /// The stream ends with an error. The fault is public.
+    Failed { fault: Fault },
+    /// Nothing happened yet. The stream stays open.
+    Waiting,
     Done,
+    /// Events may have been missed. The subscriber should subscribe again and
+    /// read the current state.
+    Interrupted,
 }
 
-/// What a subscriber receives. The stream has ended after `Failed` and `Done`.
+/// What a subscriber receives. The stream has ended after `Failed`, `Done` and
+/// `Interrupted`.
+/// After `Waiting`, cancel or call `next` again.
 pub enum SubscriptionEvent {
     Response { body: str },
-    Failed { message: str },
+    Waiting,
+    Failed { fault: Fault },
     Done,
+    /// The source lost events. A transport ends the stream so that the client
+    /// subscribes again.
+    Interrupted,
 }
 
 /// Receives the responses of `run_subscription` in order. Return false to cancel.
@@ -40,7 +52,7 @@ pub fn event<T: QueryOutput>(field: str, value: T) -> std.json.Value {
     let row = std.json.object()
     match T.output(value) {
         .Ok(item) => row.push(field, item),
-        .Err(message) => row.push(field, failed(message)),
+        .Err(error) => row.push(field, failed(error)),
     }
     row.finish()
 }
@@ -66,7 +78,7 @@ pub fn Registry.subscribe(r: Registry, source: str, operation_name: Option<str>,
         },
     }
     if plan.kind != .Subscription {
-        fail RequestError { error: .SubscriptionFailed { message: "The operation is not a subscription" } }
+        fail RequestError { error: .SubscriptionFailed { fault: fault(OPERATION_FAILED, "The operation is not a subscription") } }
     }
     if (try authorize(plan.fields)).is_err() { fail RequestError { error: .Forbidden } }
     let sets = collect_sets(plan.fields, [0], plan.fields[0].owner, start_work(r, plan))
@@ -77,7 +89,7 @@ pub fn Registry.subscribe(r: Registry, source: str, operation_name: Option<str>,
     if root.name.starts_with("__") { fail RequestError { error: .SubscriptionRoot { name }, locations } }
     // There is no response yet that could carry an execution error.
     if root.args == .Null {
-        fail RequestError { error: .SubscriptionFailed { message: "Invalid arguments for field ${root.name}" }, locations }
+        fail RequestError { error: .SubscriptionFailed { fault: fault(BAD_USER_INPUT, "Invalid arguments for field ${root.name}") }, locations }
     }
     // Opening the source is a read of the field, and there is no root row yet.
     if !Access.read_field(plan.fields[0].owner, root.name, std.json.object().finish()) {
@@ -85,7 +97,7 @@ pub fn Registry.subscribe(r: Registry, source: str, operation_name: Option<str>,
     }
     match EventSource.open(root.name, root.args) {
         .Ok(stream) => Subscription { registry: r, plan, stream: .Some(stream) },
-        .Err(message) => fail RequestError { error: .SubscriptionFailed { message: message.clone() }, locations },
+        .Err(error) => fail RequestError { error: .SubscriptionFailed { fault: error.clone() }, locations },
     }
 }
 
@@ -97,10 +109,12 @@ pub fn Subscription.next(mut s: Subscription) -> SubscriptionEvent needs { Acces
     let last: SubscriptionEvent = match EventSource.next(stream) {
         .Value { value } => match (try execute_event(s.registry, s.plan, value)) {
             .Ok(body) => return .Response { body: body.clone() },
-            .Err(error) => .Failed { message: error.message() },
+            .Err(error) => .Failed { fault: Failure.fault(error) },
         },
-        .Failed { message } => .Failed { message: message.clone() },
+        .Failed { fault: cause } => .Failed { fault: cause.clone() },
+        .Waiting => return .Waiting,
         .Done => .Done,
+        .Interrupted => .Interrupted,
     }
     s.stream = .None
     EventSource.close(stream)
@@ -120,18 +134,23 @@ pub fn Subscription.cancel(move s: Subscription) needs { EventSource } {
 }
 
 /// Subscribe and push every response to the sink until the source ends or the
-/// sink cancels. The error is the public message of a stream that failed.
-pub fn Registry.run_subscription(r: Registry, source: str, operation_name: Option<str>, json: str) -> Result<(), str> needs { Access, EventSink, EventSource, Resolver } fails { RequestError } {
+/// sink cancels. The error is the public fault of a stream that failed.
+pub fn Registry.run_subscription(r: Registry, source: str, operation_name: Option<str>, json: str) -> Result<(), Fault> needs { Access, EventSink, EventSource, Resolver } fails { RequestError } {
     let s = r.subscribe(source, operation_name, json)?
-    let result: Result<(), str> = .Ok(())
+    let result: Result<(), Fault> = .Ok(())
     loop {
         match s.next() {
             .Response { body } => { if !EventSink.send(body) { break } },
-            .Failed { message } => {
-                result = .Err(message.clone())
+            .Waiting => (),
+            .Failed { fault: cause } => {
+                result = .Err(cause.clone())
                 break
             },
             .Done => { break },
+            .Interrupted => {
+                result = .Err(fault(UNAVAILABLE, "The subscription was interrupted"))
+                break
+            },
         }
     }
     Subscription.cancel(move s)
@@ -157,24 +176,24 @@ pub service EventFeed {
 /// What a `@subscription` operation can return.
 pub trait StreamOutput {
     fn event_type() -> OutputType
-    fn stream_id(value: Self) -> Result<u64, str>
+    fn stream_id(value: Self) -> Result<u64, Fault>
 }
 
 impl<T: QueryOutput> StreamOutput for Stream<T> {
     fn event_type() -> OutputType { T.output_type() }
-    fn stream_id(value: Stream<T>) -> Result<u64, str> { .Ok(value.id) }
+    fn stream_id(value: Stream<T>) -> Result<u64, Fault> { .Ok(value.id) }
 }
 
-impl<T: StreamOutput> StreamOutput for Result<T, str> {
+impl<T: StreamOutput, E: Failure> StreamOutput for Result<T, E> {
     fn event_type() -> OutputType { T.event_type() }
-    fn stream_id(value: Result<T, str>) -> Result<u64, str> {
+    fn stream_id(value: Result<T, E>) -> Result<u64, Fault> {
         match value {
             .Ok(stream) => T.stream_id(stream),
-            .Err(message) => .Err(message.clone()),
+            .Err(error) => .Err(E.fault(error)),
         }
     }
 }
 
-pub fn open_stream<T: StreamOutput>(value: T) -> Result<u64, str> { T.stream_id(value) }
+pub fn open_stream<T: StreamOutput>(value: T) -> Result<u64, Fault> { T.stream_id(value) }
 
-pub fn stream_error(message: str) -> Result<u64, str> { .Err(message.clone()) }
+pub fn stream_error<E: Failure>(error: E) -> Result<u64, Fault> { .Err(E.fault(error)) }

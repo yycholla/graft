@@ -153,7 +153,7 @@ pub fn optional_value<T>(value: Option<T>, convert: fn(T) -> std.json.Value) -> 
 pub fn json_value<T: std.Json>(value: T) -> std.json.Value {
     match resolved(value) {
         .Ok(data) => data.clone(),
-        .Err(message) => failed(message),
+        .Err(error) => failed(error),
     }
 }
 
@@ -163,7 +163,7 @@ priv const NON_FINITE: str = "Float cannot represent a non-finite number"
 /// writes them as null, so they become an execution error instead.
 pub fn float_value<T: std.Json>(value: T) -> std.json.Value {
     let out = json_value(value)
-    if out is .Null { return failed(NON_FINITE) }
+    if out is .Null { return failed(internal(NON_FINITE)) }
     out
 }
 
@@ -174,9 +174,9 @@ pub fn optional_float<T: std.Json>(value: Option<T>) -> std.json.Value {
 
 /// Bind once per authorized batch. Preserve per-parent errors and let the
 /// engine validate cardinality, serialize leaves and attach response paths.
-pub fn object_batch<A: Arguments, T: Object>(args: std.json.Value, parents: Vec<std.json.Value>, load: (A, Vec<std.json.Value>) -> Vec<Result<T, str>>) -> Vec<Result<std.json.Value, str>> {
-    let out: Vec<Result<std.json.Value, str>> = []
-    let .Some(input) = query_bind<A>(args) else { return batch_error(parents, "Invalid resolver arguments") }
+pub fn object_batch<A: Arguments, T: Object, E: Failure>(args: std.json.Value, parents: Vec<std.json.Value>, load: (A, Vec<std.json.Value>) -> Vec<Result<T, E>>) -> Vec<Result<std.json.Value, Fault>> {
+    let out: Vec<Result<std.json.Value, Fault>> = []
+    let .Some(input) = query_bind<A>(args) else { return batch_error(parents, fault(BAD_USER_INPUT, "Invalid resolver arguments")) }
     let results = load(input, parents)
     for result in results {
         out.push(project_result(result))
@@ -192,16 +192,16 @@ pub fn project_list<T: Object>(rows: Vec<T>) -> std.json.Value {
 
 /// Read just the requested parent keys. Invalid parents never reach the
 /// callback and keep their own error positions in the response.
-pub fn related_batch<A: Arguments, P: Arguments, T: Object>(args: std.json.Value, parents: Vec<std.json.Value>, load: (A, Vec<P>) -> Vec<Result<T, str>>) -> Vec<Result<std.json.Value, str>> {
-    let .Some(input) = query_bind<A>(args) else { return batch_error(parents, "Invalid resolver arguments") }
-    let .Some(keys) = query_parents<P>(parents) else { return batch_error(parents, "Invalid resolver parent") }
+pub fn related_batch<A: Arguments, P: Arguments, T: Object, E: Failure>(args: std.json.Value, parents: Vec<std.json.Value>, load: (A, Vec<P>) -> Vec<Result<T, E>>) -> Vec<Result<std.json.Value, Fault>> {
+    let .Some(input) = query_bind<A>(args) else { return batch_error(parents, fault(BAD_USER_INPUT, "Invalid resolver arguments")) }
+    let .Some(keys) = query_parents<P>(parents) else { return batch_error(parents, internal("Invalid resolver parent")) }
     let results = load(input, keys.values)
     scatter_results(keys, results) { result => project_result(result) }
 }
 
-priv fn project_result<T: Object>(result: Result<T, str>) -> Result<std.json.Value, str> {
+priv fn project_result<T: Object, E: Failure>(result: Result<T, E>) -> Result<std.json.Value, Fault> {
     match result {
         .Ok(row) => .Ok(T.project(row)),
-        .Err(message) => .Err(message.clone()),
+        .Err(error) => .Err(E.fault(error)),
     }
 }

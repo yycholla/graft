@@ -1,0 +1,160 @@
+namespace graphed
+
+// Rows of one relationship page, as (parent position, book).
+priv fn child_rows(rows: Vec<(i64, i64)>) -> sql.Rows {
+    let items: Vec<sql.Record> = []
+    for (parent, id) in rows {
+        items.push(sql.Record { vals: [.Int(id), .Text("B$id"), .Null, .Null, .Null, .Text("o"), .Int(1), .Null, .Text("[null,$id]"), .Int(parent)] })
+    }
+    sql.Rows { columns: ["id", "title", "rating", "level", "added", "ownerId", "shelf", "nextId", "#cursor", "#parent"], items }
+}
+
+priv fn shelf_rows(shelves: Vec<i64>) -> sql.Rows {
+    let items: Vec<sql.Record> = []
+    let id: i64 = 0
+    for shelf in shelves {
+        id += 1
+        items.push(sql.Record { vals: [.Int(id), .Text("B$id"), .Null, .Null, .Null, .Text("o"), .Int(shelf), .Null] })
+    }
+    sql.Rows { columns: ["id", "title", "rating", "level", "added", "ownerId", "shelf", "nextId"], items }
+}
+
+priv fn total_rows(rows: Vec<(i64, i64)>) -> sql.Rows {
+    let items: Vec<sql.Record> = []
+    for (parent, total) in rows { items.push(sql.Record { vals: [.Int(parent), .Int(total)] }) }
+    sql.Rows { columns: ["parent", "total"], items }
+}
+
+test "relationship pages share the root's page type" {
+    let sdl = book_schema()?.sdl()
+    assert sdl.contains("siblings(first: Int, last: Int, after: String, before: String, filter: BookRowFilter, orderBy: [BookRowOrder!]): BookConnection!")
+    assert sdl.contains("sequels(limit: Int, offset: Int, filter: SequelRowFilter): SequelPage!")
+    assert sdl.split("type BookConnection ").len() == 2
+}
+
+test "one statement reads a page for every parent" {
+    let r = book_schema()?
+    provide { sql.Recorder(.Postgres), Reader, BookGraph.Routes, PgResolver } {
+        sql.RecorderCtrl.push_rows(shelf_rows([1, 2, 1]))
+        sql.RecorderCtrl.push_rows(child_rows([(1, 10), (1, 11), (1, 12), (2, 20)]))
+        sql.RecorderCtrl.push_rows(total_rows([(2, 1), (1, 9)]))
+        let query = r#"{shelf{siblings(first:2,filter:{title:{ne:"x"}}){totalCount items{id} pageInfo{hasNextPage}}}}"#
+        let one = r#"{"siblings":{"totalCount":9,"items":[{"id":"10"},{"id":"11"}],"pageInfo":{"hasNextPage":true}}}"#
+        let two = r#"{"siblings":{"totalCount":1,"items":[{"id":"20"}],"pageInfo":{"hasNextPage":false}}}"#
+        assert r.execute(query, "{}")? == "{\"data\":{\"shelf\":[$one,$two,$one]}}"
+        let all = statements()
+        assert all.len() == 3
+        let (page, params) = all[1].clone()
+        assert page.contains("CROSS JOIN LATERAL (SELECT ") && page.contains("t.shelf < 3") && page.contains(r#"t."deleted_at" IS NULL"#)
+        assert page.contains(r#"t."shelf" = k.v::bigint"#)
+        assert page.contains(r##"ORDER BY k.n, p."#0" DESC, p."#1" ASC"##)
+        // Each distinct shelf is sent once.
+        assert params.contains(.Text(r#"["1","2"]"#)) && params.contains(.Text(r#"{"title":"x"}"#))
+        let (count, bound) = all[2].clone()
+        assert count.contains("count(*)") && count.contains("t.shelf < 3") && count.contains(r#"t."deleted_at" IS NULL"#)
+        assert bound.contains(.Text(r#"["1","2"]"#)) && bound.contains(.Text(r#"{"title":"x"}"#))
+    }
+}
+
+test "a root and a relationship with one page type count separately" {
+    let r = book_schema()?
+    provide { sql.Recorder(.Postgres), Reader, BookGraph.Routes, PgResolver } {
+        sql.RecorderCtrl.push_rows(book_rows(1, "[1,#]"))
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["count"], items: [sql.Record { vals: [.Int(7)] }] })
+        sql.RecorderCtrl.push_rows(child_rows([(1, 10)]))
+        sql.RecorderCtrl.push_rows(total_rows([(1, 3)]))
+        assert r.execute("{books{totalCount items{siblings{totalCount items{id}}}}}", "{}")? == r#"{"data":{"books":{"totalCount":7,"items":[{"siblings":{"totalCount":3,"items":[{"id":"10"}]}}]}}}"#
+        let all = statements()
+        assert all[1].0.starts_with("SELECT count(*)") && !all[1].0.contains("jsonb_array_elements_text")
+        assert all[3].0.contains("jsonb_array_elements_text")
+    }
+}
+
+test "plain relationship lists accept a limit" {
+    let r = book_schema()?
+    provide { sql.Recorder(.Postgres), Reader, BookGraph.Routes, PgResolver } {
+        sql.RecorderCtrl.push_rows(shelf_rows([1]))
+        sql.RecorderCtrl.push_rows(child_rows([(1, 1)]))
+        assert r.execute("{shelf{copies(limit:5000,offset:3){id}}}", "{}")? == r#"{"data":{"shelf":[{"copies":[{"id":"1"}]}]}}"#
+        let (text, params) = last_statement()
+        assert text.contains("LATERAL") && params.contains(.Int(1000)) && params.contains(.Int(3))
+        // Nothing to read.
+        sql.RecorderCtrl.push_rows(shelf_rows([1]))
+        assert r.execute("{shelf{copies(limit:0){id}}}", "{}")? == r#"{"data":{"shelf":[{"copies":[]}]}}"#
+        assert statements().len() == 3
+    }
+}
+
+test "refused relationship pages read no rows" {
+    let r = book_schema()?
+    provide { sql.Recorder(.Postgres), Reader, BookGraph.Routes, PgResolver } {
+        for (field, message) in [
+            ("siblings(first:-1){items{id}}", "first cannot be negative"),
+            ("siblings(first:1,last:1){items{id}}", "Use first or last, not both"),
+            ("siblings(after:\"junk\"){items{id}}", "Invalid after cursor for this order"),
+            ("siblings(filter:{ownerId:{eq:\"a\"}}){items{id}}", "Forbidden"),
+            ("copies(limit:-1){id}", "limit cannot be negative"),
+            ("copies(offset:-1){id}", "offset cannot be negative"),
+        ] {
+            let before = statements().len()
+            sql.RecorderCtrl.push_rows(shelf_rows([1, 2]))
+            let answer = r.execute("{shelf{$field} __typename}", "{}")?
+            assert answer.contains("\"message\":\"$message\"") && answer.contains("\"code\":\"${refused_code(message)}\"")
+            assert statements().len() == before + 1
+        }
+    }
+}
+
+test "all parents together read a bounded number of rows" {
+    let r = book_schema()?
+    provide { sql.Recorder(.Postgres), Reader, BookGraph.Routes, PgResolver } {
+        let rows: Vec<(i64, i64)> = []
+        for i in 0i64..100001 { rows.push((1, i)) }
+        sql.RecorderCtrl.push_rows(shelf_rows([1]))
+        sql.RecorderCtrl.push_rows(child_rows(rows))
+        assert r.execute("{shelf{copies(offset:1){id}}}", "{}")?.contains("Too many rows. Ask for smaller pages")
+        let (_, params) = last_statement()
+        assert params.contains(.Int(100001))
+    }
+}
+
+@derive(Copy, PgGraph)
+priv struct PeerGraph {
+    pub writers: WriterRow,
+    @PgGraph(owner: "WriterRow", parent: "bossId", result: "bossId", kind: "integer", many: true, page: "PeerPage") pub peers: WriterRow,
+}
+
+test "parents without a key get an empty page" {
+    let r = PeerGraph.pg_schema()?
+    provide { sql.Recorder(.Postgres), Unrestricted, PeerGraph.Routes, PgResolver } {
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id", "bossId"], items: [
+            sql.Record { vals: [.Int(1), .Null] },
+            sql.Record { vals: [.Int(2), .Int(1)] },
+        ] })
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id", "bossId", "#cursor", "#parent"], items: [
+            sql.Record { vals: [.Int(2), .Int(1), .Text(""), .Int(1)] },
+        ] })
+        sql.RecorderCtrl.push_rows(total_rows([(1, 1)]))
+        assert r.execute("{writers{peers{totalCount items{id}}}}", "{}")? == r#"{"data":{"writers":[{"peers":{"totalCount":0,"items":[]}},{"peers":{"totalCount":1,"items":[{"id":"2"}]}}]}}"#
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id", "bossId"], items: [sql.Record { vals: [.Int(1), .Null] }] })
+        assert r.execute("{writers{peers{totalCount items{id}}}}", "{}")? == r#"{"data":{"writers":[{"peers":{"totalCount":0,"items":[]}}]}}"#
+        assert statements().len() == 4
+    }
+}
+
+@derive(PgGraph)
+priv struct MixedPages {
+    @PgGraph(page: "Mixed", cursors: true) pub books: BookRow,
+    @PgGraph(owner: "BookRow", parent: "shelf", result: "shelf", kind: "integer", many: true, page: "Mixed") pub siblings: BookRow,
+}
+
+@derive(Copy, PgGraph)
+priv struct KeylessEdges {
+    pub writers: WriterRow,
+    @PgGraph(owner: "WriterRow", parent: "id", result: "bossId", kind: "integer", many: true, page: "ReportPage", cursors: true) pub reports: WriterRow,
+}
+
+test "different pages cannot share a type name and cursors need a key" {
+    assert (try MixedPages.pg_schema()).is_err()
+    assert (try KeylessEdges.pg_schema()).is_err()
+}

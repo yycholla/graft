@@ -1,7 +1,7 @@
 namespace graft
 
 priv layer FixtureResolver(viewer: str): Resolver {
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> {
         if owner == "Query" {
             return [.Ok(.Str { value: viewer.clone() })]
         }
@@ -45,7 +45,7 @@ priv service Counts {
 priv layer Directory(viewer: str): Resolver, Counts {
     let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     fn calls() -> u64 { count.load(.Relaxed) }
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> {
         let _ = count.fetch_add(1, .Relaxed)
         if owner == "Query" {
             if field == "viewer" { return [.Ok(.Str { value: viewer.clone() })] }
@@ -60,8 +60,8 @@ priv layer Directory(viewer: str): Resolver, Counts {
             return [.Ok(std.json.decode<std.json.Value>(r#"[{"name":"A","reports":[{"name":"C"}]},{"name":"B","reports":[{"name":"D"},{"name":"E"}]}]"#) ?? .Null)]
         }
         if field == "private" {
-            let denied: Vec<Result<std.json.Value, str>> = []
-            for _ in parents { denied.push(.Err("Denied")) }
+            let denied: Vec<Result<std.json.Value, Fault>> = []
+            for _ in parents { denied.push(.Err(fault("TEST", "Denied"))) }
             return denied
         }
         properties(field, parents)
@@ -86,9 +86,9 @@ test "field errors include alias and list path and preserve siblings" {
     let r = demo_registry()?
     provide { Unrestricted, Directory("Ada") } {
         let result = r.execute("{ people:users { name secret:private } }", "{}")?
-        assert result == r#"{"data":{"people":[{"name":"A","secret":null},{"name":"B","secret":null}]},"errors":[{"message":"Denied","locations":[{"line":1,"column":23}],"path":["people",0,"secret"]},{"message":"Denied","locations":[{"line":1,"column":23}],"path":["people",1,"secret"]}]}"#
+        assert result == r#"{"data":{"people":[{"name":"A","secret":null},{"name":"B","secret":null}]},"errors":[{"message":"Denied","locations":[{"line":1,"column":23}],"path":["people",0,"secret"],"extensions":{"code":"TEST"}},{"message":"Denied","locations":[{"line":1,"column":23}],"path":["people",1,"secret"],"extensions":{"code":"TEST"}}]}"#
         let grid = r.execute("{ grid { name } }", "{}")?
-        assert grid == r#"{"data":{"grid":[[{"name":"A"},null],[null],[]]},"errors":[{"message":"Required field returned null","locations":[{"line":1,"column":10}],"path":["grid",1,0,"name"]}]}"#
+        assert grid == r#"{"data":{"grid":[[{"name":"A"},null],[null],[]]},"errors":[{"message":"Required field returned null","locations":[{"line":1,"column":10}],"path":["grid",1,0,"name"],"extensions":{"code":"INTERNAL_SERVER_ERROR"}}]}"#
         let bad = r.execute("{ bad broken viewer }", "{}")?
         assert bad.contains(r#""data":{"bad":null,"broken":null,"viewer":"Ada"}"#)
         assert bad.contains("wrong batch size")
@@ -101,7 +101,7 @@ test "non-null violation bubbles to the operation root" {
         describe_field("bad", "Int", true), describe_field("viewer", "String", true),
     ] }], [])?
     provide { Unrestricted, Directory("Ada") } {
-        assert r.execute("{ bad viewer }", "{}")? == r#"{"data":null,"errors":[{"message":"Invalid result for Int!","locations":[{"line":1,"column":3}],"path":["bad"]}]}"#
+        assert r.execute("{ bad viewer }", "{}")? == r#"{"data":null,"errors":[{"message":"Invalid result for Int!","locations":[{"line":1,"column":3}],"path":["bad"],"extensions":{"code":"INTERNAL_SERVER_ERROR"}}]}"#
     }
 }
 

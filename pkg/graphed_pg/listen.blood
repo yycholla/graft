@@ -1,0 +1,90 @@
+// Moves PostgreSQL notifications into `graft.Topics`. Each server process runs
+// one listener, so a change reaches the subscribers of every process.
+namespace graphed.pg
+
+pub struct ListenConfig {
+    /// Connect to PostgreSQL itself. A transaction pooler such as PgBouncer
+    /// does not deliver notifications.
+    pub pg: pg.Config,
+    pub channel: str = "graphed_changes",
+    /// How often to look for notifications. This is the most delay it adds.
+    pub poll_ms: u64 = 50,
+    /// After this long without a notification, send one through `sql.Db`. If
+    /// none arrives for as long again, the connection counts as lost.
+    pub beat_ms: u64 = 15000,
+    pub retry_ms: u64 = 1000,
+}
+
+pub enum ListenEvent {
+    Listening,
+    /// Reported once. The listener keeps trying to connect.
+    Lost { reason: pg.Error },
+}
+
+/// Publish notifications until `stop` is set. Run it on a thread of its own.
+///
+/// A payload is a JSON object with a `topic`. The whole object is published
+/// there. PostgreSQL does not keep notifications for a listener that is away,
+/// so all streams are interrupted whenever some may have been missed. The
+/// clients then subscribe again and read the current state.
+pub fn listen(config: ListenConfig, stop: std.sync.WaitFlag, report: |ListenEvent| -> ())
+    needs { graft.Topics, sql.Db, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let down = false
+    while !stop.is_set() {
+        let ended = try follow(config, stop, { => {
+            down = false
+            report(.Listening)
+        } })
+        let .Err(reason) = ended else { return }
+        // Also ends the streams that opened while nothing could reach them.
+        graft.Topics.interrupt()
+        if !down { report(.Lost { reason: reason.clone() }) }
+        down = true
+        if stop.wait_timeout(nanos(config.retry_ms)) { return }
+    }
+}
+
+// Clamped, because the multiplication could overflow.
+priv fn nanos(ms: u64) -> u64 { std.num.clamp<u64>(ms, 1, 3600000) * 1000000 }
+
+// Uses one connection. Returns when stopped and fails when the connection is lost.
+priv fn follow(config: ListenConfig, stop: std.sync.WaitFlag, ready: || -> ())
+    needs { graft.Topics, sql.Db, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pg.Error }
+{
+    let conn = pg.connect(config.pg)?
+    defer conn.close()
+    conn.listen(config.channel)?
+    // Whoever subscribed before this point may have missed something.
+    graft.Topics.interrupt()
+    ready()
+    let beat = nanos(config.beat_ms)
+    let heard = std.sys.Clock.now()
+    let asked: u64 = 0
+    while !stop.is_set() {
+        while conn.poll_notification()? is .Some(note) {
+            heard = std.sys.Clock.now()
+            forward(note.payload)
+            if stop.is_set() { return }
+        }
+        let now = std.sys.Clock.now()
+        if now - std.num.min<u64>(now, std.num.max<u64>(heard, asked)) >= beat {
+            if asked > heard { fail .Io("no notification arrived in time") }
+            // A failure shows up as silence.
+            let _ = send_beat(config.channel)
+            asked = std.sys.Clock.now()
+        }
+        let _ = stop.wait_timeout(nanos(config.poll_ms))
+    }
+}
+
+priv fn send_beat(channel: str) -> bool needs { sql.Db } {
+    (try sql"SELECT pg_notify($channel, '{}')".exec()).is_ok()
+}
+
+// Anyone who can connect to the database can notify. Ignore what is not ours.
+priv fn forward(payload: str) needs { graft.Topics } {
+    let .Ok(value) = try std.json.decode<std.json.Value>(payload) else { return }
+    let .Ok(.Str { value: topic }) = try value.get("topic") else { return }
+    let _ = graft.Topics.publish(topic, value)
+}

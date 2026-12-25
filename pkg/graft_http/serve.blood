@@ -19,6 +19,21 @@ pub layer WorkerEndpoint(path: str): http.Exchange {
     }
 }
 
+/// Like `WorkerEndpoint`, and also sends the events of open subscriptions.
+pub layer StreamEndpoint(path: str): http.Exchange needs { Streams } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { worker_routes(mut b, path, 0, 1)? }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        .Reply(http.unmatched_response(req) ?? http.Response.status(503))
+    }
+
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        Streams.pull(meta, flight, mut out)
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) { Streams.closed(meta) }
+}
+
 /// Serve until a signal arrives, running `http.WorkerHandler` on
 /// `workers.workers` threads. Requests beyond `workers.offload.max_in_flight`
 /// get 503 with Retry-After. Open requests get `drain_ms` from the server's
@@ -26,6 +41,16 @@ pub layer WorkerEndpoint(path: str): http.Exchange {
 /// those signals to the watcher. Running handlers always finish before this returns.
 pub fn serve(move server: http.BoundServer, workers: http.WorkerConfig, signals: std.sys.SignalWatcher)
     needs { http.Exchange, http.WorkerHandler, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded }
+{
+    provide { Streams.None, StreamHandler.None } { serve_streams(move server, workers, signals)? }
+}
+
+/// Like `serve`, and also run `StreamHandler` for the subscriptions that
+/// `start` hands to `Streams`. When the server stops they end without a
+/// `complete` event, so that clients reconnect.
+pub fn serve_streams(move server: http.BoundServer, workers: http.WorkerConfig, signals: std.sys.SignalWatcher)
+    needs { http.Exchange, http.WorkerHandler, Streams, StreamHandler, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
     fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded }
 {
     let pool = match try http.WorkerPool.new(workers) {
@@ -36,13 +61,27 @@ pub fn serve(move server: http.BoundServer, workers: http.WorkerConfig, signals:
         },
     }
     defer pool.release()
+    // Threads that are not available would leave requests waiting forever.
+    let limit = http.WorkerPool.max_workers()
+    let streams = Streams.count()
+    if streams > limit || workers.workers > limit - streams {
+        server.close()
+        fail http.WorkerLimitExceeded { requested: std.u64.saturating_add(workers.workers, streams), limit }
+    }
+    let handle = server.handle()
+    defer handle.release()
     provide { http.SseHub.None, http.PipeLane.None, http.Ticker.None, http.WorkerLane.FromPool(pool) } {
         scope {
             let running = fork { pool.run() }
-            // Closing also lets the workers finish when serving fails.
+            let streaming = fork { run_streams(streams) }
+            let watching = fork { Streams.watch(handle) }
+            // Closing also lets the threads finish when serving fails.
             defer {
+                Streams.stop()
                 pool.close()
                 std.tasks.Task.join_ok(move running)
+                std.tasks.Task.join_ok(move streaming)
+                std.tasks.Task.join_ok(move watching)
             }
             server.run_on_signals(signals)?
         }

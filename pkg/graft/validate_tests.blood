@@ -608,7 +608,7 @@ test "custom scalar literals count towards the values limit" {
 }
 
 test "spec 7.1.3 a refusal never has an empty errors list" {
-    assert refusal([]) == r#"{"errors":[{"message":"Internal error"}]}"#
+    assert refusal([]) == r#"{"errors":[{"message":"Internal error","extensions":{"code":"INTERNAL_SERVER_ERROR"}}]}"#
 }
 
 test "spec 3.6.1 whole number defaults are valid for Int" {

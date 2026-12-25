@@ -1,0 +1,178 @@
+namespace graphed
+
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(table: "memos", deleted: "deleted_at")
+pub struct MemoRow {
+    @graft.Object(id: true) @PgModel(key: true, column: "memo_id") pub id: i64,
+    @graft.Object(expose: true) @PgModel(update: true) pub title: str,
+    @PgModel(column: "parent_id") pub parentId: Option<i64>,
+}
+
+@derive(Copy, PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(table: "logs")
+pub struct LogRow {
+    @graft.Object(id: true) @PgModel(key: true) pub id: i64,
+}
+
+@derive(PgGraph)
+@PgGraph(subscription: "Live")
+pub struct MemoGraph {
+    pub memos: MemoRow,
+    @PgGraph(owner: "MemoRow", parent: "parentId", kind: "integer") pub parent: MemoRow,
+    @PgGraph(watch: true) pub memoChanged: MemoRow,
+    @PgGraph(watch: true, name: "logged") pub logChanged: LogRow,
+}
+
+// Follows tenant 7 and may not see memos titled "secret".
+priv layer TenantSeven(open: bool): graft.Access, SqlAccess, SqlWatch {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool { (row.get("title") ?? std.json.Value.Null) != .Str { value: "secret" } }
+    fn rows(model: str) -> RowScope {
+        let tenant: i64 = 7
+        .Where { predicate: sql"t.tenant_id = $tenant" }
+    }
+    fn topic(model: str) -> Option<str> { if open { .Some("$model:7") } else { .None } }
+}
+
+priv fn notice(text: str) -> std.json.Value { std.json.decode<std.json.Value>(text) ?? .Null }
+
+priv fn memo(id: i64, title: str, parent: Option<i64>) -> sql.Rows {
+    let above: sql.Val = if parent is .Some(value) { .Int(value) } else { .Null }
+    sql.Rows { columns: ["id", "title", "parentId"], items: [sql.Record { vals: [.Int(id), .Text(title.clone()), above] }] }
+}
+
+priv fn told(event: graft.SubscriptionEvent) -> str {
+    match event {
+        .Response { body } => body.clone(),
+        .Waiting => "waiting",
+        .Failed { fault } => "failed: ${fault.message}",
+        .Done => "done",
+        .Interrupted => "interrupted",
+    }
+}
+
+// The statements that ran, without transaction calls.
+priv fn statements() -> Vec<(str, Vec<sql.Val>)> needs { sql.RecorderCtrl } {
+    let out: Vec<(str, Vec<sql.Val>)> = []
+    for call in sql.RecorderCtrl.calls() {
+        if call is .Query { sql, params } { out.push((sql.clone(), params.clone())) }
+    }
+    out
+}
+
+test "a watched model adds a subscription root and a change type" {
+    let sdl = MemoGraph.pg_schema()?.sdl()
+    assert sdl.contains("subscription: Live")
+    assert sdl.contains("memoChanged: MemoRowChange!")
+    assert sdl.contains("logged: LogRowChange!")
+    assert sdl.contains("action: ChangeAction!")
+    assert sdl.contains("row: MemoRow\n")
+    assert sdl.contains("enum ChangeAction")
+    assert !DemoGraph.pg_schema()?.sdl().contains("subscription")
+}
+
+test "a change is read again under the subscriber's policy" {
+    let r = MemoGraph.pg_schema()?
+    provide { sql.Recorder(.Postgres), TenantSeven(true), graft.Topics.Memory(graft.TopicLimits { subscribers: 2 }), MemoGraph.Routes, PgResolver, MemoGraph.Streams } {
+        let s = r.subscribe("subscription{memoChanged{action id row{title parent{title}}}}", .None, "{}")?
+        defer s.cancel()
+        assert graft.Topics.publish("MemoRow:8", notice(r#"{"action":"UPDATED","key":{"memo_id":1}}"#)) == 0
+        assert graft.Topics.publish("LogRow:7", notice(r#"{"action":"CREATED","key":{"id":1}}"#)) == 0
+
+        assert graft.Topics.publish("MemoRow:7", notice(r#"{"action":"UPDATED","key":{"memo_id":1,"title":"x"},"row":{"title":"forged"}}"#)) == 1
+        sql.RecorderCtrl.push_rows(memo(1, "First", .Some(2)))
+        sql.RecorderCtrl.push_rows(memo(2, "Top", .None))
+        assert told(s.next()) == r#"{"data":{"memoChanged":{"action":"UPDATED","id":"1","row":{"title":"First","parent":{"title":"Top"}}}}}"#
+        let read = statements()[0]
+        assert read.0.contains(r#"JOIN jsonb_populate_record(NULL::"public"."memos", "#)
+        assert read.0.contains(r#"ON t."memo_id" = n."memo_id" WHERE (t."deleted_at" IS NULL) AND (t.tenant_id = "#)
+        assert read.1 == [.Text(r#"{"memo_id":1}"#), .Int(7)]
+
+        // Deleted rows keep their key, and the policy is still checked.
+        let _ = graft.Topics.publish("MemoRow:7", notice(r#"{"action":"DELETED","key":{"memo_id":1}}"#))
+        sql.RecorderCtrl.push_rows(memo(1, "First", .None))
+        assert told(s.next()) == r#"{"data":{"memoChanged":{"action":"DELETED","id":"1","row":null}}}"#
+        let calls = statements()
+        assert calls[calls.len() - 1].0.contains(r#"t."deleted_at" IS NOT NULL) AND (t.tenant_id"#)
+    }
+}
+
+test "a change that the subscriber may not see gives no event" {
+    let r = MemoGraph.pg_schema()?
+    provide { sql.Recorder(.Postgres), TenantSeven(true), graft.Topics.Memory(graft.TopicLimits { subscribers: 2 }), MemoGraph.Routes, PgResolver, MemoGraph.Streams } {
+        let s = r.subscribe("subscription{memoChanged{action id}}", .None, "{}")?
+        defer s.cancel()
+        // No row in scope, then a row that `visible` hides.
+        for hidden in [false, true] {
+            for action in ["UPDATED", "DELETED"] {
+                let _ = graft.Topics.publish("MemoRow:7", notice("{\"action\":\"$action\",\"key\":{\"memo_id\":1}}"))
+                sql.RecorderCtrl.push_rows(if hidden { memo(1, "secret", .None) } else { sql.Rows { columns: ["id", "title", "parentId"], items: [] } })
+                assert told(s.next()) == "waiting"
+            }
+        }
+        // Malformed notices never reach SQL.
+        let before = statements().len()
+        for text in ["{}", "[]", "1", r#"{"action":"DROPPED","key":{"memo_id":1}}"#, r#"{"action":"UPDATED"}"#, r#"{"action":"UPDATED","key":{"id":1}}"#, r#"{"action":"UPDATED","key":{"memo_id":null}}"#] {
+            assert graft.Topics.publish("MemoRow:7", notice(text)) == 1
+            assert told(s.next()) == "waiting"
+        }
+        assert statements().len() == before
+    }
+}
+
+test "a hard delete gives no event because no policy can be checked" {
+    let r = MemoGraph.pg_schema()?
+    provide { sql.Recorder(.Postgres), TenantSeven(true), graft.Topics.Memory(graft.TopicLimits { subscribers: 2 }), MemoGraph.Routes, PgResolver, MemoGraph.Streams } {
+        let s = r.subscribe("subscription{logged{id action}}", .None, "{}")?
+        defer s.cancel()
+        let _ = graft.Topics.publish("LogRow:7", notice(r#"{"action":"DELETED","key":{"id":4}}"#))
+        assert told(s.next()) == "waiting"
+        assert statements().is_empty()
+        let _ = graft.Topics.publish("LogRow:7", notice(r#"{"action":"CREATED","key":{"id":4}}"#))
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id"], items: [sql.Record { vals: [.Int(4)] }] })
+        assert told(s.next()) == r#"{"data":{"logged":{"id":"4","action":"CREATED"}}}"#
+    }
+}
+
+test "a failed read or a lost connection interrupts the stream" {
+    let r = MemoGraph.pg_schema()?
+    provide { sql.Recorder(.Postgres), TenantSeven(true), graft.Topics.Memory(graft.TopicLimits { subscribers: 1 }), MemoGraph.Routes, PgResolver, MemoGraph.Streams } {
+        // Each stream frees the only place when it ends.
+        for lost in [true, false] {
+            let s = r.subscribe("subscription{memoChanged{id}}", .None, "{}")?
+            defer s.cancel()
+            if lost {
+                graft.Topics.interrupt()
+            } else {
+                let _ = graft.Topics.publish("MemoRow:7", notice(r#"{"action":"UPDATED","key":{"memo_id":1}}"#))
+                sql.RecorderCtrl.push_rows_err(.Timeout)
+            }
+            assert told(s.next()) == "interrupted"
+            assert told(s.next()) == "done"
+        }
+    }
+}
+
+test "a policy without a topic refuses the subscription" {
+    let r = MemoGraph.pg_schema()?
+    provide { sql.Recorder(.Postgres), TenantSeven(false), graft.Topics.Memory(graft.TopicLimits { subscribers: 1 }), MemoGraph.Streams } {
+        match try r.subscribe("subscription{memoChanged{id}}", .None, "{}") {
+            .Ok(s) => {
+                s.cancel()
+                assert false
+            },
+            .Err(problem) => assert problem.error.message().contains("Forbidden"),
+        }
+    }
+}
+
+@derive(Copy, PgGraph)
+priv struct KeylessWatch {
+    pub writers: WriterRow,
+    @PgGraph(watch: true) pub writerChanged: WriterRow,
+}
+
+test "a watched model needs a key" {
+    assert (try KeylessWatch.pg_schema()) is .Err(.InvalidRoute { owner: "Subscription", field: "writerChanged" })
+}

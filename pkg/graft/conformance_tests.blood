@@ -140,9 +140,9 @@ test "spec 6.1 variable default precedes input field default and explicit null o
 }
 
 priv layer ArchiveData: Resolver {
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> {
         if owner == "Book" { return properties(field, parents) }
-        if field == "fatal" { return [.Err("unavailable")] }
+        if field == "fatal" { return [.Err(fault(UNAVAILABLE, "unavailable"))] }
         if field == "status" { return [.Ok(.Str { value: "ok" })] }
         let data = if field == "book" {
             r#"{"id":5,"title":"Ocean"}"#
@@ -191,12 +191,12 @@ test "spec 7.1 execution error at non-null root returns null data and one locate
     let r = archive()?
     provide { Unrestricted, ArchiveData } {
         let result = r.execute("{ status broken:fatal }", "{}")?
-        assert result == r#"{"data":null,"errors":[{"message":"unavailable","locations":[{"line":1,"column":10}],"path":["broken"]}]}"#
+        assert result == r#"{"data":null,"errors":[{"message":"unavailable","locations":[{"line":1,"column":10}],"path":["broken"],"extensions":{"code":"UNAVAILABLE"}}]}"#
     }
 }
 
 priv layer NoExecution: Resolver {
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> {
         assert false
         []
     }
@@ -499,7 +499,7 @@ priv fn catalog() -> Registry fails { SchemaError } {
 }
 
 priv layer PaintShop: Resolver {
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> {
         if field == "paint" { return [.Ok(args.get("color") ?? .Null)] }
         if field == "tag" { return [.Ok(args.get("value") ?? .Null)] }
         if field == "colors" { return [.Ok(std.json.decode<std.json.Value>(r#"["BLUE","GREEN",null]"#) ?? .Null)] }
@@ -591,7 +591,7 @@ priv fn library_schema() -> Registry fails { SchemaError } {
 }
 
 priv layer LibraryData: Resolver {
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> {
         if owner != "Query" {
             if field == "isbn" { assert owner == "Book" && parents.len() == 2 }
             if field == "bio" { assert owner == "Writer" && parents.len() == 1 }
@@ -682,7 +682,7 @@ priv layer CustomType: Resolver {
         if (abstract_name == "Hit" && (row.get("print") ?? .Null) == .Bool { value: true }) { return .Some("Book") }
         .None
     }
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> {
         if owner == "Query" { return [.Ok(std.json.decode<std.json.Value>(r#"{"print":true,"id":4}"#) ?? .Null)] }
         properties(field, parents)
     }
@@ -696,7 +696,7 @@ test "spec 6.4.3 runtime resolver can map a provider discriminator to an object"
 }
 
 priv layer ArgumentResolver: Resolver {
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> {
         if field == "node" { return [.Ok(std.json.decode<std.json.Value>(r#"{"__typename":"Book"}"#) ?? .Null)] }
         if field == "other" { return [.Ok(.Str { value: "ok" })] }
         [.Ok(args.get("style") ?? .Null)]
@@ -733,14 +733,14 @@ test "spec 6.4.1 explicit null at a defaulted required argument preserves siblin
     let doc = "query($$s:String){a:label(style:$$s) other}"
     provide { Unrestricted, ArgumentResolver } {
         assert r.execute(doc, "{}")? == r#"{"data":{"a":"base","other":"ok"}}"#
-        assert r.execute(doc, r#"{"s":null}"#)? == r#"{"data":{"a":null,"other":"ok"},"errors":[{"message":"Invalid field arguments","locations":[{"line":1,"column":18}],"path":["a"]}]}"#
+        assert r.execute(doc, r#"{"s":null}"#)? == r#"{"data":{"a":null,"other":"ok"},"errors":[{"message":"Invalid field arguments","locations":[{"line":1,"column":18}],"path":["a"],"extensions":{"code":"BAD_USER_INPUT"}}]}"#
         assert (try r.execute(doc, r#"{"s":1}"#)).is_err()
     }
 }
 
 priv layer SerialWrites: Resolver {
     let version: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> {
         if owner == "Write" {
             let _ = version.fetch_add(1, .Relaxed)
             return [.Ok(std.json.object().finish())]

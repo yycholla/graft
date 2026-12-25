@@ -1,0 +1,119 @@
+// Here because waiting needs real threads, which the core package cannot ask for.
+namespace graft.http
+
+priv fn told(event: graft.SourceEvent) -> str {
+    match event {
+        .Value { value } => std.json.encode(value),
+        .Failed { fault } => "failed: ${fault.message}",
+        .Waiting => "waiting",
+        .Done => "done",
+        .Interrupted => "interrupted",
+    }
+}
+
+// Runs in a task, because native tests wait only on real threads.
+priv fn order() needs { graft.Topics } {
+    assert graft.Topics.publish("a", graft.int_value(0)) == 0
+    let first = graft.Topics.listen("a") ?? 0
+    let second = graft.Topics.listen("b") ?? 0
+    assert first != 0 && second != 0 && first != second
+    assert graft.Topics.listen("a").is_none()
+    assert told(graft.Topics.next(first)) == "waiting"
+    assert graft.Topics.publish("a", graft.int_value(1)) == 1
+    assert graft.Topics.publish("a", graft.int_value(2)) == 1
+    assert told(graft.Topics.next(first)) == "1"
+    assert graft.Topics.publish("a", graft.int_value(3)) == 1
+    assert told(graft.Topics.next(first)) == "2"
+    assert told(graft.Topics.next(first)) == "3"
+    assert told(graft.Topics.next(second)) == "waiting"
+
+    assert graft.Topics.publish("a", graft.int_value(4)) == 1
+    graft.Topics.close(first)
+    graft.Topics.close(first)
+    assert told(graft.Topics.next(first)) == "done"
+    let third = graft.Topics.listen("a") ?? 0
+    assert third != 0 && third != first
+    graft.Topics.close(first)
+    assert told(graft.Topics.next(third)) == "waiting"
+    assert graft.Topics.publish("a", graft.int_value(5)) == 1
+    assert told(graft.Topics.next(third)) == "5"
+}
+
+priv fn overflow() needs { graft.Topics } {
+    let stream = graft.Topics.listen("a") ?? 0
+    for i in 1..=5 { let _ = graft.Topics.publish("a", graft.int_value(i.to_i32())) }
+    assert told(graft.Topics.next(stream)) == "1"
+    // A gap must not be hidden by later events.
+    assert graft.Topics.publish("a", graft.int_value(6)) == 1
+    assert told(graft.Topics.next(stream)) == "2"
+    assert told(graft.Topics.next(stream)) == "failed: The subscriber fell too far behind"
+}
+
+test "topics deliver in order to their own subscribers and never reuse a stream id" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, graft.Topics.Memory(graft.TopicLimits { subscribers: 2, wait_ms: 1 }) } {
+        scope {
+            let task = fork { order() }
+            std.tasks.Task.join_ok(move task)
+        }
+    }
+}
+
+test "topics end a subscriber that falls behind after its waiting events" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, graft.Topics.Memory(graft.TopicLimits { subscribers: 1, waiting: 2, wait_ms: 1 }) } {
+        scope {
+            let task = fork { overflow() }
+            std.tasks.Task.join_ok(move task)
+        }
+    }
+}
+
+// Events that arrived before the loss still count.
+priv fn cut() needs { graft.Topics } {
+    let first = graft.Topics.listen("a") ?? 0
+    let _ = graft.Topics.publish("a", graft.int_value(1))
+    graft.Topics.interrupt()
+    let _ = graft.Topics.publish("a", graft.int_value(2))
+    assert told(graft.Topics.next(first)) == "1"
+    assert told(graft.Topics.next(first)) == "interrupted"
+    assert told(graft.Topics.next(first)) == "interrupted"
+    graft.Topics.close(first)
+    // The next subscriber of the same place starts fresh.
+    let second = graft.Topics.listen("a") ?? 0
+    assert graft.Topics.publish("a", graft.int_value(3)) == 1
+    assert told(graft.Topics.next(second)) == "3"
+    assert told(graft.Topics.next(second)) == "waiting"
+}
+
+test "interrupted topics end every subscriber after its waiting events" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, graft.Topics.Memory(graft.TopicLimits { subscribers: 1, wait_ms: 1 }) } {
+        scope {
+            let task = fork { cut() }
+            std.tasks.Task.join_ok(move task)
+        }
+    }
+}
+
+test "topics without places refuse every subscriber" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, graft.Topics.Memory(graft.TopicLimits { subscribers: 0 }) } {
+        let ended = scope {
+            let task = fork { graft.Topics.listen("a").is_none() && told(graft.Topics.next(0)) == "done" }
+            std.tasks.Task.join_ok(move task)
+        }
+        assert ended
+        graft.Topics.close(0)
+    }
+}
+
+test "topics wake a waiting subscriber on another thread" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, graft.Topics.Memory(graft.TopicLimits { subscribers: 1, wait_ms: 20000 }) } {
+        let stream = graft.Topics.listen("a") ?? 0
+        let began = std.sys.Clock.now()
+        let heard = scope {
+            let waiter = fork { told(graft.Topics.next(stream)) }
+            let _ = graft.Topics.publish("a", graft.int_value(1))
+            std.tasks.Task.join_ok(move waiter)
+        }
+        assert heard == "1"
+        assert std.sys.Clock.now() - began < 10_000_000_000
+    }
+}

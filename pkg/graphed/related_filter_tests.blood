@@ -1,0 +1,115 @@
+namespace graphed
+
+// Each model has its own policy, and one relationship may not be filtered.
+priv layer Shelves(first: i64): graft.Access, SqlAccess {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+    fn rows(model: str) -> RowScope {
+        if model != "BookRow" { return .Deny }
+        .Where { predicate: sql"t.shelf >= $first" }
+    }
+    fn queryable(model: str, field: str) -> bool { field != "ownerId" && field != "copies" }
+}
+
+test "relationship filters describe one and many" {
+    let sdl = book_schema()?.sdl()
+    assert sdl.contains("next: BookRowFilter")
+    assert sdl.contains("copies: BookRowListFilter") && sdl.contains("siblings: BookRowListFilter")
+    assert sdl.contains("sequels: SequelRowListFilter") && sdl.contains("book: BookRowFilter")
+    assert sdl.split("input BookRowListFilter ").len() == 2
+    assert sdl.split("input BookRowFilter ").len() == 2
+    let list = sdl.split("input BookRowListFilter ")[1].split("}")[0]
+    for mode in ["some", "every", "none"] { assert list.contains("$mode: BookRowFilter") }
+}
+
+test "related rows are filtered with their own policy and soft delete" {
+    let r = book_schema()?
+    provide { sql.Recorder(.Postgres), Shelves(2), BookGraph.Routes, PgResolver } {
+        let _ = r.execute(r#"{shelf(filter:{next:{title:{eq:"x' --"}}}){id}}"#, "{}")?
+        let (one, params) = last_statement()
+        assert one.contains(r#"EXISTS (SELECT 1 FROM (SELECT t."book_id" AS key FROM "public"."books" AS t"#) && one.contains(r#") AS r WHERE r.key = t."next_id")"#)
+        assert one.split(r#"t."deleted_at" IS NULL"#).len() == 3
+        assert one.split("t.shelf >= ").len() == 3
+        assert !one.contains("x'") && params.contains(.Text(r#"{"title":"x' --"}"#))
+
+        let _ = r.execute(r#"{shelf(filter:{siblings:{none:{rating:{gt:1}},every:{rating:{gt:2}}}}){id}}"#, "{}")?
+        let (many, _) = last_statement()
+        assert many.split(r#"NOT EXISTS (SELECT 1 FROM (SELECT t."shelf" AS key FROM"#).len() == 3
+        // Only `every` inverts its filter.
+        assert many.split("IS NOT TRUE").len() == 2
+
+        // A denied model has no rows that could match.
+        let _ = r.execute(r#"{shelf(filter:{sequels:{some:{id:{eq:"1"}}}}){id}}"#, "{}")?
+        let (bridge, _) = last_statement()
+        assert bridge.contains(r#"EXISTS (SELECT 1 FROM (SELECT j."from_id" AS key FROM "public"."books" AS t JOIN "public"."book_links" j ON j."to_id" = t."book_id" WHERE"#)
+        assert bridge.contains(r#"AND FALSE) AS r WHERE r.key = t."book_id")"#)
+    }
+}
+
+test "refused relationship filters never reach SQL" {
+    let r = book_schema()?
+    provide { sql.Recorder(.Postgres), Shelves(0), BookGraph.Routes, PgResolver } {
+        for (filter, message) in [
+            ("{next:null}", "A filter cannot be null"),
+            ("{siblings:null}", "siblings cannot be null"),
+            ("{siblings:{some:null}}", "A filter cannot be null"),
+            ("{copies:{some:{}}}", "Forbidden"),
+            ("{next:{copies:{none:{}}}}", "Forbidden"),
+            ("{next:{siblings:{some:{ownerId:{eq:\"a\"}}}}}", "Forbidden"),
+            ("{or:[${"{next:{}}, ".repeat(11)}]}", "The filter has more than 10 relationship conditions"),
+            ("{next:{or:[${"{}, ".repeat(100)}]}}", "The filter has more than 100 conditions"),
+        ] {
+            let answer = r.execute("{books(filter:$filter){items{id}} __typename}", "{}")?
+            assert answer.contains("\"message\":\"$message\"") && answer.contains("\"code\":\"${refused_code(message)}\"")
+        }
+        assert statements().is_empty()
+    }
+}
+
+test "totalCount repeats a relationship filter" {
+    let r = book_schema()?
+    provide { sql.Recorder(.Postgres), Reader, BookGraph.Routes, PgResolver } {
+        sql.RecorderCtrl.push_rows(book_rows(0, ""))
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["count"], items: [sql.Record { vals: [.Int(4)] }] })
+        assert r.execute("{books(filter:{next:{}}){totalCount}}", "{}")? == r#"{"data":{"books":{"totalCount":4}}}"#
+        let (count, _) = last_statement()
+        assert count.starts_with("SELECT count(*)") && count.contains(r#"WHERE r.key = t."next_id")"#)
+    }
+}
+
+@derive(PgGraph)
+priv struct LegacyFilter {
+    @PgGraph(filter: "active", column: "active") pub writers: WriterRow,
+    @PgGraph(owner: "WriterRow", parent: "id", kind: "integer", filterable: true) pub book: BookRow,
+    pub books: BookRow,
+}
+
+@derive(PgGraph)
+priv struct OnlyEdges {
+    pub writers: WriterRow,
+    @PgGraph(owner: "WriterRow", parent: "id", kind: "integer", filterable: true) pub book: BookRow,
+}
+
+@derive(Copy, PgGraph)
+priv struct EmptyTarget {
+    pub writers: WriterRow,
+    @PgGraph(owner: "WriterRow", parent: "bossId", kind: "integer", name: "tag", filterable: true) pub tag: PlainRow,
+}
+
+@derive(Copy, PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(table: "plain")
+priv struct PlainRow {
+    @graft.Object(id: true) pub id: i64,
+}
+
+test "registration checks where filters lead" {
+    assert (try EmptyTarget.pg_schema()) is .Err(.InvalidRoute { owner: "WriterRow", field: "tag" })
+    let levels = graft.EnumType { name: "Level", values: ["LOW", "HIGH"] }
+    let dates = graft.ScalarCodec.string("DateTime")
+    assert (try LegacyFilter.pg_schema_with([dates], [levels.clone()])) is .Err(.InvalidRoute { owner: "Query", field: "writers" })
+    // A model without columns to filter can still be filtered through a relationship.
+    let sdl = OnlyEdges.pg_schema_with([graft.ScalarCodec.string("DateTime")], [levels])?.sdl()
+    assert sdl.contains("writers(limit: Int, offset: Int, filter: WriterRowFilter): [WriterRow!]!")
+    assert sdl.contains("book: BookRowFilter")
+}

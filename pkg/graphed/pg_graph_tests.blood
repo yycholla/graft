@@ -17,7 +17,7 @@ pub struct DemoGraph {
 test "graph registration" {
     let r = DemoGraph.pg_schema()?
     assert r.sdl().contains("boss: WriterRow\n")
-    assert r.sdl().contains("reports: [WriterRow!]!")
+    assert r.sdl().contains("reports(limit: Int, offset: Int): [WriterRow!]!")
     assert !r.sdl().contains("bossId")
     assert WriterRow.pg_column("bossId") == r#"t."boss_id""#
     r.validate("{ writers(filter:{active:true}) { items { boss { reports { id } } } } }")?

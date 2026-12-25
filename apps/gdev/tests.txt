@@ -1,11 +1,13 @@
 gdev.ratchet rejects replacements even with an unchanged count
 graft.a client schema reports the server's own problems
+graft.a code cannot break out of the response
 graft.a document that repeats shared fragments validates in bounded time
 graft.a read-only request cannot reach the mutation root through other types
 graft.a response that is not introspection says what is missing
 graft.a schema survives the trip through introspection
 graft.a shared fragment reports its error once
 graft.a type header accepts only its own attributes
+graft.a waiting source keeps the subscription open
 graft.abstract fields check concrete policies and compact mixed list error paths
 graft.access policy can reject schema discovery through aliases and fragments
 graft.argument records keep their defaults only when the client omits them
@@ -98,13 +100,23 @@ graft.http.Status Codes SHOULD: oversized requests are 413, 414 and 431
 graft.http.Status Codes SHOULD: parameters of the wrong shape are 422
 graft.http.Status Codes SHOULD: variables that cannot be coerced are 422
 graft.http.Validation SHOULD: an invalid document is 422 with every error
+graft.http.a client that reads late holds up nobody and misses nothing
+graft.http.a place is freed when the client left before its stream was collected
 graft.http.access denial maps to 403 without resolver calls
 graft.http.atomic endpoint rolls back and hides commit failures
 graft.http.damaged requests always get a response
+graft.http.interrupted topics end every subscriber after its waiting events
 graft.http.media types are negotiated in both directions
+graft.http.only a client that names event streams accepts them
 graft.http.request errors use the recommended status codes before any resolver
 graft.http.slow requests leave the server responsive and overload is refused
+graft.http.stopping the server ends open subscriptions without completing them
 graft.http.subscriptions are refused with 422 before anything runs
+graft.http.subscriptions stream events, refuse with ordinary responses and free their place
+graft.http.topics deliver in order to their own subscribers and never reuse a stream id
+graft.http.topics end a subscriber that falls behind after its waiting events
+graft.http.topics wake a waiting subscriber on another thread
+graft.http.topics without places refuse every subscriber
 graft.inferred enums keep their documentation
 graft.input object defaults and required cycles
 graft.invalid enum definitions and leaf type collisions fail registration
@@ -120,14 +132,17 @@ graft.nested inputs use the published name of a hand-written type
 graft.non-null violation bubbles to the operation root
 graft.omission and explicit null have different semantics
 graft.only id, scalar and expose expose a field
+graft.operation kind follows the chosen operation
 graft.parse input values
 graft.prepare variables
 graft.prepared execution isolates loader edits and rechecks the active policy
 graft.query output wrappers preserve enum names and independent nullability
 graft.query-only execution refuses the selected mutation before access and resolvers
 graft.recursive object fields and nested list wrappers
+graft.refused requests say which part is wrong
 graft.reject invalid schemas before queries
 graft.request scoped resolver
+graft.resolvers choose the code of an error with their error type
 graft.serial mutation continues after nullable errors and stops on root null
 graft.spec 2.1 ignored tokens include BOM between tokens
 graft.spec 2.1 names are case sensitive and may contain digits after the first character
@@ -318,8 +333,17 @@ graft.validate against an independent schema with multiple root fields
 graft.validation reports independent errors together up to a cap
 graft.variable types preserve nullability at each list level
 graphed.SQL scope filters before pagination and applies to child batches
+graphed.a change is read again under the subscriber's policy
+graphed.a change that the subscriber may not see gives no event
+graphed.a failed read or a lost connection interrupts the stream
 graphed.a generated graph publishes enum documentation
+graphed.a hard delete gives no event because no policy can be checked
+graphed.a policy without a topic refuses the subscription
+graphed.a root and a relationship with one page type count separately
+graphed.a watched model adds a subscription root and a change type
+graphed.a watched model needs a key
 graphed.aliases and merged selections share reads and escape text
+graphed.all parents together read a bounded number of rows
 graphed.assigned columns stay out of inputs and reach the policy check
 graphed.atomic generated mutations share SQL state and roll back nullable errors
 graphed.atomic generated writes roll back after a missing row
@@ -328,10 +352,14 @@ graphed.child scopes reserve parameter space across bind batches
 graphed.connection aliases share child reads while completing distinct windows
 graphed.connection uses derived names and renamed foreign key
 graphed.create binds one payload and omits defaulted columns
+graphed.cursor pages read one extra row and count only on request
+graphed.cursors need a key and one model has one kind of filter
 graphed.delete honors the soft-delete column
 graphed.derived postgres projection
 graphed.derived schema and values exclude storage fields
+graphed.different pages cannot share a type name and cursors need a key
 graphed.empty postgres relation and negative pagination never query
+graphed.filters bind every value and combine with the policy
 graphed.generated graph binds enum and scalar serializers without SQL format expressions
 graphed.generated graph rejects unregistered numeric custom scalars before SQL
 graphed.generated layer batches both directions and preserves nulls
@@ -348,15 +376,28 @@ graphed.merge selections and reject invalid documents
 graphed.missing or null assigned values cancel the write without naming the column
 graphed.nested payload completion reads pending SQL and can abort the operation
 graphed.no parent rows skip the child lookup
+graphed.one statement reads a page for every parent
 graphed.operation selection precedes SQL and isolates relationship reads
+graphed.opted-in columns get filter and order types
 graphed.page aliases authorize only selected parents and skip empty relationship reads
 graphed.pagination variables and aliases share one SQL read
+graphed.parents without a key get an empty page
+graphed.pg.only objects with a topic are forwarded
+graphed.plain relationship lists accept a limit
 graphed.postgres resolver keeps driver failures private
+graphed.refused arguments never reach SQL
+graphed.refused relationship filters never reach SQL
+graphed.refused relationship pages read no rows
+graphed.registration checks where filters lead
+graphed.related rows are filtered with their own policy and soft delete
+graphed.relationship filters describe one and many
+graphed.relationship pages share the root's page type
 graphed.scope cannot be widened by an OR filter or empty policy
 graphed.service batches SQL and never emits hidden join keys
 graphed.shared root batches preserve public policy rows and enforce child field denial
 graphed.single object requires exactly one row
 graphed.skipped root and relationship fragments avoid database work
+graphed.totalCount repeats a relationship filter
 graphed.unlisted write inputs fail before SQL
 graphed.update and delete stay inside the read scope
 graphed.update keeps omitted columns and rejects null for required ones
@@ -364,7 +405,9 @@ graphed.write policy denies before SQL and scopes both row versions
 graphed.write registration requires keys, allowlists and a separate root
 notes.members cannot delete and cannot read another email
 notes.one request cannot run an unbounded number of statements
+notes.only administrators can search for an email address
 notes.session tokens are hashed before they reach SQL
+notes.subscribers follow only the notes of their own tenant
 orchard.a list of trees asks for each related field once
 orchard.a mistake is refused before any resolver runs
 orchard.a refused request leaves a stump

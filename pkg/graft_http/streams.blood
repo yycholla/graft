@@ -1,0 +1,533 @@
+// Subscriptions as Server-Sent Events, one operation per request. Follows the
+// distinct connections mode of the GraphQL over SSE protocol.
+//
+// Waiting for an event blocks, so each open stream has a thread of its own and
+// never holds a query worker or the event loop. The thread writes into a small
+// buffer, and the event loop sends it as fast as the client reads.
+namespace graft.http
+
+priv const EVENTS: str = "text/event-stream"
+
+/// Runs subscriptions. `stream` is called on a thread that belongs to this
+/// request until it returns. Authenticate again, because the thread shares
+/// nothing with the worker that accepted the request. Then call `stream`.
+pub shareable service StreamHandler {
+    fn stream(meta: http.RequestMeta, req: http.Request, out: EventStream)
+}
+
+pub layer StreamHandler.None: StreamHandler {
+    fn stream(meta: http.RequestMeta, req: http.Request, out: EventStream) {}
+}
+
+@derive(Copy)
+pub struct StreamConfig {
+    /// Most subscriptions open at once. Each one holds a thread. Any more get
+    /// 503 with Retry-After.
+    pub streams: u64 = 64,
+    /// Send a comment when a stream was silent for this long, so that proxies
+    /// keep it open and a vanished client is noticed.
+    pub heartbeat_ms: u64 = 15000,
+}
+
+/// One client that is receiving events, or waiting for its stream to open.
+@derive(Copy)
+pub struct EventStream {
+    priv id: u64,
+}
+
+/// Connects the threads that produce events with the event loop. Applications
+/// provide `Streams.Threads` and leave the calls to this package. A custom
+/// `http.Exchange` forwards `pull` and `closed`, as `StreamEndpoint` does.
+pub shareable service Streams {
+    /// How many threads must call `take`.
+    fn count() -> u64
+    /// Hand a request to a free thread, and wait until its stream opens or is refused.
+    fn start(meta: http.RequestMeta, req: http.Request) -> http.Outcome
+    /// Wait for the next request for thread `index`. `.None` ends the thread.
+    fn take(index: u64) -> Option<StreamJob>
+    fn refuse(out: EventStream, move response: http.Response)
+    /// These return false when the client left or the server is stopping.
+    fn open(out: EventStream) -> bool
+    fn send(out: EventStream, text: str) -> bool
+    /// Also sends a heartbeat when one is due.
+    fn alive(out: EventStream) -> bool
+    /// The thread has nothing more to send.
+    fn finish(out: EventStream)
+    /// Call from `http.Exchange.pull`.
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep
+    /// Call from `http.Exchange.on_close`.
+    fn closed(meta: http.RequestMeta)
+    /// Wake the event loop of `handle` for new events, and end all streams once
+    /// the server is stopping. Runs on its own thread and returns after `stop`.
+    fn watch(handle: http.ServerHandle)
+    /// End every stream and thread.
+    fn stop()
+}
+
+pub struct StreamJob {
+    pub meta: http.RequestMeta,
+    pub req: http.Request,
+    pub out: EventStream,
+}
+
+priv fn unavailable() -> http.Response {
+    refuse(Refusal { status: 503, message: "Too many open subscriptions", code: graft.UNAVAILABLE, header: .Some(("Retry-After", "5")) })
+}
+
+/// Refuses subscriptions.
+pub layer Streams.None: Streams {
+    fn count() -> u64 { 0 }
+    fn start(meta: http.RequestMeta, req: http.Request) -> http.Outcome { .Reply(unavailable()) }
+    fn take(index: u64) -> Option<StreamJob> { .None }
+    fn refuse(out: EventStream, move response: http.Response) {}
+    fn open(out: EventStream) -> bool { false }
+    fn send(out: EventStream, text: str) -> bool { false }
+    fn alive(out: EventStream) -> bool { false }
+    fn finish(out: EventStream) {}
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep { .Done }
+    fn closed(meta: http.RequestMeta) {}
+    fn watch(handle: http.ServerHandle) {}
+    fn stop() {}
+}
+
+@derive(Copy)
+priv enum Phase { Opening, Open, Refused }
+
+// One thread and the client it serves. Free when neither uses it.
+priv struct Seat {
+    // Never repeats, so a late call cannot reach the next client.
+    priv id: u64 = 0,
+    priv phase: Phase = .Opening,
+    priv conn: u64 = 0,
+    priv client: bool = false,
+    priv thread: bool = false,
+    // The event loop has asked for the stream, so it will also report its end.
+    priv pulled: bool = false,
+    priv finished: bool = false,
+    priv job: Option<StreamJob> = .None,
+    priv refusal: Option<http.Response> = .None,
+    priv buffer: std.bytes.Bytes = std.bytes.Bytes.new(),
+    // Bytes at the start of the buffer that the event loop has taken.
+    priv taken: u64 = 0,
+    priv sent_at: u64 = 0,
+    priv opened_at: u64 = 0,
+}
+
+// Each vector has one semaphore per seat. A permit only means "look again".
+priv struct Signals {
+    priv work: Vec<std.sync.Semaphore>,
+    priv answer: Vec<std.sync.Semaphore>,
+    priv room: Vec<std.sync.Semaphore>,
+    // Only one, for the thread that wakes the event loop.
+    priv bell: Vec<std.sync.Semaphore>,
+}
+
+priv struct Seats {
+    priv all: Vec<Seat>,
+    // Streams end and no new ones start.
+    priv stopping: bool = false,
+    priv stopped: bool = false,
+}
+
+// A thread waits once this much is unread. One more event may still be added.
+priv const HIGH_WATER: u64 = 65536
+// The event loop closes a client that has 256 KiB queued, so hand over less.
+priv const CHUNK: u64 = 32768
+// How soon a waiting call looks again without a signal.
+priv const LOOK_MS: u64 = 250
+// The event loop asks for a stream at once. It never does if the client left
+// before a worker took the request, and then nothing reports that either.
+priv const PICKUP_MS: u64 = 5000
+
+priv fn seats(config: StreamConfig) -> std.sync.Mutex<Seats> {
+    let all: Vec<Seat> = []
+    for _ in 0..config.streams { all.push(Seat {}) }
+    std.sync.Mutex.new(Seats { all: move all })
+}
+
+priv fn permits(n: u64) -> Vec<std.sync.Semaphore> {
+    let out: Vec<std.sync.Semaphore> = []
+    for _ in 0..n { out.push(std.sync.Semaphore.new(0)) }
+    out
+}
+
+priv fn signals(config: StreamConfig) -> Signals {
+    Signals { work: permits(config.streams), answer: permits(config.streams), room: permits(config.streams), bell: permits(1) }
+}
+
+priv fn await_signal(signal: std.sync.Semaphore) {
+    let _ = signal.acquire_timeout(1, std.time.nanos(LOOK_MS * 1000000))
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+// The request's buffer is reused after the handler returns.
+priv fn copy_request(req: http.Request) -> http.Request {
+    let rx = std.bytes.Bytes.with_capacity(req.rx.len())
+    rx.push_bytes(req.rx.view_of())
+    http.Request {
+        head: req.head, body_span: req.body_span, trailers: req.trailers, params: req.params,
+        param_count: req.param_count, route_id: req.route_id, match_status: req.match_status,
+        allow: req.allow.clone(), pattern: req.pattern.clone(), rx,
+    }
+}
+
+priv fn event_head() -> http.ResponseHead {
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Type", "$EVENTS; charset=utf-8") ?? ()
+    headers.set("Cache-Control", "no-store") ?? ()
+    // Tells nginx not to collect events.
+    headers.set("X-Accel-Buffering", "no") ?? ()
+    http.ResponseHead { status: 200, headers }
+}
+
+/// Holds up to `config.streams` subscriptions. `serve` runs the threads.
+pub layer Streams.Threads(config: StreamConfig): Streams needs { std.sys.Clock } {
+    let state: std.sync.Mutex<Seats> = seats(config)
+    let signal: Signals = signals(config)
+
+    fn count() -> u64 { config.streams }
+
+    fn watch(handle: http.ServerHandle) {
+        loop {
+            let rung = signal.bell[0].acquire_timeout(1, std.time.nanos(LOOK_MS * 1000000))
+            // One wake covers everything written before it.
+            while signal.bell[0].try_acquire_one() {}
+            if rung { handle.wake() }
+            let stopping = handle.is_stopping()
+            let (first, stopped) = state.with { mut s => {
+                let first = stopping && !s.stopping
+                if first { s.stopping = true }
+                (first, s.stopped)
+            } }
+            if first { alert(signal) }
+            if stopped { return }
+        }
+    }
+
+    fn start(meta: http.RequestMeta, req: http.Request) -> http.Outcome {
+        let conn = meta.conn_id.raw()
+        let id = state.with { mut s => admit(mut s, conn, meta, req) }
+        if id == 0 { return .Reply(unavailable()) }
+        let i = id % config.streams
+        signal.work[i].release(1)
+        loop {
+            match state.with({ mut s => seat_answer(mut s.all[i], id) }) {
+                .Wait => await_signal(signal.answer[i]),
+                .Gone => return .Abort,
+                .Refused { response } => return .Reply(response),
+                .Open => return .Pull { head: event_head(), flight: http.FlightId.new(id) },
+            }
+        }
+    }
+
+    fn take(index: u64) -> Option<StreamJob> {
+        loop {
+            let (stop, job) = state.with { mut s => (s.stopping, std.mem.replace<Option<StreamJob>>(mut s.all[index].job, .None)) }
+            if job is .Some(found) { return .Some(found) }
+            if stop { return .None }
+            signal.work[index].acquire(1)
+        }
+    }
+
+    fn refuse(out: EventStream, move response: http.Response) {
+        let i = out.id % config.streams
+        state.with { mut s => {
+            if s.all[i].id == out.id && s.all[i].phase is .Opening {
+                s.all[i].phase = .Refused
+                s.all[i].refusal = .Some(move response)
+            }
+        } }
+        signal.answer[i].release(1)
+    }
+
+    fn open(out: EventStream) -> bool {
+        let i = out.id % config.streams
+        let now = now_ms()
+        state.with { mut s => {
+            if s.all[i].id == out.id && s.all[i].phase is .Opening {
+                s.all[i].phase = .Open
+                s.all[i].sent_at = now
+                s.all[i].opened_at = now
+            }
+        } }
+        signal.answer[i].release(1)
+        check_in(state, signal, config, out)
+    }
+
+    fn send(out: EventStream, text: str) -> bool {
+        let i = out.id % config.streams
+        while check_in(state, signal, config, out) {
+            let now = now_ms()
+            if state.with({ mut s => write_seat(mut s.all[i], text, now) }) {
+                signal.bell[0].release(1)
+                return true
+            }
+            await_signal(signal.room[i])
+        }
+        false
+    }
+
+    fn alive(out: EventStream) -> bool { check_in(state, signal, config, out) }
+
+    fn finish(out: EventStream) {
+        let i = out.id % config.streams
+        let unanswered = state.with { mut s => {
+            s.all[i].finished = true
+            let opening = s.all[i].phase is .Opening
+            if opening {
+                s.all[i].phase = .Refused
+                s.all[i].refusal = .Some(http.Response.status(500))
+            }
+            opening
+        } }
+        if unanswered { signal.answer[i].release(1) }
+        signal.bell[0].release(1)
+        while !state.with({ mut s => give_up_thread(mut s.all[i], now_ms()) }) { await_signal(signal.room[i]) }
+    }
+
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let id = flight.raw()
+        if id == 0 || config.streams == 0 { return .Abort }
+        let i = id % config.streams
+        let (step, room) = state.with { mut s => {
+            if s.all[i].id != id { (http.PullStep.Abort, false) } else { read_seat(mut s.all[i], mut out) }
+        } }
+        if room { signal.room[i].release(1) }
+        step
+    }
+
+    fn closed(meta: http.RequestMeta) {
+        let conn = meta.conn_id.raw()
+        let left = state.with { mut s => leave_seat(mut s, conn) }
+        if left is .Some(i) { signal.room[i].release(1) }
+    }
+
+    fn stop() {
+        state.with { mut s => {
+            s.stopping = true
+            s.stopped = true
+        } }
+        alert(signal)
+        signal.bell[0].release(1)
+    }
+}
+
+// Every waiting thread looks again.
+priv fn alert(signal: Signals) {
+    for i in 0..signal.work.len() {
+        signal.work[i].release(1)
+        signal.room[i].release(1)
+    }
+}
+
+// Whether the thread should go on. Sends a heartbeat when one is due.
+priv fn check_in(state: std.sync.Mutex<Seats>, signal: Signals, config: StreamConfig, out: EventStream) -> bool needs { std.sys.Clock } {
+    let i = out.id % config.streams
+    let now = now_ms()
+    let (live, beat) = state.with { mut s => {
+        if s.all[i].id == out.id && abandoned(s.all[i], now) { s.all[i].client = false }
+        let live = !s.stopping && s.all[i].id == out.id && s.all[i].client && s.all[i].phase is .Open
+        // An unread buffer already keeps the connection busy.
+        let quiet = s.all[i].buffer.is_empty() && now - std.num.min<u64>(now, s.all[i].sent_at) >= config.heartbeat_ms
+        (live, live && quiet && config.heartbeat_ms > 0 && write_seat(mut s.all[i], ":\n\n", now))
+    } }
+    if beat { signal.bell[0].release(1) }
+    live
+}
+
+priv enum Answer {
+    Wait,
+    // The client left, and its place may already belong to someone else.
+    Gone,
+    Refused { response: http.Response },
+    Open,
+}
+
+// Returns zero when every seat is taken.
+priv fn admit(mut s: Seats, conn: u64, meta: http.RequestMeta, req: http.Request) -> u64 {
+    if s.stopping { return 0 }
+    for i in 0..s.all.len() {
+        if s.all[i].client || s.all[i].thread { continue }
+        let id = if s.all[i].id == 0 { s.all.len() + i } else { s.all[i].id + s.all.len() }
+        let job = StreamJob { meta, req: copy_request(req), out: EventStream { id } }
+        s.all[i] = Seat { id, conn, client: true, thread: true, job: .Some(move job) }
+        return id
+    }
+    0
+}
+
+priv fn leave_seat(mut s: Seats, conn: u64) -> Option<u64> {
+    for i in 0..s.all.len() {
+        if s.all[i].client && s.all[i].conn == conn {
+            s.all[i].client = false
+            s.all[i].buffer = std.bytes.Bytes.new()
+            s.all[i].taken = 0
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn seat_answer(mut s: Seat, id: u64) -> Answer {
+    if s.id != id || !s.client { return .Gone }
+    match s.phase {
+        .Opening => .Wait,
+        .Open => .Open,
+        .Refused => {
+            s.client = false
+            let refusal = std.mem.replace<Option<http.Response>>(mut s.refusal, .None)
+            .Refused { response: refusal ?? http.Response.status(500) }
+        },
+    }
+}
+
+// False when the client still has too much to read.
+priv fn write_seat(mut s: Seat, text: str, now: u64) -> bool {
+    if s.buffer.len() - s.taken >= HIGH_WATER { return false }
+    if s.taken > 0 {
+        s.buffer.consume(s.taken)
+        s.taken = 0
+    }
+    s.buffer.push_str(text)
+    s.sent_at = now
+    true
+}
+
+// The second value tells whether the thread may be waiting for this.
+priv fn read_seat(mut s: Seat, mut out: std.bytes.Bytes) -> (http.PullStep, bool) {
+    let first = !s.pulled
+    s.pulled = true
+    let from = s.taken
+    let to = std.num.min<u64>(s.buffer.len(), from + CHUNK)
+    if from == to { return (if s.finished { .Done } else { .Wait }, first) }
+    out.push_bytes(s.buffer.view_of()[from..to])
+    s.taken = to
+    if to == s.buffer.len() {
+        // Drops the memory of one large event.
+        s.buffer = std.bytes.Bytes.new()
+        s.taken = 0
+    }
+    (.More, first || s.buffer.len() - s.taken < HIGH_WATER)
+}
+
+priv fn abandoned(s: Seat, now: u64) -> bool {
+    s.client && !s.pulled && s.phase is .Open && now - std.num.min<u64>(now, s.opened_at) >= PICKUP_MS
+}
+
+// Gives up the thread. The seat stays taken until the client has left. False
+// means that the event loop has not asked for the stream yet.
+priv fn give_up_thread(mut s: Seat, now: u64) -> bool {
+    if abandoned(s, now) { s.client = false }
+    if s.client && !s.pulled && s.phase is .Open { return false }
+    s.thread = false
+    true
+}
+
+// Returns after `Streams.stop`.
+priv fn run_streams(count: u64) needs { Streams, StreamHandler, std.tasks.Tasks } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..count {
+            let task = fork { work(i) }
+            tasks.push_linear(move task)
+        }
+        for task in move tasks { std.tasks.Task.join_ok(move task) }
+    }
+}
+
+// Run `StreamHandler` for one request after another until the server stops.
+priv fn work(index: u64) needs { Streams, StreamHandler } {
+    loop {
+        let .Some(job) = Streams.take(index) else { return }
+        StreamHandler.stream(job.meta, job.req, job.out)
+        // It holds the client's credentials.
+        job.req.rx.zeroize()
+        Streams.finish(job.out)
+    }
+}
+
+/// Hand over a subscription whose client accepts Server-Sent Events by name.
+/// `.None` means that the request is something else, so answer it with `respond`.
+/// Call this in `http.WorkerHandler`. `StreamHandler` authenticates the caller.
+pub fn start(r: graft.Registry, meta: http.RequestMeta, req: http.Request) -> Option<http.Outcome> needs { Streams } {
+    if req.method() is .Head || !accepts_events(list_header(req, "Accept") ?? "") { return .None }
+    let .Ok(call) = read_call(req) else { return .None }
+    if r.operation_kind(call.query, call.operation) != .Some(.Subscription) { return .None }
+    .Some(Streams.start(meta, req))
+}
+
+/// Run one subscription until it ends, the client leaves or the server stops.
+/// Errors that occur before the source opens are ordinary HTTP responses.
+pub fn stream(r: graft.Registry, req: http.Request, out: EventStream) needs { Streams, graft.Access, graft.EventSource, graft.Resolver } {
+    stream_with(r, req, out, { mut s => send_next(mut s, out) })
+}
+
+/// Like `stream`, but call `step` for each event. It must call `send_next` and
+/// return the result. Provide layers there that must start anew for every
+/// event, such as `sql.QueryBudget`.
+pub fn stream_with(r: graft.Registry, req: http.Request, out: EventStream, step: |mut graft.Subscription| -> bool) needs { Streams, graft.Access, graft.EventSource } {
+    let call = match read_call(req) {
+        .Ok(value) => value,
+        .Err(refusal) => {
+            Streams.refuse(out, move refuse(refusal))
+            return
+        },
+    }
+    let s = r.subscribe(call.query, call.operation, call.variables) catch {
+        graft.RequestError { error, locations } => {
+            let problems = r.check_request(call.query, call.operation, call.variables)
+            if problems.is_empty() { problems = [graft.RequestError { error: error.clone(), locations: locations.clone() }] }
+            Streams.refuse(out, move send(error_status(problems[0]), GRAPHQL, graft.refusal(problems)))
+            return
+        },
+    }
+    if Streams.open(out) { while step(mut s) {} }
+    graft.Subscription.cancel(move s)
+}
+
+/// Wait for an event and send its response. False means that the stream is over.
+/// It can return true without an event.
+pub fn send_next(mut s: graft.Subscription, out: EventStream) -> bool needs { Streams, graft.Access, graft.EventSource, graft.Resolver } {
+    if !Streams.alive(out) { return false }
+    match s.next() {
+        .Response { body } => Streams.send(out, event_text(body)),
+        .Waiting => true,
+        .Failed { fault } => {
+            let error = graft.RequestError { error: .SubscriptionFailed { fault: fault.clone() } }
+            let _ = Streams.send(out, "${event_text(graft.refusal([error]))}$COMPLETE")
+            false
+        },
+        .Done => {
+            let _ = Streams.send(out, COMPLETE)
+            false
+        },
+        // Without a `complete` event the client subscribes again.
+        .Interrupted => false,
+    }
+}
+
+// The client reconnects when a stream ends without this event. Browsers ignore
+// an event that has no data line.
+priv const COMPLETE: str = "event: complete\ndata: \n\n"
+
+priv fn event_text(body: str) -> str {
+    let out = std.bytes.Bytes.new()
+    http.sse_event(mut out, "next", "", body)
+    out.to_str() ?? ""
+}
+
+// A wildcard does not count, because such a client may not read events.
+priv fn accepts_events(accept: str) -> bool {
+    for entry in split_unquoted(accept, ',') {
+        let .Some(media) = parse_media(entry) else { continue }
+        if media.name != EVENTS { continue }
+        let q: Option<u64> = .Some(1000)
+        for param in media.params {
+            let (key, value) = param
+            if key == "q" { q = quality(value) }
+        }
+        if q is .Some(value) && value > 0 { return true }
+    }
+    false
+}

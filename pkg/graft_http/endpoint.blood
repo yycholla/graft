@@ -50,6 +50,7 @@ priv struct Call {
 priv struct Refusal {
     priv status: u16,
     priv message: str,
+    priv code: str = graft.BAD_REQUEST,
     priv media: str = GRAPHQL,
     // Tells the client what this endpoint does support.
     priv header: Option<(str, str)> = .None,
@@ -59,7 +60,7 @@ priv struct Refusal {
 priv const METHODS: str = "GET, HEAD, POST"
 
 priv fn refuse(refusal: Refusal) -> http.Response {
-    let response = send(refusal.status, refusal.media, "{\"errors\":[{\"message\":${std.json.encode(refusal.message)}}]}")
+    let response = send(refusal.status, refusal.media, "{\"errors\":[{\"message\":${std.json.encode(refusal.message)},\"extensions\":{\"code\":\"${refusal.code}\"}}]}")
     if refusal.header is .Some(pair) {
         let (name, value) = pair
         return response.with_header(name, value)
@@ -79,6 +80,7 @@ priv fn send(status: u16, media: str, move body: str) -> http.Response {
 priv fn answer(r: graft.Registry, call: Call, result: Result<str, graft.QueryError>) -> http.Response {
     match result {
         .Ok(body) => {
+            if call.media == EVENTS { return send(200, EVENTS, "${event_text(body)}$COMPLETE") }
             // Data is an object or null, so only an errors list ends in a bracket.
             let partial = body.ends_with("]}") || body.starts_with("{\"errors\"")
             // The draft recommends 294 only beside the media type that defines it.
@@ -121,8 +123,9 @@ priv fn read_call(req: http.Request) -> Result<Call, Refusal> {
         .None => GRAPHQL,
         .Some(accept) => {
             let best = negotiate(accept)
+            if best == "" && accepts_events(accept) { best = EVENTS }
             if best == "" {
-                return .Err(Refusal { status: 406, message: "Accept $GRAPHQL or $JSON", media: JSON })
+                return .Err(Refusal { status: 406, message: "Accept $GRAPHQL, $JSON or $EVENTS", media: JSON })
             }
             best
         },

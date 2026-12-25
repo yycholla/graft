@@ -94,10 +94,15 @@ def missing_path():
         return error.code
 
 
+CODES = {"Forbidden": "FORBIDDEN", "Not found": "NOT_FOUND", "Constraint violation": "CONFLICT",
+         "Database read failed": "DATABASE_ERROR"}
+
+
 def failure(query, field, message, start=None):
     """Every query here is one line, so the column is the field's offset."""
     place = {"line": 1, "column": query.index(start or field) + 1}
-    return 294, {"data": None, "errors": [{"message": message, "locations": [place], "path": [field]}]}
+    return 294, {"data": None, "errors": [{"message": message, "locations": [place], "path": [field],
+                                         "extensions": {"code": CODES[message]}}]}
 
 
 BLOCKED = f"SELECT count(*) FROM pg_stat_activity WHERE usename = '{ROLE}' AND wait_event_type = 'Lock'"
@@ -118,14 +123,15 @@ def scenarios(server):
         forged = f'mutation{{createNote(input:{{title:"Forged",{name}:{value}}}){{id}}}}'
         check(f"client {name} refused", send(forged),
               (422, {"errors": [{"message": f"Invalid input {name}",
-                                 "locations": [{"line": 1, "column": forged.index("input") + 1}]}]}))
+                                 "locations": [{"line": 1, "column": forged.index("input") + 1}],
+                                 "extensions": {"code": "GRAPHQL_VALIDATION_FAILED"}}]}))
     check("same title in another tenant", send(ADD, {"t": "First"}, "eve-token"),
           (200, {"data": {"createNote": {"title": "First", "author": {"name": "Eve"}}}}))
     psql(f"DELETE FROM notes WHERE author_id = '{EVE}'", DB)
     check("duplicate title", send(ADD, {"t": "First"}), failure(ADD, "createNote", "Constraint violation"))
-    check("nested read", send("{notes{totalCount items{title author{name notes{title}}}}}", get=True),
+    check("nested read", send("{notes{totalCount items{title author{name notes(first:5){totalCount items{title}}}}}}", get=True),
           (200, {"data": {"notes": {"totalCount": 1, "items": [
-              {"title": "First", "author": {"name": "Ada", "notes": [{"title": "First"}]}}]}}}))
+              {"title": "First", "author": {"name": "Ada", "notes": {"totalCount": 1, "items": [{"title": "First"}]}}}]}}}))
     check("mutation over GET", send('mutation{deleteNote(id:"x"){id}}', get=True)[0], 405)
 
     batch = 'mutation{%s}' % " ".join(
@@ -144,6 +150,27 @@ def scenarios(server):
 
     # This number once overflowed while the server read it, which stopped the process.
     check("extreme number", send_raw('{"query":"query($n:Int){members(limit:$n){id}}","variables":{"n":10e9223372036854775807}}'), 422)
+    # Cursor pages. A note added in front does not shift the next page.
+    page = "query($a:String){notes(first:2,after:$a,filter:{title:{startsWith:\"Page\"}},orderBy:[{title:DESC}]){totalCount items{title} pageInfo{hasNextPage endCursor}}}"
+    psql(f"INSERT INTO notes (tenant_id, author_id, title) SELECT 1, '{ADA}', 'Page ' || n FROM generate_series(1, 3) n", DB)
+    one = send(page)[1]["data"]["notes"]
+    psql(f"INSERT INTO notes (tenant_id, author_id, title) VALUES (1, '{ADA}', 'Page 9')", DB)
+    two = send(page, {"a": one["pageInfo"]["endCursor"]})[1]["data"]["notes"]
+    check("cursor pages", [[i["title"] for i in p["items"]] + [p["totalCount"], p["pageInfo"]["hasNextPage"]] for p in (one, two)],
+          [["Page 3", "Page 2", 3, True], ["Page 1", 4, False]])
+    check("a cursor does not cross tenants", send(page, {"a": one["pageInfo"]["endCursor"]}, "eve-token")[1]["data"]["notes"]["items"], [])
+    who = '{members(filter:{email:{containsInsensitive:"lin@"}}){name}}'
+    check("email filter", (send(who)[1]["data"], send(who, token="root-token")[1]["data"]), (None, {"members": [{"name": "Lin"}]}))
+    by = '{notes(filter:{author:{name:{eq:"%s"}}}){totalCount}}'
+    check("notes by author name", [send(by % name)[1]["data"]["notes"]["totalCount"] for name in ("Ada", "Eve", "Nobody")],
+          [count(f"author_id = '{ADA}' AND deleted_at IS NULL"), 0, 0])
+    who = '{notes(filter:{author:{email:{containsInsensitive:"ada@"}}}){totalCount}}'
+    check("email filter through notes", send(who)[1]["errors"][0]["extensions"], {"code": "FORBIDDEN"})
+    check("members without notes", send('{members(filter:{notes:{none:{}}}){name}}')[1]["data"],
+          {"members": [{"name": name} for name in psql("SELECT name FROM members m WHERE tenant_id = 1 AND NOT EXISTS "
+                                                       "(SELECT 1 FROM notes WHERE author_id = m.id AND deleted_at IS NULL) ORDER BY name", DB).split()]})
+    psql("DELETE FROM notes WHERE title LIKE 'Page %'", DB)
+
     many = "{%s}" % " ".join(f"a{n}:members(offset:{n}){{id}}" for n in range(100))
     code, answer = send(many)
     check("statement budget", (code, sum(v is not None for v in (answer["data"] or {}).values()), len(answer["errors"])), (294, 0, 50))

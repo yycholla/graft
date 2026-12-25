@@ -1,0 +1,237 @@
+namespace graft
+
+priv shareable service Reports {
+    fn text() -> str
+}
+
+// Each look at the clock takes one nanosecond, so durations are exact.
+priv layer Recorder: Observer, Reports {
+    let time: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let lines: std.sync.Mutex<str> = std.sync.Mutex.new<str>("")
+    fn text() -> str { lines.with { mut s => std.mem.take(mut s) } }
+    fn now() -> u64 { time.fetch_add(1, .Relaxed) }
+    fn operation_started() { lines.with { mut s => s.push("start\n") } }
+    fn operation_finished(report: OperationReport) {
+        let kind = if report.kind is .Some(known) { known.name() } else { "?" }
+        let line = "$kind [${report.name}] ${report.outcome.name()} batches=${report.batches} statements=${report.statements}"
+        for e in report.errors { line.push(" ${e.code}=${e.count}") }
+        lines.with { mut s => s.push("$line\n") }
+    }
+    fn batch_finished(report: BatchReport) {
+        let line = "${report.owner}.${report.field} parents=${report.parents} errors=${report.errors} took=${report.duration}"
+        lines.with { mut s => s.push("$line\n") }
+    }
+    fn statement_finished(report: StatementReport) {
+        let line = "  sql ${report.owner}.${report.field} ${report.kind} rows=${report.rows} took=${report.duration}"
+        lines.with { mut s => s.push("$line\n") }
+    }
+}
+
+priv fn staff() -> Schema {
+    Schema { mutation: .Some("Mutation"), subscription: .Some("Subscription"), objects: [
+        ObjectType { name: "Query", fields: [object_list("people", "Person"), describe_field("lost", "String", false)] },
+        ObjectType { name: "Person", fields: [
+            describe_field("name", "String", false), describe_field("secret", "String", false), object_list("reports", "Person"),
+        ] },
+        ObjectType { name: "Mutation", fields: [describe_field("save", "Int", true), describe_field("fail", "Int", false)] },
+        ObjectType { name: "Subscription", fields: [describe_field("tick", "Int", true)] },
+    ] }
+}
+
+priv const TREE: str = r#"[{"name":"A","reports":[{"name":"C"}]},{"name":"B","reports":[{"name":"D"},{"name":"E"}]}]"#
+
+priv layer Staff: Resolver, EventSource, Transaction {
+    let sent: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn start() -> bool { true }
+    fn finish() -> bool { true }
+    fn cancel() -> bool { true }
+    fn open(field: str, args: std.json.Value) -> Result<u64, Fault> { .Ok(1) }
+    fn next(stream: u64) -> SourceEvent {
+        let i = sent.fetch_add(1, .Relaxed)
+        if i == 0 { return .Waiting }
+        if i > 2 { return .Done }
+        .Value { value: parse_json(if i == 1 { r#"{"tick":1}"# } else { "{}" }) }
+    }
+    fn close(stream: u64) {}
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> {
+        match field {
+            "people" => [.Ok(parse_json(TREE))],
+            "lost" => [],
+            "save" => [.Ok(int_value(1))],
+            "fail" => [.Err(fault(CONFLICT, "Private text"))],
+            // One row of each batch fails, in the second way that a resolver can report it.
+            "secret" => {
+                let out = properties("name", parents)
+                out[0] = .Ok(failed(fault("TEST", "Private text")))
+                out
+            },
+            _ => properties(field, parents),
+        }
+    }
+}
+
+test "every batch and operation is reported once with schema names" {
+    let r = Registry.build(staff())?
+    provide { Unrestricted, Staff, Recorder, Observation.Request, ObservedResolver } {
+        let answer = r.execute("query Team { staff: people { n: name again: name reports { name secret } } }", "{}")?
+        assert answer.contains(r#""staff":[{"n":"A","again":"A","reports":[{"name":"C","secret":null}"#)
+        assert Reports.text() == """
+            start
+            Query.people parents=1 errors=0 took=1
+            Person.name parents=2 errors=0 took=1
+            Person.reports parents=2 errors=0 took=1
+            Person.name parents=3 errors=0 took=1
+            Person.secret parents=3 errors=1 took=1
+            query [Team] partial batches=5 statements=0 TEST=1
+
+            """
+    }
+}
+
+test "introspection runs no resolver and a wrong batch size counts for every parent" {
+    let r = Registry.build(staff())?
+    provide { Unrestricted, Staff, Recorder, Observation.Request, ObservedResolver } {
+        let _ = r.execute("{ __typename __schema { queryType { name } } }", "{}")?
+        assert Reports.text() == "start\nquery [] complete batches=0 statements=0\n"
+        let _ = r.execute("{ lost }", "{}")?
+        assert Reports.text() == "start\nQuery.lost parents=1 errors=1 took=1\nquery [] partial batches=1 statements=0 INTERNAL_SERVER_ERROR=1\n"
+    }
+}
+
+priv fn refused(r: Registry, source: str, name: Option<str>, json: str) -> str needs { Access, Resolver, Reports } {
+    assert (try r.execute_query(source, name, json)).is_err()
+    let text = Reports.text()
+    assert text.starts_with("start\n")
+    text[6..].clone()
+}
+
+test "refused requests have a code and only names that are safe to print" {
+    let r = Registry.build(staff())?
+    provide { Unrestricted, Staff, Recorder, Observation.Request, ObservedResolver } {
+        assert refused(r, "{", .None, "{}") == "? [] refused batches=0 statements=0 GRAPHQL_PARSE_FAILED=1\n"
+        assert refused(r, "{ nothing }", .Some("Known"), "{}") == "? [Known] refused batches=0 statements=0 GRAPHQL_VALIDATION_FAILED=1\n"
+        assert refused(r, "{ lost }", .Some("a\nb c"), "{}") == "? [] refused batches=0 statements=0 OPERATION_RESOLUTION_FAILURE=1\n"
+        assert refused(r, r#"query($n: String!) { __type(name: $n) { name } }"#, .None, "{}") == "? [] refused batches=0 statements=0 BAD_USER_INPUT=1\n"
+        assert refused(r, "mutation Save { save }", .None, "{}") == "mutation [Save] refused batches=0 statements=0 OPERATION_RESOLUTION_FAILURE=1\n"
+        assert refused(r, "subscription { tick }", .None, "{}") == "subscription [] refused batches=0 statements=0 OPERATION_RESOLUTION_FAILURE=1\n"
+        let long = "N".repeat(5000)
+        assert refused(r, "mutation $long { save }", .None, "{}").starts_with("mutation [${"N".repeat(MAX_NAME)}] refused")
+        assert refused(r, "{ lost }", .Some("é"), "{}").starts_with("? [] ")
+    }
+}
+
+test "mutations report each write and an atomic mutation reports what failed" {
+    let r = Registry.build(staff())?
+    provide { Unrestricted, Staff, Recorder, Observation.Request, ObservedResolver } {
+        let _ = r.execute("mutation { a: save b: save fail }", "{}")?
+        assert Reports.text() == """
+            start
+            Mutation.save parents=1 errors=0 took=1
+            Mutation.save parents=1 errors=0 took=1
+            Mutation.fail parents=1 errors=1 took=1
+            mutation [] partial batches=3 statements=0 CONFLICT=1
+
+            """
+        let _ = r.execute_atomic("mutation Both { save fail }", .None, "{}")?
+        assert Reports.text().ends_with("mutation [Both] partial batches=2 statements=0 CONFLICT=1\n")
+    }
+}
+
+test "each event of a subscription is one operation" {
+    let r = Registry.build(staff())?
+    provide { Unrestricted, Staff, Recorder, Observation.Request, ObservedResolver } {
+        let s = r.subscribe("subscription Ticks { tick }", .None, "{}")?
+        assert s.next() is .Waiting
+        assert Reports.text() == ""
+        assert s.next() is .Response { .. }
+        assert Reports.text() == "start\nSubscription.tick parents=1 errors=0 took=1\nsubscription [Ticks] complete batches=1 statements=0\n"
+        assert s.next() is .Response { .. }
+        assert Reports.text().ends_with("subscription [Ticks] partial batches=1 statements=0 INTERNAL_SERVER_ERROR=1\n")
+        assert s.next() is .Done
+        assert Reports.text() == ""
+        Subscription.cancel(move s)
+    }
+}
+
+test "a planned execution is reported and errors of dropped branches are not counted" {
+    let schema = staff()
+    schema.limits.results = 5
+    let r = Registry.build(move schema)?
+    provide { Unrestricted, Staff, Recorder, Observation.Request, ObservedResolver } {
+        let plan = prepare_execution(move r, "query P { lost people { secret reports { name } } }", .None, "{}")?
+        assert Reports.text() == ""
+        let answer = plan.execute()?
+        assert answer.contains(LIMIT_EXCEEDED)
+        // The errors of the response are exactly the ones that were counted.
+        assert Reports.text().ends_with("query [P] partial batches=2 statements=0 INTERNAL_SERVER_ERROR=1 LIMIT_EXCEEDED=1\n")
+        let _ = plan.execute_strict()?
+        assert Reports.text().ends_with("query [P] partial batches=2 statements=0 INTERNAL_SERVER_ERROR=1 LIMIT_EXCEEDED=1\n")
+    }
+}
+
+// Runs two statements in every batch, as an SQL layer below a resolver would.
+priv layer Querying: Resolver needs { Resolver, Observation } {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> {
+        for rows in 1..=2 { Observation.statement(StatementReport { kind: "query", rows, started: Observation.now() }) }
+        Resolver.batch(owner, field, args, parents)
+    }
+    ..
+}
+
+test "statements belong to the field whose resolver ran them" {
+    let r = Registry.build(staff())?
+    provide { Unrestricted, Staff, Recorder, Observation.Request, Querying, ObservedResolver } {
+        Observation.statement(StatementReport { kind: "query", started: Observation.now() })
+        assert Reports.text() == "  sql . query rows=0 took=1\n"
+        let _ = r.execute("{ people { name } }", "{}")?
+        assert Reports.text() == """
+            start
+              sql Query.people query rows=1 took=1
+              sql Query.people query rows=2 took=1
+            Query.people parents=1 errors=0 took=5
+              sql Person.name query rows=1 took=1
+              sql Person.name query rows=2 took=1
+            Person.name parents=2 errors=0 took=5
+            query [] complete batches=2 statements=4
+
+            """
+    }
+}
+
+test "only the slowest batches are kept, slowest first" {
+    let all: Vec<BatchReport> = []
+    for i in 0..30 {
+        keep_slowest(mut all, BatchReport { owner: "T", field: "f$i", parents: 1, duration: i * 7 % 30 })
+        assert all.len() == std.num.min<u64>(i + 1, SLOWEST)
+    }
+    for i in 0..SLOWEST { assert all[i].duration == 29 - i }
+    let ties: Vec<BatchReport> = []
+    for i in 0..12 { keep_slowest(mut ties, BatchReport { owner: "T", field: "f$i", parents: 1, duration: 5 }) }
+    assert ties[0].field == "f0" && ties[9].field == "f9"
+}
+
+test "observation changes no response" {
+    let requests: Vec<str> = [
+        "{ people { name secret reports { name secret } } lost }", "{ people { name } __schema { types { name fields { name } } } }",
+        "mutation { save fail }", "{ nothing }", "{", "subscription { tick }",
+    ]
+    for results in [5u64, 10000u64] {
+        let schema = staff()
+        schema.limits.results = results
+        let r = Registry.build(move schema)?
+        for source in requests {
+            let plain = provide { Unrestricted, Staff } { outcome_of(r, source) }
+            let quiet = provide { Unrestricted, Staff, Observer.None, Observation.Request, ObservedResolver } { outcome_of(r, source) }
+            let recorded = provide { Unrestricted, Staff, Recorder, Observation.Request, ObservedResolver } { outcome_of(r, source) }
+            assert plain == quiet
+            assert plain == recorded
+        }
+    }
+}
+
+priv fn outcome_of(r: Registry, source: str) -> str needs { Access, Resolver } {
+    match (try r.execute(source, "{}")) {
+        .Ok(body) => body.clone(),
+        .Err(error) => error.message(),
+    }
+}

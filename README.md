@@ -10,6 +10,7 @@ Graft is a GraphQL library for Blood 0.0.22. It implements queries, mutations an
 | [pkg/graphed](pkg/graphed/) | SQL adapters, PostgreSQL graph generation and two-model example |
 | [pkg/graphed_pg](pkg/graphed_pg/) | PostgreSQL `LISTEN` connection that feeds subscriptions |
 | [pkg/graft_http](pkg/graft_http/) | GraphQL over HTTP endpoint for Blood's `http` server |
+| [pkg/graft_observe](pkg/graft_observe/) | Slow log and Prometheus metrics |
 | [pkg/graft_explorer](pkg/graft_explorer/) | The explorer's logic, with its [HTTP client](pkg/graft_explorer_remote/) and [window](pkg/graft_explorer_window/) in packages of their own |
 | [apps/explorer](apps/explorer/) | A desktop window for browsing a schema, building requests and running them |
 | [examples/server](examples/server/main.blood) | A runnable authenticated HTTP server |
@@ -760,6 +761,54 @@ Provide `graft.http.UserQuota.Memory(graft.http.UserLimits {})` once, before the
 - **Each server process counts for itself.** Implement `UserQuota` over a shared store for limits across processes.
 
 [Tests](pkg/graft_http/quota_tests.blood) cover the counting. [check-server.py](tools/check-server.py) checks that one member of the [notes server](#postgresql-example-server) cannot hold up another.
+
+## Finding slow and failing operations
+
+Graft can report every operation, resolver batch, SQL statement, HTTP response and subscription. Nothing is reported unless you provide the layers, and existing applications need no change.
+
+[`graft.observe`](pkg/graft_observe/) has two consumers. `SlowLog` writes a line to `std.Log` for each slow operation. `Metrics.Memory` counts in memory. Provide them once, around the server:
+
+```blood
+provide {
+    std.Log.Null, log.Stderr(log.Stderr.Config { format: .Json }),
+    graft.observe.Timer,
+    graft.observe.Metrics.Memory(graft.observe.MetricsConfig { operations: ["TeamPage"] }),
+    graft.observe.SlowLog(graft.observe.SlowLogConfig { threshold_ms: 200 }),
+    graft.http.Streams.Threads(graft.http.StreamConfig {}), graft.http.ObservedStreams,
+    Worker(pool), graft.http.StreamEndpoint("/graphql"), graft.http.ObservedExchange,
+} { .. }
+```
+
+Then connect each request, or each event of a subscription:
+
+```blood
+provide {
+    sql.pg.Pooled(pool), graft.Observation.Request, graphed.ObservedDb,
+    MemberPolicy(me), graphed.SqlTransaction, NotesGraph.Routes, graphed.PgResolver, graft.ObservedResolver,
+} { graft.http.respond_atomic(registry, req) }
+```
+
+- Your worker or app layer must declare `graft.Observer` in its `needs`.
+- The order matters, because each layer wraps the ones before it. Put `ObservedDb` directly above the connection, and `ObservedResolver` after all resolver layers.
+- A slow log line has the kind, name, outcome and duration of the operation, its error codes, its SQL time and its slowest fields: `Note.length us=240 parents=2 errors=0 sql_us=223/2`. Times are in microseconds, and 2 is the number of statements.
+- `graft.observe.Metrics.prometheus()` returns the metrics as text. Serve it from your own `http.Exchange` or `http.App` with the content type `graft.observe.PROMETHEUS`, and keep it from the public.
+- `ObservedExchange` sees every response, including 429 and the 503 of a full server. Use `ObservedApp` with `http.serve`. `ObservedStreams` reports subscriptions that open, close or are refused.
+- Reports never hold arguments, variables, SQL text, SQL parameters or error messages. For the text of slow statements, add `sql.SlowLog`.
+- Clients choose operation names. A metric label uses only the names listed in `operations`, and counts all others as `other`. The slow log prints a name only if it is a GraphQL name, and at most 64 bytes of it.
+- For your own consumer, such as an OpenTelemetry exporter, implement [`graft.Observer`](pkg/graft/observe.blood). Wrap another observer and forward the rest with `..`. It runs on the thread of the request, so it must be quick and safe to share.
+
+A query with 200 fields took 1% more CPU instructions than before without the layers, and 7% more with metrics and the slow log. The smallest possible query took 10% more with both.
+
+Limits:
+
+- A batch report covers only the resolver call. Introspection runs no resolver. Errors that Graft adds, such as for denied rows, count for the operation and not for the field.
+- A request that `subscribe` refuses is no operation. It shows as a refused subscription.
+- SQL that runs outside of a resolver, such as the commit of a transaction, has no field.
+- `graphed.execute_for` runs its own resolver, so only its SQL is reported.
+- A layer of your own that wraps `ObservedResolver` must forward the other functions of `Resolver` with `..`.
+- **Each server process counts for itself**, and a restart begins at zero.
+
+Tests cover [operations and batches](pkg/graft/observe_tests.blood), [HTTP](pkg/graft_http/observe_tests.blood), [SQL](pkg/graphed/observe_tests.blood) and the [consumers](pkg/graft_observe/observe_tests.blood).
 
 ## Generated PostgreSQL graphs
 

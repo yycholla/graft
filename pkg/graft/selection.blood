@@ -111,6 +111,8 @@ priv fn select_operation(doc: Document, operation_name: Option<str>) -> u64 fail
 /// A validated operation, ready to execute.
 priv struct Plan {
     priv kind: OperationKind,
+    // Empty for an anonymous operation.
+    priv name: str = "",
     priv fields: Vec<Selection>,
 }
 
@@ -132,7 +134,7 @@ priv fn plan_document(r: Registry, doc: Document, operation_name: Option<str>, j
     let op = doc.operations[index]
     match coerce_variables(r, op.defs, json) {
         .Ok(vars) => match (try plan_operation(r, doc, op, vars, executing)) {
-            .Ok(fields) => .Ok(Plan { kind: op.kind, fields: fields.clone() }),
+            .Ok(fields) => .Ok(Plan { kind: op.kind, name: op.name.clone(), fields: fields.clone() }),
             .Err(error) => .Err([RequestError { error: error.clone(), locations: [locate(doc.source, op.at)], from_variables: true }]),
         },
         .Err(found) => {

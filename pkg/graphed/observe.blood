@@ -1,0 +1,95 @@
+namespace graphed
+
+// Fixed names, so that they are safe as metric labels.
+priv fn failure_name(error: sql.Error) -> str {
+    match error {
+        .Connection => "connection",
+        .Busy => "busy",
+        .Timeout => "timeout",
+        .UniqueViolation => "unique",
+        .ForeignKeyViolation => "foreign_key",
+        .Constraint => "constraint",
+        .Syntax { .. } => "syntax",
+        .NotFound => "not_found",
+        .Decode => "decode",
+        .Transaction => "transaction",
+        .MigrationMismatch { .. } => "migration",
+        .Usage => "usage",
+        .Internal => "internal",
+    }.clone()
+}
+
+priv fn row_count(out: sql.BatchOut) -> u64 {
+    match out {
+        .Rows { rows } => rows.len(),
+        .Exec { changes } => if changes > 0 { changes.to_u64() } else { 0 },
+    }
+}
+
+priv fn note(kind: str, started: u64, rows: u64, error: Option<sql.Error>) needs { graft.Observation } {
+    let reason = if error is .Some(known) { failure_name(known) } else { "" }
+    graft.Observation.statement(move graft.StatementReport { kind: kind.clone(), rows, error: reason, started })
+}
+
+priv fn note_call(kind: str, started: u64, result: Result<(), sql.Error>) needs { graft.Observation } {
+    note(kind, started, 0, if result is .Err(error) { .Some(error) } else { .None })
+}
+
+/// Reports every call to the database under it, with the GraphQL field that
+/// caused it. Reports hold no SQL text and no parameters. Add `sql.SlowLog` to
+/// see the text of slow statements.
+///
+/// Provide it directly above the connection, under `sql.QueryBudget` and
+/// `SqlTransaction`. The time includes waiting for a connection of a pool.
+pub layer ObservedDb: sql.Db needs { sql.Db, graft.Observation } {
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+    fn run(scope: sql.TxScope, kind: sql.BatchKind, statement: str, params: [sql.Val], stmt: u64) -> sql.BatchOut fails { sql.Error } {
+        let name = match kind {
+            .Query => "query",
+            .Exec => "exec",
+            .Returning => "returning",
+        }
+        let started = graft.Observation.now()
+        let result = try sql.Db.run(scope, kind, statement, params, stmt)
+        note(name, started, if result is .Ok(out) { row_count(out) } else { 0 }, if result is .Err(error) { .Some(error) } else { .None })
+        result?
+    }
+    fn run_batch(scope: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        let started = graft.Observation.now()
+        let result = try sql.Db.run_batch(scope, ops)
+        let rows: u64 = 0
+        if result is .Ok(all) { for out in all { rows += row_count(out) } }
+        note("batch", started, rows, if result is .Err(error) { .Some(error) } else { .None })
+        result?
+    }
+    fn exec_script(statement: str) fails { sql.Error } {
+        let started = graft.Observation.now()
+        let result = try sql.Db.exec_script(statement)
+        note_call("script", started, result)
+        result?
+    }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        let started = graft.Observation.now()
+        let result = try sql.Db.begin(mode)
+        note("begin", started, 0, if result is .Err(error) { .Some(error) } else { .None })
+        result?
+    }
+    fn commit(id: u64) fails { sql.Error } {
+        let started = graft.Observation.now()
+        let result = try sql.Db.commit(id)
+        note_call("commit", started, result)
+        result?
+    }
+    fn rollback(id: u64) fails { sql.Error } {
+        let started = graft.Observation.now()
+        let result = try sql.Db.rollback(id)
+        note_call("rollback", started, result)
+        result?
+    }
+    fn run_savepoint(id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+        let started = graft.Observation.now()
+        let result = try sql.Db.run_savepoint(id, op, seq)
+        note_call("savepoint", started, result)
+        result?
+    }
+}

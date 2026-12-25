@@ -122,6 +122,11 @@ pub fn Subscription.next(mut s: Subscription) -> SubscriptionEvent needs { Acces
 }
 
 priv fn execute_event(r: Registry, plan: Plan, value: std.json.Value) -> str needs { Access, Resolver } fails { QueryError } {
+    begin_plan(plan)
+    end_operation(try complete_event(r, plan, value))?
+}
+
+priv fn complete_event(r: Registry, plan: Plan, value: std.json.Value) -> str needs { Access, Resolver } fails { QueryError } {
     authorize(plan.fields)?
     let work = start_work(r, plan)
     complete_operation(r, plan, value, mut work)?

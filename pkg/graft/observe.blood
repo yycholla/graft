@@ -1,0 +1,321 @@
+// Tells operators which operation, field or statement is slow or failing.
+// Nothing here runs unless the application provides the layers.
+namespace graft
+
+/// How an operation ended.
+@derive(Copy, Eq)
+pub enum Outcome {
+    /// A response without errors.
+    Complete,
+    /// A response with errors.
+    Partial,
+    /// A request error. The response has no data.
+    Refused,
+}
+
+pub fn Outcome.name(outcome: Outcome) -> str {
+    match outcome {
+        .Complete => "complete",
+        .Partial => "partial",
+        .Refused => "refused",
+    }.clone()
+}
+
+pub fn OperationKind.name(kind: OperationKind) -> str {
+    match kind {
+        .Query => "query",
+        .Mutation => "mutation",
+        .Subscription => "subscription",
+    }.clone()
+}
+
+@derive(Eq)
+pub struct ErrorCount {
+    pub code: str,
+    pub count: u64,
+}
+
+/// One call of `Resolver.batch`. All times are in nanoseconds of `Observer.now`.
+/// The fields below this one are not part of its duration.
+@derive(Eq)
+pub struct BatchReport {
+    /// Names from the schema, never aliases.
+    pub owner: str,
+    pub field: str,
+    pub parents: u64,
+    /// Rows and list items that the resolver reported as failed. The errors that
+    /// Graft adds, such as for denied rows, are only in `OperationReport.errors`.
+    pub errors: u64 = 0,
+    pub started: u64 = 0,
+    pub duration: u64 = 0,
+    /// SQL that this batch ran, when an SQL layer reports it.
+    pub statements: u64 = 0,
+    pub sql_duration: u64 = 0,
+}
+
+/// One finished operation, or one event of a subscription.
+@derive(Eq)
+pub struct OperationReport {
+    /// `.None` when the request was refused before its operation was known.
+    pub kind: Option<OperationKind> = .None,
+    /// The client chooses this name, so never make it a metric label unchecked.
+    /// It is a GraphQL name of at most `MAX_NAME` bytes, or empty.
+    pub name: str = "",
+    pub outcome: Outcome = .Complete,
+    /// The errors of the response by code, without their messages.
+    pub errors: Vec<ErrorCount> = [],
+    pub started: u64 = 0,
+    pub duration: u64 = 0,
+    /// The part of `duration` spent on parsing, validation and variables.
+    pub prepare: u64 = 0,
+    pub batches: u64 = 0,
+    pub statements: u64 = 0,
+    pub sql_duration: u64 = 0,
+    /// At most `SLOWEST` batches, slowest first.
+    pub slowest: Vec<BatchReport> = [],
+}
+
+/// One call to a database. It has no SQL text and no parameters.
+@derive(Eq)
+pub struct StatementReport {
+    /// The field whose resolver ran it. Both are empty outside of resolvers.
+    pub owner: str = "",
+    pub field: str = "",
+    /// What was run, such as `query` or `commit`.
+    pub kind: str,
+    /// Rows returned or changed.
+    pub rows: u64 = 0,
+    /// Empty, or the kind of failure in a fixed vocabulary.
+    pub error: str = "",
+    pub started: u64 = 0,
+    pub duration: u64 = 0,
+}
+
+/// One HTTP response, including refusals that never reached GraphQL.
+@derive(Copy, Eq)
+pub struct RequestReport {
+    pub status: u16,
+    pub duration: u64 = 0,
+}
+
+@derive(Copy, Eq)
+pub enum StreamReport {
+    Opened,
+    /// The client was answered with this HTTP status instead of a stream.
+    Refused { status: u16 },
+    Closed { duration: u64 },
+}
+
+/// Receives reports. One provider serves all threads. Layers that wrap another
+/// observer forward what they do not handle with `..`, so several can listen.
+///
+/// Reports never hold arguments, variables, SQL parameters or error messages.
+pub shareable service Observer {
+    /// Nanoseconds from any fixed point. Never goes back.
+    fn now() -> u64
+    /// Every started operation also finishes.
+    fn operation_started() from {} {}
+    fn operation_finished(report: OperationReport) from {} {}
+    fn batch_finished(report: BatchReport) from {} {}
+    fn statement_finished(report: StatementReport) from {} {}
+    fn request_finished(report: RequestReport) from {} {}
+    fn stream_changed(report: StreamReport) from {} {}
+}
+
+/// Listens to nothing. It lets a program keep its layers and turn reports off.
+pub layer Observer.None: Observer {
+    fn now() -> u64 { 0 }
+}
+
+/// Follows the operation of one request, and connects its resolver calls with
+/// the SQL they run. Applications provide `Observation.Request` and leave the
+/// calls to `ObservedResolver` and to SQL layers such as `graphed.ObservedDb`.
+pub service Observation {
+    fn now() -> u64
+    fn begin(requested: Option<str>)
+    fn plan(kind: OperationKind, name: str)
+    fn errors(codes: Vec<str>)
+    /// `refusal` is the code of a request error, or empty.
+    fn finish(refusal: str)
+    fn enter(owner: str, field: str, parents: u64)
+    fn leave(errors: u64)
+    /// Report a statement. This fills in the field and the duration.
+    fn statement(move report: StatementReport)
+}
+
+/// The most bytes of an operation name in a report.
+pub const MAX_NAME: u64 = 64
+/// The most batches in `OperationReport.slowest`.
+pub const SLOWEST: u64 = 10
+
+priv struct Running {
+    priv report: OperationReport,
+    priv batch: Option<BatchReport> = .None,
+}
+
+/// Provide this for each request, or for each event of a subscription.
+pub layer Observation.Request: Observation needs { Observer } {
+    // A resolver may execute another operation, so the innermost one is last.
+    let state: std.sync.Mutex<Vec<Running>> = std.sync.Mutex.new<Vec<Running>>([])
+
+    fn now() -> u64 { Observer.now() }
+
+    fn begin(requested: Option<str>) {
+        let name = if requested is .Some(text) { safe_name(text) } else { "" }
+        let started = Observer.now()
+        state.with { mut all => all.push(Running { report: OperationReport { name: name.clone(), started } }) }
+        Observer.operation_started()
+    }
+
+    fn plan(kind: OperationKind, name: str) {
+        let now = Observer.now()
+        state.with { mut all => {
+            if all.is_empty() { return }
+            let i = all.len() - 1
+            all[i].report.kind = .Some(kind)
+            all[i].report.name = safe_name(name)
+            all[i].report.prepare = since(all[i].report.started, now)
+        } }
+    }
+
+    fn errors(codes: Vec<str>) {
+        state.with { mut all => {
+            if all.is_empty() { return }
+            let i = all.len() - 1
+            all[i].report.outcome = .Partial
+            for code in codes { count_code(mut all[i].report.errors, code) }
+        } }
+    }
+
+    fn finish(refusal: str) {
+        let now = Observer.now()
+        let ended = state.with { mut all => (try all.pop()).ok() }
+        let .Some(running) = ended else { return }
+        let report = running.report.clone()
+        report.duration = since(report.started, now)
+        if refusal != "" {
+            // The request error replaces the response, and so its errors too.
+            report.outcome = .Refused
+            report.errors = [ErrorCount { code: refusal.clone(), count: 1 }]
+        }
+        Observer.operation_finished(report)
+    }
+
+    fn enter(owner: str, field: str, parents: u64) {
+        let batch = BatchReport { owner: owner.clone(), field: field.clone(), parents, started: Observer.now() }
+        state.with { mut all => { if !all.is_empty() { all[all.len() - 1].batch = .Some(move batch) } } }
+    }
+
+    fn leave(errors: u64) {
+        let now = Observer.now()
+        let ended = state.with { mut all => if all.is_empty() { Option<BatchReport>.None } else { close_batch(mut all[all.len() - 1], errors, now) } }
+        if ended is .Some(report) { Observer.batch_finished(report) }
+    }
+
+    fn statement(move report: StatementReport) {
+        report.duration = since(report.started, Observer.now())
+        let duration = report.duration
+        state.with { mut all => {
+            if all.is_empty() { return }
+            let i = all.len() - 1
+            all[i].report.statements += 1
+            all[i].report.sql_duration = std.u64.saturating_add(all[i].report.sql_duration, duration)
+            let .Some(batch) = all[i].batch else { return }
+            report.owner = batch.owner.clone()
+            report.field = batch.field.clone()
+            let counted = batch.clone()
+            counted.statements += 1
+            counted.sql_duration = std.u64.saturating_add(counted.sql_duration, duration)
+            all[i].batch = .Some(move counted)
+        } }
+        Observer.statement_finished(report)
+    }
+}
+
+/// Reports every operation and every resolver batch. Provide it after the
+/// application's resolver layers, so that it wraps them.
+pub layer ObservedResolver: Resolver needs { Resolver, Observation } {
+    fn resolve_type(abstract_name: str, row: std.json.Value) -> Option<str> { Resolver.resolve_type(abstract_name, row) }
+
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> {
+        Observation.enter(owner, field, parents.len())
+        let results = Resolver.batch(owner, field, args, parents)
+        Observation.leave(if results.len() == parents.len() { count_failures(results) } else { parents.len() })
+        results
+    }
+
+    fn operation_started(requested: Option<str>) { Observation.begin(requested) }
+    fn operation_planned(kind: OperationKind, name: str) { Observation.plan(kind, name) }
+    fn operation_errors(codes: Vec<str>) { Observation.errors(codes) }
+    fn operation_finished(refusal: str) { Observation.finish(refusal) }
+}
+
+priv fn since(start: u64, now: u64) -> u64 { std.u64.saturating_sub(now, start) }
+
+// The name of an operation that was not found can be any text.
+priv fn safe_name(text: str) -> str {
+    let end = std.num.min<u64>(text.len(), MAX_NAME)
+    for i in 0..end {
+        let c = text.byte(i)
+        if c != '_' && !std.text.is_ascii_alpha(c) && !(i > 0 && std.text.is_ascii_digit(c)) { return "" }
+    }
+    // All bytes before `end` are ASCII, so this never splits a character.
+    text[0..end].clone()
+}
+
+priv fn count_code(mut counts: Vec<ErrorCount>, code: str) {
+    for entry in mut counts {
+        if entry.code == code {
+            entry.count += 1
+            return
+        }
+    }
+    counts.push(ErrorCount { code: code.clone(), count: 1 })
+}
+
+priv fn count_failures(results: Vec<Result<std.json.Value, Fault>>) -> u64 {
+    let count: u64 = 0
+    for result in results {
+        match result {
+            .Ok(value) => { count += failed_items(value) },
+            .Err(_) => { count += 1 },
+        }
+    }
+    count
+}
+
+// `failed` can stand for a whole result or for items of a list.
+priv fn failed_items(value: std.json.Value) -> u64 {
+    match value {
+        .Object { keys, .. } => if keys.len() == 0 && failure(value).is_some() { 1 } else { 0 },
+        .List { items } => {
+            let count: u64 = 0
+            for i in 0..items.len() { count += failed_items(items.get(i)) }
+            count
+        },
+        _ => 0,
+    }
+}
+
+priv fn close_batch(mut running: Running, errors: u64, now: u64) -> Option<BatchReport> {
+    let ended = std.mem.replace<Option<BatchReport>>(mut running.batch, .None)
+    let .Some(batch) = ended else { return .None }
+    let report = batch.clone()
+    report.errors = errors
+    report.duration = since(report.started, now)
+    running.report.batches += 1
+    keep_slowest(mut running.report.slowest, report)
+    .Some(report)
+}
+
+priv fn keep_slowest(mut all: Vec<BatchReport>, report: BatchReport) {
+    if all.len() == SLOWEST && all[all.len() - 1].duration >= report.duration { return }
+    all.push(report.clone())
+    let i = all.len() - 1
+    // Equal batches stay in the order in which they ran.
+    while i > 0 && all[i - 1].duration < all[i].duration {
+        all.swap(i - 1, i)
+        i -= 1
+    }
+    all.truncate(SLOWEST)
+}

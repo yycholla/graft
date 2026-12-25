@@ -75,12 +75,18 @@ vec3 scene(vec2 p) {
   vec2 uv = p / size;
   float h = size.y, wide = size.x / h;
   vec2 q = p / h;
-  // Ragged edges: the cleared patch is read through the same clouds.
-  vec2 fray = vec2(cloud(q * 26. + time * .25), cloud(q * 26. + 9. - time * .2)) - .5;
-  float open = smoothstep(.08, .8, texture(air, uv + fray * vec2(.1 / wide, .1)).r);
+  // The fog thins out through drifting strands instead of fading evenly. Thick
+  // strands give way last, so a few still hang in the light.
+  vec2 curl = vec2(texture(grain, (q * 7. + time * .11) / 64.).r, texture(grain, (q * 7. + 23. - time * .09) / 64.).r) - .5;
+  // A strand is a crease in the noise: thin, long and never quite straight.
+  vec2 flow = vec2(q.x * 7. - time * .4, q.y * 21. + time * .14) + curl * vec2(5., 8.);
+  float crease = 1. - abs(texture(grain, flow / 64.).r * .85 + texture(grain, flow / 25. + .4).r * .15 - .5) * 2.;
+  float thick = smoothstep(.6, .98, crease);
+  float raw = texture(air, uv + curl * vec2(.07 / wide, .07)).r;
+  float open = smoothstep(thick * .62, thick * .62 + .38, raw) * (1. - .55 * thick * thick);
 
   // The reader's flashlight: a hot middle and a soft edge.
-  float ring = length(p - lamp.xy) / (min(size.y, size.x * 1.6) * .27);
+  float ring = length(p - lamp.xy) / (min(size.y, size.x * 1.6) * .155);
   float beam = lamp.z * (.65 * exp(-ring * ring * 2.2) + .35 * smoothstep(1.05, .75, ring));
 
   float r = min(.235, wide * .3);
@@ -99,8 +105,9 @@ vec3 scene(vec2 p) {
   float a = cloud(vec2(q.x * 9. - time * .22, q.y * 22.));
   float b = cloud(vec2(q.x * 6. - time * .4, q.y * 15. + 7.));
   float c = cloud(vec2(q.x * 4. - time * .62, q.y * 9. + 19.));
-  vec3 mist = mix(vec3(.25, .23, .24), vec3(.56, .13, .17), halo * .8) * (NIGHT + .55 * beam);
-  float shut = 1. - open * .94;
+  vec3 mist = mix(vec3(.25, .23, .24), vec3(.56, .13, .17), halo * .8) * (NIGHT + (.25 + .95 * thick) * beam);
+  // In the light, the haze between the strands turns clear.
+  float shut = (1. - open * .96) * mix(1., .06 + .95 * thick, min(1., beam * 1.5));
 
   roll(light, mist * .8, smoothstep(.45, .8, a) * .4 * shut);
   stand(light, tone(far, uv, 1.), BARK, .16, beam);
@@ -140,7 +147,7 @@ void main() {
   ink = vec4(mix(vec3(.035), light / t * mix(.3, .98, smoothstep(0., .75, t)), dot_), 1);
 }`
 
-const ROWS = 60, WOOD = 760
+const ROWS = 80, WOOD = 760
 const depths = ["near", "mid", "far", "brush", "heart"] as const
 type Layer = typeof depths[number] | "air" | "grain"
 
@@ -250,7 +257,7 @@ export function night(engine: Engine, canvas: HTMLCanvasElement, button: HTMLBut
     const cell = ROWS / h, to: Point = [goal[0] * cell, goal[1] * cell]
     // The wanderer fades in where it is, rather than cutting a path from the cursor.
     const from = last && Math.hypot(to[0] - last[0], to[1] - last[1]) < ROWS * .7 ? last : to
-    const radius = ROWS * Math.min(.125, w / h * .19)
+    const radius = ROWS * Math.min(.075, w / h * .12)
     if (still) {
       fog.fill(0)
       engine.waft(fog, cols, to, to, radius * 1.15, .001)

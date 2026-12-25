@@ -31,6 +31,26 @@ CREATE TABLE notes (
 );
 CREATE INDEX notes_by_author ON notes (author_id) WHERE deleted_at IS NULL;
 
+-- Tell the servers which note changed. PostgreSQL delivers this only if the
+-- transaction commits. The payload has no content, because anyone who can
+-- connect to the database can listen.
+CREATE FUNCTION notify_note() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM pg_notify('graphed_changes', json_build_object(
+        'topic', 'notes:' || NEW.tenant_id,
+        'action', CASE
+            WHEN NEW.deleted_at IS NOT NULL THEN 'DELETED'
+            WHEN TG_OP = 'INSERT' OR OLD.deleted_at IS NOT NULL THEN 'CREATED'
+            ELSE 'UPDATED' END,
+        'key', json_build_object('id', NEW.id))::text);
+    RETURN NULL;
+END $$;
+CREATE TRIGGER note_created AFTER INSERT ON notes
+    FOR EACH ROW WHEN (NEW.deleted_at IS NULL) EXECUTE FUNCTION notify_note();
+CREATE TRIGGER note_changed AFTER UPDATE ON notes
+    FOR EACH ROW WHEN (OLD.* IS DISTINCT FROM NEW.* AND (OLD.deleted_at IS NULL OR NEW.deleted_at IS NULL))
+    EXECUTE FUNCTION notify_note();
+
 GRANT SELECT ON members, sessions, notes TO notes_app;
 GRANT INSERT (tenant_id, author_id, title, body) ON notes TO notes_app;
 GRANT UPDATE (title, body, deleted_at) ON notes TO notes_app;

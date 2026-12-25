@@ -502,6 +502,8 @@ pub fn send_next(mut s: graft.Subscription, out: EventStream) -> bool needs { St
             let _ = Streams.send(out, COMPLETE)
             false
         },
+        // Without a `complete` event the client subscribes again.
+        .Interrupted => false,
     }
 }
 

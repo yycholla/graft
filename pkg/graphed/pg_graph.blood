@@ -3,7 +3,9 @@ namespace graphed
 pub struct PgGraphAttrs {
     pub query: str = "Query",
     pub mutation: str = "Mutation",
+    pub subscription: str = "Subscription",
     pub write: str = "",
+    pub watch: bool = false,
     pub owner: str = "Query",
     pub name: str = "",
     pub page: str = "",
@@ -20,9 +22,10 @@ pub struct PgGraphAttrs {
     pub column: str = "",
 }
 
-@deriver(graphed.derive_graph, attrs: graphed.PgGraphAttrs, outputs: ["default", "layer {T}.Routes"], uses: [
+@deriver(graphed.derive_graph, attrs: graphed.PgGraphAttrs, outputs: ["default", "layer {T}.Routes", "layer {T}.Streams"], uses: [
     graphed.pg_route, graphed.register_graph_with_root, graphed.load_route, graft.properties, graphed.PgRoutes, sql.Db, graphed.PgGraphAttrs, graphed.SqlAccess, graphed.register_graph_with_leaves,
     graphed.write_route, graphed.SqlWrite,
+    graft.EventSource, graphed.open_watch, graphed.next_change, graphed.close_watch, graft.Topics, graphed.SqlWatch, graft.Access, graphed.unknown_watch, graphed.no_change,
 ])
 pub trait PgGraph {
     fn pg_schema() -> graft.Registry fails { graft.SchemaError }
@@ -45,13 +48,19 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     }
     let attrs = std.meta.def_attrs(s, s.target)
     for attr in attrs {
-        if attr.key != "query" && attr.key != "mutation" {
-            return .Refuse { field: "", reason: "only query and mutation belong on the graph" }
+        if attr.key != "query" && attr.key != "mutation" && attr.key != "subscription" {
+            return .Refuse { field: "", reason: "only query, mutation and subscription belong on the graph" }
         }
     }
     let query = std.meta.attr_str(attrs, "query", "Query")?
     let mutation = std.meta.attr_str(attrs, "mutation", "Mutation")?
+    let subscription = std.meta.attr_str(attrs, "subscription", "Subscription")?
     let writes = false
+    let total: u64 = 0
+    for f in fields {
+        if std.meta.attr_bool(f.attrs, "watch")? { total += 1 }
+    }
+    let watches: u64 = 0
     let b = std.meta.builder(s)
     let owner = std.meta.param(mut b, 0)
     let field = std.meta.param(mut b, 1)
@@ -59,12 +68,34 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let parents = std.meta.param(mut b, 3)
     let routes: Vec<std.meta.Expr> = []
     let dispatch: std.meta.Expr = quote { $(s.uses[3])($field, $parents) }
+    // The parameters of EventSource. A stream id also tells which field it serves.
+    let opened = std.meta.param(mut b, 0)
+    let stream = std.meta.param(mut b, 0)
+    let open: std.meta.Expr = quote { $(s.uses[18])($opened) }
+    let next: std.meta.Expr = quote { $(s.uses[19])($stream) }
     for f in fields {
         let a = f.attrs
         for attr in a {
-            if attr.key == "query" || attr.key == "mutation" {
-                return .Refuse { field: f.name.clone(), reason: "query and mutation belong on the graph" }
+            if attr.key == "query" || attr.key == "mutation" || attr.key == "subscription" {
+                return .Refuse { field: f.name.clone(), reason: "query, mutation and subscription belong on the graph" }
             }
+        }
+        if std.meta.attr_bool(a, "watch")? {
+            for attr in a {
+                if attr.key != "watch" && attr.key != "name" {
+                    return .Refuse { field: f.name.clone(), reason: "a watch accepts only name" }
+                }
+            }
+            let label = std.meta.attr_str(a, "name", f.name)?
+            let config: std.meta.Expr = quote { $(s.uses[6]) {
+                query: $query, subscription: $subscription, owner: $subscription, name: $label, watch: true,
+            } }
+            let route: std.meta.Expr = quote { $(s.uses[0])::<$(f.ty)>($config) }
+            routes.push(route)
+            open = quote { if $opened == $label { $(s.uses[12])::<$(f.ty)>($watches, $total) } else { $open } }
+            next = quote { if $stream % $total == $watches { $(s.uses[13])::<$(f.ty)>($stream, $total, $label) } else { $next } }
+            watches += 1
+            continue
         }
         let write = std.meta.attr_str(a, "write", "")?
         if std.meta.has_attr(a, "write")? {
@@ -134,6 +165,14 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let needs: Vec<std.meta.Ty> = [db, access]
     // Read-only graphs never require a write policy.
     if writes { needs.push(std.meta.named_ty(mut b, s.uses[10])) }
+    // Always emitted, but it needs nothing in a graph without watches.
+    let close: std.meta.Expr = quote { () }
+    let feeds: Vec<std.meta.Ty> = []
+    if total > 0 {
+        close = quote { $(s.uses[14])($stream, $total) }
+        feeds = [db, access]
+        for i in 15..18 { feeds.push(std.meta.named_ty(mut b, s.uses[i])) }
+    }
     std.meta.items(b, [
         .Impl { trait_def: s.trait_def, self_type: model, fns: [
             std.meta.ImplFn { name: "pg_schema", overflow: .Default, body: schema },
@@ -141,6 +180,11 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         ] },
         .Layer { name: "${info.name}.Routes", params: [], needs, target: .Some(s.uses[4]), ops: [
             std.meta.ImplFn { name: "load", overflow: .Default, body: dispatch },
+        ] },
+        .Layer { name: "${info.name}.Streams", params: [], needs: feeds, target: .Some(s.uses[11]), ops: [
+            std.meta.ImplFn { name: "open", overflow: .Default, body: open },
+            std.meta.ImplFn { name: "next", overflow: .Default, body: next },
+            std.meta.ImplFn { name: "close", overflow: .Default, body: close },
         ] },
     ])
 }
@@ -236,6 +280,7 @@ pub fn register_graph_with_leaves(query: str, routes: Vec<PgRoute>, move codecs:
     let inferred: Set<str> = Set.new()
     let root = graft.ObjectType { name: query.clone(), fields: [] }
     let writes = graft.ObjectType { name: "", fields: [] }
+    let events = graft.ObjectType { name: "", fields: [] }
     let models: Map<str, u64> = Map.new()
     for i in 0..routes.len() {
         let route = routes[i]
@@ -255,6 +300,18 @@ pub fn register_graph_with_leaves(query: str, routes: Vec<PgRoute>, move codecs:
             }
             writes.name = spec.mutation.clone()
             writes.fields.push(move field)
+        } else if spec.watch {
+            if spec.owner != spec.subscription || (events.name != "" && events.name != spec.subscription) { fail .InvalidSubscriptionRoot }
+            let .Some(change) = change_type(route) else {
+                fail .InvalidRoute { owner: spec.owner.clone(), field: spec.name.clone() }
+            }
+            events.name = spec.subscription.clone()
+            events.fields.push(graft.describe_field(spec.name, change.name, true))
+            let known = false
+            for item in types {
+                if item.name == change.name { known = true }
+            }
+            if !known { types.push(move change) }
         } else if spec.owner == spec.query { root.fields.push(graph_root(route, mut types, mut inputs)) }
         let model = route.model
         if models.lookup(model.name) is .Some(prev) {
@@ -282,7 +339,7 @@ pub fn register_graph_with_leaves(query: str, routes: Vec<PgRoute>, move codecs:
     if root.fields.is_empty() { fail .MissingQuery }
     for route in routes {
         let spec = route.spec
-        if spec.owner == spec.query || spec.write != "" { continue }
+        if spec.owner == spec.query || spec.write != "" || spec.watch { continue }
         let .Some(idx) = models.lookup(spec.owner) else { fail .UnknownType { name: spec.owner.clone() } }
         let kind = if spec.kind == "integer" { "integer" } else { "string" }
         if routes[idx].keys.lookup(spec.parent) != .Some(kind.clone()) ||
@@ -296,7 +353,7 @@ pub fn register_graph_with_leaves(query: str, routes: Vec<PgRoute>, move codecs:
         let obj = routes[idx].model.clone()
         for route in routes {
             let spec = route.spec
-            if spec.owner != name || spec.write != "" { continue }
+            if spec.owner != name || spec.write != "" || spec.watch { continue }
             let ty = graft.TypeRef { name: route.model.name.clone(), required: spec.many || spec.required }
             if spec.many { ty = ty.list(true) }
             obj.fields.push(graft.Field { name: spec.name.clone(), ty })
@@ -309,6 +366,11 @@ pub fn register_graph_with_leaves(query: str, routes: Vec<PgRoute>, move codecs:
         mutation = .Some(writes.name.clone())
         types.push(move writes)
     }
+    let subscription: Option<str> = .None
+    if events.name != "" {
+        subscription = .Some(events.name.clone())
+        types.push(move events)
+    }
     for name in strings {
         if inferred.contains(name) { continue }
         let registered = false
@@ -320,7 +382,9 @@ pub fn register_graph_with_leaves(query: str, routes: Vec<PgRoute>, move codecs:
         }
         if !registered { codecs.push(graft.ScalarCodec.string(name)) }
     }
-    graft.Registry.with_roots(query, mutation, types, move codecs, enums, inputs, [], [])?
+    graft.Registry.build(graft.Schema {
+        query: query.clone(), mutation, subscription, objects: types, scalars: move codecs, enums: enums.clone(), inputs,
+    })?
 }
 
 pub fn load_route<T: PgModel + sql.Row + std.Json + graft.Object>(spec: PgGraphAttrs, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> needs { sql.Db, SqlAccess } fails { sql.Error } {

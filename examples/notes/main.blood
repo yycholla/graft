@@ -28,10 +28,11 @@ pub struct NotesGraph {
     @graphed.PgGraph(write: "create") pub createNote: NoteRow,
     @graphed.PgGraph(write: "update") pub updateNote: NoteRow,
     @graphed.PgGraph(write: "delete") pub deleteNote: NoteRow,
+    @graphed.PgGraph(watch: true) pub noteChanged: NoteRow,
 }
 
 /// The signed-in member. Loaded from the session, never from GraphQL input.
-@derive(sql.Row)
+@derive(sql.Row, Eq)
 pub struct Viewer {
     pub id: str,
     pub tenant: i64,
@@ -40,7 +41,7 @@ pub struct Viewer {
 
 /// Members read their own tenant. They create and edit only their own notes.
 /// Administrators edit and delete any note in the tenant.
-layer MemberPolicy(me: Viewer): graft.Access, graphed.SqlAccess, graphed.SqlWrite {
+layer MemberPolicy(me: Viewer): graft.Access, graphed.SqlAccess, graphed.SqlWrite, graphed.SqlWatch {
     fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
     fn read_field(owner: str, field: str, parent: std.json.Value) -> bool {
         if owner != "MemberRow" || field != "email" || me.admin { return true }
@@ -66,6 +67,10 @@ layer MemberPolicy(me: Viewer): graft.Access, graphed.SqlAccess, graphed.SqlWrit
             "authorId" => .Some(graft.string_value(me.id)),
             _ => .None,
         }
+    }
+    // The trigger in schema.sql writes the same topic.
+    fn topic(model: str) -> Option<str> {
+        if model == "NoteRow" { .Some("notes:${me.tenant}") } else { .None }
     }
 }
 
@@ -95,6 +100,10 @@ priv fn unauthorized() -> http.Response {
     http.Response.error_json(401, "unauthorized", "Send a valid bearer token").with_header("WWW-Authenticate", "Bearer")
 }
 
+priv fn no_database() -> http.Response {
+    http.Response.error_json(503, "unavailable", "Database unavailable").with_header("Retry-After", "1")
+}
+
 layer Api(registry: graft.Registry): http.App needs { sql.Db } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         graft.http.routes(mut b, "/graphql", 0, 1)?
@@ -103,9 +112,7 @@ layer Api(registry: graft.Registry): http.App needs { sql.Db } {
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(answer) { return answer }
         let .Some(token) = req.bearer() else { return unauthorized() }
-        let .Ok(session) = try sign_in(token) else {
-            return http.Response.error_json(503, "unavailable", "Database unavailable").with_header("Retry-After", "1")
-        }
+        let .Ok(session) = try sign_in(token) else { return no_database() }
         let .Some(me) = session else { return unauthorized() }
         provide { MemberPolicy(me), sql.QueryBudget(STATEMENTS), graphed.SqlTransaction, NotesGraph.Routes, graphed.PgResolver } {
             graft.http.respond_atomic(registry, req)
@@ -116,25 +123,74 @@ layer Api(registry: graft.Registry): http.App needs { sql.Db } {
 /// Handles one request on a worker thread. Requests share only the connection
 /// pool. A registry holds codec functions, which cannot cross threads in Blood,
 /// so each request builds its own. That takes about 14 microseconds here.
-layer Worker(pool: sql.pg.Pool): http.WorkerHandler
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+///
+/// Subscriptions use `events`, so that a change with many subscribers cannot
+/// take the connections of requests.
+layer Worker(pool: sql.pg.Pool, events: sql.pg.Pool): http.WorkerHandler, graft.http.StreamHandler
+    needs { graft.Topics, graft.http.Streams, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
 {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         let .Ok(registry) = try schema() else { return .Reply(http.Response.status(500)) }
+        if graft.http.start(registry, meta, req) is .Some(outcome) { return outcome }
         provide { sql.pg.Pooled(pool), Api(registry) } { .Reply(http.App.handle(mut req)) }
+    }
+
+    // Runs on the thread of one subscription.
+    fn stream(meta: http.RequestMeta, req: http.Request, out: graft.http.EventStream) {
+        let .Ok(registry) = try schema() else { return }
+        provide { sql.pg.Pooled(events) } { watch(registry, req, out) }
+    }
+}
+
+// How long a signed-out member can still receive events.
+priv const RECHECK_NS: u64 = 5_000_000_000
+
+/// Send the changes that the session may see. The stream ends without a
+/// `complete` event when the session ends or changes. The client then connects
+/// again and gets the new policy or 401.
+priv fn watch(registry: graft.Registry, req: http.Request, out: graft.http.EventStream)
+    needs { sql.Db, graft.Topics, graft.http.Streams, std.sys.Clock }
+{
+    let token = req.bearer() ?? ""
+    let .Ok(session) = try sign_in(token) else {
+        graft.http.Streams.refuse(out, move no_database())
+        return
+    }
+    let .Some(me) = session else {
+        graft.http.Streams.refuse(out, move unauthorized())
+        return
+    }
+    let checked = std.sys.Clock.now()
+    provide { MemberPolicy(me), NotesGraph.Streams } {
+        graft.http.stream_with(registry, req, out, { mut s => {
+            if std.sys.Clock.now() - checked >= RECHECK_NS {
+                if (try sign_in(token)) != .Ok(.Some(me.clone())) { return false }
+                checked = std.sys.Clock.now()
+            }
+            // Each event gets its own budget. The read of the changed row counts too.
+            provide { sql.QueryBudget(STATEMENTS), sql.ReadOnly, NotesGraph.Streams, NotesGraph.Routes, graphed.PgResolver } {
+                graft.http.send_next(mut s, out)
+            }
+        } })
     }
 }
 
 // A request holds at most one connection at a time, so one per worker is enough.
 priv const WORKERS: u64 = 8
+// Subscriptions only need a connection for a moment after each change.
+priv const EVENT_CONNECTIONS: u64 = 4
 
-priv fn open_pool(url: str) -> sql.pg.Pool fails { pg.Error, sql.Error } {
+priv fn database(url: str) -> pg.Config fails { pg.Error } {
     let config = pg.Config.from_url(url)?
     // A slow statement occupies a worker, so end it.
     config.options = "-c statement_timeout=5000 -c idle_in_transaction_session_timeout=10000"
     config.connect_timeout_ms = 3000
+    config
+}
+
+priv fn open_pool(config: pg.Config, size: u64) -> sql.pg.Pool fails { sql.Error } {
     let settings = sql.pg.PoolConfig.from_pg(config)
-    settings.max_size = WORKERS
+    settings.max_size = size
     settings.test_on_checkout = true
     settings.acquire_timeout_ms = 2000
     sql.pg.Pool.open(settings)?
@@ -151,14 +207,22 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("Invalid GraphQL schema")
             return 1
         }
-        let opened: Option<sql.pg.Pool> = try open_pool(std.sys.Env.var("DATABASE_URL") ?? "")
-        let .Some(pool) = opened else {
+        let parsed: Option<pg.Config> = try database(std.sys.Env.var("DATABASE_URL") ?? "")
+        let .Some(config) = parsed else {
             std.sys.Stdio.eprintln("Set DATABASE_URL to a PostgreSQL connection URL")
             return 2
         }
+        let requests: Option<sql.pg.Pool> = try open_pool(config, WORKERS)
+        let .Some(pool) = requests else { return 2 }
         defer pool.close()
-        provide { std.tasks.PoolTasks, Worker(pool), graft.http.WorkerEndpoint("/graphql") } {
-            serve(port.to_u16()) catch { _ => {
+        let changes: Option<sql.pg.Pool> = try open_pool(config, EVENT_CONNECTIONS)
+        let .Some(events) = changes else { return 2 }
+        defer events.close()
+        provide {
+            std.tasks.PoolTasks, graft.Topics.Memory(graft.TopicLimits { waiting: 1000 }),
+            graft.http.Streams.Threads(graft.http.StreamConfig {}), Worker(pool, events), graft.http.StreamEndpoint("/graphql"),
+        } {
+            serve(port.to_u16(), config, events) catch { _ => {
                 std.sys.Stdio.eprintln("Could not serve on port $port")
                 return 1
             } }
@@ -167,8 +231,11 @@ pub fn main() -> u8 {
     0
 }
 
-priv fn serve(port: u16)
-    needs { http.Exchange, http.WorkerHandler, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio }
+priv fn serve(port: u16, config: pg.Config, events: sql.pg.Pool)
+    needs {
+        http.Exchange, http.WorkerHandler, graft.Topics, graft.http.Streams, graft.http.StreamHandler, std.tasks.Tasks, std.sys.Net,
+        std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, std.sys.Stdio,
+    }
     fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded }
 {
     let signals = std.sys.Signals.open([.Int, .Term])?
@@ -178,5 +245,26 @@ priv fn serve(port: u16)
     defer handle.release()
     std.sys.Stdio.eprintln("http://127.0.0.1:$port/graphql")
     let workers = http.WorkerConfig { workers: WORKERS, offload: http.OffloadOptions { max_in_flight: 64 } }
-    graft.http.serve(move server, workers, signals)?
+    let stop = std.sync.WaitFlag.new()
+    defer stop.close()
+    scope {
+        let listening = fork { follow_changes(config, events, stop) }
+        defer {
+            stop.notify_all()
+            std.tasks.Task.join_ok(move listening)
+        }
+        graft.http.serve_streams(move server, workers, signals)?
+    }
+}
+
+// Every server process listens for the changes of all of them.
+priv fn follow_changes(config: pg.Config, events: sql.pg.Pool, stop: std.sync.WaitFlag)
+    needs { graft.Topics, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
+{
+    provide { sql.pg.Pooled(events) } {
+        graphed.pg.listen(graphed.pg.ListenConfig { pg: config.clone() }, stop, { event => match event {
+            .Listening => std.sys.Stdio.eprintln("Listening for note changes"),
+            .Lost { reason } => std.sys.Stdio.eprintln("Lost the note changes: $reason"),
+        } })
+    }
 }

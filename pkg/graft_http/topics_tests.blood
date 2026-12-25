@@ -7,6 +7,7 @@ priv fn told(event: graft.SourceEvent) -> str {
         .Failed { message } => "failed: $message",
         .Waiting => "waiting",
         .Done => "done",
+        .Interrupted => "interrupted",
     }
 }
 
@@ -61,6 +62,32 @@ test "topics end a subscriber that falls behind after its waiting events" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, graft.Topics.Memory(graft.TopicLimits { subscribers: 1, waiting: 2, wait_ms: 1 }) } {
         scope {
             let task = fork { overflow() }
+            std.tasks.Task.join_ok(move task)
+        }
+    }
+}
+
+// Events that arrived before the loss still count.
+priv fn cut() needs { graft.Topics } {
+    let first = graft.Topics.listen("a") ?? 0
+    let _ = graft.Topics.publish("a", graft.int_value(1))
+    graft.Topics.interrupt()
+    let _ = graft.Topics.publish("a", graft.int_value(2))
+    assert told(graft.Topics.next(first)) == "1"
+    assert told(graft.Topics.next(first)) == "interrupted"
+    assert told(graft.Topics.next(first)) == "interrupted"
+    graft.Topics.close(first)
+    // The next subscriber of the same place starts fresh.
+    let second = graft.Topics.listen("a") ?? 0
+    assert graft.Topics.publish("a", graft.int_value(3)) == 1
+    assert told(graft.Topics.next(second)) == "3"
+    assert told(graft.Topics.next(second)) == "waiting"
+}
+
+test "interrupted topics end every subscriber after its waiting events" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, graft.Topics.Memory(graft.TopicLimits { subscribers: 1, wait_ms: 1 }) } {
+        scope {
+            let task = fork { cut() }
             std.tasks.Task.join_ok(move task)
         }
     }

@@ -8,9 +8,10 @@ Graft is a GraphQL library for Blood 0.0.22. It implements queries, mutations an
 |---|---|
 | [pkg/graft](pkg/graft/) | Schema registry, derives, parsing, input coercion, access checks and batched execution |
 | [pkg/graphed](pkg/graphed/) | SQL adapters, PostgreSQL graph generation and two-model example |
+| [pkg/graphed_pg](pkg/graphed_pg/) | PostgreSQL `LISTEN` connection that feeds subscriptions |
 | [pkg/graft_http](pkg/graft_http/) | GraphQL over HTTP endpoint for Blood's `http` server |
 | [examples/server](examples/server/main.blood) | A runnable authenticated HTTP server |
-| [examples/notes](examples/notes/main.blood) | A multi-tenant PostgreSQL server with sessions, per-user policies and transactions |
+| [examples/notes](examples/notes/main.blood) | A multi-tenant PostgreSQL server with sessions, per-user policies, transactions and live updates |
 | [examples/viewer](examples/viewer/main.blood) | A runnable consumer with only `graft` as a dependency |
 | [apps/gdev](apps/gdev/main.blood) | Local and CI verification |
 | [tools](tools/) | Optional MoncuraHR comparison harness and live PostgreSQL checks |
@@ -378,7 +379,8 @@ match s.next() {
 - Build topic names from trusted values, such as the caller's tenant.
 - Publish after a write is committed. An event published inside a transaction is sent even if the transaction rolls back.
 - A subscriber may have 100 events waiting. One that falls further behind gets those events, and then its stream fails.
-- Events do not reach other server processes and are lost on a restart. For that, implement `EventFeed` over a message broker or PostgreSQL notifications.
+- `Topics.interrupt()` ends every stream as `Interrupted`. Call it when events may have been missed. Over HTTP the stream then ends without `complete`, so the client subscribes again.
+- Events do not reach other server processes and are lost on a restart. [PostgreSQL notifications](#live-postgresql-updates) reach every process. For another broker, publish its messages to `Topics` in the same way.
 
 ## Preloading batches
 
@@ -649,7 +651,7 @@ Provide `graft.http.Streams.Threads(graft.http.StreamConfig {})` before it, and 
 - Each event is `event: next` with a complete response as its data. `event: complete` ends the stream. Requests refused before the source opens get the ordinary JSON errors and status codes.
 - `StreamConfig.streams` limits open subscriptions, 64 by default. The next client gets 503 with Retry-After. **Each open subscription holds a thread**, so this suits hundreds, not thousands. `serve_streams` refuses to start with more threads than Blood allows, which was about 190 for workers and streams together on a 16-core computer.
 - Open subscriptions never hold a query worker. A slow client delays only its own stream, which stops taking events while 64 KiB is unread.
-- `sign_in` runs once per subscription, so a session that ends later does not end the stream. `Access` is asked again for each event. Look the session up there, or in `EventFeed.next`, if streams must end with it.
+- `sign_in` runs once per subscription, so a session that ends later does not end the stream. `Access` is asked again for each event. Look the session up there, or in the step of `stream_with` as the [notes server](examples/notes/main.blood) does, if streams must end with it.
 - `stream_with` runs your own step for each event. Use it for layers that must start anew every time, such as `sql.QueryBudget`.
 - When a client leaves, its source is closed after `next` returns. When the server stops, streams end without `complete`, and clients reconnect. They miss the events in between.
 - An idle stream gets a comment every 15 seconds. Turn off response buffering in your reverse proxy.
@@ -789,6 +791,39 @@ provide { MemberReads, TenantWrites(tenant), SqlTransaction, NoteGraph.Routes, P
 tools/check-writes.sh "$compose"
 ```
 
+## Live PostgreSQL updates
+
+A `watch` field in a `PgGraph` generates a subscription for one model. PostgreSQL announces which row changed, and each subscriber then reads that row under its own policy.
+
+```blood
+@PgGraph(watch: true) pub noteChanged: NoteRow,
+```
+
+```graphql
+type Subscription {
+  noteChanged: NoteRowChange!
+}
+type NoteRowChange {
+  action: ChangeAction!   # CREATED, UPDATED or DELETED
+  id: UUID!               # every `key: true` column, which must be exposed
+  row: NoteRow            # null after DELETED
+}
+```
+
+1. Add a trigger that calls `pg_notify`. The payload is a JSON object with the `topic`, the `action`, and the `key` by database column. The [notes schema](examples/notes/schema.sql) has a complete one. Writes from any program count, and nothing is sent if the transaction rolls back.
+2. Implement [`graphed.SqlWatch`](pkg/graphed/watch.blood) in the request's policy. `topic(model)` returns the same topic from trusted session data, or `.None` to refuse.
+3. Run [`graphed.pg.listen`](pkg/graphed_pg/listen.blood) on one thread per server process, with `graft.Topics.Memory` shared by all threads.
+4. Provide `NotesGraph.Streams` with `NotesGraph.Routes` and `PgResolver` for [`stream_with`](#subscriptions-over-http).
+
+- **A notification never carries data.** `SqlAccess` and `Access` decide on the row that is read, for deletes too. A row that the policy hides gives no event. Keep row contents out of the payload, because anyone who can connect to the database can listen.
+- Name the root with `@PgGraph(subscription: "Live")` on the graph, and a field with `name`.
+- An event shows the row as it is when it is read. Two quick updates can give two events with the same content.
+- Only [soft deletes](#generated-postgresql-writes) are reported. After a hard delete no row is left to check the policy against. A row that leaves the subscriber's scope gives no event either.
+- PostgreSQL keeps nothing for a listener that is away. When the connection is lost, all streams end without `complete`. **Clients must read the current state again after they reconnect.** Subscribe first and then query, so that nothing falls in between.
+- The listener looks for notifications every 50 ms. It also notices a connection that fails silently, within about 30 seconds. Adjust `poll_ms` and `beat_ms` in `ListenConfig`.
+- Connect to PostgreSQL directly. PgBouncer in transaction mode does not deliver notifications.
+- Each event costs every subscriber at least one query. PostgreSQL also commits transactions that notify one at a time, which can limit a very busy table.
+
 ## PostgreSQL example server
 
 [examples/notes](examples/notes/main.blood) combines generated reads and writes, connection pooling, request transactions and the HTTP endpoint. Each request takes these steps:
@@ -815,12 +850,15 @@ DATABASE_URL='postgres://notes_app:choose-one@127.0.0.1/app?sslmode=disable' blo
 
 - Eight workers with one pooled connection each run requests in [parallel](#parallel-requests), and 56 more can wait. Each statement ends after five seconds, so a blocked query cannot hold a worker for long.
 - The pool probes idle connections before reuse, so requests recover after PostgreSQL restarts.
+- `subscription { noteChanged { action id row { title } } }` sends [live updates](#live-postgresql-updates) of the tenant's notes, from every server process. Up to 64 streams share four more connections, so they cannot take those of requests. One more connection listens.
+- A stream looks its session up again every five seconds. It ends if the session was revoked or the member's role changed.
 - The session [assigns](#write-permissions) the tenant and author of each new note. Clients cannot send either one.
 
-[Offline tests](examples/notes/main_tests.blood) cover sign-in and policy denials. The [live check](tools/check-server.py) starts the server against a temporary database and role in the disposable stack described below. It covers cross-tenant access, rollback, concurrent requests, blocked queries, overload, dropped connections and shutdown.
+[Offline tests](examples/notes/main_tests.blood) cover sign-in and policy denials. The [live check](tools/check-server.py) starts the server against a temporary database and role in the disposable stack described below. It covers cross-tenant access, rollback, concurrent requests, blocked queries, overload, dropped connections and shutdown. The [live update check](tools/check-live.py) runs two server processes and covers policies per subscriber, rollback, forged notifications, revoked sessions, 64 streams, and lost and silent connections.
 
 ```sh
 python3 tools/check-server.py "$compose"
+python3 tools/check-live.py "$compose"
 ```
 
 ## PostgreSQL resolver adapter

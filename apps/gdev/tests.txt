@@ -63,6 +63,7 @@ graft.http.a place is freed when the client left before its stream was collected
 graft.http.access denial maps to 403 without resolver calls
 graft.http.atomic endpoint rolls back and hides commit failures
 graft.http.damaged requests always get a response
+graft.http.interrupted topics end every subscriber after its waiting events
 graft.http.media types are negotiated in both directions
 graft.http.only a client that names event streams accepts them
 graft.http.request errors use the recommended status codes before any resolver
@@ -288,7 +289,14 @@ graft.validate against an independent schema with multiple root fields
 graft.validation reports independent errors together up to a cap
 graft.variable types preserve nullability at each list level
 graphed.SQL scope filters before pagination and applies to child batches
+graphed.a change is read again under the subscriber's policy
+graphed.a change that the subscriber may not see gives no event
+graphed.a failed read or a lost connection interrupts the stream
 graphed.a generated graph publishes enum documentation
+graphed.a hard delete gives no event because no policy can be checked
+graphed.a policy without a topic refuses the subscription
+graphed.a watched model adds a subscription root and a change type
+graphed.a watched model needs a key
 graphed.aliases and merged selections share reads and escape text
 graphed.assigned columns stay out of inputs and reach the policy check
 graphed.atomic generated mutations share SQL state and roll back nullable errors
@@ -321,6 +329,7 @@ graphed.no parent rows skip the child lookup
 graphed.operation selection precedes SQL and isolates relationship reads
 graphed.page aliases authorize only selected parents and skip empty relationship reads
 graphed.pagination variables and aliases share one SQL read
+graphed.pg.only objects with a topic are forwarded
 graphed.postgres resolver keeps driver failures private
 graphed.scope cannot be widened by an OR filter or empty policy
 graphed.service batches SQL and never emits hidden join keys
@@ -335,6 +344,7 @@ graphed.write registration requires keys, allowlists and a separate root
 notes.members cannot delete and cannot read another email
 notes.one request cannot run an unbounded number of statements
 notes.session tokens are hashed before they reach SQL
+notes.subscribers follow only the notes of their own tenant
 server.server authenticates before running GraphQL
 viewer.standalone viewer
 viewer.typed ID binding rejects opaque keys on numeric resolvers with an alias path

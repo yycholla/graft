@@ -14,6 +14,9 @@ pub shareable service Topics {
     fn next(stream: u64) -> SourceEvent
     /// Serves `EventFeed.close`.
     fn close(stream: u64)
+    /// End every open stream as `Interrupted`, after the events it already has.
+    /// Call it when the producer may have missed events.
+    fn interrupt()
 }
 
 @derive(Copy)
@@ -36,6 +39,7 @@ priv struct Listener {
     // Events before this one were delivered.
     priv from: u64 = 0,
     priv behind: bool = false,
+    priv cut: bool = false,
 }
 
 priv fn Listener.take(mut l: Listener) -> Option<SourceEvent> {
@@ -48,6 +52,7 @@ priv fn Listener.take(mut l: Listener) -> Option<SourceEvent> {
         }
         return .Some(.Value { value })
     }
+    if l.cut { return .Some(.Interrupted) }
     if l.behind { return .Some(.Failed { message: "The subscriber fell too far behind" }) }
     .None
 }
@@ -63,7 +68,7 @@ pub layer Topics.Memory(limits: TopicLimits): Topics {
             for i in 0..ls.len() {
                 if ls[i].id == 0 || ls[i].topic != topic { continue }
                 found.push(i)
-                if ls[i].behind { continue }
+                if ls[i].behind || ls[i].cut { continue }
                 if ls[i].events.len() - ls[i].from >= limits.waiting {
                     ls[i].behind = true
                 } else {
@@ -111,6 +116,15 @@ pub layer Topics.Memory(limits: TopicLimits): Topics {
         places.with { mut ls => {
             if ls[i].id == stream { ls[i] = Listener { uses: ls[i].uses } }
         } }
+    }
+
+    fn interrupt() {
+        places.with { mut ls => {
+            for i in 0..ls.len() {
+                if ls[i].id != 0 { ls[i].cut = true }
+            }
+        } }
+        for i in 0..signals.len() { signals[i].release(1) }
     }
 }
 

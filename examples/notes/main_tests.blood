@@ -56,3 +56,10 @@ test "one request cannot run an unbounded number of statements" {
         assert statements == STATEMENTS + 1
     }
 }
+
+test "subscribers follow only the notes of their own tenant" {
+    provide { MemberPolicy(Viewer { id: "m1", tenant: 7, admin: true }) } {
+        assert graphed.SqlWatch.topic("NoteRow") == .Some("notes:7")
+        assert graphed.SqlWatch.topic("MemberRow").is_none()
+    }
+}

@@ -42,6 +42,7 @@ priv layer Radio.Live: Radio, graft.EventFeed needs { graft.Topics } {
             .Failed { message } => .Failed { message: message.clone() },
             .Waiting => .Waiting,
             .Done => .Done,
+            .Interrupted => .Interrupted,
         }
     }
     fn close(stream: u64) { graft.Topics.close(stream) }

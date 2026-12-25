@@ -1,0 +1,112 @@
+// Generated subscriptions. A notification says which row changed. The row itself
+// is read again for each subscriber, so a notification never carries data.
+namespace graphed
+
+/// Chooses the topic a subscriber listens to. No layer grants this implicitly.
+/// Build the topic from trusted values such as the session's tenant. It must
+/// equal the topic in the notification.
+pub service SqlWatch {
+    /// `.None` refuses the subscription.
+    fn topic(model: str) -> Option<str> from {}
+}
+
+priv fn actions() -> Vec<str> { ["CREATED", "UPDATED", "DELETED"] }
+
+// `row` is null after a delete. The key stays readable, so it must be exposed.
+priv fn change_type(route: PgRoute) -> Option<graft.ObjectType> {
+    if route.joined { return .None }
+    let name = "${route.model.name}Change"
+    let fields: Vec<graft.Field> = [graft.Field { name: "action", ty: graft.TypeRef { name: "ChangeAction", required: true }, variants: actions() }]
+    for c in route.columns {
+        if !c.key { continue }
+        if c.name == "action" || c.name == "row" { return .None }
+        let found = false
+        for f in route.model.fields {
+            if f.name != c.name { continue }
+            found = true
+            fields.push(f.clone())
+        }
+        if !found { return .None }
+    }
+    if fields.len() == 1 { return .None }
+    fields.push(graft.describe_field("row", route.model.name, false))
+    .Some(graft.ObjectType { name, fields })
+}
+
+/// Start a stream for generated field `index` of `total`.
+pub fn open_watch<T: graft.Object>(index: u64, total: u64) -> Result<u64, str> needs { SqlWatch, graft.Topics } {
+    let .Some(topic) = SqlWatch.topic(graft.Object.description<T>().name) else { return .Err("Forbidden") }
+    let .Some(id) = graft.Topics.listen(topic) else { return .Err("Too many subscribers") }
+    .Ok(id * total + index)
+}
+
+pub fn close_watch(stream: u64, total: u64) needs { graft.Topics } { graft.Topics.close(stream / total) }
+
+pub fn unknown_watch(field: str) -> Result<u64, str> { .Err("Unknown subscription field") }
+
+pub fn no_change(stream: u64) -> graft.SourceEvent { .Done }
+
+/// Wait for a notification and read its row under the subscriber's policy. A
+/// row that the policy hides gives no event. After a failed read the subscriber
+/// has missed a change, so the stream is interrupted.
+pub fn next_change<T: PgModel + sql.Row + std.Json + graft.Object>(stream: u64, total: u64, field: str) -> graft.SourceEvent
+    needs { graft.Topics, graft.Access, sql.Db, SqlAccess }
+{
+    match graft.Topics.next(stream / total) {
+        .Value { value } => match (try read_change<T>(value)) {
+            .Ok(.Some(change)) => {
+                let root = std.json.object()
+                root.push(field, change)
+                .Value { value: root.finish() }
+            },
+            .Ok(.None) => .Waiting,
+            .Err(_) => .Interrupted,
+        },
+        other => other.clone(),
+    }
+}
+
+priv fn read_change<T: PgModel + sql.Row + std.Json + graft.Object>(notice: std.json.Value) -> Option<std.json.Value>
+    needs { graft.Access, sql.Db, SqlAccess } fails { sql.Error }
+{
+    let .Ok(.Str { value: action }) = try notice.get("action") else { return .None }
+    if !actions().contains(action) { return .None }
+    let key = notice.get("key") ?? .Null
+    let payload = std.json.object()
+    let same: Vec<str> = []
+    for c in PgModel.pg_columns<T>() {
+        if !c.key { continue }
+        let value = key.get(c.column) ?? .Null
+        if value == .Null { return .None }
+        payload.push(c.column, value)
+        same.push("t.\"${c.column}\" = n.\"${c.column}\"")
+    }
+    if same.is_empty() { fail .Usage }
+    let gone = action == "DELETED"
+    let deleted = PgModel.pg_deleted<T>()
+    // Nothing is left to check the policy against, so say nothing.
+    if gone && deleted == "" { return .None }
+    let state = sql"TRUE"
+    if deleted != "" {
+        let column = sql.ident(deleted)
+        state = if gone { sql"t.$column IS NOT NULL" } else { sql"t.$column IS NULL" }
+    }
+    let model = graft.Object.description<T>().name
+    let scoped = scoped_where(state, SqlAccess.rows(model))?
+    let relation = sql.frag(PgModel.pg_relation<T>())
+    let text = std.json.encode(payload.finish())
+    let on = sql.frag(std.text.join(same, " AND "))
+    let rows = pg_select<T>(sql"JOIN jsonb_populate_record(NULL::$relation, $text::jsonb) AS n ON $on $scoped").query_as<T>()?
+    // The row changed again or is out of scope. A later change has its own notification.
+    if rows.is_empty() { return .None }
+    if rows.len() > 1 { fail .Usage }
+    let row = pg_json(rows[0])?
+    if !graft.Access.visible(model, row) { return .None }
+    let change = std.json.object()
+    change.push("action", graft.string_value(action))
+    for c in PgModel.pg_columns<T>() {
+        if c.key { change.push(c.name, row.get(c.name) ?? .Null) }
+    }
+    change.push("row", if gone { std.json.Value.Null } else { row })
+    .Some(change.finish())
+}

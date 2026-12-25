@@ -24,15 +24,22 @@ pub enum SourceEvent {
     /// Nothing happened yet. The stream stays open.
     Waiting,
     Done,
+    /// Events may have been missed. The subscriber should subscribe again and
+    /// read the current state.
+    Interrupted,
 }
 
-/// What a subscriber receives. The stream has ended after `Failed` and `Done`.
+/// What a subscriber receives. The stream has ended after `Failed`, `Done` and
+/// `Interrupted`.
 /// After `Waiting`, cancel or call `next` again.
 pub enum SubscriptionEvent {
     Response { body: str },
     Waiting,
     Failed { message: str },
     Done,
+    /// The source lost events. A transport ends the stream so that the client
+    /// subscribes again.
+    Interrupted,
 }
 
 /// Receives the responses of `run_subscription` in order. Return false to cancel.
@@ -107,6 +114,7 @@ pub fn Subscription.next(mut s: Subscription) -> SubscriptionEvent needs { Acces
         .Failed { message } => .Failed { message: message.clone() },
         .Waiting => return .Waiting,
         .Done => .Done,
+        .Interrupted => .Interrupted,
     }
     s.stream = .None
     EventSource.close(stream)
@@ -139,6 +147,10 @@ pub fn Registry.run_subscription(r: Registry, source: str, operation_name: Optio
                 break
             },
             .Done => { break },
+            .Interrupted => {
+                result = .Err("The subscription was interrupted")
+                break
+            },
         }
     }
     Subscription.cancel(move s)

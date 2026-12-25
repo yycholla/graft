@@ -10,7 +10,7 @@ priv fn session(admin: bool) -> sql.Rows {
 
 test "session tokens are hashed before they reach SQL" {
     assert token_hash("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    provide { sql.Recorder(.Postgres), Api(schema()?) } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.Recorder(.Postgres), graft.http.UserQuota.Memory(graft.http.UserLimits {}), Api(schema()?) } {
         assert http.call(.Post, "/graphql", "Content-Type: application/json\r\n", r#"{"query":"{members{id}}"}"#).status == 401
         assert sql.RecorderCtrl.call_count() == 0
         assert http.call(.Post, "/graphql", ASK, r#"{"query":"{members{id}}"}"#).status == 401
@@ -26,7 +26,7 @@ test "session tokens are hashed before they reach SQL" {
 }
 
 test "members cannot delete and cannot read another email" {
-    provide { sql.Recorder(.Postgres), Api(schema()?) } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.Recorder(.Postgres), graft.http.UserQuota.Memory(graft.http.UserLimits {}), Api(schema()?) } {
         sql.RecorderCtrl.push_rows(session(false))
         let denied = http.call(.Post, "/graphql", ASK, r#"{"query":"mutation{deleteNote(id:\"n1\"){id}}"}"#)
         assert denied.status == 294
@@ -43,7 +43,7 @@ test "members cannot delete and cannot read another email" {
 }
 
 test "one request cannot run an unbounded number of statements" {
-    provide { sql.Recorder(.Postgres), Api(schema()?) } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.Recorder(.Postgres), graft.http.UserQuota.Memory(graft.http.UserLimits {}), Api(schema()?) } {
         sql.RecorderCtrl.push_rows(session(false))
         let roots = ""
         for i in 0..100 { roots.push(" a$i:members(offset:$i){id}") }
@@ -65,7 +65,7 @@ test "subscribers follow only the notes of their own tenant" {
 }
 
 test "only administrators can search for an email address" {
-    provide { sql.Recorder(.Postgres), Api(schema()?) } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.Recorder(.Postgres), graft.http.UserQuota.Memory(graft.http.UserLimits {}), Api(schema()?) } {
         let find = r#"{"query":"{members(filter:{email:{startsWith:\"lin\"}}){id}}"}"#
         sql.RecorderCtrl.push_rows(session(false))
         assert http.call(.Post, "/graphql", ASK, find).body == .Text(r#"{"data":null,"errors":[{"message":"Forbidden","locations":[{"line":1,"column":2}],"path":["members"],"extensions":{"code":"FORBIDDEN"}}]}"#)

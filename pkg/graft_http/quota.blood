@@ -1,0 +1,149 @@
+// Limits for each user, so that one of them cannot take every worker or stream.
+namespace graft.http
+
+@derive(Copy)
+pub struct UserLimits {
+    /// Requests of one user that may run at once. Keep it below the number of workers.
+    pub running: u64 = 4,
+    /// Subscriptions that one user may have open.
+    pub streams: u64 = 8,
+    /// Requests and new subscriptions of one user per minute. 0 turns this limit off.
+    pub per_minute: u64 = 600,
+    /// How many of them may come at once, after a pause.
+    pub burst: u64 = 60,
+    /// Most users remembered at a time. Only users who are active, or were
+    /// moments ago, need a place. Others get 503 while all places are in use.
+    pub users: u64 = 10000,
+}
+
+@derive(Copy, Eq)
+pub enum Usage { Request, Stream }
+
+/// Why a user must wait.
+pub struct Denial {
+    pub fault: graft.Fault,
+    pub retry_after_s: u64,
+}
+
+/// Counts what each user does. Call `limited` and `limited_stream` instead of
+/// these functions. To share limits between servers, implement it over a store
+/// that all of them reach.
+pub shareable service UserQuota {
+    /// `.None` admits the user, and `leave` must follow.
+    fn enter(user: str, usage: Usage) -> Option<Denial>
+    fn leave(user: str, usage: Usage)
+}
+
+/// Answer with `run`, or with 429 and Retry-After when the user is over a
+/// limit. `user` must come from authentication.
+pub fn limited(user: str, run: () -> http.Response) -> http.Response needs { UserQuota } {
+    if UserQuota.enter(user, .Request) is .Some(denial) { return deny(denial) }
+    defer UserQuota.leave(user, .Request)
+    run()
+}
+
+/// Like `limited`, for `StreamHandler.stream`. The subscription counts until `run` returns.
+pub fn limited_stream(user: str, out: EventStream, run: () -> ()) needs { UserQuota, Streams } {
+    if UserQuota.enter(user, .Stream) is .Some(denial) {
+        Streams.refuse(out, move deny(denial))
+        return
+    }
+    defer UserQuota.leave(user, .Stream)
+    run()
+}
+
+priv fn deny(denial: Denial) -> http.Response {
+    refuse(Refusal {
+        // Only the user's own limits are the user's fault.
+        status: if denial.fault.code == graft.RATE_LIMITED { 429 } else { 503 },
+        message: denial.fault.message.clone(), code: denial.fault.code.clone(),
+        header: .Some(("Retry-After", "${denial.retry_after_s}")),
+    })
+}
+
+priv fn over(message: str, retry_after_s: u64) -> Option<Denial> {
+    .Some(Denial { fault: graft.fault(graft.RATE_LIMITED, message), retry_after_s })
+}
+
+@derive(Copy)
+priv struct Tally {
+    priv running: u64 = 0,
+    priv streams: u64 = 0,
+    // Each request moves this ahead by the time that one request may take on
+    // average. How far it is ahead of now tells how much of the burst is used.
+    priv paid_until: u64 = 0,
+}
+
+priv struct Tallies {
+    priv all: std.SecureMap<str, Tally>,
+    priv next_sweep: u64 = 0,
+}
+
+priv const SECOND: u64 = 1_000_000_000
+
+// Users can choose their own names, so the map must resist chosen keys.
+priv fn tallies() -> std.sync.Mutex<Tallies> needs { std.sys.Random } {
+    let all = match try std.SecureMap.new<str, Tally>() {
+        .Ok(made) => move made,
+        // Without system randomness the limits still hold, only lookups could be slowed.
+        .Err(_) => std.SecureMap.with_key<str, Tally>(std.crypto.SipKey.from_bytes([0; 16])),
+    }
+    std.sync.Mutex.new(Tallies { all: move all })
+}
+
+/// Counts in the memory of one server process.
+pub layer UserQuota.Memory(limits: UserLimits): UserQuota needs { std.sys.Clock, std.sys.Random } {
+    let state: std.sync.Mutex<Tallies> = tallies()
+
+    fn enter(user: str, usage: Usage) -> Option<Denial> {
+        let now = std.sys.Clock.now()
+        state.with { mut s => count_in(mut s, limits, user, usage, now) }
+    }
+
+    fn leave(user: str, usage: Usage) {
+        state.with { mut s => {
+            let .Some(i) = s.all.index_of_str_opt(user) else { return }
+            let tallies = s.all.values_view_mut()
+            match usage {
+                .Request => { tallies[i].running = std.u64.saturating_sub(tallies[i].running, 1) },
+                .Stream => { tallies[i].streams = std.u64.saturating_sub(tallies[i].streams, 1) },
+            }
+        } }
+    }
+}
+
+priv fn count_in(mut s: Tallies, limits: UserLimits, user: str, usage: Usage, now: u64) -> Option<Denial> {
+    let tally = s.all.get_cloned_str(user) ?? Tally {}
+    match usage {
+        .Request => {
+            if tally.running >= limits.running { return over("Too many requests at once", 1) }
+            tally.running += 1
+        },
+        .Stream => {
+            if tally.streams >= limits.streams { return over("Too many open subscriptions for one user", 5) }
+            tally.streams += 1
+        },
+    }
+    if limits.per_minute > 0 {
+        let each = 60 * SECOND / limits.per_minute
+        let from = std.num.max<u64>(tally.paid_until, now)
+        let ahead = from - now
+        let allowed = std.u64.saturating_mul(each, std.u64.saturating_sub(limits.burst, 1))
+        if ahead > allowed { return over("Too many requests", (ahead - allowed - 1) / SECOND + 1) }
+        tally.paid_until = std.u64.saturating_add(from, each)
+    }
+    if !s.all.contains_str(user) && s.all.len() >= limits.users && !make_room(mut s, limits, now) {
+        return .Some(Denial { fault: graft.fault(graft.UNAVAILABLE, "Too many users"), retry_after_s: 1 })
+    }
+    s.all.insert(user.clone(), tally)
+    .None
+}
+
+// Forgets users whose tally is the same as a new one. This visits everybody, so
+// do it at most once per second.
+priv fn make_room(mut s: Tallies, limits: UserLimits, now: u64) -> bool {
+    if now < s.next_sweep { return false }
+    s.next_sweep = std.u64.saturating_add(now, SECOND)
+    s.all.retain { _user, tally => tally.running > 0 || tally.streams > 0 || tally.paid_until > now }
+    s.all.len() < limits.users
+}

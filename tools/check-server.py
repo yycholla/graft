@@ -105,8 +105,73 @@ def failure(query, field, message, start=None):
                                          "extensions": {"code": CODES[message]}}]}
 
 
+LOCKED = ("SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation "
+          "WHERE c.relname = 'notes' AND l.mode = 'AccessExclusiveLock' AND l.granted")
 BLOCKED = f"SELECT count(*) FROM pg_stat_activity WHERE usename = '{ROLE}' AND wait_event_type = 'Lock'"
 ADD = "mutation($t:String!) { createNote(input:{title:$t}) { title author { name } } }"
+
+
+def listen(token):
+    """Open a subscription. Returns its socket and the status."""
+    s = socket.create_connection(("127.0.0.1", port), 10)
+    s.sendall(f"GET /graphql?query=subscription%7BnoteChanged%7Bid%7D%7D HTTP/1.1\r\nHost: local\r\n"
+              f"Accept: text/event-stream\r\nAuthorization: Bearer {token}\r\n\r\n".encode())
+    return s, int(s.recv(4096).split()[1])
+
+
+def limits(server):
+    """This server has the default limits for each user, except for a lower rate."""
+    with ThreadPoolExecutor(20) as pool:
+        lock = pool.submit(psql, "BEGIN; LOCK TABLE notes; SELECT pg_sleep(1.5); COMMIT;", DB)
+        wait_for("table lock", LOCKED, 1)
+        slow = [pool.submit(status, "{notes{totalCount}}") for _ in range(12)]
+        wait_for("busy workers", BLOCKED, 4)
+        began = time.monotonic()
+        check("another user gets an answer", (send("{members{name}}", token="eve-token")[0], time.monotonic() - began < 1), (200, True))
+        check("one user holds only half of the workers", sorted(f.result() for f in slow), [200] * 4 + [429] * 8)
+        lock.result()
+
+    streams = [listen("ada-token") for _ in range(9)]
+    check("subscriptions per user", [code for _, code in streams], [200] * 8 + [429])
+    streams.append(listen("eve-token"))
+    check("another user subscribes", streams[-1][1], 200)
+    streams[0][0].close()
+    limit = time.monotonic() + 5
+    streams.append(listen("ada-token"))
+    while streams[-1][1] == 429 and time.monotonic() < limit:
+        time.sleep(0.2)
+        streams.append(listen("ada-token"))
+    check("a closed subscription frees its place", streams[-1][1], 200)
+    for s, _ in streams:
+        s.close()
+
+    answers = [send("{__typename}", token="lin-token") for _ in range(70)]
+    check("a burst and then the rate", [code for code, _ in answers[:60]] + [answers[-1][0]], [200] * 60 + [429])
+    check("rate error", answers[-1][1], {"errors": [{"message": "Too many requests", "extensions": {"code": "RATE_LIMITED"}}]})
+    try:
+        urlopen(Request(URL + "?query=%7B__typename%7D", headers={"Authorization": "Bearer lin-token"}), timeout=10)
+        wait = 0
+    except HTTPError as error:
+        wait = int(error.headers["Retry-After"])
+    check("Retry-After", wait, 1)
+    time.sleep(wait)
+    check("the user returns after Retry-After", send("{__typename}", token="lin-token")[0], 200)
+    check("other users keep their rate", send("{__typename}", token="eve-token")[0], 200)
+    server.send_signal(signal.SIGTERM)
+    check("clean shutdown", server.wait(10), 0)
+
+
+def start(binary, **settings):
+    env = dict(os.environ, PORT=str(port),
+               DATABASE_URL=f"postgres://{ROLE}:local-check@127.0.0.1:15434/{DB}?sslmode=disable", **settings)
+    server = subprocess.Popen([binary], env=env)
+    for _ in range(50):
+        try:
+            socket.create_connection(("127.0.0.1", port), 1).close()
+            break
+        except OSError:
+            time.sleep(0.1)
+    return server
 
 
 def scenarios(server):
@@ -190,8 +255,7 @@ def scenarios(server):
     # workers wait for the lock, other requests still finish quickly.
     with ThreadPoolExecutor(8) as pool:
         lock = pool.submit(psql, "BEGIN; LOCK TABLE notes; SELECT pg_sleep(7); COMMIT;", DB)
-        wait_for("table lock", "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation "
-                 "WHERE c.relname = 'notes' AND l.mode = 'AccessExclusiveLock' AND l.granted", 1)
+        wait_for("table lock", LOCKED, 1)
         began = time.monotonic()
         slow = [pool.submit(send, "{notes{totalCount}}") for _ in range(7)]
         wait_for("blocked queries", BLOCKED, 7)
@@ -224,8 +288,7 @@ def scenarios(server):
     # once, and shutdown must still answer everything that was accepted.
     with ThreadPoolExecutor(81) as pool:
         lock = pool.submit(psql, "BEGIN; LOCK TABLE notes; SELECT pg_sleep(3); COMMIT;", DB)
-        wait_for("table lock", "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation "
-                 "WHERE c.relname = 'notes' AND l.mode = 'AccessExclusiveLock' AND l.granted", 1)
+        wait_for("table lock", LOCKED, 1)
         flood = [pool.submit(status, "{notes{totalCount}}") for _ in range(80)]
         wait_for("busy workers", BLOCKED, 8)
         limit = time.monotonic() + 2
@@ -260,15 +323,10 @@ with tempfile.TemporaryDirectory() as folder:
             digest = hashlib.sha256(token.encode()).hexdigest()
             seed += f"INSERT INTO sessions VALUES ('{digest}', '{member}', now() + interval '{life}');"
         psql(seed, DB)
-        env = dict(os.environ, PORT=str(port),
-                   DATABASE_URL=f"postgres://{ROLE}:local-check@127.0.0.1:15434/{DB}?sslmode=disable")
-        server = subprocess.Popen([binary], env=env)
-        for _ in range(50):
-            try:
-                socket.create_connection(("127.0.0.1", port), 1).close()
-                break
-            except OSError:
-                time.sleep(0.1)
+        server = start(binary, USER_PER_MINUTE="60")
+        limits(server)
+        # The rest overloads the whole server with the requests of one member.
+        server = start(binary, USER_RUNNING="1000", USER_PER_MINUTE="0")
         scenarios(server)
     finally:
         if server and server.poll() is None:

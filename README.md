@@ -138,7 +138,8 @@ Every error in a GraphQL response has a code in `extensions.code`. Clients shoul
 | `NOT_FOUND` | `NOT_FOUND` | No such row, or none that the caller may change |
 | `CONFLICT` | `CONFLICT` | A database constraint refused the write |
 | `LIMIT_EXCEEDED` | `LIMIT_EXCEEDED` | The request is too large or too expensive |
-| `UNAVAILABLE` | `UNAVAILABLE` | Too many subscriptions at the moment |
+| `RATE_LIMITED` | `RATE_LIMITED` | This user has too many requests or subscriptions |
+| `UNAVAILABLE` | `UNAVAILABLE` | Too many subscriptions or users at the moment |
 | `DATABASE_ERROR` | `DATABASE_ERROR` | A database statement failed |
 | `TRANSACTION_FAILED` | `TRANSACTION_FAILED` | The transaction failed, and the writes may or may not be stored |
 | `INTERNAL_SERVER_ERROR` | `INTERNAL` | A defect in the server, such as a null for a non-null field |
@@ -638,7 +639,7 @@ layer Api(registry: graft.Registry): http.App {
 - Refused requests list every problem as `{"errors":[{"message":"...","locations":[...],"extensions":{"code":"..."}}]}`, with the [codes above](#error-codes). Messages come from `QueryError.message` and name only client input and schema elements. Blood's HTTP server answers damaged, oversized and excess requests itself, in plain text.
 - Requiring JSON makes browsers send a CORS preflight before a cross-site POST. The endpoint adds no CORS headers. Use `http.Request.cors_preflight` and `apply_cors` if browsers on other origins need access.
 - Responses carry `Cache-Control: no-store` because they depend on the caller.
-- The HTTP server limits bodies to 1 MiB by default. Graft's limits on documents, variables and execution still apply. Add rate limits and resolver timeouts in your application.
+- The HTTP server limits bodies to 1 MiB by default. Graft's limits on documents, variables and execution still apply. Add [limits for each user](#limits-for-each-user), and resolver timeouts in your application.
 - `http.serve` binds to loopback. Blood's TLS is unaudited, so terminate HTTPS in a reverse proxy.
 
 ### Parallel requests
@@ -662,7 +663,7 @@ Provide it with `std.tasks.PoolTasks` and `graft.http.WorkerEndpoint("/graphql")
 - Requests share only what the layer captures, and Blood refuses to compile a capture that is unsafe to share. A `graft.Registry` is refused because its codecs hold function pointers. Build it inside `handle`, and once at startup to report a schema error early. The notes schema takes about 14 microseconds. The cost grows with the schema.
 - On a signal the server stops accepting connections and gives open requests `drain_ms` to finish.
 - To serve other paths too, write your own `http.Exchange` and register GraphQL with `worker_routes`.
-- Workers are shared by all callers, so one caller's slow queries can occupy all of them. Add per-user limits in your application.
+- Workers are shared by all callers, so one caller's slow queries can occupy all of them unless you set [limits for each user](#limits-for-each-user).
 
 [Tests](pkg/graft_http/endpoint_tests.blood) cover the protocol rules and check that damaged requests always get a response. A [socket test](pkg/graft_http/serve_tests.blood) covers slow requests, overload and shutdown.
 
@@ -716,6 +717,49 @@ Provide `graft.http.Streams.Threads(graft.http.StreamConfig {})` before it, and 
 - For your own `http.Exchange`, forward `pull` and `on_close` as `StreamEndpoint` does.
 
 [Socket tests](pkg/graft_http/stream_tests.blood) cover the protocol, slow clients and shutdown. `python3 tools/check-streams.py` drives the example server with thousands of clients that leave at awkward moments.
+
+### Limits for each user
+
+[`graft.http.UserQuota`](pkg/graft_http/quota.blood) keeps one user from taking every worker, stream or statement. Wrap the work of a signed-in user in `limited`, and in `limited_stream` for subscriptions:
+
+```blood
+fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+    let .Some(user) = sign_in(req, token) else { return .Reply(unauthorized()) }
+    let .Ok(registry) = try Board.schema() else { return .Reply(http.Response.status(500)) }
+    if graft.http.start(registry, meta, req) is .Some(outcome) { return outcome }
+    let answer = graft.http.limited(user) {
+        provide { graft.Unrestricted, Board.Session(user), Board.Routes } { graft.http.respond(registry, req) }
+    }
+    .Reply(answer)
+}
+
+fn stream(meta: http.RequestMeta, req: http.Request, out: graft.http.EventStream) {
+    // Sign in as before.
+    graft.http.limited_stream(user, out) {
+        provide { graft.Unrestricted, Board.Session(user), Board.Routes, Board.Streams } { graft.http.stream(registry, req, out) }
+    }
+}
+```
+
+Provide `graft.http.UserQuota.Memory(graft.http.UserLimits {})` once, before the handler.
+
+| `UserLimits` | Default | Limits |
+|---|---|---|
+| `running` | 4 | Requests of one user that run at once. Keep it below the number of workers. |
+| `streams` | 8 | Open subscriptions of one user |
+| `per_minute` | 600 | Requests and new subscriptions per minute, on average. 0 turns this off. |
+| `burst` | 60 | How many of those may come at once after a pause |
+| `users` | 10,000 | Users remembered at a time, which bounds the memory |
+
+- A user over a limit gets `429` with `Retry-After` and the code `RATE_LIMITED`. Refused requests do not count towards the rate.
+- Requests are refused, not queued, because a waiting request would hold a worker.
+- The user is any text that identifies the caller. Use the account and not the token, or a second session doubles the limits.
+- Signing in happens before the limits apply. Limit failed sign-ins in your reverse proxy.
+- One request can still be expensive. `graft.Limits` bounds that.
+- After a client leaves, its subscription counts until the source notices, usually within a second.
+- **Each server process counts for itself.** Implement `UserQuota` over a shared store for limits across processes.
+
+[Tests](pkg/graft_http/quota_tests.blood) cover the counting. [check-server.py](tools/check-server.py) checks that one member of the [notes server](#postgresql-example-server) cannot hold up another.
 
 ## Generated PostgreSQL graphs
 
@@ -1005,13 +1049,14 @@ DATABASE_URL='postgres://notes_app:choose-one@127.0.0.1/app?sslmode=disable' blo
 `PORT` defaults to 8080. Issue sessions from your own sign-in flow.
 
 - Eight workers with one pooled connection each run requests in [parallel](#parallel-requests), and 56 more can wait. Each statement ends after five seconds, so a blocked query cannot hold a worker for long.
+- Each member has [limits](#limits-for-each-user): four requests at once, 8 subscriptions and 600 requests per minute. Set `USER_RUNNING`, `USER_STREAMS` and `USER_PER_MINUTE` to change them.
 - The pool probes idle connections before reuse, so requests recover after PostgreSQL restarts.
 - Notes use [cursor pages](#filters-sorting-and-cursors) and can be filtered and sorted. Notes can be filtered by their author, and members by their notes. Members can be found by email only by administrators.
 - `subscription { noteChanged { action id row { title } } }` sends [live updates](#live-postgresql-updates) of the tenant's notes, from every server process. Up to 64 streams share four more connections, so they cannot take those of requests. One more connection listens.
 - A stream looks its session up again every five seconds. It ends if the session was revoked or the member's role changed.
 - The session [assigns](#write-permissions) the tenant and author of each new note. Clients cannot send either one.
 
-[Offline tests](examples/notes/main_tests.blood) cover sign-in, email filters and policy denials. The [live check](tools/check-server.py) starts the server against a temporary database and role in the [disposable PostgreSQL](#live-postgresql-checks). It covers cross-tenant access, cursor pages, rollback, concurrent requests, blocked queries, overload, dropped connections and shutdown. The [live update check](tools/check-live.py) runs two server processes and covers policies per subscriber, rollback, forged notifications, revoked sessions, 64 streams, and lost and silent connections.
+[Offline tests](examples/notes/main_tests.blood) cover sign-in, email filters and policy denials. The [live check](tools/check-server.py) starts the server against a temporary database and role in the [disposable PostgreSQL](#live-postgresql-checks). It covers cross-tenant access, cursor pages, rollback, concurrent requests, limits per member, blocked queries, overload, dropped connections and shutdown. The [live update check](tools/check-live.py) runs two server processes and covers policies per subscriber, rollback, forged notifications, revoked sessions, 64 streams, and lost and silent connections.
 
 ```sh
 python3 tools/check-server.py

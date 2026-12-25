@@ -100,15 +100,20 @@ graft.http.Status Codes SHOULD: oversized requests are 413, 414 and 431
 graft.http.Status Codes SHOULD: parameters of the wrong shape are 422
 graft.http.Status Codes SHOULD: variables that cannot be coerced are 422
 graft.http.Validation SHOULD: an invalid document is 422 with every error
+graft.http.a burst is followed by the average rate
 graft.http.a client that reads late holds up nobody and misses nothing
 graft.http.a place is freed when the client left before its stream was collected
+graft.http.a refusal is a GraphQL error and the place is free after the answer
 graft.http.access denial maps to 403 without resolver calls
 graft.http.atomic endpoint rolls back and hides commit failures
 graft.http.damaged requests always get a response
+graft.http.extreme limits neither trap nor let everything through
 graft.http.interrupted topics end every subscriber after its waiting events
 graft.http.media types are negotiated in both directions
 graft.http.only a client that names event streams accepts them
+graft.http.only idle users are forgotten when all places are taken
 graft.http.request errors use the recommended status codes before any resolver
+graft.http.running requests and streams count separately for each user
 graft.http.slow requests leave the server responsive and overload is refused
 graft.http.stopping the server ends open subscriptions without completing them
 graft.http.subscriptions are refused with 422 before anything runs

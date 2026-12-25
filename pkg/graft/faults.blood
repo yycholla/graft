@@ -20,6 +20,8 @@ pub const NOT_FOUND: str = "NOT_FOUND"
 pub const CONFLICT: str = "CONFLICT"
 /// The request is too large or too expensive.
 pub const LIMIT_EXCEEDED: str = "LIMIT_EXCEEDED"
+/// This user sends too many requests. Trying again later helps.
+pub const RATE_LIMITED: str = "RATE_LIMITED"
 /// The server cannot do this at the moment. Trying again later can help.
 pub const UNAVAILABLE: str = "UNAVAILABLE"
 /// The database refused or did not answer.

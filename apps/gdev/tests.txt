@@ -342,13 +342,18 @@ graphed.pg.only objects with a topic are forwarded
 graphed.plain relationship lists accept a limit
 graphed.postgres resolver keeps driver failures private
 graphed.refused arguments never reach SQL
+graphed.refused relationship filters never reach SQL
 graphed.refused relationship pages read no rows
+graphed.registration checks where filters lead
+graphed.related rows are filtered with their own policy and soft delete
+graphed.relationship filters describe one and many
 graphed.relationship pages share the root's page type
 graphed.scope cannot be widened by an OR filter or empty policy
 graphed.service batches SQL and never emits hidden join keys
 graphed.shared root batches preserve public policy rows and enforce child field denial
 graphed.single object requires exactly one row
 graphed.skipped root and relationship fragments avoid database work
+graphed.totalCount repeats a relationship filter
 graphed.unlisted write inputs fail before SQL
 graphed.update and delete stay inside the read scope
 graphed.update keeps omitted columns and rejects null for required ones

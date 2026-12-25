@@ -705,7 +705,8 @@ The [complete MoncuraHR example](tools/pg.blood.in) includes the row definitions
 | `kind` | Defaults to `uuid`. Use `text` for text columns or `integer` for i32/i64 keys. Optional keys are supported. |
 | `through`, `via`, `target` | Join a schema-qualified bridge table on its `via` column and the target table's `target` column (default `id`). Mark the bridge result key with `@PgModel(joined: true, column: "user_id")`. |
 | `order` | Comma-separated target SQL columns, default `id`. Prefix a descending column with `-`. |
-| `filter`, `column` | Generate one optional Boolean filter on a root. The SQL column need not be part of the projection. Cannot be combined with column filters on the same model. |
+| `filterable: true` | Let filters on the owner follow this relationship. See [Filters on related rows](#filters-on-related-rows). |
+| `filter`, `column` | Generate one optional Boolean filter on a root. The SQL column need not be part of the projection. Cannot be combined with other filters on the same model. |
 
 Set `@PgModel(deleted: "deleted_at", ...)` on a row to exclude soft-deleted targets on both root and relationship reads. Registration checks owners, projected keys, key types, identifiers and field collisions before database access. It cannot verify physical database columns, foreign keys or access policies.
 
@@ -747,6 +748,34 @@ Columns opt in on the model. Every root and `many` relationship of that model th
 - Nulls come last in ascending and first in descending order, as in PostgreSQL.
 - Filters on a relationship apply to every parent.
 
+#### Filters on related rows
+
+Mark a relationship `filterable: true` to use the related model's filter inside the owner's:
+
+```blood
+@PgGraph(owner: "NoteRow", parent: "authorId", filterable: true) pub author: MemberRow,
+```
+
+```graphql
+{
+  notes(filter: { author: { name: { eq: "Ada" } } }) { items { title } }
+  members(filter: { notes: { some: { title: { contains: "plan" } } } }) { name }
+}
+```
+
+| Relationship | Condition |
+|---|---|
+| One row | The filter itself. It holds if the related row exists and matches. `author: {}` only asks that it exists, and `not: { author: {} }` that it does not. |
+| `many` | `some`, `every` and `none` of the related rows match. `every` and `none` also hold without any rows. |
+
+- Conditions see only rows that a read would return, so `SqlAccess.rows` and soft deletes of the related model apply. A hidden row counts as missing.
+- **`SqlAccess.queryable` is asked for the relationship and for every column inside.** It receives the owner's model and the GraphQL field name, then the related model and its column. `select_field` is not asked.
+- Filters can follow several relationships in a row, including ones through a bridge table. One filter may use 10 relationships, because each can cost a scan of the related table. They count towards the 100 conditions too.
+- The key columns need types that PostgreSQL can compare without a cast, such as `uuid` with `uuid`.
+- Index the related key. With 1,000 members and 300,000 notes, finding the notes of a named author took 0.6 ms, and finding members without notes took 2.8 ms. Inside `or`, a relationship cannot narrow the rows to read, and counting such notes took 146 ms.
+
+#### Cursors
+
 Cursor pages follow the [Relay connection specification](https://relay.dev/graphql/connections.htm). Name the page type `…Connection` if your client is Relay.
 
 - The model needs a `key: true` column. Generated orders end with the key, so pages neither repeat nor skip rows that stay unchanged.
@@ -776,7 +805,7 @@ pub memberNotes: NoteRow,
 - A paged field, including a list given `limit` or `offset`, reads at most 100,000 rows for all parents together. Beyond that it reports `Too many rows. Ask for smaller pages`.
 - Index the key together with the order, such as `(author_id, created_at DESC, id)`. PostgreSQL then reads only the start of each list. For 100 members with 3,000 notes each, the statement for five notes per member took 1.5 ms, and reading the full lists took 213 ms. Counting still visits every matching row, and took 340 ms.
 
-[Offline tests](pkg/graphed/arrange_tests.blood) check the generated SQL and refusals, also for [relationships](pkg/graphed/related_pages_tests.blood). The [live tests](tools/queries.blood.in) page through every order in both directions, across nulls and ties, and compare the results with plain SQL. They run with [check-writes.sh](#behavior).
+[Offline tests](pkg/graphed/arrange_tests.blood) check the generated SQL and refusals, also for [relationship pages](pkg/graphed/related_pages_tests.blood) and [relationship filters](pkg/graphed/related_filter_tests.blood). The [live tests](tools/queries.blood.in) page through every order in both directions, across nulls and ties, and compare the results with plain SQL. They compare filters on related rows in the same way, with and without a policy that hides some of them. They run with [check-writes.sh](#behavior).
 
 ## Generated PostgreSQL writes
 
@@ -921,7 +950,7 @@ DATABASE_URL='postgres://notes_app:choose-one@127.0.0.1/app?sslmode=disable' blo
 
 - Eight workers with one pooled connection each run requests in [parallel](#parallel-requests), and 56 more can wait. Each statement ends after five seconds, so a blocked query cannot hold a worker for long.
 - The pool probes idle connections before reuse, so requests recover after PostgreSQL restarts.
-- Notes use [cursor pages](#filters-sorting-and-cursors) and can be filtered and sorted. Members can be found by email only by administrators.
+- Notes use [cursor pages](#filters-sorting-and-cursors) and can be filtered and sorted. Notes can be filtered by their author, and members by their notes. Members can be found by email only by administrators.
 - `subscription { noteChanged { action id row { title } } }` sends [live updates](#live-postgresql-updates) of the tenant's notes, from every server process. Up to 64 streams share four more connections, so they cannot take those of requests. One more connection listens.
 - A stream looks its session up again every five seconds. It ends if the session was revoked or the member's role changed.
 - The session [assigns](#write-permissions) the tenant and author of each new note. Clients cannot send either one.

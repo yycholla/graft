@@ -4,9 +4,9 @@ namespace graphed
 priv fn child_rows(rows: Vec<(i64, i64)>) -> sql.Rows {
     let items: Vec<sql.Record> = []
     for (parent, id) in rows {
-        items.push(sql.Record { vals: [.Int(id), .Text("B$id"), .Null, .Null, .Null, .Text("o"), .Int(1), .Text("[null,$id]"), .Int(parent)] })
+        items.push(sql.Record { vals: [.Int(id), .Text("B$id"), .Null, .Null, .Null, .Text("o"), .Int(1), .Null, .Text("[null,$id]"), .Int(parent)] })
     }
-    sql.Rows { columns: ["id", "title", "rating", "level", "added", "ownerId", "shelf", "#cursor", "#parent"], items }
+    sql.Rows { columns: ["id", "title", "rating", "level", "added", "ownerId", "shelf", "nextId", "#cursor", "#parent"], items }
 }
 
 priv fn shelf_rows(shelves: Vec<i64>) -> sql.Rows {
@@ -14,9 +14,9 @@ priv fn shelf_rows(shelves: Vec<i64>) -> sql.Rows {
     let id: i64 = 0
     for shelf in shelves {
         id += 1
-        items.push(sql.Record { vals: [.Int(id), .Text("B$id"), .Null, .Null, .Null, .Text("o"), .Int(shelf)] })
+        items.push(sql.Record { vals: [.Int(id), .Text("B$id"), .Null, .Null, .Null, .Text("o"), .Int(shelf), .Null] })
     }
-    sql.Rows { columns: ["id", "title", "rating", "level", "added", "ownerId", "shelf"], items }
+    sql.Rows { columns: ["id", "title", "rating", "level", "added", "ownerId", "shelf", "nextId"], items }
 }
 
 priv fn total_rows(rows: Vec<(i64, i64)>) -> sql.Rows {

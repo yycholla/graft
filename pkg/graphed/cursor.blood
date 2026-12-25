@@ -396,7 +396,7 @@ priv struct Total {
 
 /// Counts the rows behind pages of one field, only when a query selects
 /// `totalCount`. Pages of a relationship take one statement together.
-pub fn count_route<T: PgModel + graft.Object>(spec: PgGraphAttrs, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> needs { sql.Db, SqlAccess } fails { sql.Error } {
+pub fn count_route<T: PgModel + graft.Object + sql.Row, G: PgGraph>(spec: PgGraphAttrs, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> needs { sql.Db, SqlAccess } fails { sql.Error } {
     if parents.is_empty() { return [] }
     let t = arranged<T>()
     let filter = parents[0].get(FILTER) ?? .Null
@@ -406,9 +406,9 @@ pub fn count_route<T: PgModel + graft.Object>(spec: PgGraphAttrs, parents: Vec<s
     }
     let clause = sql"TRUE"
     if filter != .Null {
-        let left = CONDITIONS
+        let left = Budget {}
         // The page already accepted this filter.
-        let .Ok(value) = try filter_sql(t, filter, mut left) else { fail .Usage }
+        let .Ok(value) = try filter_sql(t, PgGraph.pg_edges<G>(), filter, mut left) else { fail .Usage }
         clause = move value
     }
     let deleted = PgModel.pg_deleted<T>()

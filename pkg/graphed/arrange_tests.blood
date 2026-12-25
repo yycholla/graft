@@ -10,6 +10,7 @@ pub struct BookRow {
     @graft.Object(scalar: "DateTime") @PgModel(filter: true, sort: true, format: "utc") pub added: Option<str>,
     @PgModel(column: "owner_id", format: "text", filter: true) pub ownerId: str,
     @graft.Object(expose: true) pub shelf: i32,
+    @PgModel(column: "next_id") pub nextId: Option<i64>,
 }
 
 // Books that another book links to through a bridge table.
@@ -24,12 +25,14 @@ pub struct SequelRow {
 pub struct BookGraph {
     @PgGraph(page: "BookConnection", cursors: true, order: "-shelf") pub books: BookRow,
     @PgGraph(name: "shelf", order: "title,book_id") pub allBooks: BookRow,
-    @PgGraph(owner: "BookRow", parent: "id", result: "id", kind: "integer", many: true, name: "copies", order: "book_id") pub copies: BookRow,
-    @PgGraph(owner: "BookRow", parent: "shelf", result: "shelf", kind: "integer", many: true, page: "BookConnection", cursors: true, name: "siblings", order: "-rating")
+    @PgGraph(owner: "BookRow", parent: "id", result: "id", kind: "integer", many: true, name: "copies", order: "book_id", filterable: true) pub copies: BookRow,
+    @PgGraph(owner: "BookRow", parent: "shelf", result: "shelf", kind: "integer", many: true, page: "BookConnection", cursors: true, name: "siblings", order: "-rating", filterable: true)
     pub siblings: BookRow,
     @PgGraph(owner: "BookRow", parent: "id", result: "fromId", kind: "integer", many: true, page: "SequelPage", name: "sequels", order: "book_id",
-        through: "public.book_links", via: "to_id", target: "book_id")
+        through: "public.book_links", via: "to_id", target: "book_id", filterable: true)
     pub sequels: SequelRow,
+    @PgGraph(owner: "SequelRow", parent: "id", kind: "integer", filterable: true) pub book: BookRow,
+    @PgGraph(owner: "BookRow", parent: "nextId", kind: "integer", filterable: true) pub next: BookRow,
 }
 
 // The owner of a book is private.
@@ -48,9 +51,9 @@ priv fn book_schema() -> graft.Registry fails { graft.SchemaError } {
 priv fn book_rows(count: i64, place: str) -> sql.Rows {
     let items: Vec<sql.Record> = []
     for i in 0..count {
-        items.push(sql.Record { vals: [.Int(i), .Text("B$i"), .Null, .Null, .Null, .Text("o"), .Int(1), .Text(place.replace("#", "$i"))] })
+        items.push(sql.Record { vals: [.Int(i), .Text("B$i"), .Null, .Null, .Null, .Text("o"), .Int(1), .Null, .Text(place.replace("#", "$i"))] })
     }
-    sql.Rows { columns: ["id", "title", "rating", "level", "added", "ownerId", "shelf", "#cursor"], items }
+    sql.Rows { columns: ["id", "title", "rating", "level", "added", "ownerId", "shelf", "nextId", "#cursor"], items }
 }
 
 priv fn last_statement() -> (str, Vec<sql.Val>) needs { sql.RecorderCtrl } {

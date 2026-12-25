@@ -21,17 +21,20 @@ pub struct PgGraphAttrs {
     pub order: str = "id",
     pub filter: str = "",
     pub column: str = "",
+    pub filterable: bool = false,
 }
 
 @deriver(graphed.derive_graph, attrs: graphed.PgGraphAttrs, outputs: ["default", "layer {T}.Routes", "layer {T}.Streams"], uses: [
     graphed.pg_route, graphed.register_graph_with_root, graphed.load_route, graft.properties, graphed.PgRoutes, sql.Db, graphed.PgGraphAttrs, graphed.SqlAccess, graphed.register_graph_with_leaves,
     graphed.write_route, graphed.SqlWrite,
     graft.EventSource, graphed.open_watch, graphed.next_change, graphed.close_watch, graft.Topics, graphed.SqlWatch, graft.Access, graphed.unknown_watch, graphed.no_change,
-    graphed.count_route, graphed.pages_of,
+    graphed.count_route, graphed.pages_of, graphed.pg_edge,
 ])
 pub trait PgGraph {
     fn pg_schema() -> graft.Registry fails { graft.SchemaError }
     fn pg_schema_with(move codecs: Vec<graft.ScalarCodec>, enums: Vec<graft.EnumType>) -> graft.Registry from { codecs } fails { graft.SchemaError }
+    /// The relationships that filters can follow.
+    fn pg_edges() -> Vec<PgEdge>
 }
 
 @budget(max_steps: 1000000)
@@ -68,7 +71,9 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let field = std.meta.param(mut b, 1)
     let args = std.meta.param(mut b, 2)
     let parents = std.meta.param(mut b, 3)
+    let model = std.meta.named_ty(mut b, s.target)
     let routes: Vec<std.meta.Expr> = []
+    let edges: Vec<std.meta.Expr> = []
     let dispatch: std.meta.Expr = quote { $(s.uses[3])($field, $parents) }
     // The parameters of EventSource. A stream id also tells which field it serves.
     let opened = std.meta.param(mut b, 0)
@@ -135,7 +140,11 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         let order = std.meta.attr_str(a, "order", "id")?
         let filter = std.meta.attr_str(a, "filter", "")?
         let column = std.meta.attr_str(a, "column", "")?
+        let filterable = std.meta.attr_bool(a, "filterable")?
         let root = source == query
+        if root && filterable {
+            return .Refuse { field: f.name.clone(), reason: "filterable belongs on a relationship" }
+        }
         if root && (parent != "" || many || required || through != "" || result != "id" || kind != "uuid") {
             return .Refuse { field: f.name.clone(), reason: "relationship options require an owner" }
         }
@@ -157,15 +166,19 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         let config: std.meta.Expr = quote { $(s.uses[6]) {
             query: $query, owner: $source, name: $name, page: $page, cursors: $cursors, parent: $parent, result: $result,
             many: $many, required: $required, kind: $kind, through: $through,
-            via: $via, target: $target, order: $order, filter: $filter, column: $column,
+            via: $via, target: $target, order: $order, filter: $filter, column: $column, filterable: $filterable,
         } }
         let route: std.meta.Expr = quote { $(s.uses[0])::<$(f.ty)>($config) }
         routes.push(route)
-        let call: std.meta.Expr = quote { $(s.uses[2])::<$(f.ty)>($config, $args, $parents)? }
+        if filterable {
+            let edge: std.meta.Expr = quote { $(s.uses[22])::<$(f.ty)>($config) }
+            edges.push(edge)
+        }
+        let call: std.meta.Expr = quote { $(s.uses[2])::<$(f.ty), $model>($config, $args, $parents)? }
         dispatch = quote { if $owner == $source && $field == $name { $call } else { $dispatch } }
         if cursors || (!root && page != "") {
             // Several fields can share a page type, so a page names its own.
-            let count: std.meta.Expr = quote { $(s.uses[20])::<$(f.ty)>($config, $parents)? }
+            let count: std.meta.Expr = quote { $(s.uses[20])::<$(f.ty), $model>($config, $parents)? }
             dispatch = quote { if $owner == $page && $field == "totalCount" && $(s.uses[21])($config, $parents) { $count } else { $dispatch } }
         }
     }
@@ -173,7 +186,7 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let codecs = std.meta.param(mut b, 0)
     let enums = std.meta.param(mut b, 1)
     let configured: std.meta.Expr = quote { $(s.uses[8])($query, [..$routes], move $codecs, $enums)? }
-    let model = std.meta.named_ty(mut b, s.target)
+    let related: std.meta.Expr = quote { [..$edges] }
     let db = std.meta.named_ty(mut b, s.uses[5])
     let access = std.meta.named_ty(mut b, s.uses[7])
     let needs: Vec<std.meta.Ty> = [db, access]
@@ -191,6 +204,7 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         .Impl { trait_def: s.trait_def, self_type: model, fns: [
             std.meta.ImplFn { name: "pg_schema", overflow: .Default, body: schema },
             std.meta.ImplFn { name: "pg_schema_with", overflow: .Default, body: configured },
+            std.meta.ImplFn { name: "pg_edges", overflow: .Default, body: related },
         ] },
         .Layer { name: "${info.name}.Routes", params: [], needs, target: .Some(s.uses[4]), ops: [
             std.meta.ImplFn { name: "load", overflow: .Default, body: dispatch },
@@ -241,7 +255,7 @@ priv fn valid_join(spec: PgGraphAttrs) -> bool {
     path.len() == 2 && pg_ident(path[0]) && pg_ident(path[1]) && pg_ident(spec.via) && pg_ident(spec.target)
 }
 
-priv fn graph_root(route: PgRoute, mut types: Vec<graft.ObjectType>, mut inputs: Vec<graft.InputObject>) -> graft.Field {
+priv fn graph_root(route: PgRoute, routes: Vec<PgRoute>, mut types: Vec<graft.ObjectType>, mut inputs: Vec<graft.InputObject>) -> graft.Field {
     let spec = route.spec
     let items = graft.TypeRef { name: route.model.name.clone(), required: true }.list(true)
     let ty = if spec.page != "" { page_type(route, mut types) } else { items }
@@ -253,7 +267,7 @@ priv fn graph_root(route: PgRoute, mut types: Vec<graft.ObjectType>, mut inputs:
         ] })
         field.args.push(graft.Input { name: "filter", ty: graft.TypeRef { name } })
     }
-    arrange_args(route, mut field, mut inputs)
+    arrange_args(route, routes, mut field, mut inputs)
     field
 }
 
@@ -278,7 +292,7 @@ pub fn register_graph_with_leaves(query: str, routes: Vec<PgRoute>, move codecs:
         let route = routes[i]
         let spec = route.spec
         if spec.query != query || (try order_terms(spec.order)).is_err() || !valid_join(spec) ||
-            (spec.filter != "" && !pg_ident(spec.column)) || !arranges(route) ||
+            (spec.filter != "" && !pg_ident(spec.column)) || !arranges(route, routes) ||
             route.joined != (spec.through != "") {
             fail .InvalidRoute { owner: spec.owner.clone(), field: spec.name.clone() }
         }
@@ -304,7 +318,7 @@ pub fn register_graph_with_leaves(query: str, routes: Vec<PgRoute>, move codecs:
                 if item.name == change.name { known = true }
             }
             if !known { types.push(move change) }
-        } else if spec.owner == spec.query { root.fields.push(graph_root(route, mut types, mut inputs)) }
+        } else if spec.owner == spec.query { root.fields.push(graph_root(route, routes, mut types, mut inputs)) }
         let model = route.model
         if models.lookup(model.name) is .Some(prev) {
             if routes[prev].model_path != route.model_path {
@@ -352,7 +366,7 @@ pub fn register_graph_with_leaves(query: str, routes: Vec<PgRoute>, move codecs:
             if spec.many {
                 if spec.page != "" { edge.ty = page_type(route, mut types) }
                 edge.args = page_args(spec.cursors)
-                arrange_args(route, mut edge, mut inputs)
+                arrange_args(route, routes, mut edge, mut inputs)
             }
             obj.fields.push(move edge)
         }
@@ -385,17 +399,19 @@ pub fn register_graph_with_leaves(query: str, routes: Vec<PgRoute>, move codecs:
     })?
 }
 
-pub fn load_route<T: PgModel + sql.Row + std.Json + graft.Object>(spec: PgGraphAttrs, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> needs { sql.Db, SqlAccess } fails { sql.Error } {
+pub fn load_route<T: PgModel + sql.Row + std.Json + graft.Object, G: PgGraph>(spec: PgGraphAttrs, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> needs { sql.Db, SqlAccess } fails { sql.Error } {
     let deleted = PgModel.pg_deleted<T>()
     let predicate = sql"TRUE"
     if deleted != "" { predicate = sql"t.${sql.ident(deleted)} IS NULL" }
     let target = arranged<T>()
-    let arrangement = match (try arrange(target, spec, args)) {
+    // Only filters need the other models.
+    let edges: Vec<PgEdge> = if (args.get("filter") ?? .Null) == .Null { [] } else { PgGraph.pg_edges<G>() }
+    let arrangement = match (try arrange(target, edges, spec, args)) {
         .Ok(value) => value,
         .Err(.Refused { message }) => {
             return Vec.filled<Result<std.json.Value, str>>(if spec.owner == spec.query { 1 } else { parents.len() }, .Err(message.clone()))
         },
-        .Err(.InvalidOrder) => fail .Usage,
+        .Err(.InvalidGraph) => fail .Usage,
     }
     let order = order_sql(arrangement.terms, false, (args.get("orderBy") ?? .Null) != .Null)
     if spec.owner == spec.query {

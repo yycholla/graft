@@ -155,6 +155,14 @@ def scenarios(server):
     check("a cursor does not cross tenants", send(page, {"a": one["pageInfo"]["endCursor"]}, "eve-token")[1]["data"]["notes"]["items"], [])
     who = '{members(filter:{email:{containsInsensitive:"lin@"}}){name}}'
     check("email filter", (send(who)[1]["data"], send(who, token="root-token")[1]["data"]), (None, {"members": [{"name": "Lin"}]}))
+    by = '{notes(filter:{author:{name:{eq:"%s"}}}){totalCount}}'
+    check("notes by author name", [send(by % name)[1]["data"]["notes"]["totalCount"] for name in ("Ada", "Eve", "Nobody")],
+          [count(f"author_id = '{ADA}' AND deleted_at IS NULL"), 0, 0])
+    who = '{notes(filter:{author:{email:{containsInsensitive:"ada@"}}}){totalCount}}'
+    check("email filter through notes", send(who)[1]["errors"][0]["message"], "Forbidden")
+    check("members without notes", send('{members(filter:{notes:{none:{}}}){name}}')[1]["data"],
+          {"members": [{"name": name} for name in psql("SELECT name FROM members m WHERE tenant_id = 1 AND NOT EXISTS "
+                                                       "(SELECT 1 FROM notes WHERE author_id = m.id AND deleted_at IS NULL) ORDER BY name", DB).split()]})
     psql("DELETE FROM notes WHERE title LIKE 'Page %'", DB)
 
     many = "{%s}" % " ".join(f"a{n}:members(offset:{n}){{id}}" for n in range(100))

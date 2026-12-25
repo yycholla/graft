@@ -182,3 +182,79 @@ test "live generated relationship pages match plain SQL" {
         }
     }
 }
+
+// Can hide every third book, also from conditions on related rows.
+priv layer HiddenShelf(hidden: bool): graft.Access, SqlAccess {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+    fn rows(model: str) -> RowScope { if hidden { .Where { predicate: sql"t.shelf <> 1" } } else { .All } }
+}
+
+// Books b that belong to the outer book t. `seen` limits them further.
+priv fn related_conditions(seen: str) -> Vec<(str, str)> {
+    let next = "FROM books b WHERE b.book_id = t.next_id AND b.deleted_at IS NULL AND $seen"
+    let near = "FROM books b WHERE b.shelf = t.shelf AND b.deleted_at IS NULL AND $seen"
+    let linked = "FROM books b JOIN book_links l ON l.to_id = b.book_id WHERE l.from_id = t.book_id AND b.deleted_at IS NULL AND $seen"
+    [
+        ("{next:{}}", "EXISTS (SELECT 1 $next)"),
+        ("{not:{next:{}}}", "NOT EXISTS (SELECT 1 $next)"),
+        ("{next:{rating:{gte:1}}}", "EXISTS (SELECT 1 $next AND b.rating >= 1)"),
+        ("{next:{level:{isNull:true}}}", "EXISTS (SELECT 1 $next AND b.level IS NULL)"),
+        ("{or:[{next:{title:{eq:\"Book 2\"}}},{title:{eq:\"Book 1\"}}]}", "(EXISTS (SELECT 1 $next AND b.title = 'Book 2') OR t.title = 'Book 1')"),
+        ("{siblings:{some:{title:{contains:\"%_\"}}}}", "EXISTS (SELECT 1 $near AND b.title LIKE '100%')"),
+        ("{siblings:{none:{title:{contains:\"%_\"}}}}", "NOT EXISTS (SELECT 1 $near AND b.title LIKE '100%')"),
+        ("{sequels:{some:{}}}", "EXISTS (SELECT 1 $linked)"),
+        ("{sequels:{none:{}}}", "NOT EXISTS (SELECT 1 $linked)"),
+        ("{sequels:{every:{id:{gt:\"9\"}}}}", "NOT EXISTS (SELECT 1 $linked AND b.book_id <= 9)"),
+        ("{sequels:{some:{},every:{id:{gt:\"5\"}},none:{id:{eq:\"40\"}}}}",
+            "EXISTS (SELECT 1 $linked) AND NOT EXISTS (SELECT 1 $linked AND b.book_id <= 5) AND NOT EXISTS (SELECT 1 $linked AND b.book_id = 40)"),
+        // Unknown does not match, so a book without a rating breaks `every`.
+        ("{sequels:{every:{book:{rating:{lt:9}}}}}", "NOT EXISTS (SELECT 1 $linked AND b.rating IS NULL)"),
+    ]
+}
+
+test "live generated queries filter by related rows" {
+    provide { std.sys.Host } {
+        let r = book_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        for hidden in [false, true] {
+            provide { sql.pg.Pooled(pool), sql.ReadOnly, HiddenShelf(hidden), BookGraph.Routes, PgResolver } {
+                let seen = if hidden { "b.shelf <> 1" } else { "TRUE" }
+                let mine = if hidden { "t.shelf <> 1" } else { "TRUE" }
+                for (filter, condition) in related_conditions(seen) {
+                    let want = wanted("$mine AND $condition ORDER BY book_id")?
+                    // Conditions that match all or nothing would prove little.
+                    if !hidden { assert want != "" }
+                    let query = "{shelf(orderBy:[{id:ASC}],filter:$filter){id} books(filter:$filter){totalCount}}"
+                    let answer = r.execute(query, "{}")?
+                    assert listed(answer, "shelf", "")? == want
+                    let total = if want == "" { 0u64 } else { want.split(",").len() }
+                    assert answer.contains("\"totalCount\":$total}")
+                }
+            }
+        }
+        provide { sql.pg.Pooled(pool), sql.ReadOnly, Unrestricted, BookGraph.Routes, PgResolver } {
+            // Inside relationship pages and through the bridge table.
+            let answer = r.execute(r#"{shelf(orderBy:[{id:ASC}],limit:6){
+                siblings(first:2,orderBy:[{id:ASC}],filter:{next:{rating:{gte:1}}}){totalCount items{id}}
+                sequels(limit:3,filter:{book:{next:{}}}){totalCount items{id}}
+            }}"#, "{}")?
+            let parents = std.json.decode<std.json.Value>(answer)?.get("data")?.get("shelf")?
+            for i in 1u64..=6 {
+                let has = "next_id IN (SELECT book_id FROM books WHERE deleted_at IS NULL"
+                for (field, size, condition) in [
+                    ("siblings", 2u64, "shelf = ${i % 3} AND $has AND rating >= 1)"),
+                    ("sequels", 3, "book_id IN (SELECT to_id FROM book_links WHERE from_id = $i) AND $has)"),
+                ] {
+                    let page = parents.at(i - 1)?.get(field)?
+                    assert ids_of(page.get("items")?)? == wanted("$condition ORDER BY book_id LIMIT $size")?
+                    let all = wanted("$condition ORDER BY book_id")?
+                    let total = if all == "" { 0u64 } else { all.split(",").len() }
+                    assert std.json.encode(page.get("totalCount")?) == "$total"
+                }
+            }
+        }
+    }
+}

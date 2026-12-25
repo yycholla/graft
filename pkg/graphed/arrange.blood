@@ -5,15 +5,35 @@ namespace graphed
 priv enum BadArguments {
     // The message is public.
     Refused { message: str },
-    // The graph's own order is wrong. Registration reports this first.
-    InvalidOrder,
+    // The graph or its policy is wrong. Registration reports most of these first.
+    InvalidGraph,
 }
 
 // What generated predicates need to know about a model.
 priv struct Target {
     priv model: str,
     priv relation: str,
+    // The relation with its alias t.
+    priv table: str,
+    priv deleted: str,
     priv columns: Vec<PgColumn>,
+    // SQL expressions of the fields that can link to other models.
+    priv links: Vec<LinkKey>,
+}
+
+priv struct LinkKey {
+    priv name: str,
+    priv column: str,
+}
+
+/// A relationship that filters can follow, made by `@derive(PgGraph)`.
+pub struct PgEdge {
+    priv spec: PgGraphAttrs,
+    priv target: Target,
+}
+
+pub fn pg_edge<T: PgModel + graft.Object + sql.Row>(config: PgGraphAttrs) -> PgEdge {
+    PgEdge { spec: config.clone(), target: arranged<T>() }
 }
 
 priv struct OrderTerm {
@@ -28,8 +48,28 @@ priv struct Arrangement {
     priv terms: Vec<OrderTerm>,
 }
 
-priv fn arranged<T: PgModel + graft.Object>() -> Target {
-    Target { model: graft.Object.description<T>().name, relation: PgModel.pg_relation<T>(), columns: PgModel.pg_columns<T>() }
+priv fn arranged<T: PgModel + graft.Object + sql.Row>() -> Target {
+    let links: Vec<LinkKey> = []
+    let kinds = PgModel.pg_key_types<T>()
+    let names = sql.Row.columns<T>()
+    for i in 0..std.num.min(names.len(), kinds.len()) {
+        if kinds[i] != "" { links.push(LinkKey { name: names[i].clone(), column: PgModel.pg_column<T>(names[i]) }) }
+    }
+    Target {
+        model: graft.Object.description<T>().name,
+        relation: PgModel.pg_relation<T>(),
+        table: PgModel.pg_table<T>(),
+        deleted: PgModel.pg_deleted<T>(),
+        columns: PgModel.pg_columns<T>(),
+        links,
+    }
+}
+
+priv fn link_column(t: Target, name: str) -> str fails { BadArguments } {
+    for link in t.links {
+        if link.name == name && link.column != "" { return link.column.clone() }
+    }
+    fail .InvalidGraph
 }
 
 // Order terms use database column names. Never interpolate a raw order clause.
@@ -38,10 +78,10 @@ priv fn order_terms(order: str) -> Vec<OrderTerm> fails { BadArguments } {
     for term in order.split(",") {
         let desc = term.starts_with("-")
         let column = if desc { term[1..term.len()].clone() } else { term.clone() }
-        if !pg_ident(column) { fail .InvalidOrder }
+        if !pg_ident(column) { fail .InvalidGraph }
         terms.push(OrderTerm { column, desc })
     }
-    if terms.is_empty() { fail .InvalidOrder }
+    if terms.is_empty() { fail .InvalidGraph }
     terms
 }
 
@@ -59,19 +99,41 @@ priv fn order_sql(terms: Vec<OrderTerm>, reverse: bool, chosen: bool) -> sql.Que
 
 priv fn add_input(mut inputs: Vec<graft.InputObject>, move input: graft.InputObject) {
     for known in inputs {
-        if known.name == input.name { return }
+        // The registry refuses two different inputs with one name.
+        if known.name == input.name && input_shape(known) == input_shape(input) { return }
     }
     inputs.push(move input)
 }
 
-// Whether every opted-in column has a GraphQL type and cursors have a unique key.
-priv fn arranges(route: PgRoute) -> bool {
+priv fn input_shape(input: graft.InputObject) -> str {
+    let out = ""
+    for f in input.fields { out.push("${f.name}:${f.ty.sdl()} ") }
+    out
+}
+
+// Whether filters can say anything about a model.
+priv fn filterable(model: graft.ObjectType, columns: Vec<PgColumn>, routes: Vec<PgRoute>) -> bool {
+    for c in columns {
+        if c.filter { return true }
+    }
+    for route in routes {
+        if route.spec.filterable && route.spec.owner == model.name { return true }
+    }
+    false
+}
+
+// Whether every opted-in column has a GraphQL type, filters lead somewhere and
+// cursors have a unique key.
+priv fn arranges(route: PgRoute, routes: Vec<PgRoute>) -> bool {
+    let able = filterable(route.model, route.columns, routes)
+    if route.spec.filterable && !able { return false }
+    // One type name cannot describe two sets of filters.
+    if route.spec.filter != "" && able { return false }
     let keyed = false
     for c in route.columns {
         if c.key { keyed = true }
         if !c.filter { continue }
-        // One type name cannot describe two sets of filters.
-        if route.spec.filter != "" || write_input(route.model, c, false).is_none() { return false }
+        if write_input(route.model, c, false).is_none() { return false }
     }
     keyed || !route.spec.cursors
 }
@@ -101,31 +163,18 @@ priv fn operators(column: graft.Input) -> graft.InputObject {
 }
 
 // Adds `filter` and `orderBy` to a field that returns many rows.
-priv fn arrange_args(route: PgRoute, mut field: graft.Field, mut inputs: Vec<graft.InputObject>) {
+priv fn arrange_args(route: PgRoute, routes: Vec<PgRoute>, mut field: graft.Field, mut inputs: Vec<graft.InputObject>) {
     let model = route.model.name
-    let name = "${model}Filter"
-    let nested = graft.TypeRef { name: name.clone() }
-    let list = graft.TypeRef { name: name.clone(), required: true }.list(false)
-    let filters: Vec<graft.Input> = []
+    if route.spec.filter == "" && filterable(route.model, route.columns, routes) {
+        let seen: Set<str> = Set.new()
+        let ty = filter_input(route.model, route.columns, routes, mut seen, mut inputs)
+        field.args.push(graft.Input { name: "filter", ty })
+    }
     let sorts: Vec<graft.Input> = []
     for c in route.columns {
-        if c.filter {
-            // Registration already refused a column without a type.
-            let .Some(column) = write_input(route.model, c, false) else { continue }
-            let ops = operators(column)
-            filters.push(graft.Input { name: c.name.clone(), ty: graft.TypeRef { name: ops.name.clone() } })
-            add_input(mut inputs, move ops)
-        }
         if c.sort {
             sorts.push(graft.Input { name: c.name.clone(), ty: graft.TypeRef { name: "SortDirection" }, variants: ["ASC", "DESC"] })
         }
-    }
-    if !filters.is_empty() {
-        filters.push(graft.Input { name: "and", ty: list.clone() })
-        filters.push(graft.Input { name: "or", ty: list.clone() })
-        filters.push(graft.Input { name: "not", ty: nested.clone() })
-        add_input(mut inputs, graft.InputObject { name: name.clone(), fields: filters })
-        field.args.push(graft.Input { name: "filter", ty: nested })
     }
     if !sorts.is_empty() {
         let order = "${model}Order"
@@ -134,14 +183,57 @@ priv fn arrange_args(route: PgRoute, mut field: graft.Field, mut inputs: Vec<gra
     }
 }
 
-// Each condition costs SQL text and a bound value.
-priv const CONDITIONS: u64 = 100
+// Describes the filter of a model and of every model it can reach. `seen` ends
+// cycles between models.
+priv fn filter_input(model: graft.ObjectType, columns: Vec<PgColumn>, routes: Vec<PgRoute>, mut seen: Set<str>, mut inputs: Vec<graft.InputObject>) -> graft.TypeRef {
+    let name = "${model.name}Filter"
+    let nested = graft.TypeRef { name: name.clone() }
+    if !seen.insert(model.name.clone()) { return nested }
+    let filters: Vec<graft.Input> = []
+    for c in columns {
+        if !c.filter { continue }
+        // Registration already refused a column without a type.
+        let .Some(column) = write_input(model, c, false) else { continue }
+        let ops = operators(column)
+        filters.push(graft.Input { name: c.name.clone(), ty: graft.TypeRef { name: ops.name.clone() } })
+        add_input(mut inputs, move ops)
+    }
+    for route in routes {
+        if !route.spec.filterable || route.spec.owner != model.name { continue }
+        let ty = filter_input(route.model, route.columns, routes, mut seen, mut inputs)
+        if route.spec.many {
+            let list = "${route.model.name}ListFilter"
+            let fields: Vec<graft.Input> = []
+            for name in ["some", "every", "none"] { fields.push(graft.Input { name: name.clone(), ty: ty.clone() }) }
+            add_input(mut inputs, graft.InputObject { name: list.clone(), fields })
+            ty = graft.TypeRef { name: list }
+        }
+        filters.push(graft.Input { name: route.spec.name.clone(), ty })
+    }
+    let list = graft.TypeRef { name: name.clone(), required: true }.list(false)
+    filters.push(graft.Input { name: "and", ty: list.clone() })
+    filters.push(graft.Input { name: "or", ty: list })
+    filters.push(graft.Input { name: "not", ty: nested.clone() })
+    add_input(mut inputs, graft.InputObject { name, fields: filters })
+    nested
+}
 
-priv fn arrange(t: Target, spec: PgGraphAttrs, args: std.json.Value) -> Arrangement needs { SqlAccess } fails { BadArguments } {
+// Each condition costs SQL text and a bound value. Each relationship costs a
+// subquery that may read a whole table.
+priv const CONDITIONS: u64 = 100
+priv const RELATIONS: u64 = 10
+
+@derive(Copy)
+priv struct Budget {
+    priv conditions: u64 = CONDITIONS,
+    priv relations: u64 = RELATIONS,
+}
+
+priv fn arrange(t: Target, edges: Vec<PgEdge>, spec: PgGraphAttrs, args: std.json.Value) -> Arrangement needs { SqlAccess } fails { BadArguments } {
     let filter = args.get("filter") ?? .Null
-    let left = CONDITIONS
+    let left = Budget {}
     // `filter` and `column` on the graph belong to the caller.
-    let clause = if filter == .Null || spec.filter != "" { sql"TRUE" } else { filter_sql(t, filter, mut left)? }
+    let clause = if filter == .Null || spec.filter != "" { sql"TRUE" } else { filter_sql(t, edges, filter, mut left)? }
     Arrangement { filter: clause, terms: chosen_terms(t, spec, args.get("orderBy") ?? .Null)? }
 }
 
@@ -217,13 +309,13 @@ priv fn any_of(parts: Vec<sql.Query>) -> sql.Query {
     out
 }
 
-priv fn spend_condition(mut left: u64) fails { BadArguments } {
-    if left == 0 { fail .Refused { message: "The filter has more than $CONDITIONS conditions" } }
-    left -= 1
+priv fn spend_condition(mut left: Budget) fails { BadArguments } {
+    if left.conditions == 0 { fail .Refused { message: "The filter has more than $CONDITIONS conditions" } }
+    left.conditions -= 1
 }
 
 // An ignored null could turn a missing variable into an unfiltered result.
-priv fn filter_sql(t: Target, filter: std.json.Value, mut left: u64) -> sql.Query needs { SqlAccess } fails { BadArguments } {
+priv fn filter_sql(t: Target, edges: Vec<PgEdge>, filter: std.json.Value, mut left: Budget) -> sql.Query needs { SqlAccess } fails { BadArguments } {
     let .Object { keys, values } = filter else { fail .Refused { message: "A filter cannot be null" } }
     let parts: Vec<sql.Query> = []
     for i in 0..keys.len() {
@@ -234,7 +326,7 @@ priv fn filter_sql(t: Target, filter: std.json.Value, mut left: u64) -> sql.Quer
             let inner: Vec<sql.Query> = []
             for k in 0..items.len() {
                 spend_condition(mut left)?
-                let part = filter_sql(t, items.get(k), mut left)?
+                let part = filter_sql(t, edges, items.get(k), mut left)?
                 inner.push(sql"($part)")
             }
             let joined = if name == "and" { all_of(inner) } else { any_of(inner) }
@@ -242,8 +334,21 @@ priv fn filter_sql(t: Target, filter: std.json.Value, mut left: u64) -> sql.Quer
         } else if name == "not" {
             spend_condition(mut left)?
             // Rows for which the condition is unknown do not match it either.
-            let inner = filter_sql(t, value, mut left)?
+            let inner = filter_sql(t, edges, value, mut left)?
             parts.push(sql"(($inner) IS NOT TRUE)")
+        } else if edge_at(t, edges, name) is .Some(at) {
+            spend_condition(mut left)?
+            if !SqlAccess.queryable(t.model, name) { fail .Refused { message: "Forbidden" } }
+            if !edges[at].spec.many {
+                parts.push(related_sql(t, edges, at, value, false, mut left)?)
+                continue
+            }
+            let .Object { keys: modes, values: filters } = value else { fail .Refused { message: "$name cannot be null" } }
+            for k in 0..modes.len() {
+                let mode = modes.get(k)
+                let found = related_sql(t, edges, at, filters.get(k), mode == "every", mut left)?
+                parts.push(if mode == "some" { found } else { sql"NOT $found" })
+            }
         } else {
             let column = opted(t, name, true)?
             let .Object { keys: ops, values: operands } = value else { fail .Refused { message: "$name cannot be null" } }
@@ -254,6 +359,33 @@ priv fn filter_sql(t: Target, filter: std.json.Value, mut left: u64) -> sql.Quer
         }
     }
     all_of(parts)
+}
+
+priv fn edge_at(t: Target, edges: Vec<PgEdge>, name: str) -> Option<u64> {
+    for i in 0..edges.len() {
+        if edges[i].spec.owner == t.model && edges[i].spec.name == name { return .Some(i) }
+    }
+    .None
+}
+
+// Whether a related row that this caller may read matches the filter, or with
+// `unmatched` whether one does not match it. Each subquery names its own table t,
+// so policies apply unchanged, and the comparison sits outside, where t is still
+// the outer row. PostgreSQL turns this into a semi-join, or an anti-join after
+// NOT. With IN it would search the whole list again for every row.
+priv fn related_sql(t: Target, edges: Vec<PgEdge>, at: u64, filter: std.json.Value, unmatched: bool, mut left: Budget) -> sql.Query needs { SqlAccess } fails { BadArguments } {
+    if left.relations == 0 { fail .Refused { message: "The filter has more than $RELATIONS relationship conditions" } }
+    left.relations -= 1
+    let spec = edges[at].spec
+    let target = edges[at].target
+    let inner = filter_sql(target, edges, filter, mut left)?
+    if unmatched { inner = sql"($inner) IS NOT TRUE" }
+    let live = if target.deleted == "" { sql"TRUE" } else { sql"t.${sql.ident(target.deleted)} IS NULL" }
+    let .Ok(join) = try edge_join(spec) else { fail .InvalidGraph }
+    let .Ok(scoped) = try scoped_where(sql"$live AND ($inner)", SqlAccess.rows(target.model)) else { fail .InvalidGraph }
+    let source = sql.frag(link_column(t, spec.parent)?)
+    let column = sql.frag(link_column(target, spec.result)?)
+    sql"EXISTS (SELECT 1 FROM (SELECT $column AS key FROM ${sql.frag(target.table)} $join $scoped) AS r WHERE r.key = $source)"
 }
 
 priv fn compare(relation: str, c: PgColumn, op: str, value: std.json.Value) -> sql.Query fails { BadArguments } {

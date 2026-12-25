@@ -39,6 +39,7 @@ CREATE TABLE books (
     added timestamptz,
     owner_id uuid NOT NULL,
     hidden_rank integer,
+    next_id bigint,
     deleted_at timestamptz
 );
 -- Few distinct values, so that pages have to break ties and cross nulls.
@@ -47,6 +48,7 @@ INSERT INTO books SELECT n, n % 3, 'Book ' || n % 7,
     CASE WHEN n % 5 > 0 THEN (ARRAY['HIGH', 'LOW'])[n % 2 + 1]::note_level END,
     CASE WHEN n % 6 > 0 THEN timestamptz '2026-01-01 00:00:00.000001+02' + (n % 4) * interval '1 microsecond' END,
     ('00000000-0000-0000-0000-00000000000' || n % 3)::uuid, n % 2,
+    CASE WHEN n % 6 > 0 THEN n + 3 END,
     CASE WHEN n > 40 THEN now() END
 FROM generate_series(1, 45) n;
 CREATE TABLE book_links (from_id bigint NOT NULL, to_id bigint NOT NULL, PRIMARY KEY (from_id, to_id));

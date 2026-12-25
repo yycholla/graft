@@ -32,12 +32,12 @@ This page compares Graft with the [September 2025 GraphQL specification](https:/
 The specification makes these optional.
 
 - Reading SDL, schema extensions and schema coordinates
-- `extensions` in responses. Errors do have them, with a [code](README.md#error-codes). The HTTP endpoint accepts request `extensions` and ignores them
+- `extensions` in responses. Errors do have them, with a [code](docs/deep-dives/errors.md#codes). The HTTP endpoint accepts request `extensions` and ignores them
 - An initial value for the root object
 
 ## Choices the specification leaves open
 
-- **Limits.** Documents over a [request limit](README.md#request-limits) are refused even if they are valid. At most 50 validation errors are reported.
+- **Limits.** Documents over a [request limit](docs/deep-dives/request-limits.md) are refused even if they are valid. At most 50 validation errors are reported.
 - **Root types.** Other types may refer to the mutation or subscription root only with `Schema.allow_root_references`.
 - **Result conversion.** Results are not converted between types, so `"5"` is an error for an Int field.
 - **Discarded errors.** When a null spreads upwards, errors of other fields that already ran are still reported.

@@ -1,0 +1,52 @@
+# Server capacity
+
+One process of `graft.http.serve_streams` shares these between all callers:
+
+| Resource | Setting | When it runs out |
+|---|---|---|
+| Worker threads | `http.WorkerConfig.workers` | Requests wait |
+| Running and waiting requests | `offload.max_in_flight` | 503 with `Retry-After`, in plain text |
+| Subscriptions | `StreamConfig.streams`, 64 by default | 503 with `Retry-After` |
+| One user's share | [`UserLimits`](../how-to/limit-each-user.md) | 429 with `Retry-After` |
+| Database connections | The size of your pool | The statement waits, then fails |
+
+Every process counts for itself. With four processes behind a proxy, a user can have four times as much.
+
+## Workers
+
+A worker is busy from the first to the last statement of a request. If requests wait mostly for the database, more workers help until the database is the bottleneck.
+
+- A request holds at most one connection at a time in the [notes server](../../examples/notes/main.blood), so one connection per worker is enough there.
+- End slow statements with `statement_timeout`. Otherwise a blocked query holds its worker.
+- Workers are shared by all callers, so one caller's slow queries can occupy all of them unless you set [limits for each user](../how-to/limit-each-user.md).
+- On a signal the server stops accepting connections and gives open requests `drain_ms` to finish.
+- Workers share only what the layer captures. Each request builds its own registry, which takes about 80 microseconds for the notes schema and grows with the schema.
+- To serve other paths too, write your own `http.Exchange` and register GraphQL with `worker_routes`.
+
+## Subscriptions
+
+**Each open subscription holds a thread**, so this suits hundreds, not thousands. `serve_streams` refuses to start with more threads than Blood allows, which was about 190 for workers and streams together on a 16-core computer.
+
+- Open subscriptions never hold a query worker.
+- Each event costs every subscriber at least one query if the event is read from the database. Give streams a pool of their own, so that a busy topic cannot take the connections of requests.
+- For your own `http.Exchange`, forward `pull` and `on_close` as `StreamEndpoint` does.
+
+## Users
+
+`UserQuota.Memory` keeps a rate for each user:
+
+- `per_minute` is an average, and `burst` is how many requests may come at once after a pause.
+- Requests over a limit are refused, not queued, because a waiting request would hold a worker. Refused requests do not count towards the rate.
+- After a client leaves, its subscription counts until the source notices, usually within a second.
+- `users` bounds the memory of the quota itself.
+
+Keep `running` below the number of workers. With 8 workers and a limit of 4, one user can take at most half of them.
+
+## Stored queries
+
+The [store for persisted queries](../how-to/use-persisted-queries.md) is in memory too.
+
+- When the store is full, the user with the most documents loses the one that was unused for longest. Documents that two users have used are kept over others until they fill three quarters. So one user cannot push out the documents of others. **Someone with two accounts can**, and so can anyone if you leave out `user`. The cost is one more round trip for each lost document.
+- `expand` runs before `limited`, so storing does not count towards the [limits for each user](../how-to/limit-each-user.md). Parsing and validating took 7 to 15 microseconds for queries of 158 and 275 bytes, so parsed documents are not cached.
+- `expand` copies the request, including its credentials, and the copy is not wiped.
+- Each server process has its own store. Implement `graft.http.Documents` over a shared one if clients often meet a different process.

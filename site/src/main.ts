@@ -1,6 +1,7 @@
 import {access, batching, chips, examples, mutation, type Example} from "./demos"
 import {Engine, type Json, type Viewer} from "./engine"
 import {highlight, type Lang} from "./highlight"
+import {night} from "./night"
 import {calls, orchard, problems, response} from "./parts"
 import {fields, graft, prune} from "./query"
 import {Tree} from "./tree"
@@ -142,6 +143,7 @@ try {
   const reply = await fetch(document.documentElement.dataset.engine!)
   if (!reply.ok) throw new Error(`The engine answered ${reply.status}`)
   const engine = await Engine.load(await reply.arrayBuffer())
+  night(engine, $<HTMLCanvasElement>("#night"), $<HTMLButtonElement>("#still"))
   await document.fonts.ready
   for (const demo of [hero, batches, policies, mutations]) demo(engine)
   document.documentElement.dataset.live = ""

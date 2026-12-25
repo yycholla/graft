@@ -15,6 +15,7 @@ export type Branch = {
   x0: number; y0: number; r0: number; cx: number; cy: number; x1: number; y1: number; r1: number
 }
 export type Plan = {branches: Branch[]; hidden: number}
+export type Point = readonly [x: number, y: number]
 export type Viewer = "" | "visitor" | "Ada" | "head gardener"
 
 type Exports = {
@@ -26,6 +27,8 @@ type Exports = {
   orchard_sdl(out: number, cap: number): number
   orchard_grow(data: number, len: number, w: number, h: number, reach: number, out: number, cap: number): number
   orchard_print(b: number, bl: number, w: number, px: number, pl: number, d: number, dl: number, l: number, ll: number): void
+  orchard_wood(depth: number, w: number, t: number, tl: number, z: number, zl: number, l: number, ll: number): void
+  orchard_waft(a: number, al: number, b: number, bl: number, w: number, ax: number, ay: number, bx: number, by: number, radius: number, dt: number): void
 }
 
 const REPLY = 1 << 20
@@ -88,6 +91,24 @@ export class Engine {
       new Float32Array(this.x.memory.buffer, b!, branches.length).set(branches)
       this.x.orchard_print(b!, branches.length, image.width, px!, n * 4, d!, n, l!, n)
       image.data.set(new Uint8Array(this.x.memory.buffer, px!, n * 4))
+    })
+  }
+
+  /** One depth of the forest, as a tone per pixel. Depth 0 is nearest. */
+  wood(depth: number, width: number, height: number) {
+    const n = width * height
+    return this.scratch([n, n * 4, n * 4], ([t, z, l]) => {
+      this.x.orchard_wood(depth, width, t!, n, z!, n, l!, n)
+      return new Uint8Array(this.x.memory.buffer, t!, n).slice()
+    })
+  }
+
+  /** Moves the fog in place. It holds clearness, then speed in x and y. */
+  waft(fog: Float32Array, width: number, [ax, ay]: Point, [bx, by]: Point, radius: number, dt: number) {
+    this.scratch([fog.byteLength, fog.byteLength], ([a, b]) => {
+      new Float32Array(this.x.memory.buffer, a!, fog.length).set(fog)
+      this.x.orchard_waft(a!, fog.length, b!, fog.length, width, ax, ay, bx, by, radius, dt)
+      fog.set(new Float32Array(this.x.memory.buffer, b!, fog.length))
     })
   }
 }

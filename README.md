@@ -663,7 +663,7 @@ layer Worker(pool: sql.pg.Pool): http.WorkerHandler
 Provide it with `std.tasks.PoolTasks` and `graft.http.WorkerEndpoint("/graphql")`, open the signals, bind an `http.BoundServer` and call `serve(move server, workers, signals)`. The [notes server](examples/notes/main.blood) shows the complete setup.
 
 - `http.WorkerConfig.workers` sets the number of threads. `offload.max_in_flight` limits running and waiting requests together. Any more get `503` with `Retry-After` at once, with a plain text body.
-- Requests share only what the layer captures, and Blood refuses to compile a capture that is unsafe to share. A `graft.Registry` is refused because its codecs hold function pointers. Build it inside `handle`, and once at startup to report a schema error early. The notes schema takes about 14 microseconds. The cost grows with the schema.
+- Requests share only what the layer captures, and Blood refuses to compile a capture that is unsafe to share. A `graft.Registry` is refused because its codecs hold function pointers. Build it inside `handle`, and once at startup to report a schema error early. The notes schema takes about 80 microseconds. The cost grows with the schema.
 - On a signal the server stops accepting connections and gives open requests `drain_ms` to finish.
 - To serve other paths too, write your own `http.Exchange` and register GraphQL with `worker_routes`.
 - Workers are shared by all callers, so one caller's slow queries can occupy all of them unless you set [limits for each user](#limits-for-each-user).
@@ -786,7 +786,7 @@ fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBod
 - **Automatic persisted queries**, the default, work with Apollo Client's `createPersistedQueryLink`. A client sends `"extensions":{"persistedQuery":{"version":1,"sha256Hash":"..."}}` by POST or GET. An unknown hash gets `PersistedQueryNotFound`, and the client repeats the request with the text, which is then stored. This saves bandwidth and restricts nobody.
 - **An allowlist** with `DocumentConfig { strict: true }`. Only the documents in `trusted` run, sent by hash or as exactly the same text. Any other text gets 403, and introspection does too unless it is listed.
 
-Load trusted documents at startup from a JSON object of the form `{"<sha256>": "<document>"}`. Every hash and document is checked, and `problems` lists everything that is wrong:
+Use `graft.http.TrustedDocuments.none()` if there are none. Otherwise load them at startup from a JSON object of the form `{"<sha256>": "<document>"}`. Every hash and document is checked, and `problems` lists everything that is wrong:
 
 ```blood
 let trusted = graft.http.load_documents(registry, manifest) catch {
@@ -1164,7 +1164,8 @@ Each `PgProblem` has a `severity`, the `owner` and `field` in the graph, and a `
 | Warning | A `key` without a unique index, and relationship keys that no index starts with. |
 | Warning | Types that only fit some values, such as `bigint` read as `i32`. |
 
-- It runs at most four read-only statements, however large the graph is. It fails with a `sql.Error` if the database does not answer. A catalog that the role cannot read gives a warning.
+- It also checks that `createMany` has PostgreSQL 17, that the `conflict` columns of an upsert have a unique index, and that aggregated types have a `min` and `max`.
+- It runs at most six read-only statements, however large the graph is. It fails with a `sql.Error` if the database does not answer. A catalog that the role cannot read gives a warning.
 - PostgreSQL does not say which columns of a view can be null, so those are not compared. Views are not checked for indexes either.
 - A `BEFORE INSERT` trigger may fill in a missing column, so on such a table that is only a warning.
 - Fields whose type has its own `sql.FromVal` are not checked for their column type.
@@ -1211,7 +1212,8 @@ type NoteRowChange {
 
 1. Hash the bearer token and look up an unexpired session. A missing or unknown session gets `401`. A database failure gets `503`.
 2. Build `MemberPolicy` from that session. One layer implements `graft.Access`, `graphed.SqlAccess` and `graphed.SqlWrite`.
-3. Run `respond_atomic` inside `SqlTransaction`, so a mutation commits completely or not at all.
+3. Look up a [persisted query](#persisted-queries) if the client sent a hash.
+4. Run `respond_atomic` inside `SqlTransaction`, so a mutation commits completely or not at all.
 
 Members read their own tenant and change only their own notes. Administrators can edit or delete any note in the tenant. Email addresses are visible to their owner and to administrators.
 
@@ -1231,13 +1233,16 @@ DATABASE_URL='postgres://notes_app:choose-one@127.0.0.1/app?sslmode=disable' blo
 
 - Eight workers with one pooled connection each run requests in [parallel](#parallel-requests), and 56 more can wait. Each statement ends after five seconds, so a blocked query cannot hold a worker for long.
 - Each member has [limits](#limits-for-each-user): four requests at once, 8 subscriptions and 600 requests per minute. Set `USER_RUNNING`, `USER_STREAMS` and `USER_PER_MINUTE` to change them.
+- At startup the server [compares its graph with the database](#checking-the-database-at-startup), and stops if a column or privilege is missing. Apply migrations first.
+- `TRUSTED_QUERIES` names a JSON file with the [only queries](#persisted-queries) that may run. Without it, any query may run, and clients can send hashes to save bandwidth.
+- `noteStats` [counts notes](#aggregates), optionally by author, inside the caller's tenant.
 - The pool probes idle connections before reuse, so requests recover after PostgreSQL restarts.
 - Notes use [cursor pages](#filters-sorting-and-cursors) and can be filtered and sorted. Notes can be filtered by their author, and members by their notes. Members can be found by email only by administrators.
 - `subscription { noteChanged { action id row { title } } }` sends [live updates](#live-postgresql-updates) of the tenant's notes, from every server process. Up to 64 streams share four more connections, so they cannot take those of requests. One more connection listens.
 - A stream looks its session up again every five seconds. It ends if the session was revoked or the member's role changed.
 - The session [assigns](#write-permissions) the tenant and author of each new note. Clients cannot send either one.
 
-[Offline tests](examples/notes/main_tests.blood) cover sign-in, email filters and policy denials. The [live check](tools/check-server.py) starts the server against a temporary database and role in the [disposable PostgreSQL](#live-postgresql-checks). It covers cross-tenant access, cursor pages, rollback, concurrent requests, limits per member, blocked queries, overload, dropped connections and shutdown. The [live update check](tools/check-live.py) runs two server processes and covers policies per subscriber, rollback, forged notifications, revoked sessions, 64 streams, and lost and silent connections.
+[Offline tests](examples/notes/main_tests.blood) cover sign-in, email filters and policy denials. The [live check](tools/check-server.py) starts the server against a temporary database and role in the [disposable PostgreSQL](#live-postgresql-checks). It covers cross-tenant access, cursor pages, aggregates, persisted queries, startup with a wrong database, rollback, concurrent requests, limits per member, blocked queries, overload, dropped connections and shutdown. The [live update check](tools/check-live.py) runs two server processes and covers policies per subscriber, rollback, forged notifications, revoked sessions, 64 streams, and lost and silent connections.
 
 ```sh
 python3 tools/check-server.py

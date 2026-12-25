@@ -2,6 +2,18 @@ namespace notes
 
 priv const ASK: str = "Content-Type: application/json\r\nAuthorization: Bearer secret\r\n"
 
+// Runs requests without a server or threads.
+priv layer Api: http.App needs { sql.Db, graft.http.Streams, graft.http.UserQuota, graft.http.Documents } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { graft.http.routes(mut b, "/graphql", 0, 1)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let .Ok(registry) = try schema() else { return http.Response.status(500) }
+        match answer(registry, http.RequestMeta {}, req) {
+            .Reply(response) => response,
+            _ => http.Response.status(500),
+        }
+    }
+}
+
 priv fn session(admin: bool) -> sql.Rows {
     sql.Rows { columns: ["id", "tenant", "admin"], items: [
         sql.Record { vals: [.Text("m1"), .Int(7), .Bool(admin)] },
@@ -10,7 +22,8 @@ priv fn session(admin: bool) -> sql.Rows {
 
 test "session tokens are hashed before they reach SQL" {
     assert token_hash("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.Recorder(.Postgres), graft.http.UserQuota.Memory(graft.http.UserLimits {}), Api(schema()?) } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.Recorder(.Postgres), graft.http.UserQuota.Memory(graft.http.UserLimits {}),
+        graft.http.Streams.None, graft.http.Documents.Memory(graft.http.DocumentConfig {}, graft.http.TrustedDocuments.none()), Api } {
         assert http.call(.Post, "/graphql", "Content-Type: application/json\r\n", r#"{"query":"{members{id}}"}"#).status == 401
         assert sql.RecorderCtrl.call_count() == 0
         assert http.call(.Post, "/graphql", ASK, r#"{"query":"{members{id}}"}"#).status == 401
@@ -26,7 +39,8 @@ test "session tokens are hashed before they reach SQL" {
 }
 
 test "members cannot delete and cannot read another email" {
-    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.Recorder(.Postgres), graft.http.UserQuota.Memory(graft.http.UserLimits {}), Api(schema()?) } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.Recorder(.Postgres), graft.http.UserQuota.Memory(graft.http.UserLimits {}),
+        graft.http.Streams.None, graft.http.Documents.Memory(graft.http.DocumentConfig {}, graft.http.TrustedDocuments.none()), Api } {
         sql.RecorderCtrl.push_rows(session(false))
         let denied = http.call(.Post, "/graphql", ASK, r#"{"query":"mutation{deleteNote(id:\"n1\"){id}}"}"#)
         assert denied.status == 294
@@ -43,7 +57,8 @@ test "members cannot delete and cannot read another email" {
 }
 
 test "one request cannot run an unbounded number of statements" {
-    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.Recorder(.Postgres), graft.http.UserQuota.Memory(graft.http.UserLimits {}), Api(schema()?) } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.Recorder(.Postgres), graft.http.UserQuota.Memory(graft.http.UserLimits {}),
+        graft.http.Streams.None, graft.http.Documents.Memory(graft.http.DocumentConfig {}, graft.http.TrustedDocuments.none()), Api } {
         sql.RecorderCtrl.push_rows(session(false))
         let roots = ""
         for i in 0..100 { roots.push(" a$i:members(offset:$i){id}") }
@@ -65,7 +80,8 @@ test "subscribers follow only the notes of their own tenant" {
 }
 
 test "only administrators can search for an email address" {
-    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.Recorder(.Postgres), graft.http.UserQuota.Memory(graft.http.UserLimits {}), Api(schema()?) } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.Recorder(.Postgres), graft.http.UserQuota.Memory(graft.http.UserLimits {}),
+        graft.http.Streams.None, graft.http.Documents.Memory(graft.http.DocumentConfig {}, graft.http.TrustedDocuments.none()), Api } {
         let find = r#"{"query":"{members(filter:{email:{startsWith:\"lin\"}}){id}}"}"#
         sql.RecorderCtrl.push_rows(session(false))
         assert http.call(.Post, "/graphql", ASK, find).body == .Text(r#"{"data":null,"errors":[{"message":"Forbidden","locations":[{"line":1,"column":2}],"path":["members"],"extensions":{"code":"FORBIDDEN"}}]}"#)

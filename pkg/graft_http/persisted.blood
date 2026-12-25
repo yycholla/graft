@@ -8,6 +8,9 @@ pub struct TrustedDocuments {
     priv texts: Map<str, str> = Map.new(),
 }
 
+/// For an endpoint that only stores what clients send.
+pub fn TrustedDocuments.none() -> TrustedDocuments { TrustedDocuments {} }
+
 pub fn TrustedDocuments.count(d: TrustedDocuments) -> u64 { d.texts.len() }
 
 /// Everything that is wrong with a manifest.

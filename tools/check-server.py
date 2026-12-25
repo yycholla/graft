@@ -161,10 +161,13 @@ def limits(server):
     check("clean shutdown", server.wait(10), 0)
 
 
+def environment(**settings):
+    return dict(os.environ, PORT=str(port),
+                DATABASE_URL=f"postgres://{ROLE}:local-check@127.0.0.1:15434/{DB}?sslmode=disable", **settings)
+
+
 def start(binary, **settings):
-    env = dict(os.environ, PORT=str(port),
-               DATABASE_URL=f"postgres://{ROLE}:local-check@127.0.0.1:15434/{DB}?sslmode=disable", **settings)
-    server = subprocess.Popen([binary], env=env)
+    server = subprocess.Popen([binary], env=environment(**settings))
     for _ in range(50):
         try:
             socket.create_connection(("127.0.0.1", port), 1).close()
@@ -172,6 +175,68 @@ def start(binary, **settings):
         except OSError:
             time.sleep(0.1)
     return server
+
+
+def refuses(binary, name, breaks, repair, expected, **settings):
+    """The server must stop by itself with an error that names the problem."""
+    if breaks:
+        psql(breaks, DB)
+    try:
+        done = subprocess.run([binary], env=environment(**settings), text=True, stderr=subprocess.PIPE, timeout=20)
+    except subprocess.TimeoutExpired:
+        raise SystemExit(f"FAIL {name}: the server kept running")
+    finally:
+        if repair:
+            psql(repair, DB)
+    check(name, (done.returncode, all(part in done.stderr for part in expected) or done.stderr), (1, True))
+
+
+def post(token="ada-token", **body):
+    request = Request(URL, json.dumps(body).encode(), {"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    try:
+        with urlopen(request, timeout=20) as response:
+            return response.status, json.load(response)
+    except HTTPError as error:
+        return error.code, json.load(error)
+
+
+def persisted(text):
+    return {"persistedQuery": {"version": 1, "sha256Hash": hashlib.sha256(text.encode()).hexdigest()}}
+
+
+def code_of(answer):
+    return answer[0], answer[1]["errors"][0]["extensions"]["code"]
+
+
+def startup(binary):
+    refuses(binary, "a renamed column stops the server", "ALTER TABLE notes RENAME COLUMN body TO content",
+            "ALTER TABLE notes RENAME COLUMN content TO body", ["body"])
+    refuses(binary, "a missing privilege stops the server", f"REVOKE UPDATE (deleted_at) ON notes FROM {ROLE}",
+            f"GRANT UPDATE (deleted_at) ON notes TO {ROLE}", ["deleted_at", "UPDATE"])
+
+
+def trusted(binary, folder):
+    """Only listed queries run, with or without their text."""
+    listed, other = "{members{name}}", "{members{id}}"
+    path = Path(folder) / "queries.json"
+    path.write_text(json.dumps({hashlib.sha256(listed.encode()).hexdigest(): "{members{nme}}"}))
+    refuses(binary, "a wrong list stops the server", None, None, ["hash"], TRUSTED_QUERIES=str(path))
+    path.write_text(json.dumps({hashlib.sha256(listed.encode()).hexdigest(): listed}))
+    server = start(binary, TRUSTED_QUERIES=str(path))
+    try:
+        people = {"data": {"members": [{"name": "Ada"}, {"name": "Lin"}, {"name": "Zoe"}]}}
+        check("listed query by hash", post(extensions=persisted(listed)), (200, people))
+        check("listed query by text", post(query=listed), (200, people))
+        check("unlisted query", code_of(post(query=other)), (403, "PERSISTED_QUERY_NOT_IN_LIST"))
+        check("unlisted query with its hash", code_of(post(query=other, extensions=persisted(other))),
+              (403, "PERSISTED_QUERY_NOT_IN_LIST"))
+        check("a list does not replace signing in", post("nope", extensions=persisted(listed))[0], 401)
+        server.send_signal(signal.SIGTERM)
+        check("clean shutdown", server.wait(10), 0)
+    finally:
+        if server.poll() is None:
+            server.kill()
+            server.wait()
 
 
 def scenarios(server):
@@ -212,6 +277,29 @@ def scenarios(server):
     check("edit across tenants", send(edit, {"id": first}, "eve-token"), failure(edit, "updateNote", "Not found"))
     check("member delete", send(drop, {"id": first}), failure(drop, "deleteNote", "Forbidden"))
     check("admin edit", send(edit, {"id": first}, "root-token"), (200, {"data": {"updateNote": {"body": "x"}}}))
+
+    # Deleted notes and those of other tenants do not count.
+    psql(f"INSERT INTO notes (tenant_id, author_id, title, deleted_at) VALUES (1, '{ADA}', 'Gone', now()), "
+         f"(1, '{LIN}', 'By Lin', NULL), (2, '{EVE}', 'By Eve', NULL)", DB)
+    stats = "{noteStats(groupBy:[authorId],orderBy:[{key:{authorId:ASC}}]){key{authorId} count}}"
+    check("stats per author", send(stats)[1]["data"],
+          {"noteStats": [{"key": {"authorId": who}, "count": 1} for who in (ADA, LIN)]})
+    check("stats of another tenant", send(stats, token="eve-token")[1]["data"],
+          {"noteStats": [{"key": {"authorId": EVE}, "count": 1}]})
+    newest = "SELECT to_char(max(created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS') FROM notes WHERE tenant_id = 1 AND deleted_at IS NULL"
+    total = send("{noteStats{count max{createdAt}}}")[1]["data"]["noteStats"]
+    check("stats without groups", [(row["count"], row["max"]["createdAt"][:19]) for row in total], [(2, psql(newest, DB))])
+    psql("DELETE FROM notes WHERE title IN ('Gone', 'By Lin', 'By Eve')", DB)
+
+    # A client sends the hash first, and the text only if the server asks.
+    text = "{members{name role:__typename}}"
+    check("unknown hash", code_of(post(extensions=persisted(text))), (200, "PERSISTED_QUERY_NOT_FOUND"))
+    sent = post(query=text, extensions=persisted(text))
+    check("text with its hash", sent[0], 200)
+    check("the hash is enough now", post(extensions=persisted(text)), sent)
+    check("the same hash shows another tenant its own rows", post("eve-token", extensions=persisted(text)),
+          (200, {"data": {"members": [{"name": "Eve", "role": "MemberRow"}]}}))
+    check("a stored query still needs a session", post("nope", extensions=persisted(text))[0], 401)
 
     # This number once overflowed while the server read it, which stopped the process.
     check("extreme number", send_raw('{"query":"query($n:Int){members(limit:$n){id}}","variables":{"n":10e9223372036854775807}}'), 422)
@@ -323,6 +411,8 @@ with tempfile.TemporaryDirectory() as folder:
             digest = hashlib.sha256(token.encode()).hexdigest()
             seed += f"INSERT INTO sessions VALUES ('{digest}', '{member}', now() + interval '{life}');"
         psql(seed, DB)
+        startup(binary)
+        trusted(binary, folder)
         server = start(binary, USER_PER_MINUTE="60")
         limits(server)
         # The rest overloads the whole server with the requests of one member.

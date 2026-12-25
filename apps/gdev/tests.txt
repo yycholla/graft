@@ -295,9 +295,11 @@ graphed.a failed read or a lost connection interrupts the stream
 graphed.a generated graph publishes enum documentation
 graphed.a hard delete gives no event because no policy can be checked
 graphed.a policy without a topic refuses the subscription
+graphed.a root and a relationship with one page type count separately
 graphed.a watched model adds a subscription root and a change type
 graphed.a watched model needs a key
 graphed.aliases and merged selections share reads and escape text
+graphed.all parents together read a bounded number of rows
 graphed.assigned columns stay out of inputs and reach the policy check
 graphed.atomic generated mutations share SQL state and roll back nullable errors
 graphed.atomic generated writes roll back after a missing row
@@ -311,6 +313,7 @@ graphed.cursors need a key and one model has one kind of filter
 graphed.delete honors the soft-delete column
 graphed.derived postgres projection
 graphed.derived schema and values exclude storage fields
+graphed.different pages cannot share a type name and cursors need a key
 graphed.empty postgres relation and negative pagination never query
 graphed.filters bind every value and combine with the policy
 graphed.generated graph binds enum and scalar serializers without SQL format expressions
@@ -329,13 +332,18 @@ graphed.merge selections and reject invalid documents
 graphed.missing or null assigned values cancel the write without naming the column
 graphed.nested payload completion reads pending SQL and can abort the operation
 graphed.no parent rows skip the child lookup
+graphed.one statement reads a page for every parent
 graphed.operation selection precedes SQL and isolates relationship reads
 graphed.opted-in columns get filter and order types
 graphed.page aliases authorize only selected parents and skip empty relationship reads
 graphed.pagination variables and aliases share one SQL read
+graphed.parents without a key get an empty page
 graphed.pg.only objects with a topic are forwarded
+graphed.plain relationship lists accept a limit
 graphed.postgres resolver keeps driver failures private
 graphed.refused arguments never reach SQL
+graphed.refused relationship pages read no rows
+graphed.relationship pages share the root's page type
 graphed.scope cannot be widened by an OR filter or empty policy
 graphed.service batches SQL and never emits hidden join keys
 graphed.shared root batches preserve public policy rows and enforce child field denial

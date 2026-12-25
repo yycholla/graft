@@ -27,7 +27,7 @@ pub struct PgGraphAttrs {
     graphed.pg_route, graphed.register_graph_with_root, graphed.load_route, graft.properties, graphed.PgRoutes, sql.Db, graphed.PgGraphAttrs, graphed.SqlAccess, graphed.register_graph_with_leaves,
     graphed.write_route, graphed.SqlWrite,
     graft.EventSource, graphed.open_watch, graphed.next_change, graphed.close_watch, graft.Topics, graphed.SqlWatch, graft.Access, graphed.unknown_watch, graphed.no_change,
-    graphed.count_route,
+    graphed.count_route, graphed.pages_of,
 ])
 pub trait PgGraph {
     fn pg_schema() -> graft.Registry fails { graft.SchemaError }
@@ -139,8 +139,11 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         if root && (parent != "" || many || required || through != "" || result != "id" || kind != "uuid") {
             return .Refuse { field: f.name.clone(), reason: "relationship options require an owner" }
         }
-        if !root && (parent == "" || page != "" || filter != "" || (many && required)) {
-            return .Refuse { field: f.name.clone(), reason: "relationships need a parent key, and page/filter only apply to roots" }
+        if !root && (parent == "" || filter != "" || (many && required)) {
+            return .Refuse { field: f.name.clone(), reason: "relationships need a parent key, and the graph's filter only applies to roots" }
+        }
+        if !root && page != "" && !many {
+            return .Refuse { field: f.name.clone(), reason: "only a many relationship has pages" }
         }
         if cursors && page == "" {
             return .Refuse { field: f.name.clone(), reason: "cursors need a page" }
@@ -160,9 +163,10 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         routes.push(route)
         let call: std.meta.Expr = quote { $(s.uses[2])::<$(f.ty)>($config, $args, $parents)? }
         dispatch = quote { if $owner == $source && $field == $name { $call } else { $dispatch } }
-        if cursors {
-            let count: std.meta.Expr = quote { $(s.uses[20])::<$(f.ty)>($parents)? }
-            dispatch = quote { if $owner == $page && $field == "totalCount" { $count } else { $dispatch } }
+        if cursors || (!root && page != "") {
+            // Several fields can share a page type, so a page names its own.
+            let count: std.meta.Expr = quote { $(s.uses[20])::<$(f.ty)>($config, $parents)? }
+            dispatch = quote { if $owner == $page && $field == "totalCount" && $(s.uses[21])($config, $parents) { $count } else { $dispatch } }
         }
     }
     let schema: std.meta.Expr = quote { $(s.uses[1])($query, [..$routes])? }
@@ -240,16 +244,8 @@ priv fn valid_join(spec: PgGraphAttrs) -> bool {
 priv fn graph_root(route: PgRoute, mut types: Vec<graft.ObjectType>, mut inputs: Vec<graft.InputObject>) -> graft.Field {
     let spec = route.spec
     let items = graft.TypeRef { name: route.model.name.clone(), required: true }.list(true)
-    let field = graft.Field { name: spec.name.clone(), ty: items.clone(), args: page_args(spec.cursors) }
-    if spec.page != "" {
-        let page = graft.ObjectType { name: spec.page.clone(), fields: [
-            graft.describe_field("totalCount", "Int", true),
-            graft.Field { name: "items", ty: items.clone() },
-        ] }
-        if spec.cursors { describe_cursors(route.model.name, mut page, mut types) }
-        types.push(move page)
-        field.ty = graft.TypeRef { name: spec.page.clone(), required: true }
-    }
+    let ty = if spec.page != "" { page_type(route, mut types) } else { items }
+    let field = graft.Field { name: spec.name.clone(), ty, args: page_args(spec.cursors) }
     if spec.filter != "" {
         let name = "${route.model.name}Filter"
         inputs.push(graft.InputObject { name: name.clone(), fields: [
@@ -353,7 +349,11 @@ pub fn register_graph_with_leaves(query: str, routes: Vec<PgRoute>, move codecs:
             let ty = graft.TypeRef { name: route.model.name.clone(), required: spec.many || spec.required }
             if spec.many { ty = ty.list(true) }
             let edge = graft.Field { name: spec.name.clone(), ty }
-            if spec.many { arrange_args(route, mut edge, mut inputs) }
+            if spec.many {
+                if spec.page != "" { edge.ty = page_type(route, mut types) }
+                edge.args = page_args(spec.cursors)
+                arrange_args(route, mut edge, mut inputs)
+            }
             obj.fields.push(move edge)
         }
         types.push(move obj)
@@ -406,27 +406,34 @@ pub fn load_route<T: PgModel + sql.Row + std.Json + graft.Object>(spec: PgGraphA
             }
         }
         predicate = sql"$predicate AND (${arrangement.filter})"
-        if spec.cursors { return [cursor_page<T>(target, args, predicate, arrangement.terms)?] }
+        if spec.cursors { return [cursor_page<T>(target, spec, args, predicate, arrangement.terms)?] }
         return [.Ok(pg_page<T>(args, predicate, order, spec.page != "")?)]
     }
     predicate = sql"$predicate AND (${arrangement.filter})"
-    let join = sql.frag("")
-    if spec.through != "" {
-        if !valid_join(spec) { fail .Usage }
-        let path = spec.through.split(".")
-        let bridge = sql"${sql.ident(path[0])}.${sql.ident(path[1])}"
-        join = sql"JOIN $bridge j ON j.${sql.ident(spec.via)} = t.${sql.ident(spec.target)}"
+    if spec.many && (spec.page != "" || (args.get("limit") ?? .Null) != .Null || (args.get("offset") ?? .Null) != .Null) {
+        return related_pages<T>(target, spec, args, parents, predicate, arrangement.terms)?
     }
-    let kind: PgKey = match spec.kind {
+    let column = PgModel.pg_column<T>(spec.result)
+    if column == "" { fail .Usage }
+    pg_related<T>(parents, PgRelation {
+        parent: spec.parent.clone(), result: spec.result.clone(), many: spec.many, kind: edge_kind(spec)?,
+        column: sql.frag(column), join: edge_join(spec)?, predicate, ordering: order,
+    })?
+}
+
+priv fn edge_join(spec: PgGraphAttrs) -> sql.Query fails { sql.Error } {
+    if spec.through == "" { return sql.frag("") }
+    if !valid_join(spec) { fail .Usage }
+    let path = spec.through.split(".")
+    let bridge = sql"${sql.ident(path[0])}.${sql.ident(path[1])}"
+    sql"JOIN $bridge j ON j.${sql.ident(spec.via)} = t.${sql.ident(spec.target)}"
+}
+
+priv fn edge_kind(spec: PgGraphAttrs) -> PgKey fails { sql.Error } {
+    match spec.kind {
         "integer" => .Integer,
         "uuid" => .Uuid,
         "text" => .Text,
         _ => fail .Usage,
     }
-    let column = PgModel.pg_column<T>(spec.result)
-    if column == "" { fail .Usage }
-    pg_related<T>(parents, PgRelation {
-        parent: spec.parent.clone(), result: spec.result.clone(), many: spec.many, kind,
-        column: sql.frag(column), join, predicate, ordering: order,
-    })?
 }

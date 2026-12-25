@@ -123,9 +123,9 @@ def scenarios(server):
           (200, {"data": {"createNote": {"title": "First", "author": {"name": "Eve"}}}}))
     psql(f"DELETE FROM notes WHERE author_id = '{EVE}'", DB)
     check("duplicate title", send(ADD, {"t": "First"}), failure(ADD, "createNote", "Constraint violation"))
-    check("nested read", send("{notes{totalCount items{title author{name notes{title}}}}}", get=True),
+    check("nested read", send("{notes{totalCount items{title author{name notes(first:5){totalCount items{title}}}}}}", get=True),
           (200, {"data": {"notes": {"totalCount": 1, "items": [
-              {"title": "First", "author": {"name": "Ada", "notes": [{"title": "First"}]}}]}}}))
+              {"title": "First", "author": {"name": "Ada", "notes": {"totalCount": 1, "items": [{"title": "First"}]}}}]}}}))
     check("mutation over GET", send('mutation{deleteNote(id:"x"){id}}', get=True)[0], 405)
 
     batch = 'mutation{%s}' % " ".join(

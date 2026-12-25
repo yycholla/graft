@@ -24,7 +24,7 @@ pub struct NotesGraph {
     @graphed.PgGraph(order: "name,id") pub members: MemberRow,
     @graphed.PgGraph(page: "NoteConnection", cursors: true, order: "-created_at,id") pub notes: NoteRow,
     @graphed.PgGraph(owner: "NoteRow", parent: "authorId") pub author: MemberRow,
-    @graphed.PgGraph(owner: "MemberRow", parent: "id", result: "authorId", many: true, name: "notes", order: "-created_at,id")
+    @graphed.PgGraph(owner: "MemberRow", parent: "id", result: "authorId", many: true, page: "NoteConnection", cursors: true, name: "notes", order: "-created_at,id")
     pub memberNotes: NoteRow,
     @graphed.PgGraph(write: "create") pub createNote: NoteRow,
     @graphed.PgGraph(write: "update") pub updateNote: NoteRow,

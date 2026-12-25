@@ -9,6 +9,11 @@ priv const PAGE_MOST: u64 = 1000
 // No Blood field and no client argument can have these names.
 priv const CURSOR: str = "#cursor"
 priv const FILTER: str = "#filter"
+priv const ORIGIN: str = "#field"
+priv const PARENT: str = "#parent"
+
+// Most rows that one field reads for all of its parents together.
+priv const ROWS_MOST: u64 = 100000
 
 priv fn page_args(cursors: bool) -> Vec<graft.Input> {
     let out: Vec<graft.Input> = []
@@ -24,6 +29,29 @@ priv fn add_type(mut types: Vec<graft.ObjectType>, move ty: graft.ObjectType) {
         if known.name == ty.name { return }
     }
     types.push(move ty)
+}
+
+// Fields may share a page type if it is the same one. The registry refuses
+// different types with one name.
+priv fn page_type(route: PgRoute, mut types: Vec<graft.ObjectType>) -> graft.TypeRef {
+    let items = graft.TypeRef { name: route.model.name.clone(), required: true }.list(true)
+    let page = graft.ObjectType { name: route.spec.page.clone(), fields: [
+        graft.describe_field("totalCount", "Int", true),
+        graft.Field { name: "items", ty: items },
+    ] }
+    if route.spec.cursors { describe_cursors(route.model.name, mut page, mut types) }
+    let known = false
+    for ty in types {
+        if ty.name == page.name && shape(ty) == shape(page) { known = true }
+    }
+    if !known { types.push(move page) }
+    graft.TypeRef { name: route.spec.page.clone(), required: true }
+}
+
+priv fn shape(ty: graft.ObjectType) -> str {
+    let out = ""
+    for f in ty.fields { out.push("${f.name}:${f.ty.sdl()} ") }
+    out
 }
 
 priv fn describe_cursors(model: str, mut page: graft.ObjectType, mut types: Vec<graft.ObjectType>) {
@@ -61,6 +89,28 @@ impl<T: sql.Row> sql.Row for Placed<T> {
         if at >= r.vals.len() { fail .Decode }
         let .Text(place) = r.vals[at] else { fail .Decode }
         Placed { row: T.from_indexed(r, map[0..last])?, place: place.clone() }
+    }
+}
+
+// A row that belongs to one of several parents, counted from one.
+priv struct Child<T> {
+    priv found: Placed<T>,
+    priv parent: i64,
+}
+
+impl<T: sql.Row> sql.Row for Child<T> {
+    fn columns() -> Vec<str> {
+        let out = Placed<T>.columns()
+        out.push(PARENT.clone())
+        out
+    }
+    fn from_indexed(r: sql.Record, map: [u32]) -> Child<T> fails { sql.Error } {
+        if map.len == 0 { fail .Decode }
+        let last = map.len - 1
+        let at = map[last].to_u64()
+        if at >= r.vals.len() { fail .Decode }
+        let .Int(parent) = r.vals[at] else { fail .Decode }
+        Child { found: Placed<T>.from_indexed(r, map[0..last])?, parent }
     }
 }
 
@@ -138,79 +188,251 @@ priv fn page_size(args: std.json.Value, name: str) -> Result<Option<u64>, str> {
     .Ok(.Some(std.num.min<u64>(size, PAGE_MOST)))
 }
 
-// Reads one row more than the page needs, to learn whether another page follows.
-priv fn cursor_page<T: PgModel + sql.Row + std.Json + graft.Object>(t: Target, args: std.json.Value, predicate: sql.Query, terms: Vec<OrderTerm>) -> Result<std.json.Value, str> needs { sql.Db, SqlAccess } fails { sql.Error } {
+// The part of an ordered list that the arguments ask for.
+priv struct Slice {
+    priv size: u64,
+    priv offset: u64 = 0,
+    priv backward: bool = false,
+    priv after: bool = false,
+    priv before: bool = false,
+    // Limits the rows to those between the cursors.
+    priv bounds: sql.Query,
+}
+
+// The error is public.
+priv fn read_slice(t: Target, spec: PgGraphAttrs, args: std.json.Value, terms: Vec<OrderTerm>) -> Result<Slice, str> {
+    if !spec.cursors {
+        let limit = match page_size(args, "limit") { .Ok(size) => size, .Err(message) => return .Err(message.clone()) }
+        let .Ok(offset) = try page_number(args, "offset", 0) else { return .Err("offset cannot be negative") }
+        // Only `offset` was given, so a plain list keeps the rest.
+        let rest = if spec.page == "" { ROWS_MOST } else { PAGE_DEFAULT }
+        return .Ok(Slice { size: limit ?? rest, offset, bounds: sql"TRUE" })
+    }
     let first = match page_size(args, "first") { .Ok(size) => size, .Err(message) => return .Err(message.clone()) }
     let last = match page_size(args, "last") { .Ok(size) => size, .Err(message) => return .Err(message.clone()) }
     if first.is_some() && last.is_some() { return .Err("Use first or last, not both") }
-    let backward = last.is_some()
-    let size = last ?? first ?? PAGE_DEFAULT
+    let slice = Slice { size: last ?? first ?? PAGE_DEFAULT, backward: last.is_some(), bounds: sql"TRUE" }
     let mark = order_mark(terms)
-    let where_page = predicate.clone()
-    let bounded = [false, false]
-    for (i, name) in [(0u64, "after"), (1u64, "before")] {
+    for name in ["after", "before"] {
         let .Ok(.Str { value: text }) = try args.get(name) else { continue }
         let .Some(place) = decode_cursor(mark, terms.len(), text) else { return .Err("Invalid $name cursor for this order") }
-        where_page = sql"$where_page AND ${beyond(t.relation, terms, place, i == 1)}"
-        bounded[i] = true
+        slice.bounds = sql"${slice.bounds} AND ${beyond(t.relation, terms, place, name == "before")}"
+        if name == "before" { slice.before = true } else { slice.after = true }
     }
-    let scoped = scoped_where(where_page, SqlAccess.rows(t.model))?
-    let columns: Vec<str> = []
-    for term in terms { columns.push("t.\"${term.column}\"") }
-    let place = "jsonb_build_array(${std.text.join(columns, ", ")})::text AS \"$CURSOR\""
-    let table = sql.frag(PgModel.pg_table<T>())
-    let projection = sql.frag("${PgModel.pg_projection<T>()}, $place")
-    let most = size + 1
-    let rows = sql"SELECT $projection FROM $table $scoped ${order_sql(terms, backward, (args.get("orderBy") ?? .Null) != .Null)} LIMIT $most".query_as<Placed<T>>()?
-    let more = rows.len() > size
-    let count = std.num.min<u64>(rows.len(), size)
-
-    let items = std.buf.new<std.json.Value>()
-    let edges = std.buf.new<std.json.Value>()
-    let start: std.json.Value = .Null
-    let end: std.json.Value = .Null
-    for i in 0..count {
-        let found = if backward { count - 1 - i } else { i }
-        let row = pg_json(rows[found].row)?
-        let cursor = graft.string_value(encode_cursor(mark, rows[found].place))
-        if i == 0 { start = cursor.clone() }
-        if i == count - 1 { end = cursor.clone() }
-        let edge = std.json.object()
-        edge.push("cursor", cursor)
-        edge.push("node", row)
-        edges.push(edge.finish())
-        items.push(move row)
-    }
-    let info = std.json.object()
-    info.push("hasNextPage", .Bool { value: if backward { bounded[1] } else { more } })
-    info.push("hasPreviousPage", .Bool { value: if backward { more } else { bounded[0] } })
-    info.push("startCursor", start)
-    info.push("endCursor", end)
-    let page = std.json.object()
-    page.push("items", .List { items })
-    page.push("edges", .List { items: edges })
-    page.push("pageInfo", info.finish())
-    page.push(FILTER, args.get("filter") ?? .Null)
-    .Ok(page.finish())
+    .Ok(slice)
 }
 
-/// Counts the rows of cursor pages, only when a query selects `totalCount`.
-pub fn count_route<T: PgModel + graft.Object>(parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> needs { sql.Db, SqlAccess } fails { sql.Error } {
-    let t = arranged<T>()
-    let out: Vec<Result<std.json.Value, str>> = []
-    for page in parents {
-        let filter = page.get(FILTER) ?? .Null
-        let left = CONDITIONS
-        let clause = sql"TRUE"
-        if filter != .Null {
-            // The page already accepted this filter.
-            let .Ok(value) = try filter_sql(t, filter, mut left) else { fail .Usage }
-            clause = move value
-        }
-        let deleted = PgModel.pg_deleted<T>()
-        let live = if deleted == "" { sql"TRUE" } else { sql"t.${sql.ident(deleted)} IS NULL" }
-        let scoped = scoped_where(sql"$live AND ($clause)", SqlAccess.rows(t.model))?
-        out.push(.Ok(pg_json(sql"SELECT count(*) FROM ${sql.frag(PgModel.pg_table<T>())} $scoped".scalar<i64>()?)?))
+priv fn place_sql(terms: Vec<OrderTerm>, cursors: bool) -> str {
+    if !cursors { return "'' AS \"$CURSOR\"" }
+    let columns: Vec<str> = []
+    for term in terms { columns.push("t.\"${term.column}\"") }
+    "jsonb_build_array(${std.text.join(columns, ", ")})::text AS \"$CURSOR\""
+}
+
+priv fn client_order(args: std.json.Value) -> bool { (args.get("orderBy") ?? .Null) != .Null }
+
+// Cursor pages read one row more than they need, to learn whether another follows.
+priv fn cursor_page<T: PgModel + sql.Row + std.Json + graft.Object>(t: Target, spec: PgGraphAttrs, args: std.json.Value, predicate: sql.Query, terms: Vec<OrderTerm>) -> Result<std.json.Value, str> needs { sql.Db, SqlAccess } fails { sql.Error } {
+    let slice = match read_slice(t, spec, args, terms) { .Ok(value) => value, .Err(message) => return .Err(message.clone()) }
+    let scoped = scoped_where(sql"$predicate AND ${slice.bounds}", SqlAccess.rows(t.model))?
+    let table = sql.frag(PgModel.pg_table<T>())
+    let projection = sql.frag("${PgModel.pg_projection<T>()}, ${place_sql(terms, true)}")
+    let most = slice.size + 1
+    let rows = sql"SELECT $projection FROM $table $scoped ${order_sql(terms, slice.backward, client_order(args))} LIMIT $most".query_as<Placed<T>>()?
+    let found: Vec<Found> = []
+    for row in rows { found.push(Found { row: pg_json(row.row)?, place: row.place.clone() }) }
+    .Ok(page_value(spec, args, slice, order_mark(terms), move found, .Null))
+}
+
+priv struct Found {
+    priv row: std.json.Value,
+    priv place: str,
+}
+
+// `found` may hold one row beyond the page.
+priv fn page_value(spec: PgGraphAttrs, args: std.json.Value, slice: Slice, mark: str, move found: Vec<Found>, parent: std.json.Value) -> std.json.Value {
+    let more = found.len() > slice.size
+    let count = std.num.min<u64>(found.len(), slice.size)
+    let items = std.buf.new<std.json.Value>()
+    if spec.page == "" {
+        for i in 0..count { items.push(found[i].row.clone()) }
+        return .List { items }
     }
+    let page = std.json.object()
+    if spec.cursors {
+        let edges = std.buf.new<std.json.Value>()
+        let start: std.json.Value = .Null
+        let end: std.json.Value = .Null
+        for i in 0..count {
+            let at = if slice.backward { count - 1 - i } else { i }
+            let cursor = graft.string_value(encode_cursor(mark, found[at].place))
+            if i == 0 { start = cursor.clone() }
+            if i == count - 1 { end = cursor.clone() }
+            let edge = std.json.object()
+            edge.push("cursor", cursor)
+            edge.push("node", found[at].row)
+            edges.push(edge.finish())
+            items.push(found[at].row.clone())
+        }
+        let info = std.json.object()
+        info.push("hasNextPage", .Bool { value: if slice.backward { slice.before } else { more } })
+        info.push("hasPreviousPage", .Bool { value: if slice.backward { more } else { slice.after } })
+        info.push("startCursor", start)
+        info.push("endCursor", end)
+        page.push("edges", .List { items: edges })
+        page.push("pageInfo", info.finish())
+    } else {
+        for i in 0..count { items.push(found[i].row.clone()) }
+    }
+    page.push("items", .List { items })
+    // For `totalCount`, which is only counted if a query selects it.
+    page.push(ORIGIN, graft.string_value("${spec.owner}.${spec.name}"))
+    page.push(FILTER, args.get("filter") ?? .Null)
+    page.push(PARENT, parent)
+    page.finish()
+}
+
+/// Whether `field` of the graph made these pages.
+pub fn pages_of(field: PgGraphAttrs, parents: Vec<std.json.Value>) -> bool {
+    let origin = graft.string_value("${field.owner}.${field.name}")
+    for page in parents {
+        if (page.get(ORIGIN) ?? std.json.Value.Null) != origin { return false }
+    }
+    true
+}
+
+// The distinct keys as k(v, n), and the position of each parent's key from one.
+// Zero stands for a parent without a key.
+priv struct Keys {
+    priv table: sql.Query,
+    priv value: sql.Query,
+    priv count: u64,
+    priv at: Vec<u64>,
+}
+
+priv fn parent_keys(parents: Vec<std.json.Value>, name: str, kind: PgKey) -> Keys fails { sql.Error } {
+    let seen: Map<str, u64> = Map.new()
+    let unique: Vec<str> = []
+    let at: Vec<u64> = []
+    for parent in parents {
+        let .Some(key) = pg_key(parent, name)? else {
+            at.push(0)
+            continue
+        }
+        if seen.lookup(key) is .Some(position) {
+            at.push(position)
+            continue
+        }
+        unique.push(key.clone())
+        seen.insert(key.clone(), unique.len())
+        at.push(unique.len())
+    }
+    let json = std.json.encode(unique)
+    let value = match kind {
+        .Uuid => sql"k.v::uuid",
+        .Integer => sql"k.v::bigint",
+        .Text => sql"k.v",
+    }
+    Keys { table: sql"jsonb_array_elements_text($json::jsonb) WITH ORDINALITY AS k(v, n)", value, count: unique.len(), at }
+}
+
+// One statement reads a page for every parent. The lateral query runs once per
+// key, so an index on the key and the order lets PostgreSQL stop early each time.
+priv fn related_pages<T: PgModel + sql.Row + std.Json + graft.Object>(t: Target, spec: PgGraphAttrs, args: std.json.Value, parents: Vec<std.json.Value>, predicate: sql.Query, terms: Vec<OrderTerm>) -> Vec<Result<std.json.Value, str>> needs { sql.Db, SqlAccess } fails { sql.Error } {
+    let slice = match read_slice(t, spec, args, terms) {
+        .Ok(value) => value,
+        .Err(message) => return Vec.filled<Result<std.json.Value, str>>(parents.len(), .Err(message.clone())),
+    }
+    let column = PgModel.pg_column<T>(spec.result)
+    if column == "" { fail .Usage }
+    let keys = parent_keys(parents, spec.parent, edge_kind(spec)?)?
+    let groups: Vec<Vec<Found>> = []
+    for _ in 0..keys.count { groups.push([]) }
+    if keys.count > 0 && (slice.size > 0 || spec.cursors) {
+        let mine = sql"$predicate AND ${slice.bounds} AND ${sql.frag(column)} = ${keys.value}"
+        let scoped = scoped_where(mine, SqlAccess.rows(t.model))?
+        // A join does not promise to keep the inner order, so sort by it again.
+        let sorts: Vec<str> = []
+        let outer: Vec<str> = ["k.n"]
+        for i in 0..terms.len() {
+            sorts.push("t.\"${terms[i].column}\" AS \"#$i\"")
+            outer.push("p.\"#$i\" ${if terms[i].desc != slice.backward { "DESC" } else { "ASC" }}")
+        }
+        let text = "${PgModel.pg_projection<T>()}, ${place_sql(terms, spec.cursors)}, ${std.text.join(sorts, ", ")}"
+        let rest = "ORDER BY ${std.text.join(outer, ", ")}"
+        let chosen = client_order(args)
+        let projection = if chosen { sql.unsafe_raw(text) } else { sql.frag(text) }
+        let ordering = if chosen { sql.unsafe_raw(rest) } else { sql.frag(rest) }
+        let most = if spec.cursors { slice.size + 1 } else { slice.size }
+        let limit = ROWS_MOST + 1
+        let page = sql"SELECT $projection FROM ${sql.frag(PgModel.pg_table<T>())} ${edge_join(spec)?} $scoped ${order_sql(terms, slice.backward, chosen)} LIMIT $most OFFSET ${slice.offset}"
+        let rows = sql"SELECT k.n AS ${sql.frag("\"$PARENT\"")}, p.* FROM ${keys.table} CROSS JOIN LATERAL ($page) AS p $ordering LIMIT $limit".query_as<Child<T>>()?
+        if rows.len() > ROWS_MOST {
+            return Vec.filled<Result<std.json.Value, str>>(parents.len(), .Err("Too many rows. Ask for smaller pages"))
+        }
+        for row in rows {
+            if row.parent < 1 || row.parent.to_u64() > keys.count { fail .Decode }
+            groups[row.parent.to_u64() - 1].push(Found { row: pg_json(row.found.row)?, place: row.found.place.clone() })
+        }
+    }
+    let mark = order_mark(terms)
+    let pages: Vec<Result<std.json.Value, str>> = []
+    for i in 0..parents.len() {
+        let found: Vec<Found> = []
+        // Parents can share a key.
+        if keys.at[i] > 0 {
+            for one in groups[keys.at[i] - 1] { found.push(Found { row: one.row.clone(), place: one.place.clone() }) }
+        }
+        pages.push(.Ok(page_value(spec, args, slice, mark, move found, parents[i].get(spec.parent) ?? .Null)))
+    }
+    pages
+}
+
+@derive(Copy, sql.Row)
+priv struct Total {
+    priv parent: i64,
+    priv total: i64,
+}
+
+/// Counts the rows behind pages of one field, only when a query selects
+/// `totalCount`. Pages of a relationship take one statement together.
+pub fn count_route<T: PgModel + graft.Object>(spec: PgGraphAttrs, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> needs { sql.Db, SqlAccess } fails { sql.Error } {
+    if parents.is_empty() { return [] }
+    let t = arranged<T>()
+    let filter = parents[0].get(FILTER) ?? .Null
+    // Pages of one selection have the same arguments.
+    for page in parents {
+        if (page.get(FILTER) ?? std.json.Value.Null) != filter { fail .Usage }
+    }
+    let clause = sql"TRUE"
+    if filter != .Null {
+        let left = CONDITIONS
+        // The page already accepted this filter.
+        let .Ok(value) = try filter_sql(t, filter, mut left) else { fail .Usage }
+        clause = move value
+    }
+    let deleted = PgModel.pg_deleted<T>()
+    let live = if deleted == "" { sql"TRUE" } else { sql"t.${sql.ident(deleted)} IS NULL" }
+    let table = sql.frag(PgModel.pg_table<T>())
+    let access = SqlAccess.rows(t.model)
+    if spec.owner == spec.query {
+        let scoped = scoped_where(sql"$live AND ($clause)", access)?
+        let total = pg_json(sql"SELECT count(*) FROM $table $scoped".scalar<i64>()?)?
+        return Vec.filled<Result<std.json.Value, str>>(parents.len(), .Ok(total))
+    }
+    let column = PgModel.pg_column<T>(spec.result)
+    if column == "" { fail .Usage }
+    let keys = parent_keys(parents, PARENT, edge_kind(spec)?)?
+    let totals = Vec.filled<i64>(keys.count + 1, 0)
+    if keys.count > 0 {
+        let scoped = scoped_where(sql"$live AND ($clause) AND ${sql.frag(column)} = ${keys.value}", access)?
+        let rows = sql"SELECT k.n AS parent, (SELECT count(*) FROM $table ${edge_join(spec)?} $scoped) AS total FROM ${keys.table}".query_as<Total>()?
+        for row in rows {
+            if row.parent < 1 || row.parent.to_u64() > keys.count { fail .Decode }
+            totals[row.parent.to_u64()] = row.total
+        }
+    }
+    let out: Vec<Result<std.json.Value, str>> = []
+    for at in keys.at { out.push(.Ok(pg_json(totals[at])?)) }
     out
 }

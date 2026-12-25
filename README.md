@@ -696,11 +696,12 @@ The [complete MoncuraHR example](tools/pg.blood.in) includes the row definitions
 
 | Declaration | Behavior |
 |---|---|
-| No `owner` | Query root returning a list. Set `page` to generate a connection with `items` and `totalCount`. Roots accept limit and offset. |
-| `cursors: true` | Replace limit and offset on a `page` root with [cursor arguments](#filters-sorting-and-cursors). |
+| No `owner` | Query root returning a list. Accepts `limit` and `offset`. |
+| `page` | Return a connection type with `items` and `totalCount`, on a root or a `many` relationship. Fields of the same model that agree on `cursors` can share one type name. |
+| `cursors: true` | Replace limit and offset on a field with `page` by [cursor arguments](#filters-sorting-and-cursors). |
 | `name` | Override the GraphQL field name, for example when two owners use the same field name. |
 | `owner`, `parent`, `result` | Read a projected key from the owner and match the target's projected result key, defaulting to `id`. Use Blood field names even for renamed SQL columns. Keys can be hidden from GraphQL. |
-| `many` or `required` | Default is a nullable object. Use `many: true` for a non-null list of non-null objects, or `required: true` for a non-null object. |
+| `many` or `required` | Default is a nullable object. Use `many: true` for a non-null list of non-null objects, or `required: true` for a non-null object. `many` accepts [page arguments](#pages-within-relationships). |
 | `kind` | Defaults to `uuid`. Use `text` for text columns or `integer` for i32/i64 keys. Optional keys are supported. |
 | `through`, `via`, `target` | Join a schema-qualified bridge table on its `via` column and the target table's `target` column (default `id`). Mark the bridge result key with `@PgModel(joined: true, column: "user_id")`. |
 | `order` | Comma-separated target SQL columns, default `id`. Prefix a descending column with `-`. |
@@ -744,7 +745,7 @@ Columns opt in on the model. Every root and `many` relationship of that model th
 - Hidden columns can opt in too, and use their Blood type. Joined columns cannot, and `upper` formatted ones can only be sorted.
 - Values are bound and cast to the column's type. One that does not fit, such as a malformed UUID, reports `Database read failed`.
 - Nulls come last in ascending and first in descending order, as in PostgreSQL.
-- Filters on a relationship apply to every parent. Relationships have no page arguments.
+- Filters on a relationship apply to every parent.
 
 Cursor pages follow the [Relay connection specification](https://relay.dev/graphql/connections.htm). Name the page type `…Connection` if your client is Relay.
 
@@ -755,7 +756,27 @@ Cursor pages follow the [Relay connection specification](https://relay.dev/graph
 - `hasPreviousPage` with `first`, and `hasNextPage` with `last`, only tell whether a cursor was given.
 - Give frequent orders an index that ends with the key. A page 250,000 rows deep took 0.1 ms, against 21 ms with `offset`. In ascending order this needs a first column that the model has as a non-`Option` field.
 
-[Offline tests](pkg/graphed/arrange_tests.blood) check the generated SQL and refusals. The [live tests](tools/queries.blood.in) page through every order in both directions, across nulls and ties, and compare the results with plain SQL. They run with [check-writes.sh](#behavior).
+### Pages within relationships
+
+Every `many` relationship accepts `limit` and `offset`. Add `page`, and optionally `cursors`, to return a connection for each parent:
+
+```blood
+@PgGraph(owner: "MemberRow", parent: "id", result: "authorId", many: true, name: "notes",
+    page: "NoteConnection", cursors: true, order: "-created_at,id")
+pub memberNotes: NoteRow,
+```
+
+```graphql
+{ members { name notes(first: 5) { totalCount items { title } pageInfo { hasNextPage endCursor } } } }
+```
+
+- The size counts for each parent. One statement reads the pages of all parents, and one more counts them if `totalCount` is selected.
+- Every parent has its own cursors. `after` applies to all parents of the field, so continue one parent's list in a query that selects only that parent.
+- **A plain list without `limit` still returns every row.** With `page`, the default is 100 rows for each parent and the most is 1,000.
+- A paged field, including a list given `limit` or `offset`, reads at most 100,000 rows for all parents together. Beyond that it reports `Too many rows. Ask for smaller pages`.
+- Index the key together with the order, such as `(author_id, created_at DESC, id)`. PostgreSQL then reads only the start of each list. For 100 members with 3,000 notes each, the statement for five notes per member took 1.5 ms, and reading the full lists took 213 ms. Counting still visits every matching row, and took 340 ms.
+
+[Offline tests](pkg/graphed/arrange_tests.blood) check the generated SQL and refusals, also for [relationships](pkg/graphed/related_pages_tests.blood). The [live tests](tools/queries.blood.in) page through every order in both directions, across nulls and ties, and compare the results with plain SQL. They run with [check-writes.sh](#behavior).
 
 ## Generated PostgreSQL writes
 

@@ -30,7 +30,7 @@ CREATE TABLE notes (
     FOREIGN KEY (tenant_id, author_id) REFERENCES members (tenant_id, id)
 );
 CREATE INDEX notes_by_age ON notes (tenant_id, created_at DESC, id) WHERE deleted_at IS NULL;
-CREATE INDEX notes_by_author ON notes (author_id) WHERE deleted_at IS NULL;
+CREATE INDEX notes_by_author ON notes (author_id, created_at DESC, id) WHERE deleted_at IS NULL;
 
 -- Tell the servers which note changed. PostgreSQL delivers this only if the
 -- transaction commits. The payload has no content, because anyone who can

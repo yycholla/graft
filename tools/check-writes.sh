@@ -49,6 +49,8 @@ INSERT INTO books SELECT n, n % 3, 'Book ' || n % 7,
     ('00000000-0000-0000-0000-00000000000' || n % 3)::uuid, n % 2,
     CASE WHEN n > 40 THEN now() END
 FROM generate_series(1, 45) n;
+CREATE TABLE book_links (from_id bigint NOT NULL, to_id bigint NOT NULL, PRIMARY KEY (from_id, to_id));
+INSERT INTO book_links SELECT a, b FROM generate_series(1, 6) a, generate_series(1, 45) b WHERE b % a = 0 AND b > a;
 UPDATE books SET title = '100%_"a\b'' ÄÖ' WHERE book_id = 9;
 SQL
 cp -r "$root"/{workspace.blood,package.lock,pkg,apps,examples} "$work"

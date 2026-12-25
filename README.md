@@ -41,7 +41,7 @@ From another project, add the tagged version from this repository. Every package
 blood pkg add github:yycholla/graft@v0.0.1 --path pkg/graft
 ```
 
-Versions before 1.0 can change the API at any time.
+For a package with a dot in its name, add the name, such as `--path pkg/graft_http --name graft.http`. If a package needs capabilities, the command prints the `Grant` lines to add to your manifest. Versions before 1.0 can change the API at any time.
 
 ## GraphQL conformance
 

@@ -109,6 +109,8 @@ graft.http.a client that wants plain JSON or events gets the miss in that form
 graft.http.a manifest reports every problem
 graft.http.a place is freed when the client left before its stream was collected
 graft.http.a refusal is a GraphQL error and the place is free after the answer
+graft.http.a refusal waits until its thread is free
+graft.http.a stream ends only when its seat is free
 graft.http.a subscription that fails to start is reported as refused
 graft.http.a wrong hash or a damaged extension is refused and stores nothing
 graft.http.access denial maps to 403 without resolver calls

@@ -310,3 +310,33 @@ test "a place is freed when the client left before its stream was collected" {
     assert give_up_thread(mut s.all[0], 0)
     assert admit(mut s, 9, http.RequestMeta {}, request()) != 0
 }
+
+test "a refusal waits until its thread is free" {
+    let s = Seats { all: [Seat {}] }
+    let id = admit(mut s, 7, http.RequestMeta {}, request())
+    s.all[0].phase = .Refused
+    s.all[0].refusal = .Some(http.Response.status(401))
+    assert seat_answer(mut s.all[0], id) is .Wait
+    assert give_up_thread(mut s.all[0], 0)
+    let .Refused { response } = seat_answer(mut s.all[0], id) else { assert false }
+    assert response.status == 401
+    // The client can try again as soon as it has the answer.
+    assert admit(mut s, 8, http.RequestMeta {}, request()) != 0
+}
+
+test "a stream ends only when its seat is free" {
+    let s = Seats { all: [Seat {}] }
+    let out = std.bytes.Bytes.new()
+    let _ = admit(mut s, 7, http.RequestMeta {}, request())
+    s.all[0].phase = .Open
+    assert write_seat(mut s.all[0], "bye", 0)
+    assert read_seat(mut s.all[0], mut out).0 == .More
+    assert read_seat(mut s.all[0], mut out).0 == .Wait
+    assert admit(mut s, 8, http.RequestMeta {}, request()) == 0
+    assert give_up_thread(mut s.all[0], 0)
+    assert read_seat(mut s.all[0], mut out).0 == .Done
+    assert out.to_str()? == "bye"
+    // The event loop reports the closed connection later, and must not end the next stream.
+    assert admit(mut s, 8, http.RequestMeta {}, request()) != 0
+    assert leave_seat(mut s, 7).is_none()
+}

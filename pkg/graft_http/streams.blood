@@ -45,6 +45,8 @@ pub shareable service Streams {
     fn start(meta: http.RequestMeta, req: http.Request) -> http.Outcome
     /// Wait for the next request for thread `index`. `.None` ends the thread.
     fn take(index: u64) -> Option<StreamJob>
+    /// Answer with `response` instead of a stream. The client gets it once
+    /// `StreamHandler.stream` has returned and its thread is free again, so return soon.
     fn refuse(out: EventStream, move response: http.Response)
     /// These return false when the client left or the server is stopping.
     fn open(out: EventStream) -> bool
@@ -103,7 +105,6 @@ priv struct Seat {
     priv thread: bool = false,
     // The event loop has asked for the stream, so it will also report its end.
     priv pulled: bool = false,
-    priv finished: bool = false,
     priv job: Option<StreamJob> = .None,
     priv refusal: Option<http.Response> = .None,
     priv buffer: std.bytes.Bytes = std.bytes.Bytes.new(),
@@ -238,7 +239,6 @@ pub layer Streams.Threads(config: StreamConfig): Streams needs { std.sys.Clock }
                 s.all[i].refusal = .Some(move response)
             }
         } }
-        signal.answer[i].release(1)
     }
 
     fn open(out: EventStream) -> bool {
@@ -272,18 +272,16 @@ pub layer Streams.Threads(config: StreamConfig): Streams needs { std.sys.Clock }
 
     fn finish(out: EventStream) {
         let i = out.id % config.streams
-        let unanswered = state.with { mut s => {
-            s.all[i].finished = true
-            let opening = s.all[i].phase is .Opening
-            if opening {
+        state.with { mut s => {
+            if s.all[i].phase is .Opening {
                 s.all[i].phase = .Refused
                 s.all[i].refusal = .Some(http.Response.status(500))
             }
-            opening
         } }
-        if unanswered { signal.answer[i].release(1) }
-        signal.bell[0].release(1)
         while !state.with({ mut s => give_up_thread(mut s.all[i], now_ms()) }) { await_signal(signal.room[i]) }
+        // The client has waited for this, to hear a refusal or the end of its stream.
+        signal.answer[i].release(1)
+        signal.bell[0].release(1)
     }
 
     fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
@@ -375,6 +373,8 @@ priv fn seat_answer(mut s: Seat, id: u64) -> Answer {
         .Opening => .Wait,
         .Open => .Open,
         .Refused => {
+            // Otherwise a client that tries again at once could find every seat taken.
+            if s.thread { return .Wait }
             s.client = false
             let refusal = std.mem.replace<Option<http.Response>>(mut s.refusal, .None)
             .Refused { response: refusal ?? http.Response.status(500) }
@@ -400,7 +400,13 @@ priv fn read_seat(mut s: Seat, mut out: std.bytes.Bytes) -> (http.PullStep, bool
     s.pulled = true
     let from = s.taken
     let to = std.num.min<u64>(s.buffer.len(), from + CHUNK)
-    if from == to { return (if s.finished { .Done } else { .Wait }, first) }
+    if from == to {
+        if s.thread { return (.Wait, first) }
+        // The connection closes after this, so free the seat before the client can
+        // see it and subscribe again.
+        s.client = false
+        return (.Done, first)
+    }
     out.push_bytes(s.buffer.view_of()[from..to])
     s.taken = to
     if to == s.buffer.len() {

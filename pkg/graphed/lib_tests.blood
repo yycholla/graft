@@ -137,7 +137,7 @@ test "loaded SQL rows use Graft leaf completion and aliased error paths" {
         let rows = std.json.decode<std.json.Value>(r#"[{"row":{"name":false}}]"#)?
         let roots: Vec<RootValue> = [RootValue { args: std.json.object().finish(), value: rows }]
         provide { LoadedRows(roots, "Author", "posts"), LoadedAccess("Author") } {
-            assert plan.execute_strict()? == r#"{"data":null,"errors":[{"message":"Invalid result for String!","locations":[{"line":1,"column":12}],"path":["a",0,"n"]}]}"#
+            assert plan.execute_strict()? == r#"{"data":null,"errors":[{"message":"Invalid result for String!","locations":[{"line":1,"column":12}],"path":["a",0,"n"],"extensions":{"code":"INTERNAL_SERVER_ERROR"}}]}"#
         }
     }
 }

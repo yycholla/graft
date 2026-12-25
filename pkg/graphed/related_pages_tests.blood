@@ -99,7 +99,7 @@ test "refused relationship pages read no rows" {
             let before = statements().len()
             sql.RecorderCtrl.push_rows(shelf_rows([1, 2]))
             let answer = r.execute("{shelf{$field} __typename}", "{}")?
-            assert answer.contains("\"message\":\"$message\"")
+            assert answer.contains("\"message\":\"$message\"") && answer.contains("\"code\":\"${refused_code(message)}\"")
             assert statements().len() == before + 1
         }
     }

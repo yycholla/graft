@@ -14,6 +14,8 @@ pub struct Location {
 pub struct RequestError {
     pub error: QueryError,
     pub locations: Vec<Location> = [],
+    /// The document is valid, and the value of a variable is not.
+    pub from_variables: bool = false,
 }
 
 /// Bounds on one request. They protect the server and are not part of the GraphQL grammar.

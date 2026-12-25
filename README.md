@@ -93,7 +93,7 @@ This is a library milestone inspired by [Seaography](https://github.com/SeaQL/se
 
 ```blood
 priv layer Session(viewer: str): graft.Resolver {
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, graft.Fault>> {
         if owner == "Query" && field == "viewer" {
             return [.Ok(.Str { value: viewer.clone() })]
         }
@@ -114,10 +114,62 @@ test "session" {
 - Supply authenticated context through the layer. The engine calls `batch` with the owner type, schema field name, coerced arguments and all parent objects for that selection. Query roots receive one empty object. Return one result per parent in the original order. A provider may use SQL, another service or in-memory data. The [SQL example](pkg/graphed/resolver_tests.blood) groups posts with `sql.load_many`.
 - The engine flattens nested lists before resolving child fields and restores list boundaries afterwards. Sibling aliases with the same field and arguments share their raw batch. Each alias projects its own subselection. Separate branches and requests have separate caches. Providers are responsible for batching backend reads and sorting results.
 - Use `properties` only for trusted JSON-backed fields. It looks up the requested property on each parent. Hidden join keys can stay on the parent object. Only registered selections appear in responses.
-- A provider's `.Err(message)` becomes a public error with an alias-aware response path including array indices. Return safe messages. Invalid batch sizes, scalar mismatches and unexpected nulls produce field errors. A failed non-null field nulls its enclosing object or list until it reaches a nullable boundary. Requests that fail before execution raise `QueryError` instead.
+- A provider's `.Err(graft.fault(code, message))` becomes a public error with an alias-aware response path including array indices. Return safe messages, and see [Error codes](#error-codes). Invalid batch sizes, scalar mismatches and unexpected nulls produce field errors. A failed non-null field nulls its enclosing object or list until it reaches a nullable boundary. Requests that fail before execution raise `QueryError` instead.
 - Execution errors carry `path` and `locations`, with at most 16 locations each.
-- To fail one item of a list, return `Vec<Result<T, str>>` from a typed resolver, or put `graft.failed(message)` in the list. Backend JSON cannot imitate that value.
+- To fail one item of a list, return `Vec<Result<T, E>>` from a typed resolver, or put `graft.failed(error)` in the list. Backend JSON cannot imitate that value.
 - NaN and infinity become field errors.
+
+## Error codes
+
+Every error in a GraphQL response has a code in `extensions.code`. Clients should compare codes, because messages may change.
+
+```json
+{"message":"No such book","locations":[{"line":1,"column":2}],"path":["book"],"extensions":{"code":"NOT_FOUND"}}
+```
+
+| Code | Constant in `graft` | Meaning |
+|---|---|---|
+| `GRAPHQL_PARSE_FAILED` | `PARSE_FAILED` | The document has a syntax error |
+| `GRAPHQL_VALIDATION_FAILED` | `VALIDATION_FAILED` | The document does not fit the schema |
+| `OPERATION_RESOLUTION_FAILURE` | `OPERATION_FAILED` | No operation could be selected, or this kind cannot run here |
+| `BAD_USER_INPUT` | `BAD_USER_INPUT` | A variable, filter, cursor or page size cannot be used |
+| `BAD_REQUEST` | `BAD_REQUEST` | The endpoint could not read the HTTP request |
+| `FORBIDDEN` | `FORBIDDEN` | An access policy refused |
+| `NOT_FOUND` | `NOT_FOUND` | No such row, or none that the caller may change |
+| `CONFLICT` | `CONFLICT` | A database constraint refused the write |
+| `LIMIT_EXCEEDED` | `LIMIT_EXCEEDED` | The request is too large or too expensive |
+| `UNAVAILABLE` | `UNAVAILABLE` | Too many subscriptions at the moment |
+| `DATABASE_ERROR` | `DATABASE_ERROR` | A database statement failed |
+| `TRANSACTION_FAILED` | `TRANSACTION_FAILED` | The transaction failed, and the writes may or may not be stored |
+| `INTERNAL_SERVER_ERROR` | `INTERNAL` | A defect in the server, such as a null for a non-null field |
+| `APPLICATION_ERROR` | `APPLICATION_ERROR` | A resolver returned a message without a code |
+
+Implement `graft.Failure` for the error type of a service to choose its codes. They can be your own:
+
+```blood
+@derive(Copy)
+priv enum ShelfError { Missing, Taken }
+
+impl graft.Failure for ShelfError {
+    fn fault(error: ShelfError) -> graft.Fault {
+        match error {
+            .Missing => graft.fault(graft.NOT_FOUND, "No such book"),
+            .Taken => graft.fault("BOOK_TAKEN", "Someone has this book"),
+        }
+    }
+}
+
+@derive(graft.Query)
+priv service Shelf {
+    fn book(input: BookId) -> Result<Option<Book>, ShelfError>
+}
+```
+
+- `Result<T, graft.Fault>` works without a type of your own, and `Result<T, str>` gives `APPLICATION_ERROR`.
+- `QueryError.code` and `RequestError.code` give the code of a refused request. A bad value in a variable is `BAD_USER_INPUT`, and the same value written in the document is `GRAPHQL_VALIDATION_FAILED`.
+- Codes count towards the response size limit.
+
+The [tests](pkg/graft/faults_tests.blood) cover each way to choose a code.
 
 ## Request limits
 
@@ -365,7 +417,7 @@ let s = registry.subscribe(document, operation_name, variables_json)?
 defer { graft.Subscription.cancel(move s) }
 match s.next() {
     .Response { body } => send(body),
-    .Failed { message } => stop(message),
+    .Failed { fault } => stop(fault.message),
     .Waiting | .Done => (),
 }
 ```
@@ -444,7 +496,7 @@ provide { graft.Unrestricted, Directory.Session("Ada"), Directory.Routes } {
 
 - Root operations take zero parameters or one read-only `Arguments` record. Add `@graft.Query(root: "Catalog")` to the service to rename the root. Use `@graft.field(name: "people")` on an operation to rename its field.
 - Use `str`, `bool`, `i32`, `f64`, derived objects or derived enums as results. `Option` makes its position nullable and `Vec` adds a list. `Option<Vec<Option<Viewer>>>` becomes `[Viewer]`. For custom scalar mappings on models or arguments, pass `graft.QueryOptions { codecs: [code] }` to `Directory.schema_with`.
-- Handle application failures inside the service layer and return `Result<T, str>` for a public field error. The message reaches the client. Generated operations cannot declare `fails`.
+- Handle application failures inside the service layer and return `Result<T, E>` for a public field error, where `E` is `str`, `graft.Fault` or a type with [its own codes](#error-codes). The message reaches the client. Generated operations cannot declare `fails`.
 - For a computed field, declare an operation such as `@graft.field(owner: "Viewer", name: "friends") fn friends(keys: Vec<ViewerKey>) -> Vec<Vec<Viewer>>`. Derive `Arguments` on `ViewerKey` using fields present in the public parent projection. An optional second parameter carries field arguments. Return one result per valid, authorized key in order. The outer vector represents the batch and the inner vector represents the GraphQL list. See the [generated resolver tests](pkg/graft/query_tests.blood).
 - Registration collects returned objects before linking fields. It rejects missing owners, duplicate field names and collisions with projected properties. Ordinary projected properties resolve automatically. Use the manual resolver API for abstract types and custom runtime type resolution.
 
@@ -454,7 +506,7 @@ Add `graft.object_field<Viewer>("person", false).with_args<Lookup>()` to the que
 
 ```blood
 if owner == "Query" && field == "person" {
-    return graft.object_batch<Lookup, Viewer>(args, parents) { input, _parents =>
+    return graft.object_batch<Lookup, Viewer, str>(args, parents) { input, _parents =>
         [.Ok(Viewer { id: input.id, name: viewer.clone(), internal_note: "private" })]
     }
 }
@@ -463,7 +515,7 @@ graft.properties(field, parents)
 
 - `Lookup.arguments()` produces the schema arguments. `Lookup.bind(args)?` reads coerced values, including defaults. Use `str` with `id: true` for opaque IDs. An `i64` ID must fit a signed decimal integer. A failed binding in a batch returns a field error and skips the callback.
 - `Option<T>` maps both omission and explicit null to `.None`. A field with a default, such as `pub first: Option<i32> = .Some(20)`, keeps it when the client omits the argument. Such defaults do not appear in the schema. Use the raw argument object when those cases need different behavior. `Vec<T>` and `Option` can nest in arguments and derived input objects. For example, `Vec<Option<Vec<i32>>>` maps to `[[Int!]]!`.
-- `graft.related_batch<Args, ParentKey, Output>` binds a second `Arguments` record against each authorized parent. Return one result per valid key in order. Invalid keys stay out of the callback and get individual errors. See the [batch tests](pkg/graft/typed_tests.blood).
+- `graft.related_batch<Args, ParentKey, Output, E>` binds a second `Arguments` record against each authorized parent. Return one result per valid key in order. Invalid keys stay out of the callback and get individual errors. See the [batch tests](pkg/graft/typed_tests.blood).
 - `Viewer.project(row)` and `graft.project_list(rows)` include only marked fields and stringify numeric IDs. Neither requires the entire model to implement `std.Json`. Primitive arguments and common output fields convert directly. Enums, custom numeric arguments and some output values still use JSON conversion.
 
 For existing JSON-backed resolvers, use `graft.decode_args<PageArgs>(args)?` inside a fallible helper to decode coerced arguments into a Blood type deriving `std.Json`. Return `graft.resolved(value)` for a typed result. These helpers round-trip through JSON. `resolved` reports NaN and infinity as errors except inside an `Option`, and it cannot carry `graft.failed`. Only serialize fields appropriate for the resolver boundary.
@@ -583,7 +635,7 @@ layer Api(registry: graft.Registry): http.App {
 | 422 | Malformed parameters, failed validation, operation selection or variable coercion, a limit reached before execution, or a subscription without an event stream |
 | 500 | Failed transaction or inconsistent schema. After a failed commit the write may still have been applied |
 
-- Refused requests list every problem as `{"errors":[{"message":"...","locations":[...]}]}`. Messages come from `QueryError.message` and name only client input and schema elements. Blood's HTTP server answers damaged, oversized and excess requests itself, in plain text.
+- Refused requests list every problem as `{"errors":[{"message":"...","locations":[...],"extensions":{"code":"..."}}]}`, with the [codes above](#error-codes). Messages come from `QueryError.message` and name only client input and schema elements. Blood's HTTP server answers damaged, oversized and excess requests itself, in plain text.
 - Requiring JSON makes browsers send a CORS preflight before a cross-site POST. The endpoint adds no CORS headers. Use `http.Request.cors_preflight` and `apply_cors` if browsers on other origins need access.
 - Responses carry `Cache-Control: no-store` because they depend on the caller.
 - The HTTP server limits bodies to 1 MiB by default. Graft's limits on documents, variables and execution still apply. Add rate limits and resolver timeouts in your application.
@@ -887,7 +939,7 @@ provide { MemberReads, TenantWrites(tenant), SqlTransaction, NoteGraph.Routes, P
 - Each write is one statement with a single bound JSON object for input values. PostgreSQL casts them to the table's column types. Other SQL text comes from validated identifiers and trusted predicates.
 - Writes return the stored row through `RETURNING`, and selections can include relationships.
 - With `deleted` set, delete stores `now()` in that column. Otherwise it removes the row.
-- Failures are nullable field errors: `Constraint violation` for unique, foreign key and check failures, and `Database write failed` for the rest. Use `execute_atomic` to roll back the whole operation on any error.
+- Failures are nullable field errors: `Constraint violation` with the code `CONFLICT` for unique, foreign key and check failures, and `Database write failed` with `DATABASE_ERROR` for other database errors. A write that matches no permitted row reports `Not found` with `NOT_FOUND`. Use `execute_atomic` to roll back the whole operation on any error.
 
 [Offline tests](pkg/graphed/write_tests.blood) check the generated SQL and policies. The [live check](tools/writes.blood.in) executes the same graph against a scratch database in the [disposable PostgreSQL](#live-postgresql-checks).
 

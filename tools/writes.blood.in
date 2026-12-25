@@ -38,7 +38,7 @@ test "live generated writes" {
             provide { UnrestrictedWrites, SqlTransaction, NoteGraph.Routes, PgResolver } {
                 // A late failure rolls back the first write.
                 let bad = r#"mutation {a:createNote(input:{title:"Temp",tenantId:1}){id} b:createNote(input:{title:"Temp",tenantId:1}){id}}"#
-                assert r.execute_atomic(bad, .None, "{}")? == r#"{"data":null,"errors":[{"message":"Constraint violation","locations":[{"line":1,"column":61}],"path":["b"]}]}"#
+                assert r.execute_atomic(bad, .None, "{}")? == r#"{"data":null,"errors":[{"message":"Constraint violation","locations":[{"line":1,"column":61}],"path":["b"],"extensions":{"code":"CONFLICT"}}]}"#
                 let good = r#"mutation {a:createNote(input:{title:"Kept",tenantId:1}){title}}"#
                 assert r.execute_atomic(good, .None, "{}")? == r#"{"data":{"a":{"title":"Kept"}}}"#
             }

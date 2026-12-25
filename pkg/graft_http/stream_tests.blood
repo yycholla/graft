@@ -35,11 +35,11 @@ priv layer Radio.Live: Radio, graft.EventFeed needs { graft.Topics } {
             .Value { value } => {
                 let line = std.json.encode(value)
                 if line == r#"{"said":"bye"}"# { return .Done }
-                if line == r#"{"said":"!"}"# { return .Failed { message: "The radio broke" } }
+                if line == r#"{"said":"!"}"# { return .Failed { fault: graft.fault("TEST", "The radio broke") } }
                 if line.starts_with(r#"{"said":"+"#) { return .Value { value: graft.event("said", "$line${"z".repeat(BIG)}") } }
                 .Value { value: value.clone() }
             },
-            .Failed { message } => .Failed { message: message.clone() },
+            .Failed { fault } => .Failed { fault: fault.clone() },
             .Waiting => .Waiting,
             .Done => .Done,
             .Interrupted => .Interrupted,
@@ -151,12 +151,12 @@ priv fn listen_in(port: u16) -> str needs { std.sys.Net, std.sys.Clock } fails {
     if !reply(call_on(port, EVENTS, r#"{"query":"{ok}"}"#)?)?.ends_with("\r\n\r\nevent: next\ndata: {\"data\":{\"ok\":\"ok\"}}\n\nevent: complete\ndata: \n\n") { return "query as events" }
 
     let shed = crowd(port)?
-    if !shed.starts_with("HTTP/1.1 503") || !shed.contains("Retry-After: 5") { return "full: $shed" }
+    if !shed.starts_with("HTTP/1.1 503") || !shed.contains("Retry-After: 5") || !shed.contains("\"code\":\"UNAVAILABLE\"") { return "full: $shed" }
     // Leaving closes the source and frees the place.
     if !until_quiet(port, "b")? { return "source stayed open" }
 
     if say(port, "a", "!")? != reached(1) { return "failing" }
-    if !hear(a, mut heard, "event: next\ndata: {\"errors\":[{\"message\":\"The radio broke\"}]}\n\nevent: complete\ndata: \n\n")? { return "failure" }
+    if !hear(a, mut heard, "event: next\ndata: {\"errors\":[{\"message\":\"The radio broke\",\"extensions\":{\"code\":\"TEST\"}}]}\n\nevent: complete\ndata: \n\n")? { return "failure" }
     if hear(a, mut heard, "never")? { return "open after complete" }
 
     let c = call_on(port, EVENTS, watch("c"))?

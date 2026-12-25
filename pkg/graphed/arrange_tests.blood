@@ -61,6 +61,12 @@ priv fn last_statement() -> (str, Vec<sql.Val>) needs { sql.RecorderCtrl } {
     all[all.len() - 1].clone()
 }
 
+priv fn refused_code(message: str) -> str {
+    if message == "Forbidden" { return "FORBIDDEN" }
+    if message.contains("more than") { return "LIMIT_EXCEEDED" }
+    "BAD_USER_INPUT"
+}
+
 test "opted-in columns get filter and order types" {
     let sdl = book_schema()?.sdl()
     assert sdl.contains("books(first: Int, last: Int, after: String, before: String, filter: BookRowFilter, orderBy: [BookRowOrder!]): BookConnection!")
@@ -112,7 +118,7 @@ test "refused arguments never reach SQL" {
         ] {
             let head = if args.contains("$$n") { "query($$n:String)" } else { "" }
             let answer = r.execute("$head{books($args){items{id}} __typename}", r#"{"n":null}"#)?
-            assert answer.contains("\"message\":\"$message\"")
+            assert answer.contains("\"message\":\"$message\"") && answer.contains("\"code\":\"${refused_code(message)}\"")
         }
         assert statements().is_empty()
         // Columns that did not opt in are not part of the schema.

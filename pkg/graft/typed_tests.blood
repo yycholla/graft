@@ -50,16 +50,16 @@ priv struct Label {
 test "typed relationships compact parent keys and preserve per-row errors" {
     let args = std.json.decode<std.json.Value>(r#"{"season":"SUMMER"}"#)?
     let parents = std.json.decode<Vec<std.json.Value>>(r#"[{"id":"4"},{},{"id":"7"}]"#)?
-    let results = related_batch<BySeason, ParentKey, Label>(args, parents) { filter, keys =>
+    let results = related_batch<BySeason, ParentKey, Label, str>(args, parents) { filter, keys =>
         assert filter.season is .SUMMER && filter.limit.is_none()
         assert keys.len() == 2 && keys[0].id == 4 && keys[1].id == 7
         [.Ok(Label { name: "ok", secret: "hidden" }), .Err("Unavailable")]
     }
     assert results[0] == .Ok(std.json.decode<std.json.Value>(r#"{"name":"ok"}"#)?)
-    assert results[1] == .Err("Invalid resolver parent")
-    assert results[2] == .Err("Unavailable")
-    let short = related_batch<BySeason, ParentKey, Label>(args, parents) { _filter, _keys => [] }
-    assert short[2] == .Err("Resolver returned the wrong batch size")
+    assert results[1] == .Err(internal("Invalid resolver parent"))
+    assert results[2] == .Err(fault(APPLICATION_ERROR, "Unavailable"))
+    let short = related_batch<BySeason, ParentKey, Label, str>(args, parents) { _filter, _keys => [] }
+    assert short[2] == .Err(internal("Resolver returned the wrong batch size"))
 }
 
 test "typed projections of object lists omit unmarked fields" {

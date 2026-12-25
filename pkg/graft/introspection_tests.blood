@@ -70,8 +70,8 @@ priv fn library() -> Schema {
 }
 
 priv layer NoData: Resolver {
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
-        [.Err("no data")]
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> {
+        [.Err(fault("TEST", "no data"))]
     }
 }
 

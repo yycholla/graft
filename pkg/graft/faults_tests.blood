@@ -1,0 +1,77 @@
+namespace graft
+
+// The errors of a service, typed until they reach the response.
+@derive(Copy)
+priv enum ShelfError { Missing, Taken }
+
+impl Failure for ShelfError {
+    fn fault(error: ShelfError) -> Fault {
+        match error {
+            .Missing => fault(NOT_FOUND, "No such book"),
+            .Taken => fault("BOOK_TAKEN", "Someone has \"it\""),
+        }
+    }
+}
+
+@derive(Arguments, Copy)
+priv struct BookId { pub id: i32 }
+
+@derive(Query)
+priv service Shelf {
+    fn typed(input: BookId) -> Result<Option<str>, ShelfError>
+    fn coded() -> Result<Option<str>, Fault>
+    fn plain() -> Result<Option<str>, str>
+    fn items() -> Vec<Result<Option<str>, ShelfError>>
+}
+
+priv layer Shelf.Broken: Shelf {
+    fn typed(input: BookId) -> Result<Option<str>, ShelfError> { .Err(if input.id == 1 { .Missing } else { .Taken }) }
+    fn coded() -> Result<Option<str>, Fault> { .Err(fault(UNAVAILABLE, "Closed today")) }
+    fn plain() -> Result<Option<str>, str> { .Err("No luck") }
+    fn items() -> Vec<Result<Option<str>, ShelfError>> { [.Ok(.Some("a")), .Err(.Missing)] }
+}
+
+// The codes of all errors, in order. Every error must have one.
+priv fn codes(body: str) -> str fails { std.json.Bad, NotFound } {
+    let .List { items } = std.json.decode<std.json.Value>(body)?.get("errors")? else { fail NotFound {} }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        let .Str { value } = items.get(i).get("extensions")?.get("code")? else { fail NotFound {} }
+        out.push(value.clone())
+    }
+    std.text.join(out, " ")
+}
+
+test "resolvers choose the code of an error with their error type" {
+    let r = Shelf.schema()?
+    provide { Unrestricted, Shelf.Broken, Shelf.Routes } {
+        assert codes(r.execute("{a:typed(id:1) b:typed(id:2) coded plain items}", "{}")?)? == "NOT_FOUND BOOK_TAKEN UNAVAILABLE APPLICATION_ERROR NOT_FOUND"
+        assert r.execute("{typed(id:2)}", "{}")? == r#"{"data":{"typed":null},"errors":[{"message":"Someone has \"it\"","locations":[{"line":1,"column":2}],"path":["typed"],"extensions":{"code":"BOOK_TAKEN"}}]}"#
+        assert r.execute("{items}", "{}")?.contains(r#""path":["items",1],"extensions":{"code":"NOT_FOUND"}"#)
+    }
+}
+
+test "a code cannot break out of the response" {
+    let r = Shelf.schema()?
+    provide { Unrestricted, Fixture(r#"{"plain":null}"#) } {
+        assert r.execute("{plain}", "{}")? == r#"{"data":{"plain":null}}"#
+    }
+    assert extensions_json("A\"}") == r#""extensions":{"code":"A\"}"}"#
+}
+
+test "refused requests say which part is wrong" {
+    let r = Shelf.schema()?
+    for (query, variables, code) in [
+        ("{plain", "{}", "GRAPHQL_PARSE_FAILED"),
+        ("{plian}", "{}", "GRAPHQL_VALIDATION_FAILED"),
+        ("{typed(id:\"x\"){id}}", "{}", "GRAPHQL_VALIDATION_FAILED GRAPHQL_VALIDATION_FAILED"),
+        ("query($$id:Int!){typed(id:$$id)}", "{}", "BAD_USER_INPUT"),
+        ("query($$id:Int!){typed(id:$$id)}", r#"{"id":"x"}"#, "BAD_USER_INPUT"),
+        ("{plain}", "{", "BAD_USER_INPUT"),
+        ("query A{plain} query B{plain}", "{}", "OPERATION_RESOLUTION_FAILURE"),
+        ("mutation{plain}", "{}", "OPERATION_RESOLUTION_FAILURE"),
+        ("{${"a:plain ".repeat(2000)}}", "{}", "LIMIT_EXCEEDED"),
+    ] {
+        assert codes(refusal(r.check_request(query, .None, variables)))? == code
+    }
+}

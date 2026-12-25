@@ -46,7 +46,7 @@ priv fn told(event: graft.SubscriptionEvent) -> str {
     match event {
         .Response { body } => body.clone(),
         .Waiting => "waiting",
-        .Failed { message } => "failed: $message",
+        .Failed { fault } => "failed: ${fault.message}",
         .Done => "done",
         .Interrupted => "interrupted",
     }

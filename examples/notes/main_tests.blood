@@ -30,7 +30,7 @@ test "members cannot delete and cannot read another email" {
         sql.RecorderCtrl.push_rows(session(false))
         let denied = http.call(.Post, "/graphql", ASK, r#"{"query":"mutation{deleteNote(id:\"n1\"){id}}"}"#)
         assert denied.status == 294
-        assert denied.body == .Text(r#"{"data":null,"errors":[{"message":"Forbidden","locations":[{"line":1,"column":10}],"path":["deleteNote"]}]}"#)
+        assert denied.body == .Text(r#"{"data":null,"errors":[{"message":"Forbidden","locations":[{"line":1,"column":10}],"path":["deleteNote"],"extensions":{"code":"FORBIDDEN"}}]}"#)
 
         sql.RecorderCtrl.push_rows(session(false))
         sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id", "name", "email"], items: [
@@ -38,7 +38,7 @@ test "members cannot delete and cannot read another email" {
             sql.Record { vals: [.Text("m2"), .Text("Lin"), .Text("lin@example.com")] },
         ] })
         let list = http.call(.Post, "/graphql", ASK, r#"{"query":"{members{email}}"}"#)
-        assert list.body == .Text(r#"{"data":{"members":[{"email":"ada@example.com"},{"email":null}]},"errors":[{"message":"Forbidden","locations":[{"line":1,"column":10}],"path":["members",1,"email"]}]}"#)
+        assert list.body == .Text(r#"{"data":{"members":[{"email":"ada@example.com"},{"email":null}]},"errors":[{"message":"Forbidden","locations":[{"line":1,"column":10}],"path":["members",1,"email"],"extensions":{"code":"FORBIDDEN"}}]}"#)
     }
 }
 
@@ -68,7 +68,7 @@ test "only administrators can search for an email address" {
     provide { sql.Recorder(.Postgres), Api(schema()?) } {
         let find = r#"{"query":"{members(filter:{email:{startsWith:\"lin\"}}){id}}"}"#
         sql.RecorderCtrl.push_rows(session(false))
-        assert http.call(.Post, "/graphql", ASK, find).body == .Text(r#"{"data":null,"errors":[{"message":"Forbidden","locations":[{"line":1,"column":2}],"path":["members"]}]}"#)
+        assert http.call(.Post, "/graphql", ASK, find).body == .Text(r#"{"data":null,"errors":[{"message":"Forbidden","locations":[{"line":1,"column":2}],"path":["members"],"extensions":{"code":"FORBIDDEN"}}]}"#)
         sql.RecorderCtrl.push_rows(session(true))
         sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id", "name", "email"], items: [
             sql.Record { vals: [.Text("m2"), .Text("Lin"), .Text("lin@example.com")] },

@@ -3,14 +3,26 @@ namespace server
 @derive(graft.Arguments)
 priv struct Message { pub text: str }
 
+@derive(Copy)
+priv enum BoardError { Empty, Full }
+
+impl graft.Failure for BoardError {
+    fn fault(error: BoardError) -> graft.Fault {
+        match error {
+            .Empty => graft.fault(graft.BAD_USER_INPUT, "text is empty"),
+            .Full => graft.fault(graft.UNAVAILABLE, "Too many subscribers"),
+        }
+    }
+}
+
 @derive(graft.Query)
 priv service Board {
     fn viewer() -> str
     fn messages() -> Vec<str>
     @graft.mutation
-    fn post(input: Message) -> Result<Option<str>, str>
+    fn post(input: Message) -> Result<Option<str>, BoardError>
     @graft.subscription(name: "posted")
-    fn watch() -> Result<graft.Stream<str>, str>
+    fn watch() -> Result<graft.Stream<str>, BoardError>
 }
 
 // The messages, shared by all threads.
@@ -29,15 +41,15 @@ priv layer Store.Memory: Store {
 priv layer Board.Session(user: str): Board, graft.EventFeed needs { Store, graft.Topics } {
     fn viewer() -> str { user.clone() }
     fn messages() -> Vec<str> { Store.all() }
-    fn post(input: Message) -> Result<Option<str>, str> {
-        if input.text.is_empty() { return .Err("text is empty") }
+    fn post(input: Message) -> Result<Option<str>, BoardError> {
+        if input.text.is_empty() { return .Err(.Empty) }
         let line = "$user: ${input.text}"
         Store.add(line)
         let _ = graft.Topics.publish("posted", graft.event("posted", line))
         .Ok(.Some(line))
     }
-    fn watch() -> Result<graft.Stream<str>, str> {
-        let .Some(id) = graft.Topics.listen("posted") else { return .Err("Too many subscribers") }
+    fn watch() -> Result<graft.Stream<str>, BoardError> {
+        let .Some(id) = graft.Topics.listen("posted") else { return .Err(.Full) }
         .Ok(graft.Stream { id })
     }
     fn next(stream: u64) -> graft.SourceEvent { graft.Topics.next(stream) }

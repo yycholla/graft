@@ -14,13 +14,13 @@ priv service Trace {
 priv layer Fixture(root: str): Resolver, Trace {
     let log: std.sync.Mutex<str> = std.sync.Mutex.new<str>("")
     fn calls() -> str { log.with { s => s.clone() } }
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> {
         log.with { mut s => s.push("$field ") }
-        let out: Vec<Result<std.json.Value, str>> = []
+        let out: Vec<Result<std.json.Value, Fault>> = []
         for parent in parents {
             let row = if parent == std.json.object().finish() { parse_json(root) } else { parent.clone() }
             let value = row.get(field) ?? .Null
-            if (try value.get("error")) is .Ok(.Str { value: message }) { out.push(.Err(message.clone())) } else { out.push(.Ok(value)) }
+            if (try value.get("error")) is .Ok(.Str { value: message }) { out.push(.Err(fault("TEST", message))) } else { out.push(.Ok(value)) }
         }
         out
     }
@@ -52,7 +52,7 @@ test "spec 7.1 errors list every merged occurrence of the field across fragment 
     fragment F on Dog { b: bark }
     """
     provide { Unrestricted, Fixture(r#"{"pet":{"__typename":"Dog","name":"Rex","bark":"loud"}}"#) } {
-        assert r.execute(q, "{}")? == r#"{"data":{"pet":{"name":"Rex","b":null}},"errors":[{"message":"Invalid result for Int","locations":[{"line":2,"column":16},{"line":3,"column":29},{"line":4,"column":21}],"path":["pet","b"]}]}"#
+        assert r.execute(q, "{}")? == r#"{"data":{"pet":{"name":"Rex","b":null}},"errors":[{"message":"Invalid result for Int","locations":[{"line":2,"column":16},{"line":3,"column":29},{"line":4,"column":21}],"path":["pet","b"],"extensions":{"code":"INTERNAL_SERVER_ERROR"}}]}"#
     }
 }
 
@@ -80,10 +80,10 @@ test "spec 6.3.2 response keys follow the first occurrence for each concrete typ
 test "spec 6.4.4 a non-null chain reports one error at its source" {
     let r = Registry.build(pets())?
     provide { Unrestricted, Fixture(r#"{"cat":{"name":"Tom","home":{"name":{"error":"lost"}}},"ok":"yes"}"#) } {
-        assert r.execute("{cat{name home{name}} ok}", "{}")? == r#"{"data":{"cat":null,"ok":"yes"},"errors":[{"message":"lost","locations":[{"line":1,"column":16}],"path":["cat","home","name"]}]}"#
+        assert r.execute("{cat{name home{name}} ok}", "{}")? == r#"{"data":{"cat":null,"ok":"yes"},"errors":[{"message":"lost","locations":[{"line":1,"column":16}],"path":["cat","home","name"],"extensions":{"code":"TEST"}}]}"#
     }
     provide { Unrestricted, Fixture(r#"{"grid":[[1],[2,null],null]}"#) } {
-        assert r.execute("{grid}", "{}")? == r#"{"data":{"grid":[[1],null,null]},"errors":[{"message":"Required field returned null","locations":[{"line":1,"column":2}],"path":["grid",1,1]}]}"#
+        assert r.execute("{grid}", "{}")? == r#"{"data":{"grid":[[1],null,null]},"errors":[{"message":"Required field returned null","locations":[{"line":1,"column":2}],"path":["grid",1,1],"extensions":{"code":"INTERNAL_SERVER_ERROR"}}]}"#
     }
 }
 
@@ -107,7 +107,7 @@ test "spec 6.4.4 a limit reached after a write keeps its data and stops later fi
     let r = Registry.build(limited(5))?
     provide { Unrestricted, Fixture(LIMITED) } {
         let result = r.execute("mutation{write many next}", "{}")?
-        assert result == joined([r#"{"data":{"write":"done","many":null,"next":null},"errors":["#, OVER, r#"[{"line":1,"column":16}],"path":["many"]},"#, OVER, r#"[{"line":1,"column":21}],"path":["next"]}]}"#])
+        assert result == joined([r#"{"data":{"write":"done","many":null,"next":null},"errors":["#, OVER, r#"[{"line":1,"column":16}],"path":["many"],"extensions":{"code":"LIMIT_EXCEEDED"}},"#, OVER, r#"[{"line":1,"column":21}],"path":["next"],"extensions":{"code":"LIMIT_EXCEEDED"}}]}"#])
         assert Trace.calls() == "write many "
     }
 }
@@ -116,7 +116,7 @@ test "spec 6.4.4 rows beyond the limit make their list null with one error" {
     let r = Registry.build(limited(6))?
     provide { Unrestricted, Fixture(LIMITED) } {
         let result = r.execute("{items{a b} write}", "{}")?
-        assert result == joined([r#"{"data":{"items":null,"write":null},"errors":["#, OVER, r#"[{"line":1,"column":2}],"path":["items"]},"#, OVER, r#"[{"line":1,"column":13}],"path":["write"]}]}"#])
+        assert result == joined([r#"{"data":{"items":null,"write":null},"errors":["#, OVER, r#"[{"line":1,"column":2}],"path":["items"],"extensions":{"code":"LIMIT_EXCEEDED"}},"#, OVER, r#"[{"line":1,"column":13}],"path":["write"],"extensions":{"code":"LIMIT_EXCEEDED"}}]}"#])
         assert Trace.calls() == "items "
     }
     let enough = Registry.build(limited(8))?
@@ -138,7 +138,7 @@ test "spec 6.2.2 atomic mode rolls back when a limit is reached and reports wher
     let r = Registry.build(limited(4))?
     provide { Unrestricted, Fixture(LIMITED), RecordingTx("") } {
         let result = r.execute_atomic("mutation{write many next}", .None, "{}")?
-        assert result == joined([r#"{"data":null,"errors":["#, OVER, r#"[{"line":1,"column":16}],"path":["many"]}]}"#])
+        assert result == joined([r#"{"data":null,"errors":["#, OVER, r#"[{"line":1,"column":16}],"path":["many"],"extensions":{"code":"LIMIT_EXCEEDED"}}]}"#])
         assert TxEvents.events() == 101 && Trace.calls() == "write many "
     }
 }
@@ -182,10 +182,10 @@ priv layer Sensors.Broken: Sensors {
 test "spec 6.4.4 list items fail at their own index" {
     let r = Sensors.schema()?
     provide { Unrestricted, Sensors.Broken, Sensors.Routes } {
-        assert r.execute("{labels}", "{}")? == r#"{"data":{"labels":["a",null,null]},"errors":[{"message":"offline","locations":[{"line":1,"column":2}],"path":["labels",1]}]}"#
-        assert r.execute("{strict}", "{}")? == r#"{"data":{"strict":null},"errors":[{"message":"offline","locations":[{"line":1,"column":2}],"path":["strict",1]}]}"#
-        assert r.execute("{grid}", "{}")? == r#"{"data":{"grid":[[1],null,null]},"errors":[{"message":"bad cell","locations":[{"line":1,"column":2}],"path":["grid",1,1]}]}"#
-        assert r.execute("{rows{level}}", "{}")? == r#"{"data":{"rows":[null,{"level":2.0}]},"errors":[{"message":"no row","locations":[{"line":1,"column":2}],"path":["rows",0]}]}"#
+        assert r.execute("{labels}", "{}")? == r#"{"data":{"labels":["a",null,null]},"errors":[{"message":"offline","locations":[{"line":1,"column":2}],"path":["labels",1],"extensions":{"code":"APPLICATION_ERROR"}}]}"#
+        assert r.execute("{strict}", "{}")? == r#"{"data":{"strict":null},"errors":[{"message":"offline","locations":[{"line":1,"column":2}],"path":["strict",1],"extensions":{"code":"APPLICATION_ERROR"}}]}"#
+        assert r.execute("{grid}", "{}")? == r#"{"data":{"grid":[[1],null,null]},"errors":[{"message":"bad cell","locations":[{"line":1,"column":2}],"path":["grid",1,1],"extensions":{"code":"APPLICATION_ERROR"}}]}"#
+        assert r.execute("{rows{level}}", "{}")? == r#"{"data":{"rows":[null,{"level":2.0}]},"errors":[{"message":"no row","locations":[{"line":1,"column":2}],"path":["rows",0],"extensions":{"code":"APPLICATION_ERROR"}}]}"#
     }
 }
 
@@ -193,16 +193,16 @@ test "spec 3.5.2 non-finite floats raise errors at every depth" {
     let r = Sensors.schema()?
     let failure = r#"{"message":"Float cannot represent a non-finite number","locations":[{"line":1,"column":"#
     provide { Unrestricted, Sensors.Broken, Sensors.Routes } {
-        assert r.execute("{one}", "{}")? == joined([r#"{"data":{"one":null},"errors":["#, failure.clone(), r#"2}],"path":["one"]}]}"#])
-        assert r.execute("{all}", "{}")? == joined([r#"{"data":{"all":[null,null,0.5]},"errors":["#, failure.clone(), r#"2}],"path":["all",0]}]}"#])
-        assert r.execute("{readings{drift}}", "{}")? == joined([r#"{"data":{"readings":[{"drift":null},{"drift":null}]},"errors":["#, failure.clone(), r#"11}],"path":["readings",0,"drift"]}]}"#])
-        assert r.execute("{readings{level}}", "{}")? == joined([r#"{"data":{"readings":[{"level":1.5},null]},"errors":["#, failure.clone(), r#"11}],"path":["readings",1,"level"]}]}"#])
+        assert r.execute("{one}", "{}")? == joined([r#"{"data":{"one":null},"errors":["#, failure.clone(), r#"2}],"path":["one"],"extensions":{"code":"INTERNAL_SERVER_ERROR"}}]}"#])
+        assert r.execute("{all}", "{}")? == joined([r#"{"data":{"all":[null,null,0.5]},"errors":["#, failure.clone(), r#"2}],"path":["all",0],"extensions":{"code":"INTERNAL_SERVER_ERROR"}}]}"#])
+        assert r.execute("{readings{drift}}", "{}")? == joined([r#"{"data":{"readings":[{"drift":null},{"drift":null}]},"errors":["#, failure.clone(), r#"11}],"path":["readings",0,"drift"],"extensions":{"code":"INTERNAL_SERVER_ERROR"}}]}"#])
+        assert r.execute("{readings{level}}", "{}")? == joined([r#"{"data":{"readings":[{"level":1.5},null]},"errors":["#, failure.clone(), r#"11}],"path":["readings",1,"level"],"extensions":{"code":"INTERNAL_SERVER_ERROR"}}]}"#])
         assert !r.execute("{finite}", "{}")?.contains("errors")
     }
 }
 
 test "spec 6.4.3 backend JSON cannot imitate a failed item" {
-    assert failure(failed("x")) == .Some("x") && std.json.encode(failed("x")) == "{}"
+    assert failure(failed("x")) == .Some(fault(APPLICATION_ERROR, "x")) && std.json.encode(failed("x")) == "{}"
     for text in ["{}", r#"{"":"x"}"#, r#"{"error":"x"}"#, r#"["x"]"#, "null", r#""x""#] {
         assert failure(parse_json(text)).is_none()
     }
@@ -235,7 +235,7 @@ test "spec 7.2 a scalar cannot write text that is not a JSON number" {
 priv layer Calls: Resolver, Trace {
     let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     fn calls() -> str { "${count.load(.Relaxed)}" }
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, Fault>> {
         if field == "root" { return [.Ok(parse_json(r#"{"id":1}"#))] }
         [.Ok(.Str { value: "${count.fetch_add(1, .Relaxed)}" })]
     }
@@ -300,6 +300,6 @@ test "spec 3.13 derived operations carry descriptions and deprecations into an e
 test "spec 6.4.4 row visibility never hides a failed item" {
     let r = Sensors.schema()?
     provide { HideRows, Sensors.Broken, Sensors.Routes } {
-        assert r.execute("{rows{level}}", "{}")? == r#"{"data":{"rows":[null]},"errors":[{"message":"no row","locations":[{"line":1,"column":2}],"path":["rows",0]}]}"#
+        assert r.execute("{rows{level}}", "{}")? == r#"{"data":{"rows":[null]},"errors":[{"message":"no row","locations":[{"line":1,"column":2}],"path":["rows",0],"extensions":{"code":"APPLICATION_ERROR"}}]}"#
     }
 }

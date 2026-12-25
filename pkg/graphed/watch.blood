@@ -34,15 +34,15 @@ priv fn change_type(route: PgRoute) -> Option<graft.ObjectType> {
 }
 
 /// Start a stream for generated field `index` of `total`.
-pub fn open_watch<T: graft.Object>(index: u64, total: u64) -> Result<u64, str> needs { SqlWatch, graft.Topics } {
-    let .Some(topic) = SqlWatch.topic(graft.Object.description<T>().name) else { return .Err("Forbidden") }
-    let .Some(id) = graft.Topics.listen(topic) else { return .Err("Too many subscribers") }
+pub fn open_watch<T: graft.Object>(index: u64, total: u64) -> Result<u64, graft.Fault> needs { SqlWatch, graft.Topics } {
+    let .Some(topic) = SqlWatch.topic(graft.Object.description<T>().name) else { return .Err(graft.fault(graft.FORBIDDEN, "Forbidden")) }
+    let .Some(id) = graft.Topics.listen(topic) else { return .Err(graft.fault(graft.UNAVAILABLE, "Too many subscribers")) }
     .Ok(id * total + index)
 }
 
 pub fn close_watch(stream: u64, total: u64) needs { graft.Topics } { graft.Topics.close(stream / total) }
 
-pub fn unknown_watch(field: str) -> Result<u64, str> { .Err("Unknown subscription field") }
+pub fn unknown_watch(field: str) -> Result<u64, graft.Fault> { .Err(graft.fault(graft.INTERNAL, "Unknown subscription field")) }
 
 pub fn no_change(stream: u64) -> graft.SourceEvent { .Done }
 

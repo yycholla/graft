@@ -258,3 +258,176 @@ test "live generated queries filter by related rows" {
         }
     }
 }
+
+// Aggregates have their own tables. Tests may run at the same time, so the first
+// one creates them.
+priv fn stock_sales() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(r#"
+BEGIN;
+SELECT pg_advisory_xact_lock(4711);
+CREATE TABLE IF NOT EXISTS shops (id bigint PRIMARY KEY, main_id bigint);
+CREATE TABLE IF NOT EXISTS picks (shop_id bigint, sale_id bigint, PRIMARY KEY (shop_id, sale_id));
+CREATE TABLE IF NOT EXISTS sales (
+    id bigint PRIMARY KEY, tenant_id integer NOT NULL, sales_place text NOT NULL, level note_level,
+    amount bigint, units integer NOT NULL, price double precision, sold timestamptz,
+    paid boolean NOT NULL, margin integer, shop_id bigint, deleted_at timestamptz
+);
+-- Shop 5 has no sales and shop 4 has no main shop.
+INSERT INTO shops SELECT n, CASE WHEN n <> 4 THEN n % 3 + 1 END FROM generate_series(1, 5) n ON CONFLICT DO NOTHING;
+INSERT INTO sales SELECT n, n % 2 + 1, (ARRAY['north', 'south', 'Äst "x"'])[n % 3 + 1],
+    CASE WHEN n % 5 > 0 THEN (ARRAY['HIGH', 'LOW'])[n % 2 + 1]::note_level END,
+    CASE WHEN n % 7 > 0 THEN 9223372036854775807 - n END, 2147483000 + n,
+    CASE WHEN n % 4 > 0 THEN (n % 9) / 7.0 END,
+    CASE WHEN n % 6 > 0 THEN timestamptz '2026-01-01 00:00:00.000001+02' + (n % 4) * interval '1 day' END,
+    n % 3 = 0, CASE WHEN n % 3 > 0 THEN n - 30 END, CASE WHEN n % 8 > 0 THEN n % 4 + 1 END,
+    CASE WHEN n > 90 THEN now() END
+FROM generate_series(1, 100) n ON CONFLICT DO NOTHING;
+-- Only a third tenant has numbers that JSON cannot hold.
+INSERT INTO sales SELECT 1000 + n, 3, 'odd', 'LOW', n, n, (ARRAY['NaN', 'Infinity', '1.5'])[n]::double precision, NULL, n = 3, n, 1, NULL
+FROM generate_series(1, 3) n ON CONFLICT DO NOTHING;
+INSERT INTO picks SELECT a, b FROM generate_series(1, 4) a, generate_series(1, 100) b WHERE b % (a + 1) = 0 ON CONFLICT DO NOTHING;
+COMMIT;
+"#)?
+}
+
+// Every leaf of a JSON value in order, with one spelling for each number.
+priv fn leaves(value: std.json.Value, mut out: Vec<str>) {
+    match value {
+        .Null => out.push("null"),
+        .Bool { value: flag } => out.push("$flag"),
+        .Str { value: text } => out.push(text.clone()),
+        .Number { value: n } => out.push(std.json.encode(std.num.parse_f64(n.text) ?? 0.0)),
+        .List { items } => { for i in 0..items.len() { leaves(items.get(i), mut out) } },
+        .Object { values, .. } => { for i in 0..values.len() { leaves(values.get(i), mut out) } },
+    }
+}
+
+priv fn flat(value: std.json.Value) -> str {
+    let out: Vec<str> = []
+    leaves(value, mut out)
+    std.text.join(out, "|")
+}
+
+priv const SALE_FIELDS: str = "count sum{amount units price} avg{amount units price} min{place level amount units price sold} max{place level amount units price sold}"
+
+// The plain SQL for `SALE_FIELDS`, as the text of a JSON array.
+priv fn sale_answer(key: str, tail: str) -> str {
+    let edges: Vec<str> = []
+    for f in ["min", "max"] {
+        edges.push("$f(sales_place), $f(level), '$$' || $f(amount), $f(units), $f(price), to_char($f(sold) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US') || '+00:00'")
+    }
+    let values = "count(*), sum(amount)::text, sum(units)::text, sum(price), avg(amount)::float8, avg(units)::float8, avg(price)"
+    "SELECT json_build_array($key$values, ${std.text.join(edges, ", ")}) AS a FROM sales WHERE deleted_at IS NULL AND $tail"
+}
+
+priv fn plain(statement: str) -> str needs { sql.Db } fails { sql.Error, std.json.Bad } {
+    flat(std.json.decode<std.json.Value>(sql"SELECT coalesce(json_agg(a), '[]')::text FROM (${sql.unsafe_raw(statement)}) AS q".scalar<str>()?)?)
+}
+
+priv fn data_of(answer: str, name: str) -> std.json.Value fails { std.json.Bad, NotFound } {
+    let value = std.json.decode<std.json.Value>(answer)?
+    assert (try value.get("errors")).is_err()
+    value.get("data")?.get(name)?
+}
+
+test "live generated aggregates match plain SQL" {
+    provide { std.sys.Host } {
+        let r = sale_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } { stock_sales()? }
+        for tenant in [1i64, 2] {
+            provide { sql.pg.Pooled(pool), sql.ReadOnly, Seller(tenant, false), SaleGraph.Routes, PgResolver } {
+                for (filter, condition) in [
+                    ("{}", "TRUE"),
+                    ("{units:{lt:2147483020}}", "units < 2147483020"),
+                    ("{level:{isNull:true}}", "level IS NULL"),
+                    ("{level:{eq:LOW},price:{gt:0.5}}", "level = 'LOW' AND price > 0.5"),
+                    ("{place:{eq:\"nowhere\"}}", "FALSE"),
+                ] {
+                    let mine = "tenant_id = $tenant AND $condition"
+                    let total = r.execute("{saleStats(filter:$filter){$SALE_FIELDS}}", "{}")?
+                    assert flat(data_of(total, "saleStats")?) == plain(sale_answer("", mine))?
+                    for (group, order, key, tail) in [
+                        ("place", "", "place", "sales_place ORDER BY sales_place"),
+                        ("level", "{key:{level:DESC}}", "level", "level ORDER BY level DESC"),
+                        ("level,place", "{count:DESC}", "place level", "level, sales_place ORDER BY count(*) DESC, level, sales_place"),
+                        ("sold", "{sum:{amount:DESC}}", "sold", "sold ORDER BY sum(amount) DESC, sold"),
+                        ("paid,price", "{max:{place:ASC}},{avg:{units:DESC}}", "price paid", "paid, price ORDER BY max(sales_place), avg(units) DESC, paid, price"),
+                    ] {
+                        let answer = r.execute("{saleStats(filter:$filter,groupBy:[$group],orderBy:[$order]){key{$key} $SALE_FIELDS}}", "{}")?
+                        let columns = match key {
+                            "place" => "sales_place, ",
+                            "level" => "level, ",
+                            "place level" => "sales_place, level, ",
+                            "price paid" => "price, paid, ",
+                            _ => "to_char(sold AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US') || '+00:00', ",
+                        }
+                        assert flat(data_of(answer, "saleStats")?) == plain(sale_answer(columns, "$mine GROUP BY $tail"))?
+                    }
+                }
+                // Sums leave the range of 64 bits.
+                let sum = sql"SELECT sum(amount)::text FROM sales WHERE deleted_at IS NULL AND tenant_id = $tenant".scalar<str>()?
+                assert sum.len() > 19
+                assert r.execute("{saleStats{sum{amount}}}", "{}")? == "{\"data\":{\"saleStats\":[{\"sum\":{\"amount\":\"$sum\"}}]}}"
+                // Pages of groups.
+                let page = r.execute("{saleStats(groupBy:[place],limit:1,offset:1){key{place}}}", "{}")?
+                assert flat(data_of(page, "saleStats")?) == plain("SELECT DISTINCT to_json(sales_place)::text::json #>> '{}' AS a FROM sales WHERE tenant_id = $tenant ORDER BY 1 LIMIT 1 OFFSET 1")?
+                assert r.execute("{saleStats(groupBy:[place],filter:{units:{lt:0}}){count}}", "{}")? == r#"{"data":{"saleStats":[]}}"#
+            }
+        }
+    }
+}
+
+test "live generated aggregates of relationships match plain SQL" {
+    provide { std.sys.Host } {
+        let r = sale_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } { stock_sales()? }
+        for tenant in [1i64, 2] {
+            provide { sql.pg.Pooled(pool), sql.ReadOnly, Seller(tenant, false), SaleGraph.Routes, PgResolver, sql.QueryBudget(5) } {
+                let answer = r.execute("{shops{id stats{$SALE_FIELDS} main:mainStats{$SALE_FIELDS} groups:stats(groupBy:[level],orderBy:[{count:DESC}],limit:2,filter:{units:{gt:2147483010}}){key{level} $SALE_FIELDS} pickStats{count sum{units}}}}", "{}")?
+                assert sql.QueryBudgetCtrl.used() == 5
+                let shops = data_of(answer, "shops")?
+                provide { sql.pg.Pooled(pool) } {
+                    for i in 1u64..=5 {
+                        let shop = shops.at(i - 1)?
+                        let mine = "tenant_id = $tenant AND shop_id"
+                        assert flat(shop.get("stats")?) == plain(sale_answer("", "$mine = $i"))?
+                        assert flat(shop.get("main")?) == plain(sale_answer("", if i == 4 { "FALSE" } else { "$mine = ${i % 3 + 1}" }))?
+                        assert flat(shop.get("groups")?) == plain(sale_answer("level, ", "$mine = $i AND units > 2147483010 GROUP BY level ORDER BY count(*) DESC, level LIMIT 2"))?
+                        assert flat(shop.get("pickStats")?) == plain("SELECT json_build_array(count(*), sum(units)::text) AS a FROM sales s JOIN picks p ON p.sale_id = s.id WHERE p.shop_id = $i AND deleted_at IS NULL AND tenant_id = $tenant")?
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "live generated aggregates hide refused columns and report NaN" {
+    provide { std.sys.Host } {
+        let r = sale_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } { stock_sales()? }
+        for owner in [false, true] {
+            provide { sql.pg.Pooled(pool), sql.ReadOnly, Seller(1, owner), SaleGraph.Routes, PgResolver } {
+                let answer = r.execute("{saleStats{count sum{margin} min{margin}}}", "{}")?
+                if owner {
+                    assert flat(data_of(answer, "saleStats")?) == plain("SELECT json_build_array(count(*), sum(margin)::text, min(margin)) AS a FROM sales WHERE deleted_at IS NULL AND tenant_id = 1")?
+                } else {
+                    assert answer.contains(r#""sum":{"margin":null},"min":{"margin":null}"#) && answer.contains("FORBIDDEN")
+                }
+            }
+        }
+        provide { sql.pg.Pooled(pool), sql.ReadOnly, Seller(3, false), SaleGraph.Routes, PgResolver } {
+            let total = r.execute("{saleStats{count sum{price units} max{price}}}", "{}")?
+            assert total.contains(r#""data":{"saleStats":[{"count":3,"sum":{"price":null,"units":"6"},"max":{"price":null}}]}"#)
+            assert total.split("non-finite").len() == 3
+            let groups = r.execute("{saleStats(groupBy:[price]){key{price} count}}", "{}")?
+            assert groups.contains(r#""data":{"saleStats":[{"key":{"price":1.5},"count":1},{"key":{"price":null},"count":1},{"key":{"price":null},"count":1}]}"#)
+            assert groups.split("non-finite").len() == 3
+        }
+    }
+}

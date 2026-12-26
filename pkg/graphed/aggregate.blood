@@ -117,6 +117,15 @@ priv fn part_name(part: str) -> str {
     match part { "key" => "Key", "sum" => "Sum", "avg" => "Avg", "min" => "Min", _ => "Max" }.clone()
 }
 
+// Whether `indexed: true` can do anything here.
+priv fn has_extremes(route: PgRoute) -> bool {
+    if !route.spec.aggregate || route.spec.owner != route.spec.query { return false }
+    for c in route.columns {
+        if aggregates(c, "min") { return true }
+    }
+    false
+}
+
 // The registry refuses two different types with one name.
 priv fn add_same(mut types: Vec<graft.ObjectType>, move ty: graft.ObjectType) {
     for known in types {
@@ -308,7 +317,7 @@ priv fn result_cells(t: Target, groups: Vec<Measure>, selected: Vec<str>, filled
     out
 }
 
-priv fn read_grouping(t: Target, edges: Vec<PgEdge>, args: std.json.Value, selected: Vec<str>) -> Grouping needs { SqlAccess } fails { BadArguments } {
+priv fn read_grouping(t: Target, edges: Vec<PgEdge>, args: std.json.Value, selected: Vec<str>, indexed: bool) -> Grouping needs { SqlAccess } fails { BadArguments } {
     let filter = args.get("filter") ?? .Null
     let left = Budget {}
     let clause = if filter == .Null { sql"TRUE" } else { filter_sql(t, edges, filter, mut left)? }
@@ -328,14 +337,14 @@ priv fn read_grouping(t: Target, edges: Vec<PgEdge>, args: std.json.Value, selec
     }
     let span = read_span(groups, args.get("emptyPeriods") ?? .Null)?
     let cells = result_cells(t, groups, selected, span.is_some())
-    let counted = selected.contains("count") || filter != .Null || !groups.is_empty() || !only_extremes(cells)
+    let counted = !indexed || selected.contains("count") || filter != .Null || !groups.is_empty() || !only_extremes(cells)
     Grouping { zone, keys, parts, cells, order, span, counted, filter: clause, limit: limit ?? PAGE_DEFAULT, offset }
 }
 
 // PostgreSQL reads `min` and `max` from the ends of an index, but only in a
-// statement without other aggregates. A filter that the index does not cover
-// could make it walk the whole index instead, so `read_grouping` excludes those.
-// Without any aggregate the statement would return every row.
+// statement without other aggregates. If the index does not cover a condition,
+// it may walk the whole index instead. So a field has to opt in, and a client's
+// filter keeps the count. Without any aggregate every row would be returned.
 priv fn only_extremes(cells: Vec<AggregateCell>) -> bool {
     let found = false
     for cell in cells {
@@ -392,8 +401,7 @@ priv fn zone_name(value: std.json.Value) -> str fails { BadArguments } {
 priv fn aggregate_query(g: Grouping, table: str, join: sql.Query, scoped: sql.Query, ranked: bool) -> sql.Query {
     let source = if g.zone == "" { join.clone() } else { sql"$join CROSS JOIN (SELECT ${g.zone}::text AS name) AS \"#zone\"" }
     if g.span is .Some(span) { return filled_query(g, span, table, source, scoped, ranked) }
-    // The rank is a window function, which rules out the index anyway.
-    let columns: Vec<str> = ["${if g.counted || ranked { "count(*)" } else { "NULL::bigint" }} AS \"#count\""]
+    let columns: Vec<str> = ["${if g.counted { "count(*)" } else { "NULL::bigint" }} AS \"#count\""]
     let order = order_text(g.order)
     if ranked { columns.push("row_number() OVER ($order) AS \"#rank\"") }
     for i in 0..g.cells.len() {
@@ -554,7 +562,7 @@ pub fn aggregate_route<T: PgModel + graft.Object + sql.Row, G: PgGraph>(spec: Pg
     if count == 0 { return [] }
     let t = arranged<T>()
     let edges: Vec<PgEdge> = if (args.get("filter") ?? .Null) == .Null { [] } else { PgGraph.pg_edges<G>() }
-    let g = match (try read_grouping(t, edges, args, selected)) {
+    let g = match (try read_grouping(t, edges, args, selected, spec.indexed)) {
         .Ok(value) => value,
         .Err(.Refused { fault }) => return Vec.filled<Result<std.json.Value, graft.Fault>>(count, .Err(fault.clone())),
         .Err(.InvalidGraph) => fail .Usage,

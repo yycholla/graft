@@ -389,10 +389,13 @@ test "live generated extremes without a count match plain SQL" {
         // The last tenant has no rows.
         for tenant in [1i64, 2, 99] {
             provide { sql.pg.Pooled(pool), sql.ReadOnly, Seller(tenant, false), SaleGraph.Routes, PgResolver } {
-                let answer = r.execute("{saleStats{min{place level units price} max{place level units price}}}", "{}")?
                 let values = "min(sales_place), min(level), min(units), min(price), max(sales_place), max(level), max(units), max(price)"
-                assert flat(data_of(answer, "saleStats")?) == plain("SELECT json_build_array($values) AS a FROM sales WHERE deleted_at IS NULL AND tenant_id = $tenant")?
-                assert r.execute("{saleStats{__typename}}", "{}")? == r#"{"data":{"saleStats":[{"__typename":"SaleRowAggregate"}]}}"#
+                let wanted = plain("SELECT json_build_array($values) AS a FROM sales WHERE deleted_at IS NULL AND tenant_id = $tenant")?
+                for name in ["saleStats", "indexedStats"] {
+                    let answer = r.execute("{$name{min{place level units price} max{place level units price}}}", "{}")?
+                    assert flat(data_of(answer, name)?) == wanted
+                    assert r.execute("{$name{__typename}}", "{}")? == "{\"data\":{\"$name\":[{\"__typename\":\"SaleRowAggregate\"}]}}"
+                }
             }
         }
     }

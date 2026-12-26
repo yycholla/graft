@@ -440,6 +440,7 @@ graphed.a not-null domain matters only to a create without a default
 graphed.a number that JSON cannot hold is a field error and not null
 graphed.a page accepts every cursor that it hands out
 graphed.a plain relationship list hands out a bounded number of rows
+graphed.a policy sees the count of extremes unless the field is indexed
 graphed.a policy without a topic refuses the subscription
 graphed.a refused column fails only where a query selects it
 graphed.a related row without a parent is an error

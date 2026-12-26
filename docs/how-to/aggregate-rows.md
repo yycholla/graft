@@ -61,6 +61,17 @@
 
 Every matching row is read. Index the filter and relationship keys, and set a statement timeout.
 
-The exception is a root field that selects only `min` and `max`, without `count`, `filter` or `groupBy`. PostgreSQL can read these from the ends of an index that begins with the columns of the row policy and continues with the aggregated column, such as `(tenant_id, created_at)`.
+### Read extremes from an index
+
+`indexed: true` on a root aggregate leaves out the count if a query selects only `min` and `max`, without `filter` or `groupBy`. PostgreSQL can then read them from the ends of an index:
+
+```blood
+@PgGraph(aggregate: true, indexed: true) pub noteStats: NoteRow,
+```
+
+Turn it on only if both of these hold:
+
+- **An index fits.** It begins with the columns that the row policy compares and continues with the aggregated column, such as `(tenant_id, created_at)`. With an index on `created_at` alone, these queries can become [several times slower](../deep-dives/postgresql-aggregates.md#extremes-without-a-count). A column without any index gains and loses nothing.
+- **No policy needs the count.** `visible` and `read_field` for `NoteRowAggregate` do not see a `count` that the query does not select, so they cannot hide small totals by it.
 
 [PostgreSQL aggregates](../deep-dives/postgresql-aggregates.md) covers the result types, nulls, daylight saving time and limits.

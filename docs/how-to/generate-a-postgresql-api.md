@@ -93,6 +93,7 @@ One graph can have about 500 fields. The compiler refuses a larger one.
 | `through`, `via`, `target` | Join a schema-qualified bridge table on its `via` column and the target table's `target` column (default `id`). Mark the bridge result key with `@PgModel(joined: true, column: "book_id")`. |
 | `order` | Comma-separated target SQL columns, default `id`. Prefix a descending column with `-`. |
 | `aggregate: true` | Return counts, sums and other [aggregates](aggregate-rows.md) instead of rows. |
+| `indexed: true` | Let a root aggregate read `min` and `max` [from an index](aggregate-rows.md#read-extremes-from-an-index), without counting. Off by default. |
 | `filterable: true` | Let filters on the owner follow this relationship. See [Filters on related rows](filter-sort-and-page.md#filter-by-related-rows). |
 | `filter`, `column` | Generate one optional Boolean filter on a root. The SQL column need not be part of the projection. `SqlAccess.queryable` is asked for the field that reads this column, or for the name of the filter if no field does. Cannot be combined with other filters on the same model. |
 

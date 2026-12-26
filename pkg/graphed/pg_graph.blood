@@ -25,6 +25,7 @@ pub struct PgGraphAttrs {
     pub column: str = "",
     pub filterable: bool = false,
     pub aggregate: bool = false,
+    pub indexed: bool = false,
 }
 
 @deriver(graphed.derive_graph, attrs: graphed.PgGraphAttrs, outputs: ["default", "layer {T}.Routes", "layer {T}.Streams"], uses: [
@@ -151,9 +152,13 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         let column = std.meta.attr_str(a, "column", "")?
         let filterable = std.meta.attr_bool(a, "filterable")?
         let aggregate = std.meta.attr_bool(a, "aggregate")?
+        let indexed = std.meta.attr_bool(a, "indexed")?
         let root = source == query
         if aggregate && (page != "" || cursors || many || required || filterable || filter != "" || column != "" || order != "id") {
-            return .Refuse { field: f.name.clone(), reason: "an aggregate accepts only name, owner, parent, result, kind and a join" }
+            return .Refuse { field: f.name.clone(), reason: "an aggregate accepts only name, owner, parent, result, kind, indexed and a join" }
+        }
+        if indexed && !(aggregate && root) {
+            return .Refuse { field: f.name.clone(), reason: "indexed belongs on an aggregate at the root" }
         }
         if root && filterable {
             return .Refuse { field: f.name.clone(), reason: "filterable belongs on a relationship" }
@@ -179,7 +184,7 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         let config: std.meta.Expr = quote { $(s.uses[6]) {
             query: $query, owner: $source, name: $name, page: $page, cursors: $cursors, parent: $parent, result: $result,
             many: $many, required: $required, kind: $kind, through: $through,
-            via: $via, target: $target, order: $order, filter: $filter, column: $column, filterable: $filterable, aggregate: $aggregate,
+            via: $via, target: $target, order: $order, filter: $filter, column: $column, filterable: $filterable, aggregate: $aggregate, indexed: $indexed,
         } }
         let route: std.meta.Expr = quote { $(s.uses[0])::<$(f.ty)>($config) }
         routes.push(route)
@@ -314,7 +319,7 @@ pub fn register_graph_with_leaves(query: str, routes: Vec<PgRoute>, move codecs:
         let route = routes[i]
         let spec = route.spec
         if spec.query != query || (try order_terms(spec.order)).is_err() || !valid_join(spec) ||
-            (spec.filter != "" && !pg_ident(spec.column)) || !arranges(route, routes) ||
+            (spec.filter != "" && !pg_ident(spec.column)) || !arranges(route, routes) || (spec.indexed && !has_extremes(route)) ||
             route.joined != (spec.through != "") {
             fail .InvalidRoute { owner: spec.owner.clone(), field: spec.name.clone() }
         }

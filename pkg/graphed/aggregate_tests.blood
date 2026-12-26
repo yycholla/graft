@@ -43,6 +43,7 @@ pub struct SaleGraph {
     pub sales: SaleRow,
     @PgGraph(order: "id") pub shops: ShopRow,
     @PgGraph(aggregate: true, name: "saleStats") pub saleStats: SaleRow,
+    @PgGraph(aggregate: true, indexed: true) pub indexedStats: SaleRow,
     @PgGraph(aggregate: true) pub shopStats: ShopRow,
     @PgGraph(aggregate: true) pub dateStats: DateRow,
     @PgGraph(owner: "ShopRow", parent: "id", result: "shopId", kind: "integer", aggregate: true, name: "stats") pub stats: SaleRow,
@@ -155,7 +156,7 @@ test "extremes alone leave out the count" {
     let r = sale_schema()?
     provide { sql.Recorder(.Postgres), Seller(7, false), SaleGraph.Routes, PgResolver } {
         sql.RecorderCtrl.push_rows(records([[.Null, .Int(1), .Null]]))
-        let answer = r.execute("{a:saleStats{low:min{n:units}} b:saleStats{__typename max{price margin}}}", "{}")?
+        let answer = r.execute("{a:indexedStats{low:min{n:units}} b:indexedStats{__typename max{price margin}}}", "{}")?
         assert answer.contains(r#""data":{"a":[{"low":{"n":1}}],"b":[{"__typename":"SaleRowAggregate","max":{"price":null,"margin":null}}]}"#)
         assert answer.contains(r#""message":"Forbidden""#)
         let (text, params) = last_statement()
@@ -165,7 +166,7 @@ test "extremes alone leave out the count" {
         assert params == [.Int(7), .Int(100), .Int(0)]
         // A count that is missing where the statement asked for one is not a row.
         sql.RecorderCtrl.push_rows(records([[.Null, .Int(1)]]))
-        assert r.execute("{saleStats{count min{units}}}", "{}")?.contains("Database read failed")
+        assert r.execute("{indexedStats{count min{units}}}", "{}")?.contains("Database read failed")
     }
 }
 
@@ -174,20 +175,20 @@ test "the count stays where something needs it" {
     provide { sql.Recorder(.Postgres), Seller(7, false), SaleGraph.Routes, PgResolver } {
         for query in [
             // Without an aggregate there would be one row for every sale.
-            "{saleStats{__typename}}",
-            "{saleStats{min{__typename}}}",
-            "{saleStats{min{margin}}}",
-            "{saleStats{key{place}}}",
-            "{saleStats{count min{units}}}",
+            "{indexedStats{__typename}}",
+            "{indexedStats{min{__typename}}}",
+            "{indexedStats{min{margin}}}",
+            "{indexedStats{key{place}}}",
+            "{indexedStats{count min{units}}}",
             // Another alias of the same statement.
-            "{a:saleStats{min{units}} b:saleStats{count}}",
-            "{saleStats{sum{units}}}",
-            "{saleStats{min{units} avg{units}}}",
-            "{saleStats(groupBy:[place]){min{units}}}",
-            "{saleStats(groupBy:[soldDay],emptyPeriods:{}){min{units}}}",
+            "{a:indexedStats{min{units}} b:indexedStats{count}}",
+            "{indexedStats{sum{units}}}",
+            "{indexedStats{min{units} avg{units}}}",
+            "{indexedStats(groupBy:[place]){min{units}}}",
+            "{indexedStats(groupBy:[soldDay],emptyPeriods:{}){min{units}}}",
             // PostgreSQL could walk an index that does not cover the filter.
-            "{saleStats(filter:{place:{eq:\"west\"}}){max{units}}}",
-            "{saleStats(orderBy:[{count:DESC}]){max{units}}}",
+            "{indexedStats(filter:{place:{eq:\"west\"}}){max{units}}}",
+            "{indexedStats(orderBy:[{count:DESC}]){max{units}}}",
         ] {
             let _ = r.execute(query, "{}")?
             assert last_statement().0.contains("count(*)")
@@ -197,6 +198,35 @@ test "the count stays where something needs it" {
         sql.RecorderCtrl.push_rows(records([[.Int(1), .Int(5), .Int(1), .Int(2)]]))
         assert r.execute("{shops{stats{max{units}}}}", "{}")? == r#"{"data":{"shops":[{"stats":[{"max":{"units":2}}]}]}}"#
         assert last_statement().0.contains("LATERAL (SELECT count(*)")
+    }
+}
+
+// Hides totals of fewer than 5 rows. A total without a count stays hidden too.
+priv layer Crowds: graft.Access, SqlAccess {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { owner != "SaleRowAggregate" || crowded(parent) }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+    fn rows(model: str) -> RowScope { .All }
+    fn queryable(model: str, field: str) -> bool { true }
+}
+
+priv fn crowded(row: std.json.Value) -> bool {
+    let .Number { value } = row.get("count") ?? .Null else { return false }
+    (std.num.parse_u64(value.text) ?? 0) >= 5
+}
+
+test "a policy sees the count of extremes unless the field is indexed" {
+    let r = sale_schema()?
+    provide { sql.Recorder(.Postgres), Crowds, SaleGraph.Routes, PgResolver } {
+        for (count, shown) in [(7i64, true), (3, false)] {
+            sql.RecorderCtrl.push_rows(records([[.Int(count), .Int(1)]]))
+            let answer = r.execute("{saleStats{min{units}}}", "{}")?
+            assert last_statement().0.starts_with(r##"SELECT count(*) AS "#count", min(t."units") AS "#0" FROM"##)
+            assert answer.contains(r#""min":{"units":1}"#) == shown && answer.contains("Forbidden") != shown
+        }
+        sql.RecorderCtrl.push_rows(records([[.Null, .Int(1)]]))
+        assert r.execute("{indexedStats{min{units}}}", "{}")?.contains("Forbidden")
+        assert last_statement().0.starts_with("SELECT NULL::bigint")
     }
 }
 
@@ -408,7 +438,14 @@ priv struct ClashingName {
     pub clash: ShopRowAggregate,
 }
 
+@derive(Copy, PgGraph)
+priv struct NothingIndexed {
+    // The model has no column with `aggregate: true`.
+    @PgGraph(aggregate: true, indexed: true) pub shopStats: ShopRow,
+}
+
 test "registration checks aggregate keys and names" {
+    assert (try NothingIndexed.pg_schema()) is .Err(.InvalidRoute { owner: "Query", field: "shopStats" })
     assert (try UnknownKeyStats.pg_schema_with([graft.ScalarCodec.string("DateTime"), graft.ScalarCodec.string("Money")], [graft.EnumType { name: "Level", values: ["LOW"] }]))
         is .Err(.InvalidRoute { owner: "ShopRow", field: "stats" })
     assert (try ClashingName.pg_schema()).is_err()

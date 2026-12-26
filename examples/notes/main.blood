@@ -26,7 +26,8 @@ pub struct NotesGraph {
     @graphed.PgGraph(owner: "NoteRow", parent: "authorId", filterable: true) pub author: MemberRow,
     @graphed.PgGraph(owner: "MemberRow", parent: "id", result: "authorId", many: true, page: "NoteConnection", cursors: true, name: "notes", order: "-created_at,id", filterable: true)
     pub memberNotes: NoteRow,
-    @graphed.PgGraph(aggregate: true) pub noteStats: NoteRow,
+    // The policy limits the tenant, and `notes_by_age` starts with it.
+    @graphed.PgGraph(aggregate: true, indexed: true) pub noteStats: NoteRow,
     @graphed.PgGraph(write: "create") pub createNote: NoteRow,
     @graphed.PgGraph(write: "update") pub updateNote: NoteRow,
     @graphed.PgGraph(write: "delete") pub deleteNote: NoteRow,

@@ -15,6 +15,12 @@ priv const PARENT: str = "#parent"
 // Most rows that one field reads for all of its parents together.
 priv const ROWS_MOST: u64 = 100000
 
+// Most ranges that one page reads. Each repeats the policy and the filter.
+priv const RANGES_MOST: u64 = 6
+
+// Most bound values that PostgreSQL takes in one statement.
+priv const VALUES_MOST: u64 = 65535
+
 // Longest cursor. Two fit into the default 1 MiB of variables.
 priv const CURSOR_MOST: u64 = 520000
 
@@ -151,13 +157,51 @@ priv fn decode_cursor(mark: str, count: u64, text: str) -> Option<Vec<std.json.V
     .Some(out)
 }
 
-// The rows after `place`, or before it when `reverse`. Compares term by term,
-// because the directions can differ and values can be null.
-priv fn beyond(relation: str, terms: Vec<OrderTerm>, place: Vec<std.json.Value>, reverse: bool) -> sql.Query {
+// How many terms, starting with `from`, one row comparison covers. They share a
+// direction, and no null follows the cursor: nulls come last in ascending order
+// and first in descending order.
+priv fn alike(terms: Vec<OrderTerm>, place: Vec<std.json.Value>, reverse: bool, from: u64) -> u64 {
+    let count: u64 = 0
+    for i in from..terms.len() {
+        let desc = terms[i].desc != reverse
+        if place[i] == .Null || terms[i].desc != terms[from].desc || !(desc || terms[i].required) { return count }
+        count += 1
+    }
+    count
+}
+
+// The rows after `place` in `count` terms that are `alike`.
+priv fn compare_row(relation: str, terms: Vec<OrderTerm>, place: Vec<std.json.Value>, reverse: bool, from: u64, count: u64) -> sql.Query {
+    let sign = sql.frag(if terms[from].desc != reverse { "<" } else { ">" })
+    let column = sql"t.${sql.ident(terms[from].column)}"
+    let value = operand(relation, terms[from].column, place[from])
+    if count == 1 { return sql"$column $sign $value" }
+    let columns = column.clone()
+    let values = value.clone()
+    for i in from + 1..from + count {
+        columns = sql"$columns, t.${sql.ident(terms[i].column)}"
+        values = sql"$values, ${operand(relation, terms[i].column, place[i])}"
+    }
+    // The first part is implied, but only it lets PostgreSQL skip partitions.
+    sql"$column $sign= $value AND ($columns) $sign ($values)"
+}
+
+priv fn same_place(relation: str, term: OrderTerm, place: std.json.Value) -> sql.Query {
+    let column = sql"t.${sql.ident(term.column)}"
+    if place == .Null { sql"$column IS NULL" } else { sql"$column = ${operand(relation, term.column, place)}" }
+}
+
+// The rows after `place`, or before it when `reverse`, in the terms starting with
+// `from`. Compares term by term, because the directions can differ and values
+// can be null.
+priv fn beyond(relation: str, terms: Vec<OrderTerm>, place: Vec<std.json.Value>, reverse: bool, from: u64) -> sql.Query {
+    if from + alike(terms, place, reverse, from) == terms.len() {
+        return compare_row(relation, terms, place, reverse, from, terms.len() - from)
+    }
     let any: Vec<sql.Query> = []
     let same: Vec<sql.Query> = []
     let bound: Option<sql.Query> = .None
-    for i in 0..terms.len() {
+    for i in from..terms.len() {
         let term = terms[i]
         let column = sql"t.${sql.ident(term.column)}"
         let value = operand(relation, term.column, place[i])
@@ -169,16 +213,57 @@ priv fn beyond(relation: str, terms: Vec<OrderTerm>, place: Vec<std.json.Value>,
             sql"($column > $value OR $column IS NULL)"
         }
         // Implied by the rest, but PostgreSQL can turn it into an index range.
-        if i == 0 && place[i] != .Null {
+        if i == from && place[i] != .Null {
             if desc { bound = .Some(sql"$column <= $value") } else if term.required { bound = .Some(sql"$column >= $value") }
         }
         let parts = same.clone()
         parts.push(move past)
         any.push(sql"(${all_of(parts)})")
-        same.push(if place[i] == .Null { sql"$column IS NULL" } else { sql"$column = $value" })
+        same.push(same_place(relation, term, place[i]))
     }
     let out = sql"(${any_of(any)})"
     if bound is .Some(range) { return sql"$range AND $out" }
+    out
+}
+
+// The same rows as `beyond`, cut into ranges that an index on the order holds in
+// one piece. With OR, PostgreSQL reads every row that ties with the cursor in the
+// first column. The ranges do not overlap, and the one next to `place` is last.
+priv fn ranges(relation: str, terms: Vec<OrderTerm>, place: Vec<std.json.Value>, reverse: bool) -> Vec<sql.Query> {
+    let out: Vec<sql.Query> = []
+    let same: Vec<sql.Query> = []
+    let at: u64 = 0
+    while at < terms.len() {
+        let parts = same.clone()
+        // A term adds at most two ranges, and what is left takes one.
+        if out.len() + 3 > RANGES_MOST {
+            parts.push(beyond(relation, terms, place, reverse, at))
+            out.push(all_of(parts))
+            return out
+        }
+        let count = alike(terms, place, reverse, at)
+        if count > 0 {
+            parts.push(compare_row(relation, terms, place, reverse, at, count))
+            out.push(all_of(parts))
+        } else {
+            // A null, or a column whose nulls follow the cursor.
+            count = 1
+            let column = sql"t.${sql.ident(terms[at].column)}"
+            if place[at] != .Null {
+                let nulls = same.clone()
+                nulls.push(sql"$column IS NULL")
+                out.push(all_of(nulls))
+                parts.push(sql"$column > ${operand(relation, terms[at].column, place[at])}")
+                out.push(all_of(parts))
+            } else if terms[at].desc != reverse {
+                parts.push(sql"$column IS NOT NULL")
+                out.push(all_of(parts))
+            }
+        }
+        for i in at..at + count { same.push(same_place(relation, terms[i], place[i])) }
+        at += count
+    }
+    if out.is_empty() { out.push(sql"FALSE") }
     out
 }
 
@@ -198,6 +283,8 @@ priv struct Slice {
     priv before: bool = false,
     // Limits the rows to those between the cursors.
     priv bounds: sql.Query,
+    // The same rows cut into ranges, in the order of the page.
+    priv ranges: Vec<sql.Query> = [],
 }
 
 // The error is public.
@@ -215,13 +302,87 @@ priv fn read_slice(t: Target, spec: PgGraphAttrs, args: std.json.Value, terms: V
     if first.is_some() && last.is_some() { return .Err(bad_input("Use first or last, not both")) }
     let slice = Slice { size: last ?? first ?? PAGE_DEFAULT, backward: last.is_some(), bounds: sql"TRUE" }
     let mark = order_mark(terms)
+    // The page starts at this cursor. The other one can only end it.
+    let start = if slice.backward { "before" } else { "after" }
     for name in ["after", "before"] {
         let .Ok(.Str { value: text }) = try args.get(name) else { continue }
         let .Some(place) = decode_cursor(mark, terms.len(), text) else { return .Err(bad_input("Invalid $name cursor for this order")) }
-        slice.bounds = sql"${slice.bounds} AND ${beyond(t.relation, terms, place, name == "before")}"
+        let bound = beyond(t.relation, terms, place, name == "before", 0)
+        let parts = ranges(t.relation, terms, place, name == "before")
+        if name == start { parts.reverse() }
+        if slice.ranges.is_empty() {
+            slice.ranges = move parts
+        } else if name == start {
+            for part in mut parts { part = sql"$part AND ${slice.bounds}" }
+            slice.ranges = move parts
+        } else {
+            for part in mut slice.ranges { part = sql"$part AND $bound" }
+        }
+        slice.bounds = sql"${slice.bounds} AND $bound"
         if name == "before" { slice.before = true } else { slice.after = true }
     }
     .Ok(slice)
+}
+
+// The order terms as columns, for sorting rows again outside of their query.
+priv fn sort_columns(terms: Vec<OrderTerm>) -> str {
+    let out: Vec<str> = []
+    for i in 0..terms.len() { out.push("t.\"${terms[i].column}\" AS \"#$i\"") }
+    std.text.join(out, ", ")
+}
+
+priv fn sort_again(terms: Vec<OrderTerm>, backward: bool) -> str {
+    let out: Vec<str> = []
+    for i in 0..terms.len() { out.push("p.\"#$i\" ${if terms[i].desc != backward { "DESC" } else { "ASC" }}") }
+    std.text.join(out, ", ")
+}
+
+// Clients can ask for many different orders. `chosen` keeps those out of the
+// cache of prepared statements.
+priv fn shape_sql(text: str, chosen: bool) -> sql.Query { if chosen { sql.unsafe_raw(text) } else { sql.frag(text) } }
+
+// What every range of one page has in common.
+priv struct PageSource {
+    // Includes `sort_columns` if there are several ranges.
+    priv projection: sql.Query,
+    priv table: sql.Query,
+    priv predicate: sql.Query,
+    priv scope: RowScope,
+    priv chosen: bool,
+    priv most: u64,
+}
+
+// Every range gets the whole policy and filter.
+priv fn range_sql(from: PageSource, slice: Slice, terms: Vec<OrderTerm>, range: sql.Query) -> sql.Query fails { sql.Error } {
+    let scoped = scoped_where(sql"${from.predicate} AND $range", from.scope)?
+    sql"SELECT ${from.projection} FROM ${from.table} $scoped ${order_sql(terms, slice.backward, from.chosen)} LIMIT ${from.most}"
+}
+
+// The rows of one page. PostgreSQL does not start a query with LIMIT 0, so it
+// reads a range only if the ranges before it leave room on the page.
+priv fn page_sql(from: PageSource, slice: Slice, terms: Vec<OrderTerm>) -> sql.Query fails { sql.Error } {
+    if slice.ranges.is_empty() { return range_sql(from, slice, terms, slice.bounds)? }
+    if slice.ranges.len() == 1 { return range_sql(from, slice, terms, slice.ranges[0])? }
+    let again = shape_sql("ORDER BY ${sort_again(terms, slice.backward)}", from.chosen)
+    let steps = sql"WITH "
+    let rows = sql""
+    let left = sql"${from.most}"
+    for i in 0..slice.ranges.len() {
+        let range = range_sql(from, slice, terms, slice.ranges[i])?
+        let name = sql.frag("\"#range$i\"")
+        if i == 0 {
+            steps = sql"$steps$name AS ($range)"
+            rows = sql"SELECT * FROM $name"
+        } else {
+            steps = sql"$steps, $name AS (SELECT * FROM ($range) AS p $again LIMIT $left)"
+            rows = sql"$rows UNION ALL SELECT * FROM $name"
+        }
+        left = sql"$left - (SELECT count(*) FROM $name)"
+    }
+    let out = sql"$steps $rows"
+    // A policy can bind many values. The caller adds two at most.
+    if out.param_count() + 2 > VALUES_MOST { return range_sql(from, slice, terms, slice.bounds)? }
+    out
 }
 
 priv fn place_sql(terms: Vec<OrderTerm>, cursors: bool) -> str {
@@ -236,11 +397,17 @@ priv fn client_order(args: std.json.Value) -> bool { (args.get("orderBy") ?? .Nu
 // Cursor pages read one row more than they need, to learn whether another follows.
 priv fn cursor_page<T: PgModel + sql.Row + std.Json + graft.Object>(t: Target, spec: PgGraphAttrs, args: std.json.Value, predicate: sql.Query, terms: Vec<OrderTerm>) -> Result<std.json.Value, graft.Fault> needs { sql.Db, SqlAccess } fails { sql.Error } {
     let slice = match read_slice(t, spec, args, terms) { .Ok(value) => value, .Err(error) => return .Err(error.clone()) }
-    let scoped = scoped_where(sql"$predicate AND ${slice.bounds}", SqlAccess.rows(t.model))?
-    let table = sql.frag(PgModel.pg_table<T>())
-    let projection = sql.frag("${PgModel.pg_projection<T>()}, ${place_sql(terms, true)}")
-    let most = slice.size + 1
-    let rows = sql"SELECT $projection FROM $table $scoped ${order_sql(terms, slice.backward, client_order(args))} LIMIT $most".query_as<Placed<T>>()?
+    let chosen = client_order(args)
+    let text = "${PgModel.pg_projection<T>()}, ${place_sql(terms, true)}"
+    let split = slice.ranges.len() > 1
+    if split { text.push(", ${sort_columns(terms)}") }
+    let from = PageSource {
+        projection: shape_sql(text, split && chosen), table: sql.frag(PgModel.pg_table<T>()), predicate: predicate.clone(),
+        scope: SqlAccess.rows(t.model), chosen, most: slice.size + 1,
+    }
+    let page = page_sql(from, slice, terms)?
+    if split { page = sql"SELECT p.* FROM ($page) AS p ${shape_sql("ORDER BY ${sort_again(terms, slice.backward)}", chosen)}" }
+    let rows = page.query_as<Placed<T>>()?
     let found: Vec<Found> = []
     for row in rows { found.push(Found { row: pg_row(row.row)?, place: row.place.clone() }) }
     .Ok(page_value(spec, args, slice, order_mark(terms), found, .Null))
@@ -373,23 +540,20 @@ priv fn related_pages<T: PgModel + sql.Row + std.Json + graft.Object>(t: Target,
     let groups: Vec<Vec<Found>> = [[]]
     for _ in 0..keys.count { groups.push([]) }
     if keys.count > 0 && (slice.size > 0 || spec.cursors) {
-        let mine = sql"$predicate AND ${slice.bounds} AND ${sql.frag(column)} = ${keys.value}"
-        let scoped = scoped_where(mine, SqlAccess.rows(t.model))?
+        let mine = sql"$predicate AND ${sql.frag(column)} = ${keys.value}"
         // A join does not promise to keep the inner order, so sort by it again.
-        let sorts: Vec<str> = []
-        let outer: Vec<str> = ["k.n"]
-        for i in 0..terms.len() {
-            sorts.push("t.\"${terms[i].column}\" AS \"#$i\"")
-            outer.push("p.\"#$i\" ${if terms[i].desc != slice.backward { "DESC" } else { "ASC" }}")
-        }
-        let text = "${PgModel.pg_projection<T>()}, ${place_sql(terms, spec.cursors)}, ${std.text.join(sorts, ", ")}"
-        let rest = "ORDER BY ${std.text.join(outer, ", ")}"
+        let text = "${PgModel.pg_projection<T>()}, ${place_sql(terms, spec.cursors)}, ${sort_columns(terms)}"
+        let rest = "ORDER BY k.n, ${sort_again(terms, slice.backward)}"
         let chosen = client_order(args)
-        let projection = if chosen { sql.unsafe_raw(text) } else { sql.frag(text) }
-        let ordering = if chosen { sql.unsafe_raw(rest) } else { sql.frag(rest) }
-        let most = if spec.cursors { slice.size + 1 } else { slice.size }
+        let ordering = shape_sql(rest, chosen)
         let limit = ROWS_MOST + 1
-        let page = sql"SELECT $projection FROM ${sql.frag(PgModel.pg_table<T>())} ${edge_join(spec)?} $scoped ${order_sql(terms, slice.backward, chosen)} LIMIT $most OFFSET ${slice.offset}"
+        let from = PageSource {
+            projection: shape_sql(text, chosen), table: sql"${sql.frag(PgModel.pg_table<T>())} ${edge_join(spec)?}", predicate: mine,
+            scope: SqlAccess.rows(t.model), chosen, most: if spec.cursors { slice.size + 1 } else { slice.size },
+        }
+        let page = page_sql(from, slice, terms)?
+        // Fields with cursors have no offset.
+        if !spec.cursors { page = sql"$page OFFSET ${slice.offset}" }
         let rows = sql"SELECT k.n AS ${sql.frag("\"$PARENT\"")}, p.* FROM ${keys.table} CROSS JOIN LATERAL ($page) AS p $ordering LIMIT $limit".query_as<Child<T>>()?
         if rows.len() > ROWS_MOST { return too_many_rows(parents.len()) }
         for row in rows {

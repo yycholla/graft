@@ -39,40 +39,47 @@ priv fn string_end(s: str, from: u64) -> u64 {
     std.num.min(i, s.len())
 }
 
+// The token that starts at `i`, which is neither white space nor a comma.
+@inline(always)
+priv fn token_at(s: str, i: u64) -> Token {
+    let c = s.byte(i)
+    let (kind, end) = if c == '#' {
+        (TokenKind.Comment, line_end(s, i))
+    } else if c == '"' {
+        (TokenKind.Text, string_end(s, i))
+    } else if c == '$' {
+        (TokenKind.Variable, word_end(s, i + 1))
+    } else if c == '@' {
+        (TokenKind.Directive, word_end(s, i + 1))
+    } else if std.text.is_ascii_digit(c) || (c == '-' && i + 1 < s.len() && std.text.is_ascii_digit(s.byte(i + 1))) {
+        let e = i + 1
+        while e < s.len() && (word_byte(s.byte(e)) || s.byte(e) == '.' || ((s.byte(e) == '+' || s.byte(e) == '-') && (s.byte(e - 1) == 'e' || s.byte(e - 1) == 'E'))) { e += 1 }
+        (TokenKind.Number, e)
+    } else if word_byte(c) {
+        (TokenKind.Word, word_end(s, i))
+    } else if c == '.' && i + 2 < s.len() && s.byte(i + 1) == '.' && s.byte(i + 2) == '.' {
+        (TokenKind.Spread, i + 3)
+    } else {
+        // Take a whole character, so that no token splits one.
+        let e = i + 1
+        while e < s.len() && s.byte(e) >= 0x80 && s.byte(e) < 0xc0 { e += 1 }
+        (TokenKind.Mark, e)
+    }
+    Token { kind, at: i, end }
+}
+
+priv fn blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ',' }
+
 /// Splits GraphQL or JSON. Every byte outside white space and commas belongs
 /// to one token, and no input makes it fail.
 pub fn tokens(s: str) -> Vec<Token> {
     let out: Vec<Token> = []
     let i: u64 = 0
     while i < s.len() {
-        let c = s.byte(i)
-        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ',' { i += 1; continue }
-        let (kind, end) = if c == '#' {
-            let e = i
-            while e < s.len() && s.byte(e) != '\n' { e += 1 }
-            (TokenKind.Comment, e)
-        } else if c == '"' {
-            (TokenKind.Text, string_end(s, i))
-        } else if c == '$' {
-            (TokenKind.Variable, word_end(s, i + 1))
-        } else if c == '@' {
-            (TokenKind.Directive, word_end(s, i + 1))
-        } else if std.text.is_ascii_digit(c) || (c == '-' && i + 1 < s.len() && std.text.is_ascii_digit(s.byte(i + 1))) {
-            let e = i + 1
-            while e < s.len() && (word_byte(s.byte(e)) || s.byte(e) == '.' || ((s.byte(e) == '+' || s.byte(e) == '-') && (s.byte(e - 1) == 'e' || s.byte(e - 1) == 'E'))) { e += 1 }
-            (TokenKind.Number, e)
-        } else if word_byte(c) {
-            (TokenKind.Word, word_end(s, i))
-        } else if c == '.' && i + 2 < s.len() && s.byte(i + 1) == '.' && s.byte(i + 2) == '.' {
-            (TokenKind.Spread, i + 3)
-        } else {
-            // Take a whole character, so that no token splits one.
-            let e = i + 1
-            while e < s.len() && s.byte(e) >= 0x80 && s.byte(e) < 0xc0 { e += 1 }
-            (TokenKind.Mark, e)
-        }
-        out.push(Token { kind, at: i, end })
-        i = end
+        if blank(s.byte(i)) { i += 1; continue }
+        let t = token_at(s, i)
+        out.push(t)
+        i = t.end
     }
     out
 }

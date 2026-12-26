@@ -1,5 +1,5 @@
 // Generated subscriptions. A notification says which row changed. The row itself
-// is read again for each subscriber, so a notification never carries data.
+// is read again under each subscriber's policy, so a notification never carries data.
 namespace graphed
 
 /// Chooses the topic a subscriber listens to. No layer grants this implicitly.
@@ -57,6 +57,13 @@ pub fn no_change(stream: u64) -> graft.SourceEvent { .Done }
 pub fn next_change<T: PgModel + sql.Row + std.Json + graft.Object>(stream: u64, total: u64, field: str) -> graft.SourceEvent
     needs { graft.Topics, graft.Access, sql.Db, SqlAccess }
 {
+    provide { RowReads.Each } { next_shared_change<T>(stream, total, field) }
+}
+
+/// Like `next_change`, but `RowReads` decides whether subscribers share the read.
+pub fn next_shared_change<T: PgModel + sql.Row + std.Json + graft.Object>(stream: u64, total: u64, field: str) -> graft.SourceEvent
+    needs { graft.Topics, graft.Access, sql.Db, SqlAccess, RowReads }
+{
     match graft.Topics.next(stream / total) {
         .Value { value } => match (try read_change<T>(value)) {
             .Ok(.Some(change)) => {
@@ -72,7 +79,7 @@ pub fn next_change<T: PgModel + sql.Row + std.Json + graft.Object>(stream: u64, 
 }
 
 priv fn read_change<T: PgModel + sql.Row + std.Json + graft.Object>(notice: std.json.Value) -> Option<std.json.Value>
-    needs { graft.Access, sql.Db, SqlAccess } fails { sql.Error }
+    needs { graft.Access, sql.Db, SqlAccess, RowReads } fails { sql.Error }
 {
     let .Ok(.Str { value: action }) = try notice.get("action") else { return .None }
     if !actions().contains(action) { return .None }
@@ -101,7 +108,9 @@ priv fn read_change<T: PgModel + sql.Row + std.Json + graft.Object>(notice: std.
     let blank = blank_row(PgModel.pg_relation<T>())
     let text = std.json.encode(payload.finish())
     let on = sql.frag(std.text.join(same, " AND "))
-    let rows = pg_select<T>(sql"JOIN jsonb_populate_record($blank, $text::jsonb) AS n ON $on $scoped").query_as<T>()?
+    let query = pg_select<T>(sql"JOIN jsonb_populate_record($blank, $text::jsonb) AS n ON $on $scoped")
+    let delivery = if (try notice.get("delivery")) is .Ok(.Str { value }) { value.clone() } else { "" }
+    let rows = decode_rows<T>(read_shared(delivery, query)?)?
     // The row changed again or is out of scope. A later change has its own notification.
     if rows.is_empty() { return .None }
     if rows.len() > 1 { fail .Usage }

@@ -126,6 +126,9 @@ priv struct Plan {
 }
 
 priv fn plan_request(r: Registry, source: str, operation_name: Option<str>, json: str, executing: bool) -> Result<Plan, Vec<RequestError>> {
+    if source.len() <= r.limits.document_bytes && r.validated.get_view_str(source) is .Some(doc) {
+        return bind_document(r, doc, operation_name, json, executing)
+    }
     match parse_document(source, r.limits) {
         .Err(problem) => .Err([problem.clone()]),
         .Ok(doc) => plan_document(r, doc, operation_name, json, executing),
@@ -135,6 +138,12 @@ priv fn plan_request(r: Registry, source: str, operation_name: Option<str>, json
 priv fn plan_document(r: Registry, doc: Document, operation_name: Option<str>, json: str, executing: bool) -> Result<Plan, Vec<RequestError>> {
     let problems = validate_document(r, doc)
     if !problems.is_empty() { return .Err(move problems) }
+    bind_document(r, doc, operation_name, json, executing)
+}
+
+// Selection, coercion and directive expansion are specific to this request.
+priv fn bind_document(r: Registry, doc: Document, operation_name: Option<str>, json: str, executing: bool) -> Result<Plan, Vec<RequestError>> {
+    let problems: Vec<RequestError> = []
     let index: u64 = 0
     match (try select_operation(doc, operation_name)) {
         .Ok(i) => { index = i },
@@ -184,6 +193,7 @@ priv fn resolve_fields(r: Registry, source: str, operation_name: Option<str>, js
 /// Every request error in a document, with locations. An empty result means
 /// the document is valid.
 pub fn Registry.check(r: Registry, source: str) -> Vec<RequestError> {
+    if source.len() <= r.limits.document_bytes && r.validated.contains_str(source) { return [] }
     match parse_document(source, r.limits) {
         .Err(problem) => [problem.clone()],
         .Ok(doc) => validate_document(r, doc),
@@ -292,6 +302,10 @@ priv fn bind_fields(r: Registry, doc: Document, mut work: Expansion, mut vars: V
 /// What the chosen operation does, without validating it. `.None` when the
 /// document does not parse or no single operation is chosen.
 pub fn Registry.operation_kind(r: Registry, source: str, operation_name: Option<str>) -> Option<OperationKind> {
+    if source.len() <= r.limits.document_bytes && r.validated.get_view_str(source) is .Some(cached) {
+        let .Ok(index) = try select_operation(cached, operation_name) else { return .None }
+        return .Some(cached.operations[index].kind)
+    }
     let .Ok(doc) = parse_document(source, r.limits) else { return .None }
     let .Ok(index) = try select_operation(doc, operation_name) else { return .None }
     .Some(doc.operations[index].kind)
@@ -445,4 +459,28 @@ priv fn Expansion.type_scope(mut work: Expansion, r: Registry, name: str) -> u64
     let id = work.scope_id(possible(r, name))
     work.narrowed.insert(name.clone(), id)
     id
+}
+
+/// Replace the registry's immutable set of prevalidated operations at startup.
+/// Limits apply to the number of sources and their combined UTF-8 bytes.
+/// Invalid documents fail installation. No client request can add entries.
+pub fn Registry.with_documents(move r: Registry, sources: [str], entries: u64 = 128, bytes: u64 = 262144) -> Registry fails { QueryError } {
+    if sources.len() > entries { fail .Limit }
+    let room = bytes
+    let docs: Map<str, Document> = Map.new()
+    for source in sources {
+        if source.len() > room { fail .Limit }
+        room -= source.len()
+        if docs.contains(source) { continue }
+        match parse_document(source, r.limits) {
+            .Err(problem) => fail problem.error.clone(),
+            .Ok(doc) => {
+                let problems = validate_document(r, doc)
+                if !problems.is_empty() { fail problems[0].error.clone() }
+                docs.insert(source.clone(), move doc)
+            },
+        }
+    }
+    r.validated = move docs
+    r
 }

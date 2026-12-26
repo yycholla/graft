@@ -21,7 +21,7 @@ A worker is busy from the first to the last statement of a request. If requests 
 - End slow statements with `statement_timeout`. Otherwise a blocked query holds its worker.
 - Workers are shared by all callers, so one caller's slow queries can occupy all of them unless you set [limits for each user](../how-to/limit-each-user.md).
 - On a signal the server stops accepting connections and gives open requests `drain_ms` to finish.
-- Workers share only what the layer captures. Each request builds its own registry, which takes about 80 microseconds for the notes schema and grows with the schema.
+- Workers share constants and what the layer captures. Keep the registry in a [constant](../how-to/serve-over-http.md#build-the-schema-once). Building one for each request costs more the larger the schema is, and can take longer than the query.
 - To serve other paths too, write your own `http.Exchange` and register GraphQL with `worker_routes`.
 
 ## Subscriptions

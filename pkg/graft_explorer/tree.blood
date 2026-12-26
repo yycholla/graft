@@ -23,6 +23,7 @@ pub struct Shape {
     pub x1: f32 = 0.0, pub y1: f32 = 0.0, pub r1: f32 = 0.0,
 }
 
+@derive(Eq)
 pub struct Branch {
     /// Stable between arrangements, so a branch can move to its new place.
     pub path: str,
@@ -40,6 +41,7 @@ pub struct Branch {
     priv leaves: u64 = 0,
 }
 
+@derive(Eq)
 pub struct Grove {
     pub branches: Vec<Branch> = [],
     /// Members left out for want of room.

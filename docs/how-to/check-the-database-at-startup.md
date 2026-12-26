@@ -24,6 +24,7 @@ Each `PgProblem` has a `severity`, the `owner` and `field` in the graph, and a `
 |---|---|
 | Error | Missing tables, bridge tables and columns, including those in `order`, `column`, `deleted`, `via` and `target`. |
 | Error | Columns that the Blood type or `format` cannot read, and nullable columns behind a non-`Option` field. |
+| Error | Columns with `type: "timestamptz"` that have another type, a precision such as `timestamptz(0)`, or a domain. |
 | Error | Keys, filters and orders that PostgreSQL cannot compare without a cast, and orders by a type that has none, such as `box`. |
 | Error | `uuid` relationships from a column that never holds a UUID, such as a date. |
 | Error | Creates that leave out a `NOT NULL` column without a default, writes to generated columns or read-only views, and soft deletes in a column that cannot store a time. |

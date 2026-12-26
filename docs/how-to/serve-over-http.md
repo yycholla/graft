@@ -70,11 +70,13 @@ curl http://127.0.0.1:8080/graphql -H 'Authorization: Bearer secret' \
 `http.serve` runs every resolver on its event loop, so a slow one delays all other requests. That suits in-memory resolvers. If resolvers wait for a database or another service, run them on worker threads with [`graft.http.serve`](../../pkg/graft_http/serve.blood). Wrap the application's `http.App` layer in an `http.WorkerHandler`:
 
 ```blood
+priv const REGISTRY: Option<graft.Registry> = (try NotesGraph.pg_schema()).ok()
+
 layer Worker(pool: sql.pg.Pool): http.WorkerHandler
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
 {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
-        let .Ok(registry) = try NotesGraph.pg_schema() else { return .Reply(http.Response.status(500)) }
+        let .Some(registry) = REGISTRY else { return .Reply(http.Response.status(500)) }
         provide { sql.pg.Pooled(pool), Api(registry) } { .Reply(http.App.handle(mut req)) }
     }
 }
@@ -82,7 +84,18 @@ layer Worker(pool: sql.pg.Pool): http.WorkerHandler
 
 Provide it with `std.tasks.PoolTasks` and `graft.http.WorkerEndpoint("/graphql")`, open the signals, bind an `http.BoundServer` and call `serve(move server, workers, signals)`. The [notes server](../../examples/notes/main.blood) shows the complete setup.
 
-Requests share only what the layer captures, and Blood refuses to compile a capture that is unsafe to share. A `graft.Registry` is refused because its codecs hold function pointers. Build it inside `handle`, and once at startup to report a schema error early. The notes schema takes about 80 microseconds. The cost grows with the schema.
+Threads share constants and what the layer captures. Blood refuses to compile a capture that is unsafe to share, such as a `graft.Registry`.
+
+### Build the schema once
+
+The compiler builds a registry in a `const`, so a request spends nothing on it.
+
+- An invalid schema makes the constant `.None`. Check it in `main` and refuse to start, or every request gets a 500.
+- A constant is the same for all requests. Keep users and tokens in the layers that you provide for each request.
+- A constant cannot hold functions, so it cannot hold a `ScalarCodec`, including `ScalarCodec.string`. The compiler reports `unsupported const field type`. It can hold [text scalars](add-scalars-and-enums.md#add-a-scalar-without-checks), the scalars that a PostgreSQL graph adds itself, and the names given to `Registry.new`.
+- The compiler gives a constant 64 MiB to work with. A schema of 600 types with eight fields each fits, but not one of 800. A PostgreSQL graph of 40 models linked by `filterable` relationships fits, but not one of 60. Above that it reports `VM byte cap spent`.
+
+If the schema cannot be a constant, each request builds its own. Build the registry inside `handle` after signing in, and once in `main` to report an error early.
 
 [Server capacity](../deep-dives/server-capacity.md) helps you to choose the number of workers.
 

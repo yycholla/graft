@@ -347,3 +347,9 @@ priv fn remove_one(mut s: Archive, newcomer: str, size: u64, limit: u64, measure
     let entry = s.all.remove(oldest) ?? return
     discharge(mut s, owner, cost(entry.text))
 }
+
+/// Opt in to reuse after loading a trusted manifest. Revalidate against the
+/// actual serving registry, which may have a different schema or limits.
+pub fn TrustedDocuments.install(d: TrustedDocuments, move r: graft.Registry, entries: u64 = 128, bytes: u64 = 262144) -> graft.Registry fails { graft.QueryError } {
+    graft.Registry.with_documents(move r, d.texts.values_view(), entries, bytes)?
+}

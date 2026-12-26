@@ -19,9 +19,35 @@ pub fn ScalarCodec.string(name: str) -> ScalarCodec {
     ScalarCodec { name: name.clone(), parse: codec_string, serialize: codec_string }
 }
 
-priv fn run_codec(c: ScalarCodec, v: std.json.Value, output: bool) -> Option<std.json.Value> {
-    let convert = if output { c.serialize } else { c.parse }
-    convert(v).clone()
+/// A scalar that accepts any text. It holds no functions, so unlike a
+/// `ScalarCodec` it can be part of a constant `Registry`.
+pub struct TextScalar {
+    pub name: str,
+    pub specified_by_url: Option<str> = .None,
+    pub description: Option<str> = .None,
+}
+
+@derive(Copy)
+priv enum Convert {
+    Text,
+    Custom { parse: fn(std.json.Value) -> Option<std.json.Value>, serialize: fn(std.json.Value) -> Option<std.json.Value> },
+}
+
+// How a registry keeps either kind of scalar.
+priv struct Scalar {
+    priv convert: Convert,
+    priv specified_by_url: Option<str>,
+    priv description: Option<str>,
+}
+
+priv fn run_codec(c: Scalar, v: std.json.Value, output: bool) -> Option<std.json.Value> {
+    match c.convert {
+        .Text => codec_string(v).clone(),
+        .Custom { parse, serialize } => {
+            let convert = if output { serialize } else { parse }
+            convert(v).clone()
+        },
+    }
 }
 
 /// Case-sensitive external names in declaration order.

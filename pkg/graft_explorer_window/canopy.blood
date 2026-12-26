@@ -14,8 +14,10 @@ priv struct Canopy {
     priv h: f32 = 0.0,
 }
 
-// Starts toward a new arrangement from wherever the branches are now.
-priv fn turn(mut c: Canopy, key: str, grove: graft.explorer.Grove, w: f32, h: f32, now: u64, still: bool) {
+// Starts toward a new arrangement from wherever the branches are now. False
+// means that nothing differs, so any way there that has begun goes on.
+priv fn turn(mut c: Canopy, key: str, grove: graft.explorer.Grove, w: f32, h: f32, now: u64, still: bool) -> bool {
+    if !still && w == c.w && h == c.h && grove == c.grove { c.key = key.clone(); return false }
     c.old = if w == c.w && h == c.h { graft.explorer.between(c.old, c.grove.branches, c.progress(now)) } else { [] }
     if (w != c.w || h != c.h) && !c.key.is_empty() { c.old = grove.branches.clone() }
     c.key = key.clone()
@@ -24,6 +26,7 @@ priv fn turn(mut c: Canopy, key: str, grove: graft.explorer.Grove, w: f32, h: f3
     c.h = h
     c.start = if still { 0 } else { now }
     c.moving = true
+    true
 }
 
 priv fn Canopy.progress(c: Canopy, now: u64) -> f32 {

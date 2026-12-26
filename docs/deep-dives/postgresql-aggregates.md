@@ -21,7 +21,7 @@
 
 - `SqlAccess.rows` and soft deletes apply as for reads.
 - `SqlAccess.queryable` is asked for every column that is filtered, grouped, sorted or aggregated. It allows opted-in columns by default.
-- **`read_field` is not asked for the model's columns.** It sees the generated types instead: `NoteRowAggregate`, and `NoteRowKey`, `NoteRowSum`, `NoteRowAvg`, `NoteRowMin` and `NoteRowMax`.
+- **`read_field` is not asked for the model's columns.** It sees the generated types instead: `NoteRowAggregate`, and `NoteRowKey`, `NoteRowSum`, `NoteRowAvg`, `NoteRowMin` and `NoteRowMax`. Like `visible`, it gets the selected values and always the `count`, except on a field with [`indexed: true`](#extremes-without-a-count).
 - A refused column in an argument fails the field before any SQL. A refused column among the values reports `Forbidden` where a query selects it, and the other values stay.
 
 ## Groups
@@ -29,6 +29,14 @@
 - Sort by `count`, `key` or any aggregate. Groups sort by their keys last, so the order is total. Nulls sort [as in lists](postgresql-reads.md#filters).
 - All parents of a field together get at most 100,000 groups, and more report `LIMIT_EXCEEDED`. Groups of a key that several parents share count for each of them.
 - Each field runs one statement, also for all parents of a relationship and for aliases with equal arguments. The statement computes only the values that the query selects. An unknown time zone takes a second statement to report.
+
+## Extremes without a count
+
+Every statement counts, also if the query does not ask for it. That makes PostgreSQL read all matching rows, even if an index knows the `min` and `max`. A root aggregate with `indexed: true` leaves the count out if a query selects only `min` and `max`, without `filter` or `groupBy`. Over a million notes of one tenant this read about 10 pages instead of 5,900.
+
+- **It needs an index** that begins with the columns of the row policy and continues with the aggregated column. With an index on the aggregated column alone, PostgreSQL may walk past the rows of every other tenant. For a tenant with a tenth of a million rows, all at the far end, that took 225 ms instead of 34 ms.
+- **Policies do not see the count.** `visible` and `read_field` for the aggregate type get no `count` unless the query selects it. Do not use it with a policy that hides small totals.
+- A `filter` keeps the count, because the index may not cover it.
 
 ## Periods
 

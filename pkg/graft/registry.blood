@@ -59,6 +59,8 @@ pub struct Schema {
     pub inputs: Vec<InputObject> = [],
     pub enums: Vec<EnumType> = [],
     pub scalars: Vec<ScalarCodec> = [],
+    /// Scalars that accept any text. They follow `scalars` in the schema.
+    pub text_scalars: Vec<TextScalar> = [],
     pub directives: Vec<DirectiveDef> = [],
     pub limits: Limits = Limits {},
     /// Let ordinary types refer to the mutation and subscription roots. The
@@ -107,12 +109,13 @@ pub enum SchemaError {
 
 /// Immutable after construction. Resolve references only after indexing all names.
 pub struct Registry {
+    priv validated: Map<str, Document> = Map.new(),
     priv possible_types: Map<str, Vec<str>> = Map.new(),
     priv unions: Set<str>,
     priv objects: Map<str, ObjectType>,
     priv inputs: Map<str, InputObject>,
     priv custom: Vec<str>,
-    priv codecs: Map<str, ScalarCodec>,
+    priv codecs: Map<str, Scalar>,
     priv enums: Map<str, EnumType>,
     priv query_root: str,
     priv mutation_root: Option<str>,
@@ -160,9 +163,9 @@ pub fn Registry.with_inputs(types: Vec<ObjectType>, scalars: Vec<str>, definitio
 }
 
 pub fn Registry.with_query_root(query_root: str, types: Vec<ObjectType>, scalars: Vec<str>, definitions: Vec<InputObject>) -> Registry fails { SchemaError } {
-    let codecs: Vec<ScalarCodec> = []
-    for name in scalars { codecs.push(ScalarCodec.string(name)) }
-    Registry.with_leaves(query_root, types, move codecs, [], definitions)?
+    let text_scalars: Vec<TextScalar> = []
+    for name in scalars { text_scalars.push(TextScalar { name: name.clone() }) }
+    Registry.build(Schema { query: query_root.clone(), objects: types.clone(), text_scalars, inputs: definitions.clone() })?
 }
 
 /// Register scalar codecs and GraphQL enums in the same namespace as objects.
@@ -252,7 +255,7 @@ priv fn root_referenced(root: Option<str>, types: Vec<ObjectType>, unions: Vec<U
 pub fn Registry.build(move schema: Schema) -> Registry fails { SchemaError } {
     let Schema {
         query: query_root, mutation: mutation_root, subscription, description, objects: concrete, interfaces, unions,
-        inputs: definitions, enums: enum_types, scalars, directives, limits, allow_root_references,
+        inputs: definitions, enums: enum_types, scalars, text_scalars, directives, limits, allow_root_references,
     } = move schema
     let concrete_names: Set<str> = Set.new()
     for obj in concrete { let _ = concrete_names.insert(obj.name.clone()) }
@@ -270,12 +273,22 @@ pub fn Registry.build(move schema: Schema) -> Registry fails { SchemaError } {
     }
     let names: Map<str, TypeClass> = Map.new()
     let custom: Vec<str> = []
-    let codecs: Map<str, ScalarCodec> = Map.new()
+    let codecs: Map<str, Scalar> = Map.new()
     for codec in move scalars {
         let name = codec.name
         claim(mut names, name, .Leaf)?
         custom.push(name.clone())
-        codecs.insert(name.clone(), move codec)
+        codecs.insert(name.clone(), Scalar {
+            convert: .Custom { parse: codec.parse, serialize: codec.serialize },
+            specified_by_url: codec.specified_by_url.clone(), description: codec.description.clone(),
+        })
+    }
+    for item in text_scalars {
+        claim(mut names, item.name, .Leaf)?
+        custom.push(item.name.clone())
+        codecs.insert(item.name.clone(), Scalar {
+            convert: .Text, specified_by_url: item.specified_by_url.clone(), description: item.description.clone(),
+        })
     }
     let leaves = EnumSet {}
     for def in enum_types {
@@ -437,6 +450,7 @@ pub fn builtin_directives() -> Vec<DirectiveDef> {
 
 /// The same schema with other request limits.
 pub fn Registry.with_limits(move r: Registry, limits: Limits) -> Registry {
+    r.validated = Map.new()
     r.limits = lowered(limits)
     r
 }

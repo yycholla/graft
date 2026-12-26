@@ -68,6 +68,133 @@ test "live generated queries page through every order" {
     }
 }
 
+// Hides rows with bound values and a second table t, as policies can.
+priv layer Narrow: graft.Access, SqlAccess {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+    fn rows(model: str) -> RowScope {
+        let (hidden, most): (i64, i64) = (11, 38)
+        .Where { predicate: sql"t.book_id < $hidden OR t.book_id > $hidden AND t.book_id IN (SELECT t.book_id FROM books t WHERE t.book_id <= $most)" }
+    }
+}
+
+priv fn dice(mut state: u64, sides: u64) -> u64 {
+    state = (state * 1103515245 + 12345) % 2147483648
+    (state / 65536) % sides
+}
+
+// A random order of one to five terms, as GraphQL and as SQL.
+priv fn random_order(mut state: u64) -> (str, str) {
+    let columns = [("title", "title"), ("rating", "rating"), ("level", "level"), ("added", "added"), ("id", "book_id")]
+    let asked: Vec<str> = []
+    let plain: Vec<str> = []
+    for _ in 0..1 + dice(mut state, 5) {
+        let (name, column) = columns[dice(mut state, 5)].clone()
+        let way = if dice(mut state, 2) == 0 { "ASC" } else { "DESC" }
+        asked.push("{$name:$way}")
+        // A repeated column changes neither order.
+        plain.push("$column $way")
+    }
+    (std.text.join(asked, ","), "${std.text.join(plain, ", ")}, book_id")
+}
+
+// `ids` between two positions, as `first` or `last` cuts them. A position is one
+// more than the index of the row that the cursor names, and zero without cursor.
+priv fn between(ids: Vec<str>, after: u64, before: u64, backward: bool, size: u64) -> (str, bool) {
+    let end = if before == 0 { ids.len() } else { before - 1 }
+    if after >= end { return ("", false) }
+    let room = end - after
+    if room <= size { return (std.text.join(ids.slice(after, end), ","), false) }
+    (std.text.join(if backward { ids.slice(end - size, end) } else { ids.slice(after, after + size) }, ","), true)
+}
+
+test "live generated cursors cut random orders like plain SQL" {
+    provide { std.sys.Host } {
+        let r = book_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), sql.ReadOnly, Narrow, BookGraph.Routes, PgResolver } {
+            let state: u64 = 7
+            for round in 0..60 {
+                let (order, tail) = random_order(mut state)
+                let (filter, condition) = [("{}", "TRUE"), ("{title:{ne:\"Book 1\"}}", "title <> 'Book 1'"), ("{rating:{isNull:true}}", "rating IS NULL"), ("{id:{in:[\"4\",\"8\",\"12\"]}}", "book_id IN (4, 8, 12)")][dice(mut state, 4)].clone()
+                let rows = "book_id <> 11 AND book_id <= 38"
+                let all = wanted("$rows AND $condition ORDER BY $tail")?.split(",")
+                let whole = std.json.decode<std.json.Value>(r.execute("{books(first:1000,filter:$filter,orderBy:[$order]){items{id} edges{cursor}}}", "{}")?)?.get("data")?.get("books")?
+                assert ids_of(whole.get("items")?)? == std.text.join(all, ",")
+                for _ in 0..12 {
+                    let after = dice(mut state, all.len() + 1)
+                    let before = dice(mut state, all.len() + 1)
+                    let backward = dice(mut state, 2) == 1
+                    let size = [0u64, 1, 2, 5, 1000][dice(mut state, 5)]
+                    let args = "${if backward { "last" } else { "first" }}:$size,filter:$filter,orderBy:[$order]"
+                    for (name, at) in [("after", after), ("before", before)] {
+                        if at > 0 { args = "$args,$name:${std.json.encode(whole.get("edges")?.at(at - 1)?.get("cursor")?)}" }
+                    }
+                    let page = std.json.decode<std.json.Value>(r.execute("{books($args){items{id} edges{cursor} pageInfo{hasNextPage hasPreviousPage startCursor endCursor}}}", "{}")?)?.get("data")?.get("books")?
+                    let (want, more) = between(all, after, before, backward, size)
+                    if ids_of(page.get("items")?)? != want { std.sys.Stdio.eprintln("round $round: $args") }
+                    assert ids_of(page.get("items")?)? == want
+                    let info = page.get("pageInfo")?
+                    assert info.get("hasNextPage")? == .Bool { value: if backward { before > 0 } else { more } }
+                    assert info.get("hasPreviousPage")? == .Bool { value: if backward { more } else { after > 0 } }
+                    let count = if want == "" { 0u64 } else { want.split(",").len() }
+                    if count == 0 {
+                        assert info.get("startCursor")? == .Null && info.get("endCursor")? == .Null
+                    } else {
+                        assert info.get("startCursor")? == page.get("edges")?.at(0)?.get("cursor")?
+                        assert info.get("endCursor")? == page.get("edges")?.at(count - 1)?.get("cursor")?
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "live generated cursors cut random relationship pages like plain SQL" {
+    provide { std.sys.Host } {
+        let r = book_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), sql.ReadOnly, Narrow, BookGraph.Routes, PgResolver } {
+            let state: u64 = 11
+            for _ in 0..40 {
+                let (order, tail) = random_order(mut state)
+                let rows = "book_id <> 11 AND book_id <= 38 AND title <> 'Book 1'"
+                let filter = "filter:{title:{ne:\"Book 1\"}},orderBy:[$order]"
+                // A cursor of the root fits the relationship, and applies to every parent.
+                let edges = std.json.decode<std.json.Value>(r.execute("{books(first:1000,$filter){edges{cursor}}}", "{}")?)?.get("data")?.get("books")?.get("edges")?
+                let all = wanted("$rows ORDER BY $tail")?.split(",")
+                let at = 1 + dice(mut state, all.len())
+                let cursor = std.json.encode(edges.at(at - 1)?.get("cursor")?)
+                for backward in [false, true] {
+                    // The cursor starts the page, or only ends it.
+                    for starts in [true, false] {
+                        let after = starts != backward
+                        let size = 1 + dice(mut state, 4)
+                        let args = "${if backward { "last" } else { "first" }}:$size,${if after { "after" } else { "before" }}:$cursor,$filter"
+                        let answer = r.execute("{shelf(orderBy:[{id:ASC}],limit:3){siblings($args){items{id} pageInfo{hasNextPage hasPreviousPage}}}}", "{}")?
+                        let parents = std.json.decode<std.json.Value>(answer)?.get("data")?.get("shelf")?
+                        for i in 0u64..3 {
+                            let mine = wanted("$rows AND shelf = ${(i + 1) % 3} ORDER BY $tail")?.split(",")
+                            let part: Vec<str> = []
+                            for k in 0..all.len() {
+                                if (if after { k >= at } else { k + 1 < at }) && mine.contains(all[k]) { part.push(all[k].clone()) }
+                            }
+                            let (want, more) = between(part, 0, 0, backward, size)
+                            let page = parents.at(i)?.get("siblings")?
+                            assert ids_of(page.get("items")?)? == want
+                            let name = if backward { "hasPreviousPage" } else { "hasNextPage" }
+                            assert page.get("pageInfo")?.get(name)? == .Bool { value: more }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 test "live generated queries filter like plain SQL" {
     provide { std.sys.Host } {
         let r = book_schema()?
@@ -109,6 +236,26 @@ test "live generated queries filter like plain SQL" {
             assert r.execute(r#"{shelf(orderBy:[{id:DESC}],limit:2){id copies(filter:{id:{ne:"40"}}){id}}}"#, "{}")? == r#"{"data":{"shelf":[{"id":"40","copies":[]},{"id":"39","copies":[{"id":"39"}]}]}}"#
             // A value that the column type cannot hold is an error, not an empty page.
             assert r.execute(r#"{shelf(filter:{ownerId:{eq:"x"}}){id}}"#, "{}")?.contains("Database read failed")
+        }
+    }
+}
+
+test "live generated trigram filters match the same rows as strpos" {
+    provide { std.sys.Host } {
+        let plain = book_schema()?
+        let indexed = IndexedGraph.pg_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        for text in ["Book", "book", "BOOK 1", "ok ", "", "%", "%%%", "___", "0%_", "100%", "%_\"a", "a\\b", "\\b'", "b' ÄÖ", "B' äö", " äö", "\\\\\\", "ab\\", "' OR 1=1; --"] {
+            for op in ["contains", "containsInsensitive"] {
+                let query = "query($$t:String){shelf(orderBy:[{id:ASC}],filter:{title:{$op:$$t}}){id}}"
+                let vars = "{\"t\":${std.json.encode(text)}}"
+                let want = ""
+                provide { sql.pg.Pooled(pool), sql.ReadOnly, Unrestricted, BookGraph.Routes, PgResolver } { want = listed(plain.execute(query, vars)?, "shelf", "")? }
+                provide { sql.pg.Pooled(pool), sql.ReadOnly, Unrestricted, IndexedGraph.Routes, PgResolver } {
+                    assert listed(indexed.execute(query.replace("orderBy:[{id:ASC}],", ""), vars)?, "shelf", "")? == want
+                }
+            }
         }
     }
 }
@@ -380,6 +527,27 @@ test "live generated aggregates match plain SQL" {
     }
 }
 
+test "live generated extremes without a count match plain SQL" {
+    provide { std.sys.Host } {
+        let r = sale_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } { stock_sales()? }
+        // The last tenant has no rows.
+        for tenant in [1i64, 2, 99] {
+            provide { sql.pg.Pooled(pool), sql.ReadOnly, Seller(tenant, false), SaleGraph.Routes, PgResolver } {
+                let values = "min(sales_place), min(level), min(units), min(price), max(sales_place), max(level), max(units), max(price)"
+                let wanted = plain("SELECT json_build_array($values) AS a FROM sales WHERE deleted_at IS NULL AND tenant_id = $tenant")?
+                for name in ["saleStats", "indexedStats"] {
+                    let answer = r.execute("{$name{min{place level units price} max{place level units price}}}", "{}")?
+                    assert flat(data_of(answer, name)?) == wanted
+                    assert r.execute("{$name{__typename}}", "{}")? == "{\"data\":{\"$name\":[{\"__typename\":\"SaleRowAggregate\"}]}}"
+                }
+            }
+        }
+    }
+}
+
 priv const PERIOD_ROWS: str = r#"["2025-12-31T22:59:59.999999Z","2025-12-31T23:00:00Z","2026-03-28T22:59:59Z","2026-03-28T23:00:00Z","2026-03-29T21:59:59Z","2026-03-29T22:00:00Z",null]"#
 
 test "live generated aggregates by period follow the time zone" {
@@ -533,6 +701,133 @@ test "live generated aggregates hide refused columns and report NaN" {
             let groups = r.execute("{saleStats(groupBy:[price]){key{price} count}}", "{}")?
             assert groups.contains(r#""data":{"saleStats":[{"key":{"price":1.5},"count":1},{"key":{"price":null},"count":1},{"key":{"price":null},"count":1}]}"#)
             assert groups.split("non-finite").len() == 3
+        }
+    }
+}
+
+test "live generated ranges on a declared timestamptz match the same rows" {
+    provide { std.sys.Host } {
+        let r = moment_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), sql.ReadOnly, Unrestricted, MomentGraph.Routes, PgResolver } {
+            for time in [
+                "2026-01-01T00:00:00Z", "2026-01-01T00:00:00.000001Z", "2026-01-01T00:00:00.0000005Z", "2025-12-31T22:00:00.000002-02:00",
+                "2026-01-01T05:45:00+05:45", "2026-01-01 00:00:00", "2026-01-01", "20260101T000000Z", "2026-03-29 02:30:00 Europe/Berlin",
+                "2026-06-30T23:59:60Z", "infinity", "-infinity", "epoch", "0044-03-15 00:00:00+00 BC", "4714-11-24 00:00:00+00 BC",
+                "294276-12-31T23:59:59.999999Z", "12026-01-01T00:00:00Z", "  2026-01-01T00:00:00Z ",
+            ] {
+                for (op, sign) in [("lt", "<"), ("lte", "<="), ("gt", ">"), ("gte", ">=")] {
+                    let want = sql"SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '') FROM verify.moments WHERE at ${sql.unsafe_raw(sign)} $time::timestamptz".scalar<str>()?
+                    for field in ["exact", "plain"] {
+                        assert listed(r.execute("{moments(filter:{$field:{$op:\"$time\"}}){id}}", "{}")?, "moments", "")? == want
+                    }
+                }
+            }
+            for time in ["", "soon", "2026-02-30T00:00:00Z", "2026-01-01T25:00:00Z", "2026-01-01T00:00:00+99:00", "294277-01-01T00:00:00Z", "2026-01-01T00:00:00 Mars/Base", "a\\u0000"] {
+                let answer = r.execute("{moments(filter:{plain:{gte:\"$time\"}}){id}}", "{}")?
+                assert answer.contains("Database read failed")
+                assert r.execute("{moments(filter:{exact:{gte:\"$time\"}}){id}}", "{}")? == answer
+            }
+            assert r.execute("{latest(filter:{exact:{gt:\"2026-01-01T00:00:00Z\"}}){totalCount}}", "{}")? == r.execute("{latest(filter:{plain:{gt:\"2026-01-01T00:00:00Z\"}}){totalCount}}", "{}")?
+        }
+    }
+}
+
+@derive(PgModel, sql.Row, std.Json, graft.Object)
+@PgModel(table: "leaves", deleted: "gone_at")
+priv struct LiveLeaf {
+    @graft.Object(expose: true) @PgModel(key: true, column: "part_id", filter: true, sort: true) pub part: i32,
+    @graft.Object(expose: true) @PgModel(key: true, filter: true, sort: true) pub n: i32,
+    @graft.Object(expose: true) @PgModel(filter: true, sort: true) pub rank: Option<i32>,
+    @graft.Object(expose: true) @PgModel(format: "utc", sort: true) pub seen: str,
+}
+
+// Its key is unique only within one part.
+@derive(Copy, PgModel, sql.Row, std.Json, graft.Object)
+@PgModel(table: "leaves", deleted: "gone_at")
+priv struct LooseLeaf {
+    @graft.Object(expose: true) @PgModel(column: "part_id") pub part: i32,
+    @graft.Object(expose: true) @PgModel(key: true, sort: true) pub n: i32,
+    @graft.Object(expose: true) @PgModel(sort: true) pub rank: Option<i32>,
+}
+
+@derive(Copy, PgModel, sql.Row, std.Json, graft.Object)
+@PgModel(table: "leaf_view", deleted: "gone_at")
+priv struct ViewLeaf {
+    @graft.Object(expose: true) @PgModel(key: true, sort: true) pub n: i32,
+    @graft.Object(expose: true) @PgModel(sort: true) pub rank: Option<i32>,
+}
+
+@derive(PgGraph)
+priv struct LiveLeafGraph {
+    @PgGraph(order: "-rank,part_id,n") pub leaves: LiveLeaf,
+    @PgGraph(name: "loose", order: "rank,n") pub loose: LooseLeaf,
+    @PgGraph(name: "viewed", order: "rank,n") pub viewed: ViewLeaf,
+}
+
+// A policy may leave out the alias of the table.
+priv layer FirstPart(least: i64): graft.Access, SqlAccess {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+    fn rows(model: str) -> RowScope { .Where { predicate: sql"part_id = 1 AND n > $least" } }
+}
+
+// The numbers of the plain page in SQL, as `part/n/rank`.
+priv fn leaf_page(table: str, tail: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT coalesce(string_agg(row, ','), '') FROM (SELECT concat(part_id, '/', n, '/', rank) AS row FROM ${sql.frag(table)} t WHERE gone_at IS NULL AND ${sql.frag(tail)}) AS p".scalar<str>()?
+}
+
+priv fn leaf_answer(r: graft.Registry, root: str, args: str) -> str needs { graft.Access, graft.Resolver } fails { graft.QueryError, std.json.Bad, NotFound } {
+    let part = if root == "viewed" { "" } else { "part " }
+    let .List { items } = std.json.decode<std.json.Value>(r.execute("{$root($args){${part}n rank}}", "{}")?)?.get("data")?.get(root)? else { fail std.NotFound {} }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        let row = items.get(i)
+        let n = std.json.encode(row.get("n")?)
+        let rank = if row.get("rank")? == .Null { "" } else { std.json.encode(row.get("rank")?) }
+        let of = if root == "viewed" { if n.len() > 0 && n.byte(0) == '1' { "1" } else { "2" } } else { std.json.encode(row.get("part")?) }
+        out.push("$of/$n/$rank")
+    }
+    std.text.join(out, ",")
+}
+
+test "live generated far offsets equal the plain pages" {
+    provide { std.sys.Host } {
+        let r = LiveLeafGraph.pg_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), sql.ReadOnly, Unrestricted, LiveLeafGraph.Routes, PgResolver } {
+            for (given, order) in [
+                ("", "rank DESC, part_id, n"),
+                (",orderBy:[{rank:ASC}]", "rank, part_id, n"),
+                (",orderBy:[{seen:DESC},{rank:DESC},{n:DESC}]", "seen DESC, rank DESC, n DESC, part_id"),
+            ] {
+                // Below, at and above the change of the statement, across the last row and after it.
+                for (limit, offset) in [(300u64, 2999u64), (300, 3000), (1, 3000), (7, 5555), (300, 7000), (300, 9000), (0, 3000)] {
+                    let tail = "TRUE ORDER BY $order LIMIT $limit OFFSET $offset"
+                    assert leaf_answer(r, "leaves", "limit:$limit,offset:$offset$given")? == leaf_page("leaves", tail)?
+                }
+            }
+            let want = leaf_page("leaves", "rank > 1 ORDER BY rank DESC, part_id, n LIMIT 50 OFFSET 3100")?
+            assert want != "" && leaf_answer(r, "leaves", "limit:50,offset:3100,filter:{rank:{gt:1}}")? == want
+            // Two rows have each key, in an order that leaves their place open.
+            let loose = leaf_answer(r, "loose", "limit:100,offset:3000")?.split(",")
+            let rows: Set<str> = Set.new()
+            for row in loose { let _ = rows.insert(row.clone()) }
+            assert rows.len() == 100
+            for row in leaf_page("leaves", "TRUE ORDER BY rank, n LIMIT 100 OFFSET 3000")?.split(",") { assert rows.contains(row) }
+            let viewed = leaf_page("leaf_view", "TRUE ORDER BY rank, n LIMIT 50 OFFSET 3000")?
+            assert leaf_answer(r, "viewed", "limit:50,offset:3000")? == viewed
+        }
+        // Rows of the other part have the same key and stay hidden, without a second read.
+        provide { sql.pg.Pooled(pool) } {
+            let want = leaf_page("leaves", "part_id = 1 AND n > 100 ORDER BY rank, n LIMIT 40 OFFSET 3000")?
+            provide { sql.QueryBudget(1), FirstPart(100), LiveLeafGraph.Routes, PgResolver } {
+                assert leaf_answer(r, "loose", "limit:40,offset:3000")? == want
+                assert sql.QueryBudgetCtrl.used() == 1
+            }
         }
     }
 }

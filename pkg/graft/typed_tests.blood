@@ -90,3 +90,29 @@ test "typed field schemas register enums and bind coerced defaults and variables
     assert filter.season is .SPRING && filter.limit == .Some(2)
     assert (try r.prepare("{forecast(season:WINTER){name}}", "{}")).is_err()
 }
+
+priv fn owned_argument<T: ArgumentValue>(args: std.json.Value, name: str) -> T fails { QueryError } {
+    let .Some(item) = T.read(args.get(name) ?? .Null) else { fail .InvalidInput { name: name.clone() } }
+    item
+}
+
+test "borrowed list arguments avoid the owned lookup allocation" {
+    let items = Vec.filled<str>(32, "a string longer than an inline value")
+    let args = std.json.Value.parse("{\"items\":${std.json.encode(items)}}")?
+    let start = std.perf.heap_allocs()
+    let copies = std.perf.buffer_copies()
+    for _ in 0..100 {
+        let list = owned_argument<Vec<str>>(args, "items")?
+        assert std.u64.black_box(list.len()) == 32
+    }
+    let owned = std.perf.heap_allocs() - start
+    let owned_copies = std.perf.buffer_copies() - copies
+    let next = std.perf.heap_allocs()
+    let next_copies = std.perf.buffer_copies()
+    for _ in 0..100 {
+        let list = read_argument<Vec<str>>(args, "items")?
+        assert std.u64.black_box(list.len()) == 32
+    }
+    assert std.perf.heap_allocs() - next < owned
+    assert std.perf.buffer_copies() - next_copies <= owned_copies
+}

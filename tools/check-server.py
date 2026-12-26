@@ -330,6 +330,8 @@ def scenarios(server):
     newest = "SELECT to_char(max(created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS') FROM notes WHERE tenant_id = 1 AND deleted_at IS NULL"
     total = send("{noteStats{count max{createdAt}}}")[1]["data"]["noteStats"]
     check("stats without groups", [(row["count"], row["max"]["createdAt"][:19]) for row in total], [(2, psql(newest, DB))])
+    only = send("{noteStats{max{createdAt}}}")[1]["data"]["noteStats"]
+    check("extremes without a count", only, [{"max": row["max"]} for row in total])
     psql("DELETE FROM notes WHERE title IN ('Gone', 'By Lin', 'By Eve')", DB)
 
     # A client sends the hash first, and the text only if the server asks.

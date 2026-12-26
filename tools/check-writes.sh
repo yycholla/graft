@@ -87,6 +87,12 @@ CREATE TABLE book_links (from_id bigint NOT NULL, to_id bigint NOT NULL, PRIMARY
 INSERT INTO book_links SELECT a, b FROM generate_series(1, 6) a, generate_series(1, 45) b WHERE b % a = 0 AND b > a;
 UPDATE books SET title = '100%_"a\b'' ÄÖ' WHERE book_id = 9;
 
+-- Enough rows for the far offsets of tools/queries.blood.in. Both parts have the same numbers.
+CREATE TABLE leaves (part_id integer, n integer, rank integer, seen timestamptz, gone_at timestamptz, PRIMARY KEY (part_id, n));
+INSERT INTO leaves SELECT p, n, NULLIF(n % 5, 0), timestamptz '2026-01-01' + (n % 3) * interval '1 day', CASE WHEN n % 9 = 0 THEN now() END
+FROM generate_series(1, 2) p, generate_series(1, 4000) n;
+CREATE VIEW leaf_view AS SELECT part_id * 10000 + n AS n, part_id, rank, seen, gone_at FROM leaves;
+
 -- For tools/schema.blood.in. The first tables fit their models.
 CREATE SCHEMA verify;
 CREATE DOMAIN verify.code AS text NOT NULL;
@@ -113,6 +119,11 @@ CREATE VIEW verify.shelf AS SELECT id, title, pages > 100 AS tall FROM verify.no
 CREATE TABLE verify.visits (id bigint PRIMARY KEY, novel_id bigint NOT NULL) PARTITION BY HASH (id);
 CREATE TABLE verify.visits_0 PARTITION OF verify.visits FOR VALUES WITH (MODULUS 1, REMAINDER 0);
 CREATE INDEX ON verify.visits (novel_id);
+-- Times around the edges of what PostgreSQL stores, and one null.
+CREATE TABLE verify.moments (id bigint PRIMARY KEY, at timestamptz);
+INSERT INTO verify.moments VALUES (1, '2026-01-01+00'), (2, '2026-01-01 00:00:00.000001+00'), (3, '2025-12-31 23:59:59.999999+00'),
+    (4, '2026-01-01 00:00:00.000002+00'), (5, '2026-03-29 01:30+00'), (6, 'infinity'), (7, '-infinity'), (8, '0044-03-15+00 BC'),
+    (9, '4714-11-24+00 BC'), (10, '294276-12-31 23:59:59.999999+00'), (11, '12026-01-01+00'), (12, 'epoch'), (13, '2026-07-01+00'), (14, NULL);
 -- These have the mistakes.
 CREATE TABLE verify.bad (
     id bigint PRIMARY KEY,

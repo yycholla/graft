@@ -1003,12 +1003,17 @@ test "live generated pages trust only a proven key" {
                 ("whole", "a", true), ("whole", "a,b", false), ("whole", "b", false),
                 ("pair", "a,b", true), ("pair", "a", false), ("pair", "b", false),
                 ("parts", "a", true), ("extra", "a", true),
+                ("folded", "a", false), ("matched", "a", true), ("pattern", "a", false),
                 ("none", "a", false), ("empty", "a", false), ("partial", "a", false), ("computed", "a", false),
                 ("late", "a", false), ("parent", "a", false), ("view", "a", false),
             ] {
                 let proof = proven_key("\"keys\".\"$table\"", keys.split(","))
                 assert sql"SELECT $proof".scalar<bool>()? == sure
             }
+            // The index distinguishes 'a' and 'A', but the equality join would return both.
+            let page = sql"FROM keys.folded AS t ORDER BY t.a LIMIT 1"
+            let rows = keyed_rows("keys.folded", ["a"], sql"t.a", page, sql"SELECT t.a $page", .All)
+            assert sql"SELECT count(*) FROM ($rows) AS result".scalar<i64>()? == 1
         }
     }
 }

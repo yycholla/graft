@@ -146,6 +146,12 @@ INSERT INTO verify.moments (exact, rounded, checked, local, day) SELECT v, v, v,
     UNION ALL SELECT unnest(ARRAY['infinity', '-infinity', '0044-03-15+00 BC', '1700-01-01+00', '9999-01-01+00', 'epoch', NULL]::timestamptz[])) AS m;
 -- Values that an array or a cast could change. One column ignores case.
 CREATE COLLATION verify.caseless (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+CREATE TABLE keys.folded (a text COLLATE verify.caseless NOT NULL);
+CREATE UNIQUE INDEX ON keys.folded (a COLLATE "C");
+INSERT INTO keys.folded VALUES ('a'), ('A');
+CREATE TABLE keys.matched (a text COLLATE verify.caseless PRIMARY KEY);
+CREATE TABLE keys.pattern (a text NOT NULL);
+CREATE UNIQUE INDEX ON keys.pattern (a text_pattern_ops);
 CREATE TABLE verify.facts (id bigint PRIMARY KEY, word text, folded text COLLATE verify.caseless, code uuid, big bigint, small integer, flag boolean);
 INSERT INTO verify.facts SELECT n, w, w, ('00000000-0000-0000-0000-0000000000' || (ARRAY['ab', 'cd'])[n % 2 + 1])::uuid,
     (ARRAY[-9223372036854775808, 0, 9223372036854775807])[n % 3 + 1], (ARRAY[-2147483648, 0, 2147483647])[n % 3 + 1], n % 2 = 0

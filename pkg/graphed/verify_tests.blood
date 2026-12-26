@@ -37,7 +37,7 @@ priv fn crate_columns() -> Vec<LiveColumn> {
 }
 
 priv fn index(names: str, single: bool) -> LiveIndex {
-    LiveIndex { id: CRATES.clone(), single, partial: false, names: names.clone(), trigrams: "[]" }
+    LiveIndex { id: CRATES.clone(), single, same_equality: true, partial: false, names: names.clone(), trigrams: "[]" }
 }
 
 priv fn crate_indexes() -> Vec<LiveIndex> { [index(r#"["id"]"#, true), index(r#"["shelf_id","label"]"#, false)] }
@@ -63,7 +63,7 @@ priv fn column_rows(columns: Vec<LiveColumn>) -> sql.Rows {
 
 priv fn index_rows(indexes: Vec<LiveIndex>) -> sql.Rows {
     let items: Vec<sql.Record> = []
-    for i in indexes { items.push(sql.Record { vals: [.Text(i.id.clone()), .Bool(i.single), .Bool(i.partial), .Text(i.names.clone()), .Text(i.trigrams.clone())] }) }
+    for i in indexes { items.push(sql.Record { vals: [.Text(i.id.clone()), .Bool(i.single), .Bool(i.same_equality), .Bool(i.partial), .Text(i.names.clone()), .Text(i.trigrams.clone())] }) }
     sql.Rows { columns: sql.Row.columns<LiveIndex>(), items }
 }
 
@@ -177,6 +177,9 @@ test "a wider unique index does not make the key unique" {
     partial.partial = true
     let by_shelf = index(r#"["shelf_id"]"#, false)
     assert crate_problems(live_table(), crate_columns(), [wide, by_shelf.clone()], [])?.len() == 1
+    let different = index(r#"["id"]"#, true)
+    different.same_equality = false
+    assert crate_problems(live_table(), crate_columns(), [different, by_shelf.clone()], [])?.len() == 1
     // It may cover exactly the rows that are not deleted.
     assert crate_problems(live_table(), crate_columns(), [partial, by_shelf.clone()], [])?.is_empty()
     assert crate_problems(live_table(), crate_columns(), [index(r#"["","id"]"#, true), by_shelf], [])?.len() == 1

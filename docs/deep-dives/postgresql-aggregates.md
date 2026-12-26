@@ -21,7 +21,7 @@
 
 - `SqlAccess.rows` and soft deletes apply as for reads.
 - `SqlAccess.queryable` is asked for every column that is filtered, grouped, sorted or aggregated. It allows opted-in columns by default.
-- **`read_field` is not asked for the model's columns.** It sees the generated types instead: `NoteRowAggregate`, and `NoteRowKey`, `NoteRowSum`, `NoteRowAvg`, `NoteRowMin` and `NoteRowMax`.
+- **`read_field` is not asked for the model's columns.** It sees the generated types instead: `NoteRowAggregate`, and `NoteRowKey`, `NoteRowSum`, `NoteRowAvg`, `NoteRowMin` and `NoteRowMax`. Like `visible`, it gets only values that the statement computed, so `count` can be missing if a query does not select it.
 - A refused column in an argument fails the field before any SQL. A refused column among the values reports `Forbidden` where a query selects it, and the other values stay.
 
 ## Groups
@@ -29,6 +29,12 @@
 - Sort by `count`, `key` or any aggregate. Groups sort by their keys last, so the order is total. Nulls sort [as in lists](postgresql-reads.md#filters).
 - All parents of a field together get at most 100,000 groups, and more report `LIMIT_EXCEEDED`. Groups of a key that several parents share count for each of them.
 - Each field runs one statement, also for all parents of a relationship and for aliases with equal arguments. The statement computes only the values that the query selects. An unknown time zone takes a second statement to report.
+
+## Extremes without a count
+
+A root field that selects only `min` and `max`, without `filter` or `groupBy`, runs without `count(*)`. PostgreSQL then reads the values from the ends of an index if one fits. Over a million notes of one tenant this read about 10 pages instead of 5,900.
+
+The index has to begin with the columns of the row policy. With an index on the aggregated column alone, PostgreSQL may walk past the rows of every other tenant, which can be slower than reading the tenant's own rows.
 
 ## Periods
 

@@ -151,6 +151,55 @@ test "a refused column fails only where a query selects it" {
     }
 }
 
+test "extremes alone leave out the count" {
+    let r = sale_schema()?
+    provide { sql.Recorder(.Postgres), Seller(7, false), SaleGraph.Routes, PgResolver } {
+        sql.RecorderCtrl.push_rows(records([[.Null, .Int(1), .Null]]))
+        let answer = r.execute("{a:saleStats{low:min{n:units}} b:saleStats{__typename max{price margin}}}", "{}")?
+        assert answer.contains(r#""data":{"a":[{"low":{"n":1}}],"b":[{"__typename":"SaleRowAggregate","max":{"price":null,"margin":null}}]}"#)
+        assert answer.contains(r#""message":"Forbidden""#)
+        let (text, params) = last_statement()
+        assert statements().len() == 1
+        assert text.starts_with(r##"SELECT NULL::bigint AS "#count", min(t."units") AS "#0", max(t."price") AS "#1" FROM"##) && !text.contains("count(*)")
+        assert text.contains(r#"t."deleted_at" IS NULL"#) && text.contains("AND (t.tenant_id = ")
+        assert params == [.Int(7), .Int(100), .Int(0)]
+        // A count that is missing where the statement asked for one is not a row.
+        sql.RecorderCtrl.push_rows(records([[.Null, .Int(1)]]))
+        assert r.execute("{saleStats{count min{units}}}", "{}")?.contains("Database read failed")
+    }
+}
+
+test "the count stays where something needs it" {
+    let r = sale_schema()?
+    provide { sql.Recorder(.Postgres), Seller(7, false), SaleGraph.Routes, PgResolver } {
+        for query in [
+            // Without an aggregate there would be one row for every sale.
+            "{saleStats{__typename}}",
+            "{saleStats{min{__typename}}}",
+            "{saleStats{min{margin}}}",
+            "{saleStats{key{place}}}",
+            "{saleStats{count min{units}}}",
+            // Another alias of the same statement.
+            "{a:saleStats{min{units}} b:saleStats{count}}",
+            "{saleStats{sum{units}}}",
+            "{saleStats{min{units} avg{units}}}",
+            "{saleStats(groupBy:[place]){min{units}}}",
+            "{saleStats(groupBy:[soldDay],emptyPeriods:{}){min{units}}}",
+            // PostgreSQL could walk an index that does not cover the filter.
+            "{saleStats(filter:{place:{eq:\"west\"}}){max{units}}}",
+            "{saleStats(orderBy:[{count:DESC}]){max{units}}}",
+        ] {
+            let _ = r.execute(query, "{}")?
+            assert last_statement().0.contains("count(*)")
+        }
+        // Also in a relationship.
+        sql.RecorderCtrl.push_rows(records([[.Int(1), .Int(9)]]))
+        sql.RecorderCtrl.push_rows(records([[.Int(1), .Int(5), .Int(1), .Int(2)]]))
+        assert r.execute("{shops{stats{max{units}}}}", "{}")? == r#"{"data":{"shops":[{"stats":[{"max":{"units":2}}]}]}}"#
+        assert last_statement().0.contains("LATERAL (SELECT count(*)")
+    }
+}
+
 test "numbers that JSON cannot hold are field errors" {
     let r = sale_schema()?
     provide { sql.Recorder(.Postgres), Seller(7, false), SaleGraph.Routes, PgResolver } {

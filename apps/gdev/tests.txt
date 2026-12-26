@@ -488,6 +488,7 @@ graphed.derived schema and values exclude storage fields
 graphed.different pages cannot share a type name and cursors need a key
 graphed.empty periods come from a bounded series
 graphed.empty postgres relation and negative pagination never query
+graphed.extremes alone leave out the count
 graphed.filters bind every value and combine with the policy
 graphed.filters that match every row or need hidden columns never reach SQL
 graphed.generated graph binds enum and scalar serializers without SQL format expressions
@@ -541,6 +542,7 @@ graphed.single object requires exactly one row
 graphed.skipped root and relationship fragments avoid database work
 graphed.statements are reported with their field, rows, transaction and failure
 graphed.text keys need one spelling
+graphed.the count stays where something needs it
 graphed.the policy decides about the graph's own filter
 graphed.the utc format keeps an infinite timestamp as text
 graphed.totalCount repeats a relationship filter

@@ -380,6 +380,24 @@ test "live generated aggregates match plain SQL" {
     }
 }
 
+test "live generated extremes without a count match plain SQL" {
+    provide { std.sys.Host } {
+        let r = sale_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } { stock_sales()? }
+        // The last tenant has no rows.
+        for tenant in [1i64, 2, 99] {
+            provide { sql.pg.Pooled(pool), sql.ReadOnly, Seller(tenant, false), SaleGraph.Routes, PgResolver } {
+                let answer = r.execute("{saleStats{min{place level units price} max{place level units price}}}", "{}")?
+                let values = "min(sales_place), min(level), min(units), min(price), max(sales_place), max(level), max(units), max(price)"
+                assert flat(data_of(answer, "saleStats")?) == plain("SELECT json_build_array($values) AS a FROM sales WHERE deleted_at IS NULL AND tenant_id = $tenant")?
+                assert r.execute("{saleStats{__typename}}", "{}")? == r#"{"data":{"saleStats":[{"__typename":"SaleRowAggregate"}]}}"#
+            }
+        }
+    }
+}
+
 priv const PERIOD_ROWS: str = r#"["2025-12-31T22:59:59.999999Z","2025-12-31T23:00:00Z","2026-03-28T22:59:59Z","2026-03-28T23:00:00Z","2026-03-29T21:59:59Z","2026-03-29T22:00:00Z",null]"#
 
 test "live generated aggregates by period follow the time zone" {

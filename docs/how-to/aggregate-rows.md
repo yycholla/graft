@@ -61,4 +61,6 @@
 
 Every matching row is read. Index the filter and relationship keys, and set a statement timeout.
 
+The exception is a root field that selects only `min` and `max`, without `count`, `filter` or `groupBy`. PostgreSQL can read these from the ends of an index that begins with the columns of the row policy and continues with the aggregated column, such as `(tenant_id, created_at)`.
+
 [PostgreSQL aggregates](../deep-dives/postgresql-aggregates.md) covers the result types, nulls, daylight saving time and limits.

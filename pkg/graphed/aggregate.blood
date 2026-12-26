@@ -41,6 +41,8 @@ priv struct Grouping {
     priv zone: str,
     // Only for a single key, which is a period.
     priv span: Option<Span>,
+    // False if the statement may leave out the count.
+    priv counted: bool,
     priv limit: u64,
     priv offset: u64,
 }
@@ -325,7 +327,23 @@ priv fn read_grouping(t: Target, edges: Vec<PgEdge>, args: std.json.Value, selec
         if selected.contains(part) { parts.push(part.clone()) }
     }
     let span = read_span(groups, args.get("emptyPeriods") ?? .Null)?
-    Grouping { zone, keys, parts, cells: result_cells(t, groups, selected, span.is_some()), order, span, filter: clause, limit: limit ?? PAGE_DEFAULT, offset }
+    let cells = result_cells(t, groups, selected, span.is_some())
+    let counted = selected.contains("count") || filter != .Null || !groups.is_empty() || !only_extremes(cells)
+    Grouping { zone, keys, parts, cells, order, span, counted, filter: clause, limit: limit ?? PAGE_DEFAULT, offset }
+}
+
+// PostgreSQL reads `min` and `max` from the ends of an index, but only in a
+// statement without other aggregates. A filter that the index does not cover
+// could make it walk the whole index instead, so `read_grouping` excludes those.
+// Without any aggregate the statement would return every row.
+priv fn only_extremes(cells: Vec<AggregateCell>) -> bool {
+    let found = false
+    for cell in cells {
+        if cell.missing.is_some() { continue }
+        if cell.part != "min" && cell.part != "max" { return false }
+        found = true
+    }
+    found
 }
 
 priv fn read_span(groups: Vec<Measure>, value: std.json.Value) -> Option<Span> fails { BadArguments } {
@@ -374,7 +392,8 @@ priv fn zone_name(value: std.json.Value) -> str fails { BadArguments } {
 priv fn aggregate_query(g: Grouping, table: str, join: sql.Query, scoped: sql.Query, ranked: bool) -> sql.Query {
     let source = if g.zone == "" { join.clone() } else { sql"$join CROSS JOIN (SELECT ${g.zone}::text AS name) AS \"#zone\"" }
     if g.span is .Some(span) { return filled_query(g, span, table, source, scoped, ranked) }
-    let columns: Vec<str> = ["count(*) AS \"#count\""]
+    // The rank is a window function, which rules out the index anyway.
+    let columns: Vec<str> = ["${if g.counted || ranked { "count(*)" } else { "NULL::bigint" }} AS \"#count\""]
     let order = order_text(g.order)
     if ranked { columns.push("row_number() OVER ($order) AS \"#rank\"") }
     for i in 0..g.cells.len() {
@@ -495,12 +514,15 @@ priv fn cell_value(kind: str, value: sql.Val) -> std.json.Value fails { sql.Erro
     }
 }
 
-// `values` starts with the count. The other values follow the cells that the
-// statement computed.
+// `values` starts with the count, or null if the statement left it out. The
+// other values follow the cells that the statement computed.
 priv fn aggregate_row(g: Grouping, values: [sql.Val]) -> std.json.Value fails { sql.Error } {
-    let .Int(count) = values[0] else { fail .Decode }
     let row = std.json.object()
-    row.push("count", pg_json(count)?)
+    match values[0] {
+        .Int(count) => row.push("count", pg_json(count)?),
+        .Null if !g.counted => {},
+        _ => fail .Decode,
+    }
     let at: u64 = 1
     for part in g.parts {
         let object = std.json.object()

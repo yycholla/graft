@@ -111,6 +111,7 @@ graft.explorer.selected lines indent and outdent together
 graft.explorer.several variables leave one list together
 graft.explorer.the caret names the field and argument under it
 graft.explorer.the outline follows fields, aliases, arguments and fragments
+graft.explorer.the type browser lists text scalars alongside custom codecs
 graft.explorer.the undo list drops its oldest entry and keeps the order of the rest
 graft.explorer.ticks write a whole query and unticks take it away
 graft.explorer.tips on one side never share a line

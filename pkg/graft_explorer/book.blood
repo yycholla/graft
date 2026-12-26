@@ -16,7 +16,7 @@ pub fn Kind.word(k: Kind) -> str {
 }
 
 @derive(Copy)
-priv struct Entry { priv kind: Kind, priv at: u64 }
+priv struct Entry { priv kind: Kind, priv at: u64, priv text: bool = false }
 
 pub struct Book {
     pub schema: graft.Schema,
@@ -42,6 +42,7 @@ pub fn Book.new(move schema: graft.Schema) -> Book {
     for i in 0..from.enums.len() { book.entries.insert(from.enums[i].name.clone(), Entry { kind: .Enum, at: i }) }
     for i in 0..from.inputs.len() { book.entries.insert(from.inputs[i].name.clone(), Entry { kind: .Input, at: i }) }
     for i in 0..from.scalars.len() { book.entries.insert(from.scalars[i].name.clone(), Entry { kind: .Scalar, at: i }) }
+    for i in 0..from.text_scalars.len() { book.entries.insert(from.text_scalars[i].name.clone(), Entry { kind: .Scalar, at: i, text: true }) }
     let seen: Set<str> = Set.new()
     for root in book.roots() {
         let name = book.root_type(root) ?? ""
@@ -101,7 +102,11 @@ pub fn Book.names_of(b: Book, kind: Kind) -> Vec<str> {
         .Union => b.schema.unions.map({ t => t.name.clone() }),
         .Enum => b.schema.enums.map({ t => t.name.clone() }),
         .Input => b.schema.inputs.map({ t => t.name.clone() }),
-        .Scalar => b.schema.scalars.map({ t => t.name.clone() }),
+        .Scalar => {
+            let names = b.schema.scalars.map({ t => t.name.clone() })
+            for t in b.schema.text_scalars { names.push(t.name.clone()) }
+            names
+        },
     }
 }
 
@@ -197,6 +202,7 @@ pub fn Book.description(b: Book, name: str) -> str {
         .Interface => b.schema.interfaces[e.at].description.clone(),
         .Union => b.schema.unions[e.at].description.clone(),
         .Enum => b.schema.enums[e.at].description.clone(),
+        .Scalar if e.text => b.schema.text_scalars[e.at].description.clone(),
         .Scalar => b.schema.scalars[e.at].description.clone(),
         .Input => b.schema.inputs[e.at].description.clone(),
     }

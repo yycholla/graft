@@ -239,3 +239,18 @@ test "an interface lists its objects once each, in the schema's order" {
     assert std.text.join(b.members("Found"), " ") == "Note Member"
     assert b.members("Unused").len() == 0 && b.members("Missing").len() == 0 && b.members("Note").len() == 0
 }
+
+test "the type browser lists text scalars alongside custom codecs" {
+    let schema = sample_schema()
+    let codec = graft.ScalarCodec.string("UUID")
+    codec.description = .Some("A code.")
+    schema.scalars = [codec]
+    schema.text_scalars = [graft.TextScalar { name: "Day", description: .Some("A date.") }]
+    let b = Book.new(move schema)
+    assert b.registry is .Some(_)
+    assert b.kind("Day") is .Some(.Scalar)
+    assert b.names_of(.Scalar) == ["UUID", "Day"]
+    assert b.names.contains("Day")
+    assert b.description("Day") == "A date."
+    assert b.description("UUID") == "A code."
+}

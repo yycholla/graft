@@ -22,6 +22,7 @@ graft.abstract fields check concrete policies and compact mixed list error paths
 graft.access policy can reject schema discovery through aliases and fragments
 graft.an event over the limit is delivered when nothing else waits
 graft.argument records keep their defaults only when the client omits them
+graft.authorizing an interface field does not copy its arguments for each type
 graft.coercion rejects malformed and incompatible inputs
 graft.comments are published only with docs: true
 graft.custom scalar literals count towards the values limit
@@ -244,6 +245,8 @@ graft.reject invalid schemas before queries
 graft.request scoped resolver
 graft.resolvers choose the code of an error with their error type
 graft.resolvers learn two levels of what the response reads
+graft.select_field is skipped for types whose arguments failed
+graft.select_field sees each concrete type once, in order, with its own arguments
 graft.serial mutation continues after nullable errors and stops on root null
 graft.shared.a query from another process is kept, and only if it matches its hash
 graft.shared.a user must be inside the limits of the process and of all processes

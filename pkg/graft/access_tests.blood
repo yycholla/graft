@@ -87,3 +87,81 @@ test "abstract fields check concrete policies and compact mixed list error paths
         assert r.execute(q, "{}")? == r#"{"data":{"results":[{"__typename":"Writer","x":null}]},"errors":[{"message":"Forbidden","locations":[{"line":1,"column":57}],"path":["results",0,"x"],"extensions":{"code":"FORBIDDEN"}}]}"#
     }
 }
+
+// Allows everything except `refused`, and records what it was asked.
+priv layer Asking(refused: str): Access, Trace {
+    let log: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    fn calls() -> str { std.text.join(log.with { seen => seen.clone() }, "\n") }
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool {
+        log.with { mut seen => seen.push("$owner.$field ${std.json.encode(args)}") }
+        owner != refused
+    }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+}
+
+// `B` has another default and `C` one more argument.
+priv fn shapes() -> Registry fails { SchemaError } {
+    let x = Input { name: "x", ty: TypeRef { name: "Int" }, fallback: .Some(int_value(1)) }
+    let f = Field { name: "f", ty: TypeRef { name: "String" }, args: [x] }
+    let objects: Vec<ObjectType> = [ObjectType { name: "Query", fields: [describe_field("shape", "Shape", false)] }]
+    for name in ["A", "B", "C", "D"] { objects.push(ObjectType { name: name.clone(), interfaces: ["Shape"], fields: [f.clone()] }) }
+    objects[2].fields[0].args[0].fallback = .Some(int_value(2))
+    objects[3].fields[0].args.push(Input { name: "more", ty: TypeRef { name: "Int" }, fallback: .Some(int_value(3)) })
+    Registry.build(Schema { objects, interfaces: [ObjectType { name: "Shape", fields: [f] }] })?
+}
+
+priv fn questions(q: str, json: str, refused: str) -> str fails { SchemaError } {
+    let r = shapes()?
+    provide { Asking(refused) } {
+        let result = try r.plan(q, json)
+        assert (result is .Err(.Forbidden)) == (refused != "") && (refused != "" || result.is_ok())
+        Trace.calls()
+    }
+}
+
+test "select_field sees each concrete type once, in order, with its own arguments" {
+    let root = "Query.shape {}\n"
+    let defaults = "${root}Shape.f {\"x\":1}\nA.f {\"x\":1}\nB.f {\"x\":2}\nC.f {\"x\":1,\"more\":3}\nD.f {\"x\":1}"
+    assert questions("{shape{f}}", "{}", "")? == defaults
+    // An omitted variable leaves every type its own default.
+    assert questions("query($$x:Int){shape{f(x:$$x)}}", "{}", "")? == defaults
+    assert questions("query($$x:Int){shape{f(x:$$x)}}", r#"{"x":9}"#, "")? == "${root}Shape.f {\"x\":9}\nA.f {\"x\":9}\nB.f {\"x\":9}\nC.f {\"x\":9,\"more\":3}\nD.f {\"x\":9}"
+    assert questions("{shape{...on C{f}}}", "{}", "")? == "${root}C.f {\"x\":1,\"more\":3}"
+    // The first refusal ends the request.
+    assert questions("{shape{f}}", "{}", "B")? == "${root}Shape.f {\"x\":1}\nA.f {\"x\":1}\nB.f {\"x\":2}"
+    assert questions("{shape{f}}", "{}", "Shape")? == "${root}Shape.f {\"x\":1}"
+}
+
+test "select_field is skipped for types whose arguments failed" {
+    let shared = Selection { parent: 0, key: "f", name: "f", nested: false, owner: "Shape", on_types: ["A", "B", "C"], args: .Null }
+    shared.concrete_args.insert("B", std.json.object().finish())
+    let own = Selection { parent: 0, key: "f", name: "f", nested: false, owner: "Shape", on_types: ["A", "B", "C"], args: std.json.object().finish() }
+    own.concrete_args.insert("B", .Null)
+    let root = Selection { parent: 0, key: "", name: "", nested: true }
+    provide { Asking("") } {
+        assert (try authorize([root, shared, own])).is_ok()
+        assert Trace.calls() == "B.f {}\nShape.f {}\nA.f {}\nC.f {}"
+    }
+}
+
+// Heap allocations to authorize one field with a list of 1,000 long strings.
+priv fn authorize_cost(types: u64) -> u64 fails { SchemaError, QueryError } {
+    let f = Field { name: "f", ty: TypeRef { name: "String" }, args: [Input { name: "ids", ty: TypeRef { name: "String" }.list(false) }] }
+    let objects: Vec<ObjectType> = [ObjectType { name: "Query", fields: [describe_field("shape", "Shape", false)] }]
+    for i in 0..types { objects.push(ObjectType { name: "T$i", interfaces: ["Shape"], fields: [f.clone()] }) }
+    let r = Registry.build(Schema { objects, interfaces: [ObjectType { name: "Shape", fields: [f] }] })?
+    let ids = std.text.join(Vec.filled<str>(1000, "\"123e4567-e89b-12d3-a456-426614174000\""), ",")
+    let fields = resolve_fields(r, "query($$ids:[String]){shape{f(ids:$$ids)}}", .None, "{\"ids\":[$ids]}", false)?
+    assert fields[2].on_types.len() == types
+    provide { Unrestricted } {
+        let start = std.perf.heap_allocs()
+        authorize(fields)?
+        std.perf.heap_allocs() - start
+    }
+}
+
+test "authorizing an interface field does not copy its arguments for each type" {
+    let few = authorize_cost(2)?
+    assert authorize_cost(50)? <= few + 50 && few < 50
+}

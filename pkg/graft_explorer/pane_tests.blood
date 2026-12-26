@@ -3,7 +3,7 @@ namespace graft.explorer
 // `|` marks the caret, and `[` an anchor before it.
 priv fn at(marked: str) -> Pane {
     let caret = marked.find("|") catch { NotFound {} => 0 }
-    Pane { text: marked.replace("|", ""), caret, anchor: caret }
+    Pane { caret, anchor: caret, ..Pane.new(marked.replace("|", "")) }
 }
 priv fn mark(p: Pane) -> str { "${p.text[0..p.caret]}|${p.text[p.caret..p.text.len()]}" }
 
@@ -47,7 +47,7 @@ test "brackets pair, close over themselves and wrap a selection" {
     assert mark(p) == "a(|)"
     p.type_text(")")
     assert mark(p) == "a()|"
-    let q = Pane { text: "a b", caret: 3, anchor: 2 }
+    let q = Pane { caret: 3, anchor: 2, ..Pane.new("a b") }
     q.type_text("{")
     assert q.text == "a {b}" && q.selected() == "b"
     // A quote after a word is an ordinary quote.
@@ -57,7 +57,7 @@ test "brackets pair, close over themselves and wrap a selection" {
 }
 
 test "selected lines indent and outdent together" {
-    let p = Pane { text: "a\n\nb\nc", caret: 4, anchor: 0 }
+    let p = Pane { caret: 4, anchor: 0, ..Pane.new("a\n\nb\nc") }
     let _ = p.press(.Indent, false)
     assert p.text == "  a\n\n  b\nc"
     let _ = p.press(.Outdent, false)
@@ -65,7 +65,7 @@ test "selected lines indent and outdent together" {
 }
 
 test "a read-only pane moves and copies but never changes" {
-    let p = Pane { text: "abc", read_only: true }
+    let p = Pane.read_only("abc")
     p.type_text("x")
     for s in [Stroke.Enter, .Backspace, .Delete, .Indent, .Comment] { assert !p.press(s, false) }
     let _ = p.press(.All, false)
@@ -73,7 +73,7 @@ test "a read-only pane moves and copies but never changes" {
 }
 
 test "scrolling follows the caret and stops at the ends" {
-    let p = Pane { text: std.text.join(Vec.filled<str>(50, "x"), "\n"), height: 100.0 }
+    let p = Pane { height: 100.0, ..Pane.new(std.text.join(Vec.filled<str>(50, "x"), "\n")) }
     let _ = p.press(.Bottom, false)
     assert p.top > 800.0
     p.scroll(0.0, 9999.0)
@@ -95,7 +95,92 @@ test "no key sequence leaves the caret inside a character" {
 }
 
 test "a click past the end lands at the end" {
-    let p = Pane { text: "a\nbc" }
+    let p = Pane.new("a\nbc")
     p.pick_line(9)
     assert p.selected() == "bc"
+}
+
+// Compares what a pane keeps about its lines with a reading of the whole text.
+priv fn in_step(p: Pane) -> bool {
+    let lines = p.text.split("\n")
+    let widest: u64 = 0
+    for l in lines { widest = std.num.max(widest, columns_between(l, 0, l.len())) }
+    if p.rows() != lines.len() || p.lines.widest != widest { return false }
+    for i in 0..=p.text.len() {
+        let (line, column) = place_of(p.text, i)
+        if p.spot(i) != (line - 1, column - 1) { return false }
+    }
+    for row in 0..=lines.len() { for column in [0u64, 1, 3, 99] { if p.offset(row, column) != offset_of(p.text, row + 1, column + 1) { return false } } }
+    // The tokens of each row, where one that crosses lines shows up on each of them.
+    let all = tokens(p.text)
+    for row in 0..p.rows() {
+        let span = p.row(row)
+        if p.text[span.at..span.end] != lines[row] { return false }
+        let from = span.at
+        let before = false
+        for t in all {
+            if t.end <= span.at { before = t.end == t.at + 1 && (p.text.byte(t.at) == ':' || p.text.byte(t.at) == '[') }
+            if t.end <= span.at || t.at >= span.end || from == span.end { continue }
+            if p.token(from, span.end) != .Some(t) { return false }
+            from = std.num.min(t.end, span.end)
+        }
+        if p.token(from, span.end) is .Some(_) { return false }
+        // Inside a string the question has no meaning.
+        let inside = all.any({ t => t.at < span.at && span.at < t.end })
+        if !inside && p.names_type(row) != before { return false }
+    }
+    true
+}
+
+test "rows, columns and tokens are those of the whole text" {
+    for text in [
+        "", "\n", "\n\n", "a", "a\n", "a\r\n\tb", "日本: é\n😀 x,\n", "f(a: [\n\n , Int!]):\n\n  Note",
+        "# a colon:\nb\n", "\"open:\nb", "\"\"\"one\ntwo: [\n\nthree\"\"\" x\n y", "\"\"\"never closed:\n[\n",
+        "\"\"\"a \\\"\"\" b\n\"\"\"\"c\n\"\"\"d\"\"\"\"\"\"e\nf\"\"\":\nG", "# \"\"\"\na \"\"\"\"\"\" b\n", "{\"a\\\"\": \"\", \"b\": [1,\n-2.5e+3]}",
+    ] { assert in_step(Pane.new(text)) }
+}
+
+test "every way to change a pane's text keeps its rows and tokens in step" {
+    let p = Pane.new("")
+    p.paste("type A {\n  \"\"\"\n  é: [\n  \"\"\"\n  b(c: Int): [\n    Note]\n}")
+    assert in_step(p)
+    for at in [0u64, 9, 14, 22, 30, 44] {
+        for s in [Stroke.Enter, .Backspace, .Delete, .Indent, .Comment, .WordDelete, .WordBackspace, .Outdent, .Comment] {
+            p.place(at, false)
+            let _ = p.press(s, false)
+            assert in_step(p)
+        }
+        p.type_text("\"")
+        assert in_step(p)
+        p.type_text("\n")
+        assert in_step(p)
+        p.paste("\"\"\"")
+        assert in_step(p)
+    }
+    p.show("a\nbb")
+    assert in_step(p) && p.lines.widest == 2 && p.lines.blocks.is_empty()
+    let _ = p.press(.All, false)
+    let _ = p.press(.Delete, false)
+    assert in_step(p) && p.rows() == 1
+}
+
+test "a double click picks the token under it, also in a string of many lines" {
+    let gap = Pane.new("a \"\"\"x\n\ny\"\"\"\nb")
+    for at in [5u64, 6, 7] {
+        gap.pick_word(at)
+        assert gap.selected() == "\"\"\"x\n\ny\"\"\""
+    }
+    gap.pick_word(12)
+    assert gap.selected() == "" && gap.caret == 12
+    let p = Pane.new("ab: \"\"\"x\ny\nz\"\"\" cd\n")
+    p.pick_word(1)
+    assert p.selected() == "ab"
+    p.pick_word(9)
+    assert p.selected() == "\"\"\"x\ny\nz\"\"\""
+    p.pick_word(17)
+    assert p.selected() == "cd"
+    p.pick_word(3)
+    assert p.selected() == "" && p.caret == 3
+    p.pick_word(p.text.len())
+    assert p.selected() == "" && p.caret == p.text.len()
 }

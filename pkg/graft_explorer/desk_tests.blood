@@ -138,3 +138,66 @@ test "pasted lines may end in any way" {
     s.update(.Visit { at: 0 })
     assert s.query.selected() == "itemz"
 }
+
+priv fn same_members(a: Option<(Vec<str>, Vec<std.json.Value>)>, b: Option<(Vec<str>, Vec<std.json.Value>)>) -> bool {
+    let .Some((keys, values)) = a else { return b is .None }
+    let .Some((names, others)) = b else { return false }
+    keys == names && values.map({ v => std.json.encode(v) }) == others.map({ v => std.json.encode(v) })
+}
+
+test "panes keep in step with their text whatever changes it" {
+    provide { std.sys.Clock.Live, graft.Unrestricted, Shop.Open, Shop.Routes, Endpoint.Local("shop", Shop.schema()?) } {
+        let s = Desk.new("shop")
+        settle(mut s)
+        assert s.sdl.rows() == s.sdl.text.split("\n").len() && s.sdl.rows() > 1 && in_step(s.sdl)
+        let acts: Vec<Act> = [
+            .Pasted { pane: .Query, text: "{\r\n  brokn\r\n}" }, .Repair { at: 0 }, .Run,
+            .Place { pane: .Query, at: 1, extend: false, clicks: 1 }, .Type { pane: .Query, text: "h" }, .Accept { at: 0 },
+            .Press { pane: .Query, stroke: .Enter, extend: false }, .Undo, .Undo, .Redo, .ToggleField { path: "hello" },
+            .SetValue { path: "hello", name: "name", text: "A\nda" }, .Run, .Undo, .Undo, .Redo, .Restore { at: 1 }, .Restore { at: 0 },
+            .ToggleArgument { path: "hello", name: "name" }, .Pasted { pane: .Variables, text: "\n\n" }, .Undo,
+            .Type { pane: .Variables, text: "[" }, .Undo, .Pasted { pane: .Headers, text: "a: b\n\nc" },
+            .Press { pane: .Query, stroke: .All, extend: false }, .Copy { pane: .Query, cut: true }, .Undo, .Reload,
+        ]
+        for a in acts {
+            s.update(a.clone())
+            settle(mut s)
+            for p in [Box.Query, .Variables, .Headers, .Reply, .Sdl] { assert in_step(s.pane(p)) }
+            assert same_members(s.given, members_of(s.variables.text))
+        }
+        assert s.reply.rows() > 3
+        // A shorter answer and another schema take the place of the old ones.
+        s.update(.Pasted { pane: .Query, text: "{ broken }" })
+        s.update(.Run)
+        s.update(.Ready { answer: Answer { id: s.pending ?? 0, body: "no\nJSON" } })
+        assert s.reply.rows() == 2 && in_step(s.reply)
+        s.sdl.show("type A {\n}")
+        assert s.sdl.rows() == 2 && in_step(s.sdl)
+    }
+}
+
+test "scrolling and selecting in a response leave its text where it is" {
+    let s = Desk.new("x")
+    s.update(.Pasted { pane: .Query, text: "{ a }" })
+    s.update(.Run)
+    s.update(.Ready { answer: Answer { id: s.pending ?? 0, body: "{\"data\":[${std.text.join(Vec.filled<str>(20000, "1"), ",")}]}" } })
+    assert s.reply.rows() == 20004
+    let before = std.perf.heap_bytes()
+    s.update(.Wheel { pane: .Reply, columns: 0.0, points: 600.0 })
+    s.update(.Place { pane: .Reply, at: 5000, extend: false, clicks: 1 })
+    s.update(.Pull { pane: .Reply, at: 5100 })
+    s.update(.Press { pane: .Reply, stroke: .Down, extend: true })
+    s.fit(.Reply, 40.0, 300.0)
+    assert std.perf.heap_bytes() - before < 4096
+    assert s.reply.top > 0.0 && s.reply.selection().at == 5000
+}
+
+test "the undo list drops its oldest entry and keeps the order of the rest" {
+    let s = Desk.new("x")
+    for i in 0..305 { s.update(.Pasted { pane: .Query, text: "${i % 10}" }) }
+    for _ in 0..299 { s.update(.Undo) }
+    assert s.query.text == "012345"
+    s.update(.Undo)
+    s.update(.Undo)
+    assert s.query.text == "01234"
+}

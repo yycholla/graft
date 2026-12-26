@@ -38,8 +38,8 @@ def check(name, ok, detail=""):
     print("ok", name, detail, flush=True)
 
 
-def wait_for(name, probe):
-    limit = time.monotonic() + 15
+def wait_for(name, probe, timeout=15):
+    limit = time.monotonic() + timeout
     while not probe():
         if time.monotonic() > limit:
             raise SystemExit(f"FAIL timed out waiting for {name}")
@@ -127,9 +127,9 @@ def queries(a, b):
 def metrics(a, b):
     def page(port):
         return fetch(port, "/metrics", token="watcher")[2].splitlines()
-    # Each server publishes its own page regularly and shows its own numbers at once.
+    # Allow two 10-second heartbeats. One server may read just before its peer publishes.
     wait_for("the metrics of both servers", lambda: all(
-        any(line.startswith(f'graft_operations_total{{server="{name}"') for line in page(port)) for port in (a, b) for name in "ab"))
+        any(line.startswith(f'graft_operations_total{{server="{name}"') for line in page(port)) for port in (a, b) for name in "ab"), timeout=25)
     lines = page(a)
     check("metrics of both servers on one page", len([x for x in lines if x.startswith("# TYPE graft_operations_total ")]) == 1)
     text = "\n".join(lines)
@@ -138,7 +138,8 @@ def metrics(a, b):
 
 def batches(a):
     add = "mutation($t:String!){createNote(input:{title:$t}){title}}"
-    status, answers = post(a, [{"query": add, "variables": {"t": t}} for t in ("One", "One", "Two")] + [{"query": "{"}], "zoe-token")
+    # Keep delayed batch notifications out of Zoe’s subsequent WebSocket subscription.
+    status, answers = post(a, [{"query": add, "variables": {"t": t}} for t in ("One", "One", "Two")] + [{"query": "{"}], "eve-token")
     check("a batch answers in order", (status, [bool(x.get("data")) for x in answers]) == (200, [True, False, True, False]), answers)
     check("each operation has its own transaction", psql("SELECT string_agg(title, ',' ORDER BY title) FROM notes", DB) == "One,Two")
     check("a batch needs a session", post(a, [{"query": "{members{name}}"}], "wrong")[0] == 401)

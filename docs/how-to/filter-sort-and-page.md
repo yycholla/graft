@@ -29,6 +29,8 @@ Columns opt in on the model. Every root and `many` relationship of that model th
 
 Conditions side by side must all hold. Combine others with `and`, `or` and `not`.
 
+For a `timestamptz` column, also set `type: "timestamptz"`. [Short time windows are then much faster](../deep-dives/postgresql-reads.md#time-ranges).
+
 **Filtering and sorting reveal values, even if `read_field` hides them.** Implement `SqlAccess.queryable(model, field)` to refuse columns per caller. The default allows every column that opted in. The [notes server](../../examples/notes/main.blood) lets only administrators filter by email.
 
 [PostgreSQL reads](../deep-dives/postgresql-reads.md#filters) covers nulls and the size of a filter.

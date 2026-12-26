@@ -16,7 +16,7 @@ pub struct NoteRow {
     @graft.Object(scalar: "UUID") @graphed.PgModel(column: "author_id", assign: "create", format: "text", filter: true, group: true) pub authorId: str,
     @graft.Object(expose: true) @graphed.PgModel(create: true, update: true, filter: true, sort: true) pub title: str,
     @graft.Object(expose: true) @graphed.PgModel(create: true, update: true) pub body: Option<str>,
-    @graft.Object(scalar: "DateTime") @graphed.PgModel(column: "created_at", format: "utc", filter: true, sort: true, aggregate: true, periods: "day,month") pub createdAt: str,
+    @graft.Object(scalar: "DateTime") @graphed.PgModel(column: "created_at", format: "utc", type: "timestamptz", filter: true, sort: true, aggregate: true, periods: "day,month") pub createdAt: str,
 }
 
 @derive(graphed.PgGraph)

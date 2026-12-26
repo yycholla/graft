@@ -474,6 +474,10 @@ priv fn check_model(mut r: Report, c: Catalog, route: PgRoute) {
         if column.periods != "" && column.format == "text" && c.columns.lookup("$id.${column.column}") is .Some(live) && live.oid != DATE {
             r.add(.Error, model, column.name, "$id.${column.column} has type ${live.shown}, but `periods` with `format: \"text\"` needs a date")
         }
+        // A domain or a precision would change what a filter value means.
+        if column.type == "timestamptz" && c.columns.lookup("$id.${column.column}") is .Some(live) && live.shown != "timestamp with time zone" {
+            r.add(.Error, model, column.name, "$id.${column.column} has type ${live.shown}, but `type: \"timestamptz\"` needs exactly that type")
+        }
         if !column.filter && !column.sort && !column.group && !column.aggregate { continue }
         let .Some(live) = c.columns.lookup("$id.${column.column}") else { continue }
         if column.filter {

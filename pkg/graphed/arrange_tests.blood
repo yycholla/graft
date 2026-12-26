@@ -206,3 +206,58 @@ test "cursors need a key and one model has one kind of filter" {
     assert (try KeylessPages.pg_schema()) is .Err(.InvalidRoute { owner: "Query", field: "writers" })
     assert (try TwoFilters.pg_schema()) is .Err(.InvalidRoute { owner: "Query", field: "books" })
 }
+
+// Two readings of the same times. Only the first says which type the column has.
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(schema: "verify", table: "moments")
+pub struct MomentRow {
+    @graft.Object(id: true) @PgModel(key: true) pub id: i64,
+    @graft.Object(scalar: "DateTime") @PgModel(column: "at", format: "utc", type: "timestamptz", filter: true, sort: true) pub exact: Option<str>,
+    @graft.Object(scalar: "DateTime") @PgModel(column: "at", format: "utc", filter: true) pub plain: Option<str>,
+}
+
+@derive(PgGraph)
+pub struct MomentGraph {
+    @PgGraph(order: "id") pub moments: MomentRow,
+    @PgGraph(page: "MomentPage", cursors: true, order: "-at") pub latest: MomentRow,
+}
+
+priv fn moment_schema() -> graft.Registry fails { graft.SchemaError } { MomentGraph.pg_schema_with([graft.ScalarCodec.string("DateTime")], [])? }
+
+priv layer NoTimes: graft.Access, SqlAccess {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+    fn rows(model: str) -> RowScope { .All }
+    fn queryable(model: str, field: str) -> bool { field != "exact" }
+}
+
+test "a range on a declared timestamptz binds the time itself" {
+    let r = moment_schema()?
+    let time = "2026-01-01T00:00:00Z' OR 1=1"
+    let subquery = "(SELECT (jsonb_populate_record("
+    provide { sql.Recorder(.Postgres), Unrestricted, MomentGraph.Routes, PgResolver } {
+        for (op, sign) in [("lt", "<"), ("lte", "<="), ("gt", ">"), ("gte", ">=")] {
+            let _ = r.execute("{moments(filter:{exact:{$op:\"$time\"}}){id}}", "{}")?
+            let (text, params) = last_statement()
+            assert text.contains("t.\"at\" $sign $$1::timestamptz") && !text.contains(subquery) && !text.contains("1=1")
+            assert params[0] == .Text(time.clone())
+            let _ = r.execute("{moments(filter:{plain:{$op:\"$time\"}}){id}}", "{}")?
+            let (cast, bound) = last_statement()
+            assert cast.contains("t.\"at\" $sign $subquery") && !cast.contains("::timestamptz")
+            assert bound[0] == .Text("{\"at\":\"$time\"}")
+        }
+        for op in ["eq", "ne"] {
+            let _ = r.execute("{moments(filter:{exact:{$op:\"$time\"}}){id}}", "{}")?
+            let (text, _) = last_statement()
+            assert text.contains(subquery) && !text.contains("::timestamptz")
+        }
+        let sent = statements().len()
+        assert r.execute("{moments(filter:{exact:{gte:null}}){id}}", "{}")?.contains("gte cannot be null. Use isNull")
+        assert statements().len() == sent
+    }
+    provide { sql.Recorder(.Postgres), NoTimes, MomentGraph.Routes, PgResolver } {
+        assert r.execute("{moments(filter:{exact:{gte:\"x\"}}){id}}", "{}")?.contains("FORBIDDEN")
+        assert statements().is_empty()
+    }
+}

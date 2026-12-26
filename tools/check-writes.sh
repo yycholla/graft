@@ -113,6 +113,11 @@ CREATE VIEW verify.shelf AS SELECT id, title, pages > 100 AS tall FROM verify.no
 CREATE TABLE verify.visits (id bigint PRIMARY KEY, novel_id bigint NOT NULL) PARTITION BY HASH (id);
 CREATE TABLE verify.visits_0 PARTITION OF verify.visits FOR VALUES WITH (MODULUS 1, REMAINDER 0);
 CREATE INDEX ON verify.visits (novel_id);
+-- Times around the edges of what PostgreSQL stores, and one null.
+CREATE TABLE verify.moments (id bigint PRIMARY KEY, at timestamptz);
+INSERT INTO verify.moments VALUES (1, '2026-01-01+00'), (2, '2026-01-01 00:00:00.000001+00'), (3, '2025-12-31 23:59:59.999999+00'),
+    (4, '2026-01-01 00:00:00.000002+00'), (5, '2026-03-29 01:30+00'), (6, 'infinity'), (7, '-infinity'), (8, '0044-03-15+00 BC'),
+    (9, '4714-11-24+00 BC'), (10, '294276-12-31 23:59:59.999999+00'), (11, '12026-01-01+00'), (12, 'epoch'), (13, '2026-07-01+00'), (14, NULL);
 -- These have the mistakes.
 CREATE TABLE verify.bad (
     id bigint PRIMARY KEY,

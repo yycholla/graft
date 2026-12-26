@@ -27,13 +27,13 @@ test "a desk learns its schema, builds a query, runs it and remembers it" {
         settle(mut s)
         assert s.link is .Open && !s.waiting()
         s.update(.ToggleField { path: "hello" })
-        assert s.query.text == "query Hello($$name: String!) {\n  hello(name: $$name)\n}\n"
+        assert s.query.text.body == "query Hello($$name: String!) {\n  hello(name: $$name)\n}\n"
         s.update(.SetValue { path: "hello", name: "name", text: "Ada" })
-        assert s.variables.text == "{\n  \"name\": \"Ada\"\n}" && s.problems.is_empty()
+        assert s.variables.text.body == "{\n  \"name\": \"Ada\"\n}" && s.problems.is_empty()
         s.update(.Run)
         assert s.pending is .Some(_)
         settle(mut s)
-        assert s.reply.text == "{\n  \"data\": {\n    \"hello\": \"hi Ada\"\n  }\n}" && s.errors.is_empty()
+        assert s.reply.text.body == "{\n  \"data\": {\n    \"hello\": \"hi Ada\"\n  }\n}" && s.errors.is_empty()
         assert s.past.len() == 1 && s.past[0].title == "Hello"
         s.update(.ToggleField { path: "broken" })
         s.update(.Run)
@@ -41,9 +41,9 @@ test "a desk learns its schema, builds a query, runs it and remembers it" {
         assert s.errors == ["Out of stock at broken"]
         assert s.past.len() == 2 && s.past[0].failed && !s.past[1].failed
         s.update(.Restore { at: 1 })
-        assert !s.query.text.contains("broken")
+        assert !s.query.text.body.contains("broken")
         s.update(.Undo)
-        assert s.query.text.contains("broken")
+        assert s.query.text.body.contains("broken")
     }
 }
 
@@ -52,19 +52,19 @@ test "typing offers names, and one undo takes back the whole word" {
         let s = Desk.new("shop")
         settle(mut s)
         s.update(.Type { pane: .Query, text: "{" })
-        assert s.query.text == "{}" && !s.offering
+        assert s.query.text.body == "{}" && !s.offering
         s.update(.Type { pane: .Query, text: "b" })
         s.update(.Type { pane: .Query, text: "r" })
         assert s.offering && s.sight.offers[0].label == "broken"
         s.update(.Press { pane: .Query, stroke: .Enter, extend: false })
-        assert s.query.text == "{broken}" && !s.offering && s.problems.is_empty()
+        assert s.query.text.body == "{broken}" && !s.offering && s.problems.is_empty()
         s.update(.Undo)
-        assert s.query.text == "{br}"
+        assert s.query.text.body == "{br}"
         s.update(.Undo)
-        assert s.query.text == ""
+        assert s.query.text.body == ""
         s.update(.Redo)
         s.update(.Redo)
-        assert s.query.text == "{broken}"
+        assert s.query.text.body == "{broken}"
     }
 }
 
@@ -77,7 +77,7 @@ test "a mistake can be visited and repaired" {
         s.update(.Visit { at: 0 })
         assert s.query.selected() == "brokn"
         s.update(.Repair { at: 0 })
-        assert s.query.text == "{ broken }" && s.problems.is_empty()
+        assert s.query.text.body == "{ broken }" && s.problems.is_empty()
     }
 }
 
@@ -134,7 +134,7 @@ test "pasted lines may end in any way" {
     let s = Desk.new("x")
     s.book = .Some(Book.new(sample_schema()))
     s.update(.Pasted { pane: .Query, text: "{\r notes {\r\n itemz { id } } }" })
-    assert s.query.text == "{\n notes {\n itemz { id } } }"
+    assert s.query.text.body == "{\n notes {\n itemz { id } } }"
     s.update(.Visit { at: 0 })
     assert s.query.selected() == "itemz"
 }
@@ -149,7 +149,7 @@ test "panes keep in step with their text whatever changes it" {
     provide { std.sys.Clock.Live, graft.Unrestricted, Shop.Open, Shop.Routes, Endpoint.Local("shop", Shop.schema()?) } {
         let s = Desk.new("shop")
         settle(mut s)
-        assert s.sdl.rows() == s.sdl.text.split("\n").len() && s.sdl.rows() > 1 && in_step(s.sdl)
+        assert s.sdl.rows() == s.sdl.text.body.split("\n").len() && s.sdl.rows() > 1 && in_step(s.sdl)
         let acts: Vec<Act> = [
             .Pasted { pane: .Query, text: "{\r\n  brokn\r\n}" }, .Repair { at: 0 }, .Run,
             .Place { pane: .Query, at: 1, extend: false, clicks: 1 }, .Type { pane: .Query, text: "h" }, .Accept { at: 0 },
@@ -163,7 +163,7 @@ test "panes keep in step with their text whatever changes it" {
             s.update(a.clone())
             settle(mut s)
             for p in [Box.Query, .Variables, .Headers, .Reply, .Sdl] { assert in_step(s.pane(p)) }
-            assert same_members(s.given, members_of(s.variables.text))
+            assert same_members(s.variables.text.members, members_of(s.variables.text.body))
         }
         assert s.reply.rows() > 3
         // A shorter answer and another schema take the place of the old ones.
@@ -173,6 +173,47 @@ test "panes keep in step with their text whatever changes it" {
         assert s.reply.rows() == 2 && in_step(s.reply)
         s.sdl.show("type A {\n}")
         assert s.sdl.rows() == 2 && in_step(s.sdl)
+    }
+}
+
+test "after any acts the panes are as if they were made from their texts" {
+    for walk in 1..=12u64 {
+        let d = Dice { seed: walk * 104729 }
+        let s = Desk.new("x")
+        s.book = .Some(Book.new(sample_schema()))
+        for _ in 0..60 {
+            let pane = [Box.Query, .Variables, .Variables, .Headers, .Reply, .Sdl][d.below(6)]
+            let json = ["", " ", "{}", "[1]", "{\"a\": 1}", "{\"a\": 1, \"a\": \"\n\"}", "{\"limit\": 2,\n\"b\": {}}", "{"][d.below(8)].clone()
+            s.update(match d.below(14) {
+                0 | 1 => .Undo,
+                2 => .Redo,
+                3 | 4 => .Type { pane, text: d.text(1) },
+                5 => .Pasted { pane, text: d.text(4) },
+                6 => .Press { pane, stroke: .All, extend: false },
+                7 => .Pasted { pane: .Variables, text: json.clone() },
+                8 => .Press { pane, stroke: d.stroke(), extend: false },
+                9 => .Place { pane, at: 0, extend: d.below(2) == 0, clicks: 1 + d.below(3).to_u32() },
+                10 => .ToggleField { path: ["notes", "members", "notes.totalCount"][d.below(3)].clone() },
+                11 => .ToggleArgument { path: "members", name: "limit" },
+                12 => .Restore { at: d.below(3) },
+                _ => .Run,
+            })
+            if s.pending is .Some(id) { s.update(.Ready { answer: Answer { id, body: if d.below(2) == 0 { "{\"data\": $json}" } else { d.text(6) } } }) }
+            for at in [Box.Query, .Variables, .Headers, .Reply, .Sdl] { assert alike(s.pane(at), afresh(s.pane(at))) && in_step(s.pane(at)) }
+            assert same_members(s.variables.text.members, members_of(s.variables.text.body))
+            for at in [Box.Query, .Variables, .Headers] { if s.pane(at).text.body.len() > 160 {
+                s.update(.Press { pane: at, stroke: .All, extend: false })
+                s.update(.Press { pane: at, stroke: .Delete, extend: false })
+            } }
+        }
+    }
+}
+
+test "an answer gives the tree the same data as its last data member" {
+    for body in ["{\"data\":{\"a\":[1,{}]},\"errors\":[]}", "{\"data\":1,\"x\":2,\"data\":{\"b\":3},\"y\":4}", "{\"data\":null}", "{\"errors\":[]}", "{}", "[{\"data\":1}]", "7"] {
+        let v = std.json.decode<std.json.Value>(body)?
+        let old: std.json.Value = if v.get_view("data") is .Some(d) { d.to_owned() } else { .Null }
+        assert std.json.encode(data_of(move v)) == std.json.encode(old)
     }
 }
 
@@ -196,8 +237,8 @@ test "the undo list drops its oldest entry and keeps the order of the rest" {
     let s = Desk.new("x")
     for i in 0..305 { s.update(.Pasted { pane: .Query, text: "${i % 10}" }) }
     for _ in 0..299 { s.update(.Undo) }
-    assert s.query.text == "012345"
+    assert s.query.text.body == "012345"
     s.update(.Undo)
     s.update(.Undo)
-    assert s.query.text == "01234"
+    assert s.query.text.body == "01234"
 }

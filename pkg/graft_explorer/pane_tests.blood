@@ -5,7 +5,7 @@ priv fn at(marked: str) -> Pane {
     let caret = marked.find("|") catch { NotFound {} => 0 }
     Pane { caret, anchor: caret, ..Pane.new(marked.replace("|", "")) }
 }
-priv fn mark(p: Pane) -> str { "${p.text[0..p.caret]}|${p.text[p.caret..p.text.len()]}" }
+priv fn mark(p: Pane) -> str { "${p.text.body[0..p.caret]}|${p.text.body[p.caret..p.text.body.len()]}" }
 
 test "keys edit as people expect" {
     for (before, stroke, after) in [
@@ -30,7 +30,7 @@ test "keys edit as people expect" {
         let p = at(before)
         let changed = p.press(stroke, false)
         assert mark(p) == after
-        assert changed == (p.text != before.replace("|", ""))
+        assert changed == (p.text.body != before.replace("|", ""))
     }
 }
 
@@ -49,7 +49,7 @@ test "brackets pair, close over themselves and wrap a selection" {
     assert mark(p) == "a()|"
     let q = Pane { caret: 3, anchor: 2, ..Pane.new("a b") }
     q.type_text("{")
-    assert q.text == "a {b}" && q.selected() == "b"
+    assert q.text.body == "a {b}" && q.selected() == "b"
     // A quote after a word is an ordinary quote.
     let r = at("a|b")
     r.type_text("\"")
@@ -59,9 +59,9 @@ test "brackets pair, close over themselves and wrap a selection" {
 test "selected lines indent and outdent together" {
     let p = Pane { caret: 4, anchor: 0, ..Pane.new("a\n\nb\nc") }
     let _ = p.press(.Indent, false)
-    assert p.text == "  a\n\n  b\nc"
+    assert p.text.body == "  a\n\n  b\nc"
     let _ = p.press(.Outdent, false)
-    assert p.text == "a\n\nb\nc"
+    assert p.text.body == "a\n\nb\nc"
 }
 
 test "a read-only pane moves and copies but never changes" {
@@ -69,7 +69,7 @@ test "a read-only pane moves and copies but never changes" {
     p.type_text("x")
     for s in [Stroke.Enter, .Backspace, .Delete, .Indent, .Comment] { assert !p.press(s, false) }
     let _ = p.press(.All, false)
-    assert p.selected() == "abc" && p.text == "abc"
+    assert p.selected() == "abc" && p.text.body == "abc"
 }
 
 test "scrolling follows the caret and stops at the ends" {
@@ -88,7 +88,7 @@ test "no key sequence leaves the caret inside a character" {
     for round in 0..4 {
         for s in [Stroke.Left, .Up, .WordLeft, .Right, .Backspace, .Down, .Enter, .End, .Delete, .WordRight, .Indent, .Home, .Outdent, .WordDelete, .Comment, .PageDown, .PageUp] {
             let _ = p.press(s, round % 2 == 1)
-            assert p.text.is_char_boundary(p.caret) && p.text.is_char_boundary(p.anchor)
+            assert p.text.body.is_char_boundary(p.caret) && p.text.body.is_char_boundary(p.anchor)
             p.type_text("é")
         }
     }
@@ -102,24 +102,24 @@ test "a click past the end lands at the end" {
 
 // Compares what a pane keeps about its lines with a reading of the whole text.
 priv fn in_step(p: Pane) -> bool {
-    let lines = p.text.split("\n")
+    let lines = p.text.body.split("\n")
     let widest: u64 = 0
     for l in lines { widest = std.num.max(widest, columns_between(l, 0, l.len())) }
-    if p.rows() != lines.len() || p.lines.widest != widest { return false }
-    for i in 0..=p.text.len() {
-        let (line, column) = place_of(p.text, i)
+    if p.rows() != lines.len() || p.text.widest != widest { return false }
+    for i in 0..=p.text.body.len() {
+        let (line, column) = place_of(p.text.body, i)
         if p.spot(i) != (line - 1, column - 1) { return false }
     }
-    for row in 0..=lines.len() { for column in [0u64, 1, 3, 99] { if p.offset(row, column) != offset_of(p.text, row + 1, column + 1) { return false } } }
+    for row in 0..=lines.len() { for column in [0u64, 1, 3, 99] { if p.offset(row, column) != offset_of(p.text.body, row + 1, column + 1) { return false } } }
     // The tokens of each row, where one that crosses lines shows up on each of them.
-    let all = tokens(p.text)
+    let all = tokens(p.text.body)
     for row in 0..p.rows() {
         let span = p.row(row)
-        if p.text[span.at..span.end] != lines[row] { return false }
+        if p.text.body[span.at..span.end] != lines[row] { return false }
         let from = span.at
         let before = false
         for t in all {
-            if t.end <= span.at { before = t.end == t.at + 1 && (p.text.byte(t.at) == ':' || p.text.byte(t.at) == '[') }
+            if t.end <= span.at { before = t.end == t.at + 1 && (p.text.body.byte(t.at) == ':' || p.text.body.byte(t.at) == '[') }
             if t.end <= span.at || t.at >= span.end || from == span.end { continue }
             if p.token(from, span.end) != .Some(t) { return false }
             from = std.num.min(t.end, span.end)
@@ -137,7 +137,7 @@ test "rows, columns and tokens are those of the whole text" {
         "", "\n", "\n\n", "a", "a\n", "a\r\n\tb", "日本: é\n😀 x,\n", "f(a: [\n\n , Int!]):\n\n  Note",
         "# a colon:\nb\n", "\"open:\nb", "\"\"\"one\ntwo: [\n\nthree\"\"\" x\n y", "\"\"\"never closed:\n[\n",
         "\"\"\"a \\\"\"\" b\n\"\"\"\"c\n\"\"\"d\"\"\"\"\"\"e\nf\"\"\":\nG", "# \"\"\"\na \"\"\"\"\"\" b\n", "{\"a\\\"\": \"\", \"b\": [1,\n-2.5e+3]}",
-    ] { assert in_step(Pane.new(text)) }
+    ] { assert in_step(Pane.new(text.clone())) }
 }
 
 test "every way to change a pane's text keeps its rows and tokens in step" {
@@ -158,7 +158,7 @@ test "every way to change a pane's text keeps its rows and tokens in step" {
         assert in_step(p)
     }
     p.show("a\nbb")
-    assert in_step(p) && p.lines.widest == 2 && p.lines.blocks.is_empty()
+    assert in_step(p) && p.text.widest == 2 && p.text.blocks.is_empty()
     let _ = p.press(.All, false)
     let _ = p.press(.Delete, false)
     assert in_step(p) && p.rows() == 1
@@ -181,6 +181,83 @@ test "a double click picks the token under it, also in a string of many lines" {
     assert p.selected() == "cd"
     p.pick_word(3)
     assert p.selected() == "" && p.caret == 3
-    p.pick_word(p.text.len())
-    assert p.selected() == "" && p.caret == p.text.len()
+    p.pick_word(p.text.body.len())
+    assert p.selected() == "" && p.caret == p.text.body.len()
+}
+
+// Numbers that look random and are the same in every run.
+struct Dice { seed: u64 }
+fn Dice.below(mut d: Dice, n: u64) -> u64 {
+    d.seed = d.seed * 48271 % 2147483647
+    d.seed / 7 % n
+}
+fn Dice.stroke(mut d: Dice) -> Stroke {
+    let all = [
+        Stroke.Left, .Right, .WordLeft, .WordRight, .Up, .Down, .Home, .End, .PageUp, .PageDown, .Top, .Bottom, .All,
+        .Backspace, .Delete, .WordBackspace, .WordDelete, .Enter, .Indent, .Outdent, .Comment,
+    ]
+    all[d.below(all.len())]
+}
+// Text with whatever may upset rows, columns or tokens.
+fn Dice.text(mut d: Dice, most: u64) -> str {
+    let parts = ["\n", "\n\n", "\"\"\"", "\"", "\\\"\"\"", "#", ":", "[", "{", "}", " ", "\t", "\r", "a", "Note", "é", "日本", "😀", "a: [\n  B\n]", "\"\"\"x\n\ny\"\"\"", "{\"k\": 1}"]
+    let out: Vec<str> = []
+    for _ in 0..d.below(most + 1) { out.push(parts[d.below(parts.len())].clone()) }
+    std.text.join(out, "")
+}
+
+// The same place in a pane that never knew another text.
+priv fn afresh(p: Pane) -> Pane {
+    Pane {
+        caret: p.caret, anchor: p.anchor, read_only: p.read_only, top: p.top, left: p.left, height: p.height, columns: p.columns, goal: p.goal,
+        ..Pane.new(p.text.body.clone())
+    }
+}
+
+// Whether two panes show the same lines, selection and scroll position.
+priv fn alike(p: Pane, q: Pane) -> bool {
+    if p.text.body != q.text.body || p.rows() != q.rows() || p.top != q.top || p.left != q.left { return false }
+    if p.selection() != q.selection() || p.selected() != q.selected() || p.spot(p.caret) != q.spot(q.caret) || p.goal != q.goal { return false }
+    for row in (p.top / LINE).to_u64()..std.num.min(p.rows(), ((p.top + p.height) / LINE).to_u64() + 1) {
+        if p.row(row) != q.row(row) || p.names_type(row) != q.names_type(row) { return false }
+        let from = p.row(row).at
+        loop {
+            let t = p.token(from, p.row(row).end)
+            if t != q.token(from, p.row(row).end) { return false }
+            let .Some(it) = t else { break }
+            from = it.end
+        }
+    }
+    true
+}
+
+test "after any edits a pane is as if it were made from its text" {
+    for walk in 1..=40u64 {
+        let d = Dice { seed: walk * 7919 }
+        let p = Pane { height: 70.0, columns: 9.0, ..Pane.new(d.text(12)) }
+        for _ in 0..60 {
+            let q = afresh(p)
+            let at = d.below(p.text.body.len() + 3)
+            let extend = d.below(3) == 0
+            match d.below(12) {
+                0 | 1 => { let t = d.text(1); p.type_text(t); q.type_text(t) },
+                2 | 3 => { let t = d.text(4); p.paste(t); q.paste(t) },
+                4 | 5 | 6 => { let s = d.stroke(); assert p.press(s, extend) == q.press(s, extend) },
+                7 => { p.place(at, extend); q.place(at, extend) },
+                8 => {
+                    let i = p.text.body.floor_char_boundary(std.num.min(at, p.text.body.len()))
+                    if extend { p.pick_line(i); q.pick_line(i) } else { p.pick_word(i); q.pick_word(i) }
+                },
+                9 => {
+                    let (x, y) = (d.below(30).to_f32() - 15.0, d.below(200).to_f32() - 100.0)
+                    p.scroll(x, y)
+                    q.scroll(x, y)
+                },
+                10 => { p.height = 30.0 + d.below(90).to_f32(); q.height = p.height; p.scroll(0.0, 0.0); q.scroll(0.0, 0.0) },
+                _ => { let t = d.text(12); p.show(t); q.show(t) },
+            }
+            assert alike(p, q) && alike(p, afresh(p)) && in_step(p)
+            if p.text.body.len() > 160 { p.show(d.text(6)) }
+        }
+    }
 }

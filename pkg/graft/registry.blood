@@ -107,6 +107,7 @@ pub enum SchemaError {
 
 /// Immutable after construction. Resolve references only after indexing all names.
 pub struct Registry {
+    priv validated: Map<str, Document> = Map.new(),
     priv possible_types: Map<str, Vec<str>> = Map.new(),
     priv unions: Set<str>,
     priv objects: Map<str, ObjectType>,
@@ -437,6 +438,7 @@ pub fn builtin_directives() -> Vec<DirectiveDef> {
 
 /// The same schema with other request limits.
 pub fn Registry.with_limits(move r: Registry, limits: Limits) -> Registry {
+    r.validated = Map.new()
     r.limits = lowered(limits)
     r
 }

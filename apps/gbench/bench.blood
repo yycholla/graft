@@ -1,0 +1,38 @@
+namespace gbench
+
+@derive(graft.Query)
+priv service Sample {
+    fn title() -> str
+}
+
+priv fn wide(mut b: std.perf.Bencher, cached: bool) -> u64 {
+    let doc = "{"
+    for i in 0..64 { doc.push(" f$i:title") }
+    doc.push(" }")
+    let .Ok(schema) = try Sample.schema() else { return 0 }
+    let registry = if cached {
+        let .Ok(ready) = try graft.Registry.with_documents(move schema, [doc.clone()]) else { return 0 }
+        move ready
+    } else { move schema }
+    let count = 0u64
+    while b.step() {
+        let .Ok(fields) = try registry.prepare(doc, "{}") else { return 0 }
+        count += std.u64.black_box(fields.len())
+    }
+    count
+}
+
+pub fn bench_prepare_wide(mut b: std.perf.Bencher) -> u64 { wide(mut b, false) }
+
+pub fn bench_prepare_persisted(mut b: std.perf.Bencher) -> u64 { wide(mut b, true) }
+
+pub fn bench_bind_list(mut b: std.perf.Bencher) -> u64 {
+    let items = Vec.filled<str>(32, "a string longer than an inline value")
+    let .Ok(args) = try std.json.Value.parse("{\"items\":${std.json.encode(items)}}") else { return 0 }
+    let count = 0u64
+    while b.step() {
+        let .Ok(bound) = try graft.read_argument<Vec<str>>(args, "items") else { return 0 }
+        count += std.u64.black_box(bound.len())
+    }
+    count
+}

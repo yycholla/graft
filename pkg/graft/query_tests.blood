@@ -162,3 +162,32 @@ test "a root field answers every parent of a batch" {
         assert Loops.schema()?.execute("{again{hello}}", "{}")? == r#"{"data":{"again":[{"hello":"Hi"},{"hello":"Hi"}]}}"#
     }
 }
+
+test "validated sources are bounded and changing limits forgets validation" {
+    assert (try Registry.with_documents(Greeting.schema()?, ["{hello}"], 0)) is .Err(.Limit)
+    assert (try Registry.with_documents(Greeting.schema()?, ["{hello}"], 1, 6)) is .Err(.Limit)
+    assert (try Registry.with_documents(Greeting.schema()?, ["{unknown}"])).is_err()
+    let r = Registry.with_documents(Greeting.schema()?, ["{hello}"])?
+    assert r.validated.len() == 1
+    let small = Registry.with_limits(move r, Limits { document_bytes: 6 })
+    assert small.validated.is_empty()
+    assert (try small.prepare("{hello}", "{}")) is .Err(.Limit)
+}
+
+test "validated operations reselect and rebind directives for every request" {
+    let doc = r"query A($show:Boolean!){hello @include(if:$show)} query B{b:hello}"
+    let cold = Greeting.schema()?
+    let warm = Registry.with_documents(Greeting.schema()?, [doc.clone()])?
+    provide { Unrestricted, Greetings, Greeting.Routes } {
+        for name in ["A", "B", "missing"] {
+            for vars in ["{}", r#"{"show":true}"#, r#"{"show":false}"#, r#"{"show":null}"#] {
+                let a = try cold.execute_operation(doc, .Some(name.clone()), vars)
+                let b = try warm.execute_operation(doc, .Some(name.clone()), vars)
+                match a {
+                    .Ok(value) => { assert b is .Ok(other) && other == value },
+                    .Err(_) => { assert b.is_err() },
+                }
+            }
+        }
+    }
+}

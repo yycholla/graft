@@ -22,6 +22,7 @@ graft.abstract fields check concrete policies and compact mixed list error paths
 graft.access policy can reject schema discovery through aliases and fragments
 graft.an event over the limit is delivered when nothing else waits
 graft.argument records keep their defaults only when the client omits them
+graft.borrowed list arguments avoid the owned lookup allocation
 graft.coercion rejects malformed and incompatible inputs
 graft.comments are published only with docs: true
 graft.custom scalar literals count towards the values limit
@@ -196,6 +197,7 @@ graft.limits follow the registry
 graft.locations count characters and all line endings
 graft.locations of many errors take one pass over the document
 graft.long names and numbers count towards the values limit at every use
+graft.mapped failures preserve siblings and aliases
 graft.metadata fields have an allowance of their own
 graft.multi root batching aliases context and argument isolation
 graft.mutation aliases execute serially and merged keys write once
@@ -204,6 +206,7 @@ graft.mutation root cannot be returned by a query or used as both roots
 graft.mutations report each write and an atomic mutation reports what failed
 graft.nested inputs use the published name of a hand-written type
 graft.nested object literals are not copied at every level
+graft.nested patch lists retain non-null items and reject malformed values
 graft.non-null violation bubbles to the operation root
 graft.observation changes no response
 graft.observe.both consumers hear the same reports
@@ -218,6 +221,7 @@ graft.only id, scalar and expose expose a field
 graft.only the slowest batches are kept, slowest first
 graft.operation kind follows the chosen operation
 graft.parse input values
+graft.patch variables distinguish omission null default and value on cached mutations
 graft.prepare variables
 graft.prepared execution isolates loader edits and rechecks the active policy
 graft.query output wrappers preserve enum names and independent nullability
@@ -420,6 +424,8 @@ graft.typed relationships compact parent keys and preserve per-row errors
 graft.typed resolver helpers round trip coerced arguments and results
 graft.uses of one enum agree and a declared enum wins
 graft.validate against an independent schema with multiple root fields
+graft.validated operations reselect and rebind directives for every request
+graft.validated sources are bounded and changing limits forgets validation
 graft.validation reports independent errors together up to a cap
 graft.variable types preserve nullability at each list level
 graft.wake-ups do not pile up

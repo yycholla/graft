@@ -15,6 +15,37 @@ test "ratchet rejects replacements even with an unchanged count" {
     assert missing_tests("one\ntwo\n", ["two", "three", "one"]).is_empty()
 }
 
+// The name and the reason of every test that did not pass, from the report of
+// `blood test --json`.
+priv fn failures(report: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Ok(.List { items }) = try report.get("choices") else { return out }
+    for i in 0..items.len() {
+        let choice = items.get(i)
+        let name = text_of(choice, "name")
+        let refusal = text_of(choice, "refusal")
+        if refusal != "" {
+            out.push("$name: $refusal")
+            continue
+        }
+        let .Ok(seen) = try choice.get("observation") else { continue }
+        let stop = text_of(seen, "stop")
+        if stop != "Complete" { out.push("$name: $stop ${text_of(seen, "detail")}") }
+    }
+    out
+}
+
+priv fn text_of(value: std.json.Value, key: str) -> str {
+    let .Ok(.Str { value: text }) = try value.get(key) else { return "" }
+    text.clone()
+}
+
+test "failures name each test that did not pass" {
+    let report = std.json.decode<std.json.Value>(r#"{"choices":[{"name":"a","refusal":"","observation":{"stop":"Complete","detail":""}},{"name":"b","refusal":"","observation":{"stop":"Timeout","detail":"after 1000 ms"}},{"name":"c","refusal":"no type","observation":null}]}"#)?
+    assert failures(report) == ["b: Timeout after 1000 ms", "c: no type"]
+    assert failures(.Null).is_empty()
+}
+
 /// Protect identities, not just the total. Updating may only add passing tests.
 priv fn ratchet(update: bool) -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     let cmd = std.sys.command("blood")
@@ -22,7 +53,9 @@ priv fn ratchet(update: bool) -> bool needs { std.sys.Process, std.sys.Stdio, st
     cmd.stderr = .Inherit
     let output = std.sys.Process.run_status(cmd)?
     if (output.status != .Code { code: 0 }) {
-        std.sys.Stdio.eprintln("Workspace tests failed. Run blood test --engine native for diagnostics.")
+        let report = (try std.json.decode<std.json.Value>(output.stdout)).ok() ?? .Null
+        let found = failures(report)
+        std.sys.Stdio.eprintln("Workspace tests failed. Run blood test --engine native for diagnostics.\n${std.text.join(found, "\n")}")
         return false
     }
     let .Ok(report) = try std.json.decode<std.json.Value>(output.stdout) else { return false }

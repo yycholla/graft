@@ -275,11 +275,13 @@ priv fn serve_links(state: std.sync.Mutex<Hall>, rope: Ropes, config: SocketConf
             read_frames(mut wire.link, mut errands, config)
             wires.push(move wire)
         }
+        // Asked after taking the answers, so that it covers all that stopping has caused.
+        let ending = handle.is_stopping() || stopped
         for one in settled {
             let found = false
             for wire in mut wires {
                 if wire.link.id == one.link {
-                    settle(mut wire.link, mut errands, one.meta, one.answer)
+                    settle(mut wire.link, mut errands, one.meta, one.answer, ending)
                     found = true
                 }
             }
@@ -294,7 +296,6 @@ priv fn serve_links(state: std.sync.Mutex<Hall>, rope: Ropes, config: SocketConf
         }
         // After `stop` nothing more is added to the settled operations once none is busy.
         if stopped && busy == 0 && calls_ended_at == 0 { calls_ended_at = now }
-        let ending = handle.is_stopping() || stopped
         for wire in mut wires {
             if ending && (calls_ended_at > 0 || !waits(wire.link)) && !wire.link.ending { end_link(mut wire.link, mut errands, http.WS_CLOSE_GOING_AWAY, "Server is stopping") }
             pump(mut wire, mut errands)
@@ -348,10 +349,10 @@ priv fn submit(state: std.sync.Mutex<Hall>, rope: Ropes, config: SocketConfig, m
     if e.calls.is_empty() { return }
     let calls = std.mem.replace<Vec<SocketCall>>(mut e.calls, [])
     for call in calls {
-        let taken = state.with { mut s => {
+        let (taken, stopped) = state.with { mut s => {
             let room = !s.stopped && s.calls.len() < config.waiting
             if room { s.calls.push_back(call.clone()) }
-            room
+            (room, s.stopped)
         } }
         if taken {
             rope.work.release(1)
@@ -362,7 +363,8 @@ priv fn submit(state: std.sync.Mutex<Hall>, rope: Ropes, config: SocketConfig, m
             let i = position(wire.link, call.meta) ?? continue
             let name = wire.link.running[i].name.clone()
             forget(mut wire.link, i)
-            refuse_call(mut wire.link, name, "Too many operations are waiting", graft.UNAVAILABLE)
+            // The connection closes soon, and then the client asks again.
+            if !stopped { refuse_call(mut wire.link, name, "Too many operations are waiting", graft.UNAVAILABLE) }
         }
     }
 }

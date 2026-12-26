@@ -44,8 +44,8 @@ def check(name, ok, detail=""):
     print("ok", name, detail, flush=True)
 
 
-def wait_for(name, probe):
-    limit = time.monotonic() + 15
+def wait_for(name, probe, seconds=15):
+    limit = time.monotonic() + seconds
     while not probe():
         if time.monotonic() > limit:
             raise SystemExit(f"FAIL timed out waiting for {name}")
@@ -133,9 +133,10 @@ def queries(a, b):
 def metrics(a, b):
     def page(port):
         return fetch(port, "/metrics", token="watcher")[2].splitlines()
-    # Each server publishes its own page regularly and shows its own numbers at once.
+    # Each server shows its own numbers at once. Every 10 seconds it publishes them and reads
+    # those of the others, so new numbers can take two rounds to reach the other page.
     wait_for("the metrics of both servers", lambda: all(
-        any(line.startswith(f'graft_operations_total{{server="{name}"') for line in page(port)) for port in (a, b) for name in "ab"))
+        any(line.startswith(f'graft_operations_total{{server="{name}"') for line in page(port)) for port in (a, b) for name in "ab"), 30)
     lines = page(a)
     check("metrics of both servers on one page", len([x for x in lines if x.startswith("# TYPE graft_operations_total ")]) == 1)
     text = "\n".join(lines)

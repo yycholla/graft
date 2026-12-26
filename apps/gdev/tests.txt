@@ -1,3 +1,4 @@
+gdev.failures name each test that did not pass
 gdev.ratchet rejects replacements even with an unchanged count
 graft.a client schema reports the server's own problems
 graft.a code cannot break out of the response
@@ -148,6 +149,7 @@ graft.http.a manifest reports every problem
 graft.http.a place is freed when the client left before its stream was collected
 graft.http.a refusal is a GraphQL error and the place is free after the answer
 graft.http.a refusal waits until its thread is free
+graft.http.a stopping server answers what ran and leaves the rest to the next connection
 graft.http.a stream ends only when its seat is free
 graft.http.a stream that nobody collected does not delay the stop
 graft.http.a subscription over GET cannot reach the mutation root

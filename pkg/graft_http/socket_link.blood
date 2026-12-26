@@ -277,7 +277,8 @@ priv fn position(l: Link, meta: http.RequestMeta) -> Option<u64> {
 
 priv fn forget(mut l: Link, i: u64) { let _ = l.running.swap_remove(i) catch { std.NotFound { .. } => return } }
 
-priv fn settle(mut l: Link, mut e: Errands, meta: http.RequestMeta, answer: SocketAnswer) {
+// `leaving` means that the server is stopping and will close the connection soon.
+priv fn settle(mut l: Link, mut e: Errands, meta: http.RequestMeta, answer: SocketAnswer, leaving: bool) {
     let .Some(i) = position(l, meta) else {
         // The client completed the operation before it began.
         e.dropped.push(meta)
@@ -305,7 +306,10 @@ priv fn settle(mut l: Link, mut e: Errands, meta: http.RequestMeta, answer: Sock
         completed(mut l, name)
         return
     }
-    // Nothing ran. This message also completes the operation.
+    // Nothing ran, perhaps only because the server is stopping. Clients never repeat an
+    // operation that got an error, but they do repeat it after the connection closes.
+    if leaving { return }
+    // This message also completes the operation.
     tell_about(mut l, "error", name, std.json.encode(value.get("errors") ?? .Null))
 }
 

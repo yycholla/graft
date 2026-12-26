@@ -311,15 +311,18 @@ priv fn whole_number(word: str) -> bool {
 
 // The columns whose types decide whether every session reads the same row, or
 // `.None` if the policy alone rules that out.
-priv fn shared_columns<T: PgModel>(scope: RowScope) -> Option<Vec<str>> {
+priv fn shared_columns<T: PgModel>(scope: RowScope) -> Option<(Vec<str>, Vec<str>)> {
     let names: Vec<str> = []
     if scope is .Where { predicate } {
         let .Ok((text, _)) = try predicate.build(.Postgres) else { return .None }
         names = plain_columns(text)?
     }
-    // The utc format is the same in every time zone.
-    for c in PgModel.pg_columns<T>() { if c.format != "utc" { names.push(c.column.clone()) } }
-    .Some(names)
+    // A policy sees the raw column even when the projection formats it.
+    let utc: Vec<str> = []
+    for c in PgModel.pg_columns<T>() {
+        if c.format == "utc" { utc.push(c.column.clone()) } else { names.push(c.column.clone()) }
+    }
+    .Some((names, utc))
 }
 
 // The statement, with a first column that says whether every session of this
@@ -329,7 +332,9 @@ priv fn shared_columns<T: PgModel>(scope: RowScope) -> Option<Vec<str>> {
 //   prints alike under all settings, unlike a timestamp.
 // - Every role that this login can take may read the table.
 // The second column tells no row from a row of nulls.
-priv fn guarded(relation: str, columns: Vec<str>, statement: str) -> str {
+// AT TIME ZONE 'UTC' yields a session-independent timestamp only for timestamptz.
+priv fn guarded(relation: str, columns: Vec<str>, statement: str, utc: Vec<str> = []) -> str {
+    let times = std.text.join(utc, ",")
     let names = std.text.join(columns, ",")
     """
     SELECT g.alike, r.* FROM (SELECT c.relkind IN ('r', 'p') AND NOT c.relrowsecurity
@@ -337,6 +342,9 @@ priv fn guarded(relation: str, columns: Vec<str>, statement: str) -> str {
             SELECT FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type y ON y.oid = a.atttypid
             WHERE a.attrelid = c.oid AND a.attnum > 0 AND a.attname = w.name AND (y.typtype = 'e' OR a.atttypid = ANY (
                 '{bool,int2,int4,int8,float4,float8,numeric,text,varchar,uuid,json,jsonb}'::pg_catalog.regtype[]))))
+        AND NOT EXISTS (SELECT FROM unnest('{$times}'::text[]) AS w (name) WHERE NOT EXISTS (
+            SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                AND a.attname = w.name AND a.atttypid = 'pg_catalog.timestamptz'::pg_catalog.regtype))
         AND NOT EXISTS (SELECT FROM pg_catalog.pg_roles o WHERE pg_catalog.pg_has_role(session_user, o.oid, 'MEMBER')
             AND NOT pg_catalog.has_table_privilege(o.oid, c.oid, 'SELECT')) AS alike
         FROM pg_catalog.pg_class c WHERE c.oid = '$relation'::pg_catalog.regclass) AS g
@@ -359,7 +367,7 @@ priv fn guarded_rows(answer: sql.Rows) -> (bool, sql.Rows) fails { sql.Error } {
 // Run the query, or take the rows of a subscriber who ran it for this notification.
 priv fn read_shared<T: PgModel>(delivery: str, scope: RowScope, query: sql.Query) -> sql.Rows needs { sql.Db, RowReads } fails { sql.Error } {
     let (statement, params) = query.build(sql.Db.dialect())?
-    let .Some(columns) = shared_columns<T>(scope) else { return run_read(statement, params)? }
+    let .Some((columns, utc)) = shared_columns<T>(scope) else { return run_read(statement, params)? }
     match RowReads.join(delivery, statement, params) {
         .Shared { rows } => rows,
         .Alone => run_read(statement, params)?,
@@ -370,7 +378,7 @@ priv fn read_shared<T: PgModel>(delivery: str, scope: RowScope, query: sql.Query
                 RowReads.finish(read, .None)
                 return own?
             }
-            let result = try read_guarded(guarded(PgModel.pg_relation<T>(), columns, statement), params)
+            let result = try read_guarded(guarded(PgModel.pg_relation<T>(), columns, statement, utc), params)
             if result is .Ok((false, _)) { RowReads.refuse(statement) }
             // Without rows to share, the others read for themselves.
             RowReads.finish(read, if result is .Ok((true, rows)) { .Some(rows.clone()) } else { .None })

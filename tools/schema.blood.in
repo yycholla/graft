@@ -553,6 +553,8 @@ test "live shared reads refuse what a session can change" {
                 CREATE SCHEMA shared;
                 CREATE TABLE shared.memos (id bigint PRIMARY KEY, owner text, level note_level, at timestamptz DEFAULT now());
                 INSERT INTO shared.memos VALUES (1, 'a', 'LOW');
+                CREATE TABLE shared.local_times (id bigint, owner text, at timestamp);
+                CREATE TABLE shared.no_time (id bigint, owner text);
                 CREATE TABLE shared.walled (LIKE shared.memos);
                 ALTER TABLE shared.walled ENABLE ROW LEVEL SECURITY;
                 CREATE POLICY own ON shared.walled USING (owner = current_setting('app.user', true));
@@ -563,6 +565,15 @@ test "live shared reads refuse what a session can change" {
             """)?
         }
         provide { sql.pg.Pooled(app) } { sql.Db.exec_script("SET SESSION AUTHORIZATION pg_checkpoint")? }
+        let .Some((names, utc)) = shared_columns<SharedMemo>(.All) else { fail std.NotFound {} }
+        assert utc == ["at"]
+        provide { sql.pg.Pooled(app) } {
+            for (table, safe) in [("memos", true), ("local_times", false), ("no_time", false)] {
+                let statement = "SELECT t.id FROM shared.$table AS t"
+                let (same, _) = read_guarded(guarded("\"shared\".\"$table\"", names, statement, utc), [])?
+                assert same == safe
+            }
+        }
         let cases: Vec<(str, Vec<str>, bool)> = [
             ("memos", ["id", "owner", "level"], true),
             ("memos", [], true),

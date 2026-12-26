@@ -45,7 +45,7 @@ Equal SQL can give two sessions different rows. So a read is shared only if **al
 
 - `SqlAccess.rows` returns `.All`, `.Deny` or a predicate made only of columns of `t`, parameters, whole numbers, `=`, `<>`, `<`, `>`, `<=`, `>=`, `AND`, `OR`, `NOT`, `IS NULL`, `TRUE`, `FALSE` and parentheses. A parameter may have a cast to `uuid`, `text`, `boolean` or an integer type. Anything else, such as `current_user`, `current_setting(...)`, another function or a subquery, is not shared.
 - The model reads an ordinary table without row-level security, not a view.
-- The columns in the policy and the model are Booleans, numbers, text, `uuid`, JSON or enums. The text of other types can depend on settings such as `TimeZone`. A timestamp with the `utc` format is fine, but not in the policy.
+- The columns in the policy and the model are Booleans, numbers, text, `uuid`, JSON or enums. The text of other types can depend on settings such as `TimeZone`. A column with the `utc` format must be a PostgreSQL `timestamptz` and must stay out of the policy. For a `timestamp without time zone`, each subscriber reads separately because the formatted value depends on the session time zone.
 - Every role that the login can take with `SET ROLE` may read the whole table. A superuser can take roles that may not, so its reads are never shared.
 
 PostgreSQL checks the last three in the statement that reads the row. If it refuses, all subscribers read for themselves until the server restarts.

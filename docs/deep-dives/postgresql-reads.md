@@ -86,7 +86,7 @@ The rows after a cursor can lie in several places of the index: first those that
 A generated root list saves work on the rows that a large offset skips, but the time still grows with the offset. The order must contain every `key: true` column. An `orderBy` always does. Otherwise end the `order` of the graph with the key.
 
 - From 1,000 rows on, only the rows of the page are formatted.
-- From 10,000 rows and 10 page sizes on, the page is found by key, so that the skipped rows can stay inside an index. The statement does this only if PostgreSQL proves that a key has one row: a unique index without a `WHERE` that has no other columns, and key columns that cannot be null.
+- From 10,000 rows and 10 page sizes on, the page is found by key, so that the skipped rows can stay inside an index. The statement does this only if PostgreSQL proves that a key has one row: a unique B-tree index without a `WHERE` whose key columns are all part of the model key. Each index key must use the column’s collation and the default operator class. The model key columns must be non-nullable.
 - Relationships and `pg_page` calls always use the plain statement.
 
 ## Indexes

@@ -449,22 +449,37 @@ priv fn keyed_rows(relation: str, keys: Vec<str>, raw: sql.Query, page: sql.Quer
     sql"WITH ${sql.frag("\"#proof\"(\"#sure\")")} AS MATERIALIZED (SELECT ${proven_key(relation, keys)}) SELECT $raw FROM ($picked) AS k JOIN $table ON $on WHERE $sure UNION ALL SELECT $raw FROM ($plain) AS t WHERE NOT $sure"
 }
 
+// A unique index can distinguish values that the lookup treats as equal.
+// Check every key position, excluding INCLUDE columns. The index alias is i.
+priv fn matches_key_equality() -> sql.Query {
+    sql"""
+        NOT EXISTS (
+            SELECT FROM unnest(i.indkey::int2[], i.indclass::oid[], i.indcollation::oid[]) WITH ORDINALITY AS k(num, class, sorted, at)
+            WHERE k.at <= i.indnkeyatts AND NOT EXISTS (
+                SELECT FROM pg_catalog.pg_attribute a
+                JOIN pg_catalog.pg_opclass o ON o.oid = k.class AND o.opcdefault
+                JOIN pg_catalog.pg_am m ON m.oid = o.opcmethod AND m.amname = 'btree'
+                WHERE a.attrelid = i.indrelid AND a.attnum = k.num AND a.attcollation = k.sorted))
+        """
+}
+
 // Whether a complete unique index has only columns of the key, and none of them
 // can be null. The index of a parent table does not cover the tables that
 // inherit from it, but the index of a partitioned table does.
 priv fn proven_key(relation: str, keys: Vec<str>) -> sql.Query {
     let table = "'$relation'::regclass"
     let names = "'{${std.text.join(keys, ",")}}'::name[]"
-    sql.frag("""
+    let equality = matches_key_equality()
+    sql"""
         EXISTS (
         SELECT FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indrelid
-        WHERE i.indrelid = $table AND i.indisunique AND i.indisvalid AND i.indimmediate AND i.indpred IS NULL
-        AND (c.relkind = 'p' OR NOT c.relhassubclass) AND NOT EXISTS (
+        WHERE i.indrelid = ${sql.frag(table)} AND i.indisunique AND i.indisvalid AND i.indimmediate AND i.indpred IS NULL
+        AND $equality AND (c.relkind = 'p' OR NOT c.relhassubclass) AND NOT EXISTS (
             SELECT FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS u(num, at) WHERE u.at <= i.indnkeyatts AND NOT EXISTS (
-                SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid = $table AND a.attnum = u.num AND a.attname = ANY ($names))))
+                SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid = ${sql.frag(table)} AND a.attnum = u.num AND a.attname = ANY (${sql.frag(names)}))))
         AND NOT EXISTS (
-            SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid = $table AND a.attname = ANY ($names) AND NOT a.attnotnull)
-        """)
+            SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid = ${sql.frag(table)} AND a.attname = ANY (${sql.frag(names)}) AND NOT a.attnotnull)
+        """
 }
 
 @derive(Copy)

@@ -88,6 +88,7 @@ priv struct LiveColumn {
 priv struct LiveIndex {
     priv id: str,
     priv single: bool,
+    priv same_equality: bool,
     priv partial: bool,
     // A JSON list. An expression has an empty name.
     priv names: str,
@@ -329,7 +330,7 @@ priv fn read_catalog(names: str) -> Catalog needs { sql.Db } fails { sql.Error }
 
 priv fn read_indexes(names: str) -> Vec<LiveIndex> needs { sql.Db } fails { sql.Error } {
     sql"""
-        SELECT w.schema || '.' || w.relation AS id, i.indisunique AS single, i.indpred IS NOT NULL AS partial,
+        SELECT w.schema || '.' || w.relation AS id, i.indisunique AS single, ${matches_key_equality()} AS same_equality, i.indpred IS NOT NULL AS partial,
             (SELECT json_agg(coalesce(a.attname::text, '') ORDER BY k.at)
                 FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, at)
                 LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum
@@ -625,7 +626,7 @@ priv fn check_unique(mut r: Report, c: Catalog, route: PgRoute, id: str, keys: V
 // exactly the rows that are not deleted.
 priv fn Catalog.unique(c: Catalog, id: str, keys: Vec<str>, partial: bool) -> bool {
     for index in c.indexes {
-        if index.id == id && index.single && (partial || !index.partial) && within(index_names(index), keys) { return true }
+        if index.id == id && index.single && index.same_equality && (partial || !index.partial) && within(index_names(index), keys) { return true }
     }
     false
 }

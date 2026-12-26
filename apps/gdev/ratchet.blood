@@ -15,6 +15,32 @@ test "ratchet rejects replacements even with an unchanged count" {
     assert missing_tests("one\ntwo\n", ["two", "three", "one"]).is_empty()
 }
 
+@derive(std.Json)
+priv struct Observation { stop: str, detail: str, stderr: str, rerun: str }
+
+@derive(std.Json)
+priv struct Choice { name: str, refusal: str, observation: Option<Observation> }
+
+@derive(std.Json)
+priv struct TestReport { choices: Vec<Choice> }
+
+/// Keep the original failure visible even when a later run would pass.
+priv fn show_failures(text: str) needs { std.sys.Stdio } {
+    let .Ok(report) = try std.json.decode<TestReport>(text) else {
+        std.sys.Stdio.eprintln(text)
+        return
+    }
+    for choice in report.choices {
+        if !choice.refusal.is_empty() { std.sys.Stdio.eprintln("${choice.name}: ${choice.refusal}") }
+        if choice.observation is .Some(o) && o.stop != "Complete" {
+            std.sys.Stdio.eprintln("${choice.name}: ${o.stop}")
+            for line in [o.detail.clone(), o.stderr.clone(), o.rerun.clone()] {
+                if !line.is_empty() { std.sys.Stdio.eprintln(line.trim()) }
+            }
+        }
+    }
+}
+
 /// Protect identities, not just the total. Updating may only add passing tests.
 priv fn ratchet(update: bool) -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     let cmd = std.sys.command("blood")
@@ -22,6 +48,7 @@ priv fn ratchet(update: bool) -> bool needs { std.sys.Process, std.sys.Stdio, st
     cmd.stderr = .Inherit
     let output = std.sys.Process.run_status(cmd)?
     if (output.status != .Code { code: 0 }) {
+        show_failures(output.stdout)
         std.sys.Stdio.eprintln("Workspace tests failed. Run blood test --engine native for diagnostics.")
         return false
     }

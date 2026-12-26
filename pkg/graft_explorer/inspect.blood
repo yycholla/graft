@@ -251,9 +251,12 @@ priv fn repair(b: Book, o: Outline, span: Span, source: str) -> Option<str> {
 }
 
 /// Checks the document and its variables as the server would.
-pub fn problems(b: Book, d: Draft, operation: Option<str>) -> Vec<Problem> {
+pub fn problems(b: Book, d: Draft, operation: Option<str>) -> Vec<Problem> { problems_with(b, d, operation, members_of(d.variables) is .Some(_)) }
+
+// `problems` for a caller that knows whether the variables are an object.
+priv fn problems_with(b: Book, d: Draft, operation: Option<str>, object: bool) -> Vec<Problem> {
     let out: Vec<Problem> = []
-    if members_of(d.variables) is .None { out.push(Problem { message: "Variables must be a JSON object" }) }
+    if !object { out.push(Problem { message: "Variables must be a JSON object" }) }
     let .Some(registry) = b.registry else { return out }
     if d.query.trim().is_empty() { return out }
     let found = registry.check(d.query)

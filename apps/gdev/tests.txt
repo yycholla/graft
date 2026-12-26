@@ -47,6 +47,7 @@ graft.explorer.a built-in scalar stays a scalar when a schema redefines it
 graft.explorer.a changing tree starts at the old shape and ends at the new one
 graft.explorer.a click past the end lands at the end
 graft.explorer.a desk learns its schema, builds a query, runs it and remembers it
+graft.explorer.a double click picks the token under it, also in a string of many lines
 graft.explorer.a late answer to an earlier question changes nothing
 graft.explorer.a mistake can be visited and repaired
 graft.explorer.a path that the schema lacks changes nothing
@@ -66,6 +67,7 @@ graft.explorer.broken variables are kept and reported
 graft.explorer.each operation keeps the variables that it still uses
 graft.explorer.edits leave the rest of a handwritten query alone
 graft.explorer.every single tick gives a query that the schema accepts
+graft.explorer.every way to change a pane's text keeps its rows and tokens in step
 graft.explorer.headers are read line by line, and comments are left out
 graft.explorer.ink reaches the bottom left of a tall tree
 graft.explorer.keys edit as people expect
@@ -77,6 +79,7 @@ graft.explorer.offers follow the type at the caret, also in unfinished text
 graft.explorer.one tick fills in a bounded number of members
 graft.explorer.only near names are repairs
 graft.explorer.operations never share a variable by accident
+graft.explorer.panes keep in step with their text whatever changes it
 graft.explorer.pasted lines may end in any way
 graft.explorer.possible types become inline fragments
 graft.explorer.problems are those of the operation at the caret
@@ -85,12 +88,15 @@ graft.explorer.remote.a token only travels encrypted or within this machine
 graft.explorer.remote.the request body is what GraphQL over HTTP asks for
 graft.explorer.required arguments come with the field
 graft.explorer.rows follow the open fields, the query and its arguments
+graft.explorer.rows, columns and tokens are those of the whole text
+graft.explorer.scrolling and selecting in a response leave its text where it is
 graft.explorer.scrolling follows the caret and stops at the ends
 graft.explorer.search finds types and fields, with prefixes first
 graft.explorer.selected lines indent and outdent together
 graft.explorer.several variables leave one list together
 graft.explorer.the caret names the field and argument under it
 graft.explorer.the outline follows fields, aliases, arguments and fragments
+graft.explorer.the undo list drops its oldest entry and keeps the order of the rest
 graft.explorer.ticks write a whole query and unticks take it away
 graft.explorer.tips on one side never share a line
 graft.explorer.tokens cover every byte that is not space

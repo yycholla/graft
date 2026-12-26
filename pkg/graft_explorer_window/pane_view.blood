@@ -8,7 +8,7 @@ priv const CODE: f32 = 14.0
 @derive(Copy)
 priv enum Tongue { Query, Json, Plain }
 
-priv fn token_color(kind: graft.explorer.TokenKind, text: str, tongue: Tongue, before: str) -> ui.Color {
+priv fn token_color(kind: graft.explorer.TokenKind, text: str, tongue: Tongue, typed: bool) -> ui.Color {
     match kind {
         .Comment => grey(137),
         .Text => ui.Color.srgb(239, 214, 164, 1.0),
@@ -18,7 +18,7 @@ priv fn token_color(kind: graft.explorer.TokenKind, text: str, tongue: Tongue, b
         .Mark | .Spread => grey(150),
         .Word => match text {
             "query" | "mutation" | "subscription" | "fragment" | "on" | "type" | "input" | "enum" | "union" | "interface" | "scalar" | "schema" | "directive" | "implements" | "extend" | "true" | "false" | "null" => ui.Color.srgb(255, 90, 112, 1.0),
-            _ if before == ":" && !(tongue is .Json) => ui.Color.srgb(193, 190, 235, 1.0),
+            _ if typed && !(tongue is .Json) => ui.Color.srgb(193, 190, 235, 1.0),
             _ => grey(237),
         },
     }
@@ -36,6 +36,10 @@ priv fn Pen.move_to(mut p: Pen, text: str, at: u64) -> f32 {
     p.left + p.column.to_f32() * p.cell
 }
 
+// Text that ends this far left of a pane cannot show, and the toolkit would
+// drop it. A long line has much of it.
+priv const AWAY: f32 = -40.0
+
 // Draws the commas between two tokens. `w` is the pane's width.
 priv fn commas(mut v: ui.View<Msg>, text: str, mut pen: Pen, at: u64, end: u64, w: f32, y: f32, f: ui.Font) {
     let i = at
@@ -43,7 +47,7 @@ priv fn commas(mut v: ui.View<Msg>, text: str, mut pen: Pen, at: u64, end: u64, 
         if text.byte(i) == ',' {
             let x = pen.move_to(text, i)
             if x >= w { return }
-            let _ = v.paint_text(",", ui.PaintText { at: ui.Rect { x, y, w: 20.0, h: graft.explorer.LINE }, color: grey(140), font: f })
+            if x + 20.0 > AWAY { let _ = v.paint_text(",", ui.PaintText { at: ui.Rect { x, y, w: 20.0, h: graft.explorer.LINE }, color: grey(140), font: f }) }
         }
         i += 1
     }
@@ -65,51 +69,43 @@ priv fn code_pane(mut v: ui.View<Msg>, s: Stage, which: graft.explorer.Box, key:
         if focused && !p.read_only && chosen.at == chosen.end {
             let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: TOP + caret_row.to_f32() * line - p.top, w, h: line }, fill: grey(18) })
         }
-        // Lines, then the selection under the text of each.
-        let all = graft.explorer.tokens(p.text)
-        let next: u64 = 0
-        let row: u64 = 0
-        let start: u64 = 0
-        let before = ""
-        loop {
-            let end = start
-            while end < p.text.len() && p.text.byte(end) != '\n' { end += 1 }
+        // Only what shows is read: the visible rows, each up to the right edge.
+        // The selection goes under the text of each.
+        let typed: Option<bool> = .None
+        for row in first..std.num.min(last + 1, p.rows()) {
+            let graft.explorer.Span { at: start, end } = p.row(row)
             let y = TOP + row.to_f32() * line - p.top
-            // Rows outside the visible height are not drawn, nor is what is right of the pane.
-            let shows = row >= first && row <= last
             let pen = Pen { at: start, left, cell }
-            if shows {
-                if chosen.at < chosen.end && chosen.at <= end && chosen.end > start {
-                    let a = columns(p.text, start, std.num.max(start, chosen.at))
-                    let b = columns(p.text, start, std.num.min(end, chosen.end)) + (if chosen.end > end { 1 } else { 0 })
-                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: left + a.to_f32() * cell, y, w: (b - a).to_f32() * cell, h: line }, fill: if focused { ui.Color.srgb(96, 20, 36, 1.0) } else { grey(44) } })
-                }
+            if chosen.at < chosen.end && chosen.at <= end && chosen.end > start {
+                let a = columns(p.text, start, std.num.max(start, chosen.at))
+                let b = columns(p.text, start, std.num.min(end, chosen.end)) + (if chosen.end > end { 1 } else { 0 })
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: left + a.to_f32() * cell, y, w: (b - a).to_f32() * cell, h: line }, fill: if focused { ui.Color.srgb(96, 20, 36, 1.0) } else { grey(44) } })
             }
+            // Whether a name here would be a type, because of the token before it.
+            let after = typed ?? (!(tongue is .Json) && p.names_type(row))
+            typed = .None
             // Commas are not tokens in GraphQL, so they are drawn on their own.
             let bare = start
-            // Block strings cross lines, so a token may start on an earlier one.
-            while next < all.len() && all[next].at <= end {
-                let t = all[next]
+            loop {
+                let .Some(t) = p.token(bare, end) else {
+                    commas(mut v, p.text, mut pen, bare, end, w, y, f)
+                    typed = .Some(after)
+                    break
+                }
+                // Block strings cross lines, so a token may start on an earlier one.
                 let from = std.num.max(t.at, start)
                 let to = std.num.min(t.end, end)
-                if shows { commas(mut v, p.text, mut pen, bare, from, w, y, f) }
-                bare = std.num.max(bare, to)
-                if shows && from < to {
-                    let color = token_color(t.kind, p.text[t.at..t.end], tongue, before)
-                    // A name before a colon is a key in JSON.
-                    if tongue is .Json && t.kind is .Text && t.end < p.text.len() && p.text.byte(t.end) == ':' { color = grey(214) }
-                    let x = pen.move_to(p.text, from)
-                    if x >= w { shows = false } else { let _ = v.paint_text(p.text[from..to], ui.PaintText { at: ui.Rect { x, y, w: std.num.max(4000.0, w), h: line }, color, font: f }) }
-                }
-                if t.end > end { break }
-                before = p.text[t.at..t.end].clone()
-                if before == "[" { before = ":" }
-                next += 1
+                commas(mut v, p.text, mut pen, bare, from, w, y, f)
+                let color = token_color(t.kind, p.text[t.at..t.end], tongue, after)
+                // A name before a colon is a key in JSON.
+                if tongue is .Json && t.kind is .Text && t.end < p.text.len() && p.text.byte(t.end) == ':' { color = grey(214) }
+                let x = pen.move_to(p.text, from)
+                if x >= w { break }
+                let room = std.num.max(4000.0, w)
+                if x + room > AWAY { let _ = v.paint_text(p.text[from..to], ui.PaintText { at: ui.Rect { x, y, w: room, h: line }, color, font: f }) }
+                after = t.kind is .Mark && (p.text.byte(t.at) == ':' || p.text.byte(t.at) == '[')
+                bare = to
             }
-            if shows { commas(mut v, p.text, mut pen, bare, end, w, y, f) }
-            if row >= last || end >= p.text.len() { break }
-            start = end + 1
-            row += 1
         }
         if which is .Query {
             for problem in s.desk.problems {

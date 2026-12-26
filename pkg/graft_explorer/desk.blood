@@ -81,11 +81,13 @@ pub struct Desk {
     pub left: LeftTab = .Builder,
     pub lower: Box = .Variables,
     pub reply_tab: ReplyTab = .Json,
-    pub query: Pane = Pane {},
-    pub variables: Pane = Pane {},
-    pub headers: Pane = Pane {},
-    pub reply: Pane = Pane { read_only: true },
-    pub sdl: Pane = Pane { read_only: true },
+    pub query: Pane = Pane.new(""),
+    pub variables: Pane = Pane.new(""),
+    // `members_of` the variables, read once for the builder's many frames.
+    priv given: Option<(Vec<str>, Vec<std.json.Value>)> = members_of(""),
+    pub headers: Pane = Pane.new(""),
+    pub reply: Pane = Pane.read_only(""),
+    pub sdl: Pane = Pane.read_only(""),
     /// The operation keyword that the builder and the overview show.
     pub keyword: str = "query",
     /// Open rows of the builder, as `keyword:path`.
@@ -163,9 +165,13 @@ pub fn Desk.header_list(s: Desk) -> Vec<(str, str)> {
 
 pub fn Desk.draft(s: Desk) -> Draft { Draft { query: s.query.text.clone(), variables: s.variables.text.clone(), caret: s.query.caret } }
 
-priv fn Desk.remember(mut s: Desk) {
-    s.undo.push(Snapshot { query: s.query.text.clone(), caret: s.query.caret, variables: s.variables.text.clone() })
-    if s.undo.len() > 300 { s.undo = s.undo.slice(1, s.undo.len()) }
+priv fn Desk.remember(mut s: Desk) { s.keep(s.now()) }
+
+priv fn Desk.now(s: Desk) -> Snapshot { Snapshot { query: s.query.text.clone(), caret: s.query.caret, variables: s.variables.text.clone() } }
+
+priv fn Desk.keep(mut s: Desk, move old: Snapshot) {
+    s.undo.push(old)
+    if s.undo.len() > 300 { let _ = s.undo.try_remove(0) }
     s.redo = []
     s.typing = false
 }
@@ -173,9 +179,14 @@ priv fn Desk.remember(mut s: Desk) {
 priv fn Desk.recall(mut s: Desk, to: Snapshot) {
     s.query.show(to.query)
     s.query.place(to.caret, false)
-    s.variables.show(to.variables)
+    s.give(to.variables)
     s.typing = false
     s.look()
+}
+
+priv fn Desk.give(mut s: Desk, variables: str) {
+    if s.variables.text != variables { s.given = members_of(variables) }
+    s.variables.show(variables)
 }
 
 // Takes a builder edit into the panes.
@@ -183,7 +194,7 @@ priv fn Desk.adopt(mut s: Desk, d: Draft) {
     if d.query != s.query.text || d.variables != s.variables.text { s.remember() }
     s.query.show(d.query)
     s.query.place(d.caret, false)
-    s.variables.show(d.variables)
+    s.give(d.variables)
     s.note = d.note.clone()
     s.look()
 }
@@ -198,7 +209,7 @@ priv fn Desk.look(mut s: Desk) {
 }
 
 priv fn Desk.check(mut s: Desk, book: Book, operation: Option<str>) {
-    s.problems = problems(book, s.draft(), operation)
+    s.problems = problems_with(book, s.draft(), operation, s.given is .Some(_))
     s.checked = operation.clone()
 }
 
@@ -306,8 +317,8 @@ priv fn Desk.ready(mut s: Desk, a: Answer) {
     if (try std.json.decode<std.json.Value>(a.body)) is .Ok(v) {
         s.errors = error_messages(v)
         if v.get_view("data") is .Some(d) { s.data = d.to_owned() }
-        s.reply = Pane { read_only: true, height: s.reply.height, columns: s.reply.columns, text: std.json.format_pretty(a.body) catch { std.json.Bad { .. } => a.body.clone() } }
-    } else { s.reply = Pane { read_only: true, height: s.reply.height, columns: s.reply.columns, text: a.body.clone() } }
+        s.reply = Pane { height: s.reply.height, columns: s.reply.columns, ..Pane.read_only(std.json.format_pretty(a.body) catch { std.json.Bad { .. } => a.body.clone() }) }
+    } else { s.reply = Pane { height: s.reply.height, columns: s.reply.columns, ..Pane.read_only(a.body) } }
     if s.sent is .Some(p) {
         let done = p.clone()
         done.status = a.status
@@ -323,35 +334,41 @@ priv fn Desk.ready(mut s: Desk, a: Answer) {
     s.answer = .Some(a.clone())
 }
 
-pub fn Desk.pane(s: Desk, at: Box) -> Pane {
-    match at { .Query => s.query.clone(), .Variables => s.variables.clone(), .Headers => s.headers.clone(), .Reply => s.reply.clone(), .Sdl => s.sdl.clone() }
+pub fn Desk.pane(s: Desk, at: Box) -> view Pane {
+    match at { .Query => s.query, .Variables => s.variables, .Headers => s.headers, .Reply => s.reply, .Sdl => s.sdl }
 }
 /// Tells the panes how much of them shows, in points and character cells.
 pub fn Desk.fit(mut s: Desk, at: Box, columns: f32, height: f32) {
-    let p = s.pane(at)
-    if p.columns == columns && p.height == height { return }
-    p.columns = columns
-    p.height = height
-    p.scroll(0.0, 0.0)
-    s.put(at, p)
+    if s.pane(at).columns == columns && s.pane(at).height == height { return }
+    s.change(at) { mut p =>
+        p.columns = columns
+        p.height = height
+        p.scroll(0.0, 0.0)
+    }
 }
 
-priv fn Desk.put(mut s: Desk, at: Box, p: Pane) {
-    match at { .Query => { s.query = p.clone() }, .Variables => { s.variables = p.clone() }, .Headers => { s.headers = p.clone() }, .Reply => { s.reply = p.clone() }, .Sdl => { s.sdl = p.clone() } }
+// Changes a pane in its place. A response may be too long to copy for each key.
+priv fn Desk.change(mut s: Desk, at: Box, f: |mut Pane| -> ()) {
+    match at { .Query => f(mut s.query), .Variables => f(mut s.variables), .Headers => f(mut s.headers), .Reply => f(mut s.reply), .Sdl => f(mut s.sdl) }
 }
 
-// Finishes a change that `p` already holds.
-priv fn Desk.edited(mut s: Desk, at: Box, p: Pane, typed: bool) {
-    let old = s.pane(at)
-    if p.text != old.text && (at is .Query | .Variables) {
-        let run = s.typing && typed
-        if !run { s.remember() }
+// Lets a key or the pointer change a pane, with everything that follows from it.
+priv fn Desk.edit(mut s: Desk, at: Box, typed: bool, f: |mut Pane| -> ()) {
+    if s.pane(at).read_only { s.change(at, f); s.typing = false; return }
+    let old = s.pane(at).text.clone()
+    let caret = s.query.caret
+    s.change(at, f)
+    let changed = s.pane(at).text != old
+    if changed && at is .Variables { s.given = members_of(s.variables.text) }
+    if changed && (at is .Query | .Variables) {
+        if !(s.typing && typed) {
+            s.keep(if at is .Query { Snapshot { query: old, caret, variables: s.variables.text.clone() } } else { Snapshot { query: s.query.text.clone(), caret, variables: old } })
+        }
         s.typing = typed
-    } else if p.text == old.text { s.typing = false }
-    s.put(at, p)
+    } else if !changed { s.typing = false }
     if at is .Query | .Variables {
         s.note = ""
-        if p.text != old.text { s.look() } else if at is .Query { s.look_here() }
+        if changed { s.look() } else if at is .Query { s.look_here() }
     }
 }
 
@@ -368,13 +385,11 @@ pub fn Desk.update(mut s: Desk, move act: Act) {
         .Run => s.run(),
         .Reload => s.ask(false),
         .Undo => if (try s.undo.pop()) is .Ok(last) {
-            let now = Snapshot { query: s.query.text.clone(), caret: s.query.caret, variables: s.variables.text.clone() }
-            s.redo.push(now)
+            s.redo.push(s.now())
             s.recall(last)
         },
         .Redo => if (try s.redo.pop()) is .Ok(last) {
-            let now = Snapshot { query: s.query.text.clone(), caret: s.query.caret, variables: s.variables.text.clone() }
-            s.undo.push(now)
+            s.undo.push(s.now())
             s.recall(last)
         },
         .CopyReply => s.outbox.push(.Copy { text: s.reply.text.clone() }),
@@ -389,16 +404,12 @@ pub fn Desk.update(mut s: Desk, move act: Act) {
                 }
             }
             if stroke is .Comment && !(pane is .Query) { return }
-            let p = s.pane(pane)
             let showing = s.offering && stroke is .Backspace
-            let _ = p.press(stroke, extend)
-            s.edited(pane, p, stroke is .Backspace)
+            s.edit(pane, stroke is .Backspace) { mut p => let _ = p.press(stroke, extend) }
             if pane is .Query { s.offering = showing && s.sight.word.at < s.sight.word.end && !s.sight.offers.is_empty() }
         },
         .Type { pane, text } => {
-            let p = s.pane(pane)
-            p.type_text(text)
-            s.edited(pane, p, true)
+            s.edit(pane, true) { mut p => p.type_text(text) }
             if pane is .Query {
                 let last: u8 = if text.is_empty() { 0 } else { text.byte(text.len() - 1) }
                 s.offering = (word_byte(last) || last == '$') && !s.sight.offers.is_empty()
@@ -407,36 +418,25 @@ pub fn Desk.update(mut s: Desk, move act: Act) {
             }
         },
         .Place { pane, at, extend, clicks } => {
-            let p = s.pane(pane)
-            match clicks { 2 => p.pick_word(at), 3 => p.pick_line(at), _ => p.place(at, extend) }
-            s.edited(pane, p, false)
+            s.edit(pane, false) { mut p => match clicks { 2 => p.pick_word(at), 3 => p.pick_line(at), _ => p.place(at, extend) } }
         },
         .Pull { pane, at } => {
-            let p = s.pane(pane)
-            p.place(at, true)
-            s.edited(pane, p, false)
+            s.edit(pane, false) { mut p => p.place(at, true) }
         },
         .Wheel { pane, columns, points } => {
-            let p = s.pane(pane)
-            p.scroll(columns, points)
-            s.put(pane, p)
+            s.change(pane) { mut p => p.scroll(columns, points) }
             s.offering = false
         },
         .Copy { pane, cut } => {
-            let p = s.pane(pane)
-            if p.selected().is_empty() { return }
-            s.outbox.push(.Copy { text: p.selected() })
-            if cut && !p.read_only {
-                let _ = p.press(.Backspace, false)
-                s.edited(pane, p, false)
-            }
+            let text = s.pane(pane).selected()
+            if text.is_empty() { return }
+            s.outbox.push(.Copy { text })
+            if cut && !s.pane(pane).read_only { s.edit(pane, false) { mut p => let _ = p.press(.Backspace, false) } }
         },
         .Paste { pane } => s.outbox.push(.Paste { pane }),
         .Pasted { pane, text } => {
-            let p = s.pane(pane)
             // Lines end in one way only, so that positions agree with the server's.
-            p.paste(text.replace("\r\n", "\n").replace("\r", "\n"))
-            s.edited(pane, p, false)
+            s.edit(pane, false) { mut p => p.paste(text.replace("\r\n", "\n").replace("\r", "\n")) }
         },
         .ToggleField { path } => if s.book is .Some(b) {
             let d = s.draft().toggle_field(b, s.keyword, path)
@@ -464,7 +464,7 @@ pub fn Desk.update(mut s: Desk, move act: Act) {
                 let next = d.set_value(b, a.ty, variable, text)
                 if !s.typing { s.remember() }
                 s.typing = true
-                s.variables.show(next.variables)
+                s.give(next.variables)
                 s.note = next.note.clone()
                 s.look()
             } }

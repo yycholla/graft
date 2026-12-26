@@ -129,3 +129,78 @@ test "query-only execution refuses the selected mutation before access and resol
         assert Counter.current() == "0"
     }
 }
+
+@derive(Copy, Show)
+priv enum UpdateError { Busy }
+
+impl Failure for UpdateError {
+    fn fault(error: UpdateError) -> Fault { fault(UNAVAILABLE, "Busy") }
+}
+
+@derive(Arguments)
+priv struct EditArgs { pub title: std.FieldPatch<str> }
+
+@derive(Query)
+priv service Editing {
+    fn healthy() -> str
+    fn preview() -> Option<str> fails { UpdateError }
+    @mutation
+    fn edit(args: EditArgs) -> str fails { UpdateError }
+}
+
+priv layer Editing.Memory: Editing {
+    fn healthy() -> str { "yes" }
+    fn preview() -> Option<str> fails { UpdateError } { fail .Busy }
+    fn edit(args: EditArgs) -> str fails { UpdateError } {
+        match args.title {
+            .Unchanged => "unchanged",
+            .Clear => "clear",
+            .Set { value } => if value == "busy" { fail .Busy } else { value.clone() },
+        }
+    }
+}
+
+test "mapped failures preserve siblings and aliases" {
+    let r = Editing.schema()?
+    provide { Unrestricted, Editing.Memory, Editing.Routes } {
+        assert r.execute("{a:preview healthy}", "{}")? == r#"{"data":{"a":null,"healthy":"yes"},"errors":[{"message":"Busy","locations":[{"line":1,"column":2}],"path":["a"],"extensions":{"code":"UNAVAILABLE"}}]}"#
+    }
+}
+
+test "patch variables distinguish omission null default and value on cached mutations" {
+    let doc = r"mutation Edit($t:String){edit(title:$t)}"
+    let r = Registry.with_documents(Editing.schema()?, [doc.clone()])?
+    provide { Unrestricted, Editing.Memory, Editing.Routes, RecordingTx("") } {
+        assert r.execute(doc, "{}")? == r#"{"data":{"edit":"unchanged"}}"#
+        assert r.execute(doc, r#"{"t":null}"#)? == r#"{"data":{"edit":"clear"}}"#
+        assert r.execute(doc, r#"{"t":"new"}"#)? == r#"{"data":{"edit":"new"}}"#
+        assert r.execute(r#"mutation($t:String="default"){edit(title:$t)}"#, "{}")? == r#"{"data":{"edit":"default"}}"#
+        assert (try r.execute(doc, r#"{"t":12}"#)).is_err()
+        provide { DirectoryAccess("Ada") } {
+            assert (try r.execute_atomic(doc, .None, "{}")) is .Err(.Forbidden)
+        }
+        assert TxEvents.events() == 0
+        let body = r.execute_atomic(doc, .None, r#"{"t":"busy"}"#)?
+        assert body.contains(r#""data":null"#) && body.contains("UNAVAILABLE")
+        assert TxEvents.events() == 101
+    }
+}
+
+@derive(InputType)
+priv struct NestedEdit {
+    @InputType(expose: true) pub tags: std.FieldPatch<Vec<str>>,
+}
+
+@derive(Arguments)
+priv struct EditInput { pub input: NestedEdit }
+
+test "nested patch lists retain non-null items and reject malformed values" {
+    let missing = EditInput.bind(std.json.Value.parse(r#"{"input":{}}"#)?)?
+    assert missing.input.tags is .Unchanged
+    let cleared = EditInput.bind(std.json.Value.parse(r#"{"input":{"tags":null}}"#)?)?
+    assert cleared.input.tags is .Clear
+    let set = EditInput.bind(std.json.Value.parse(r#"{"input":{"tags":["x"]}}"#)?)?
+    assert set.input.tags is .Set { value } && value == ["x"]
+    let invalid = std.json.Value.parse(r#"{"input":{"tags":[null]}}"#)?
+    assert (try EditInput.bind(invalid)).is_err()
+}

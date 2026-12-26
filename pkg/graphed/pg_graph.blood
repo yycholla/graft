@@ -25,14 +25,15 @@ pub struct PgGraphAttrs {
     pub column: str = "",
     pub filterable: bool = false,
     pub aggregate: bool = false,
+    pub indexed: bool = false,
 }
 
-@deriver(graphed.derive_graph, attrs: graphed.PgGraphAttrs, outputs: ["default", "layer {T}.Routes", "layer {T}.Streams"], uses: [
+@deriver(graphed.derive_graph, attrs: graphed.PgGraphAttrs, outputs: ["default", "layer {T}.Routes", "layer {T}.Streams", "layer {T}.SharedStreams"], uses: [
     graphed.pg_route, graphed.register_graph_with_root, graphed.load_route, graft.properties, graphed.PgRoutes, sql.Db, graphed.PgGraphAttrs, graphed.SqlAccess, graphed.register_graph_with_leaves,
     graphed.write_route, graphed.SqlWrite,
     graft.EventSource, graphed.open_watch, graphed.next_change, graphed.close_watch, graft.Topics, graphed.SqlWatch, graft.Access, graphed.unknown_watch, graphed.no_change,
     graphed.count_route, graphed.pages_of, graphed.pg_edge, graphed.aggregate_route,
-    graphed.broad_route,
+    graphed.broad_route, graphed.next_shared_change, graphed.RowReads,
 ])
 pub trait PgGraph {
     fn pg_schema() -> graft.Registry fails { graft.SchemaError }
@@ -87,6 +88,7 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let stream = std.meta.param(mut b, 0)
     let open: std.meta.Expr = quote { $(s.uses[18])($opened) }
     let next: std.meta.Expr = quote { $(s.uses[19])($stream) }
+    let shared: std.meta.Expr = quote { $(s.uses[19])($stream) }
     for f in fields {
         let a = f.attrs
         for attr in a {
@@ -108,6 +110,7 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
             routes.push(route)
             open = quote { if $opened == $label { $(s.uses[12])::<$(f.ty)>($watches, $total) } else { $open } }
             next = quote { if $stream % $total == $watches { $(s.uses[13])::<$(f.ty)>($stream, $total, $label) } else { $next } }
+            shared = quote { if $stream % $total == $watches { $(s.uses[25])::<$(f.ty)>($stream, $total, $label) } else { $shared } }
             watches += 1
             continue
         }
@@ -151,9 +154,13 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         let column = std.meta.attr_str(a, "column", "")?
         let filterable = std.meta.attr_bool(a, "filterable")?
         let aggregate = std.meta.attr_bool(a, "aggregate")?
+        let indexed = std.meta.attr_bool(a, "indexed")?
         let root = source == query
         if aggregate && (page != "" || cursors || many || required || filterable || filter != "" || column != "" || order != "id") {
-            return .Refuse { field: f.name.clone(), reason: "an aggregate accepts only name, owner, parent, result, kind and a join" }
+            return .Refuse { field: f.name.clone(), reason: "an aggregate accepts only name, owner, parent, result, kind, indexed and a join" }
+        }
+        if indexed && !(aggregate && root) {
+            return .Refuse { field: f.name.clone(), reason: "indexed belongs on an aggregate at the root" }
         }
         if root && filterable {
             return .Refuse { field: f.name.clone(), reason: "filterable belongs on a relationship" }
@@ -179,7 +186,7 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         let config: std.meta.Expr = quote { $(s.uses[6]) {
             query: $query, owner: $source, name: $name, page: $page, cursors: $cursors, parent: $parent, result: $result,
             many: $many, required: $required, kind: $kind, through: $through,
-            via: $via, target: $target, order: $order, filter: $filter, column: $column, filterable: $filterable, aggregate: $aggregate,
+            via: $via, target: $target, order: $order, filter: $filter, column: $column, filterable: $filterable, aggregate: $aggregate, indexed: $indexed,
         } }
         let route: std.meta.Expr = quote { $(s.uses[0])::<$(f.ty)>($config) }
         routes.push(route)
@@ -215,6 +222,8 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         feeds = [db, access]
         for i in 15..18 { feeds.push(std.meta.named_ty(mut b, s.uses[i])) }
     }
+    let sharing = feeds.clone()
+    if total > 0 { sharing.push(std.meta.named_ty(mut b, s.uses[26])) }
     std.meta.items(b, [
         .Impl { trait_def: s.trait_def, self_type: model, fns: [
             std.meta.ImplFn { name: "pg_schema", overflow: .Default, body: schema },
@@ -228,6 +237,12 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         .Layer { name: "${info.name}.Streams", params: [], needs: feeds, target: .Some(s.uses[11]), ops: [
             std.meta.ImplFn { name: "open", overflow: .Default, body: open },
             std.meta.ImplFn { name: "next", overflow: .Default, body: next },
+            std.meta.ImplFn { name: "close", overflow: .Default, body: close },
+        ] },
+        // Like `Streams`, but subscribers can share reads through `RowReads`.
+        .Layer { name: "${info.name}.SharedStreams", params: [], needs: sharing, target: .Some(s.uses[11]), ops: [
+            std.meta.ImplFn { name: "open", overflow: .Default, body: open },
+            std.meta.ImplFn { name: "next", overflow: .Default, body: shared },
             std.meta.ImplFn { name: "close", overflow: .Default, body: close },
         ] },
     ])
@@ -277,7 +292,7 @@ priv fn valid_join(spec: PgGraphAttrs) -> bool {
     path.len() == 2 && pg_ident(path[0]) && pg_ident(path[1]) && pg_ident(spec.via) && pg_ident(spec.target)
 }
 
-priv fn graph_root(route: PgRoute, routes: Vec<PgRoute>, mut types: Vec<graft.ObjectType>, mut inputs: Vec<graft.InputObject>) -> graft.Field {
+priv fn graph_root(route: PgRoute, routes: Vec<PgRoute>, mut types: Vec<graft.ObjectType>, mut walk: FilterWalk, mut inputs: Vec<graft.InputObject>) -> graft.Field {
     let spec = route.spec
     let items = graft.TypeRef { name: route.model.name.clone(), required: true }.list(true)
     let ty = if spec.page != "" { page_type(route, mut types) } else { items }
@@ -289,7 +304,7 @@ priv fn graph_root(route: PgRoute, routes: Vec<PgRoute>, mut types: Vec<graft.Ob
         ] })
         field.args.push(graft.Input { name: "filter", ty: graft.TypeRef { name } })
     }
-    arrange_args(route, routes, mut field, mut inputs)
+    arrange_args(route, routes, mut field, mut walk, mut inputs)
     field
 }
 
@@ -304,6 +319,7 @@ pub fn register_graph_with_root(query: str, routes: Vec<PgRoute>) -> graft.Regis
 pub fn register_graph_with_leaves(query: str, routes: Vec<PgRoute>, move codecs: Vec<graft.ScalarCodec>, enums: Vec<graft.EnumType>) -> graft.Registry fails { graft.SchemaError } {
     let types: Vec<graft.ObjectType> = []
     let inputs: Vec<graft.InputObject> = []
+    let walk = filter_walk(routes)
     let strings: Vec<str> = []
     let inferred: Set<str> = Set.new()
     let root = graft.ObjectType { name: query.clone(), fields: [] }
@@ -314,13 +330,13 @@ pub fn register_graph_with_leaves(query: str, routes: Vec<PgRoute>, move codecs:
         let route = routes[i]
         let spec = route.spec
         if spec.query != query || (try order_terms(spec.order)).is_err() || !valid_join(spec) ||
-            (spec.filter != "" && !pg_ident(spec.column)) || !arranges(route, routes) ||
+            (spec.filter != "" && !pg_ident(spec.column)) || !arranges(route, routes) || (spec.indexed && !has_extremes(route)) ||
             route.joined != (spec.through != "") {
             fail .InvalidRoute { owner: spec.owner.clone(), field: spec.name.clone() }
         }
         if spec.write != "" {
             if spec.owner != spec.mutation || (writes.name != "" && writes.name != spec.mutation) { fail .InvalidMutationRoot }
-            let field: Option<graft.Field> = if write_action(spec.write) is .Some(action) { write_field(route, action, mut inputs) } else { broad_field(route, routes, mut types, mut inputs) }
+            let field: Option<graft.Field> = if write_action(spec.write) is .Some(action) { write_field(route, action, mut inputs) } else { broad_field(route, routes, mut types, mut walk, mut inputs) }
             let .Some(field) = field else {
                 fail .InvalidRoute { owner: spec.owner.clone(), field: spec.name.clone() }
             }
@@ -339,8 +355,8 @@ pub fn register_graph_with_leaves(query: str, routes: Vec<PgRoute>, move codecs:
             }
             if !known { types.push(move change) }
         } else if spec.aggregate && spec.owner == spec.query {
-            root.fields.push(aggregate_field(route, routes, mut types, mut inputs))
-        } else if spec.owner == spec.query { root.fields.push(graph_root(route, routes, mut types, mut inputs)) }
+            root.fields.push(aggregate_field(route, routes, mut types, mut walk, mut inputs))
+        } else if spec.owner == spec.query { root.fields.push(graph_root(route, routes, mut types, mut walk, mut inputs)) }
         let model = route.model
         if models.lookup(model.name) is .Some(prev) {
             if routes[prev].model_path != route.model_path {
@@ -383,7 +399,7 @@ pub fn register_graph_with_leaves(query: str, routes: Vec<PgRoute>, move codecs:
             let spec = route.spec
             if spec.owner != name || spec.write != "" || spec.watch { continue }
             if spec.aggregate {
-                obj.fields.push(aggregate_field(route, routes, mut types, mut inputs))
+                obj.fields.push(aggregate_field(route, routes, mut types, mut walk, mut inputs))
                 continue
             }
             let ty = graft.TypeRef { name: route.model.name.clone(), required: spec.many || spec.required }
@@ -392,7 +408,7 @@ pub fn register_graph_with_leaves(query: str, routes: Vec<PgRoute>, move codecs:
             if spec.many {
                 if spec.page != "" { edge.ty = page_type(route, mut types) }
                 edge.args = page_args(spec.cursors)
-                arrange_args(route, routes, mut edge, mut inputs)
+                arrange_args(route, routes, mut edge, mut walk, mut inputs)
             }
             obj.fields.push(move edge)
         }
@@ -409,6 +425,7 @@ pub fn register_graph_with_leaves(query: str, routes: Vec<PgRoute>, move codecs:
         subscription = .Some(events.name.clone())
         types.push(move events)
     }
+    let text_scalars: Vec<graft.TextScalar> = []
     for name in strings {
         if inferred.contains(name) { continue }
         let registered = false
@@ -418,10 +435,11 @@ pub fn register_graph_with_leaves(query: str, routes: Vec<PgRoute>, move codecs:
         for def in enums {
             if def.name == name { registered = true }
         }
-        if !registered { codecs.push(graft.ScalarCodec.string(name)) }
+        if !registered { text_scalars.push(graft.TextScalar { name: name.clone() }) }
     }
     graft.Registry.build(graft.Schema {
-        query: query.clone(), mutation, subscription, objects: types, scalars: move codecs, enums: enums.clone(), inputs,
+        query: query.clone(), mutation, subscription, objects: types, scalars: move codecs, text_scalars,
+        enums: enums.clone(), inputs,
     })?
 }
 
@@ -450,7 +468,7 @@ pub fn load_route<T: PgModel + sql.Row + std.Json + graft.Object, G: PgGraph>(sp
         predicate = sql"$predicate AND (${arrangement.filter})"
         if spec.cursors { return [cursor_page<T>(target, spec, args, predicate, arrangement.terms)?] }
         if read_slice(target, spec, args, arrangement.terms) is .Err(error) { return [.Err(error.clone())] }
-        return [.Ok(pg_page<T>(args, predicate, order, spec.page != "")?)]
+        return [.Ok(root_page<T>(args, predicate, order, spec.page != "", total_keys(target.columns, arrangement.terms))?)]
     }
     predicate = sql"$predicate AND (${arrangement.filter})"
     if spec.many && (spec.page != "" || (args.get("limit") ?? .Null) != .Null || (args.get("offset") ?? .Null) != .Null) {

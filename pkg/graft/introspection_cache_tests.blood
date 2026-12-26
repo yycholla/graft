@@ -1,0 +1,253 @@
+namespace graft
+
+priv const WHOLE: str = r#"query Whole($old: Boolean! = true) { __schema { description queryType { name } types { ...T } directives { name args(includeDeprecated: $old) { ...V } } } } fragment T on __Type { kind name description specifiedByURL isOneOf fields(includeDeprecated: $old) { name description isDeprecated deprecationReason args(includeDeprecated: $old) { ...V } type { ...R } } inputFields(includeDeprecated: $old) { ...V } interfaces { ...R } possibleTypes { ...R } enumValues(includeDeprecated: $old) { name description isDeprecated deprecationReason } } fragment V on __InputValue { name description defaultValue isDeprecated deprecationReason type { ...R } } fragment R on __Type { kind name ofType { kind name ofType { kind name ofType { kind name } } } }"#
+
+priv const NAMES: str = "{ __schema { types { name } } }"
+
+priv service Asks { fn list() -> Vec<str> }
+
+// Writes down every question, and refuses `field` of the object called `hidden`.
+priv layer Policy(field: str, hidden: str): Access, Asks {
+    let lines: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    fn list() -> Vec<str> { lines.with { s => s.clone() } }
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool {
+        lines.with { mut s => s.push("select $owner.$field ${std.json.encode(args)}") }
+        true
+    }
+    fn read_field(owner: str, name: str, parent: std.json.Value) -> bool {
+        lines.with { mut s => s.push("read $owner.$name ${std.json.encode(parent)}") }
+        name != field || handle_text(parent, "name") != hidden
+    }
+    fn visible(model: str, row: std.json.Value) -> bool { false }
+}
+
+priv layer NoSchema: Access {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { field != "__schema" }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+}
+
+priv shareable service Uses { fn take() -> str }
+
+// Shows each use of the cache: a hit, a miss or a stored response.
+priv layer Watched: IntrospectionCache, Uses needs { IntrospectionCache } {
+    let lines: std.sync.Mutex<str> = std.sync.Mutex.new<str>("")
+    fn take() -> str { lines.with { mut s => std.mem.take(mut s) } }
+    fn room() -> u64 { IntrospectionCache.room() }
+    fn find(key: [u8; 32]) -> Option<std.sync.Shared<KeptAnswer>> {
+        let found = IntrospectionCache.find(key)
+        let mark = if found.is_some() { "hit " } else { "miss " }
+        lines.with { mut s => s.push(mark) }
+        found
+    }
+    fn store(move answer: KeptAnswer) {
+        lines.with { mut s => s.push("store ") }
+        IntrospectionCache.store(move answer)
+    }
+}
+
+priv fn run_plain(r: Registry, source: str, json: str = "{}") -> str needs { Access } {
+    provide { NoData } { r.execute(source, json) catch { e => "refused ${e.code()}" } }
+}
+
+priv fn run_kept(r: Registry, source: str, json: str = "{}") -> str needs { Access, IntrospectionCache } {
+    provide { NoData, CachedIntrospection } { r.execute(source, json) catch { e => "refused ${e.code()}" } }
+}
+
+test "a kept response is the same text" {
+    let r = Registry.build(library())?
+    provide { Unrestricted, IntrospectionCache.Memory(IntrospectionCacheConfig {}), Watched } {
+        let plain = run_plain(r, WHOLE)
+        assert plain.starts_with("{\"data\":{\"__schema\"") && !plain.contains("\"errors\":[")
+        assert run_kept(r, WHOLE) == plain
+        assert Uses.take() == "miss store "
+        assert run_kept(r, WHOLE) == plain
+        // A schema that is built again is the same schema.
+        assert run_kept(Registry.build(library())?, WHOLE) == plain
+        assert Uses.take() == "hit hit "
+    }
+}
+
+test "every policy is asked the same questions with and without a kept response" {
+    let r = Registry.build(library())?
+    provide { IntrospectionCache.Memory(IntrospectionCacheConfig {}), Watched } {
+        provide { Unrestricted } { let _ = run_kept(r, WHOLE) }
+        // Nobody, someone early, in the middle, at the end, and a leaf that is not null.
+        for refused in [("", ""), ("__schema", ""), ("fields", "Book"), ("description", "code"), ("defaultValue", "old"), ("kind", "Date"), ("name", "live")] {
+            let (field, hidden) = refused
+            let (plain, expected) = provide { Policy(field, hidden) } { (run_plain(r, WHOLE), Asks.list()) }
+            let _ = Uses.take()
+            let (kept, asked) = provide { Policy(field, hidden) } { (run_kept(r, WHOLE), Asks.list()) }
+            assert kept == plain
+            assert asked == expected
+            assert plain.contains("FORBIDDEN") == (field != "")
+            // A response with a refused field is not kept.
+            assert Uses.take() == "hit "
+        }
+    }
+}
+
+test "a refused response is never kept for someone else" {
+    let r = Registry.build(library())?
+    provide { IntrospectionCache.Memory(IntrospectionCacheConfig {}), Watched } {
+        let less = provide { Policy("fields", "Book") } { run_kept(r, WHOLE) }
+        assert Uses.take() == "miss "
+        let all = provide { Unrestricted } { run_kept(r, WHOLE) }
+        assert Uses.take() == "miss store "
+        assert less != all && !all.contains("FORBIDDEN")
+        for _ in 0..3 {
+            assert provide { Policy("fields", "Book") } { run_kept(r, WHOLE) } == less
+            assert provide { Unrestricted } { run_kept(r, WHOLE) } == all
+            assert provide { NoSchema } { run_kept(r, WHOLE) } == "refused FORBIDDEN"
+        }
+        assert Uses.take() == "hit hit hit hit hit hit "
+    }
+}
+
+test "strict and atomic execution use kept responses too" {
+    let make = library()
+    provide { NoData, IntrospectionCache.Memory(IntrospectionCacheConfig {}), Watched, CachedIntrospection } {
+        let all = provide { Unrestricted } { Registry.build(library())?.execute(WHOLE, "{}")? }
+        provide { Policy("fields", "Book") } {
+            let e = prepare_execution(Registry.build(library())?, WHOLE, .None, "{}")?
+            assert (try e.execute_strict()) is .Err(.Forbidden)
+            assert e.execute()?.contains("FORBIDDEN")
+            // The layer at the time of the call decides.
+            provide { Unrestricted } { assert e.execute_strict()? == all }
+        }
+        provide { Unrestricted, NoTransaction } { assert Registry.build(make)?.execute_atomic(WHOLE, .None, "{}")? == all }
+        assert Uses.take() == "miss store hit hit hit hit "
+    }
+}
+
+priv layer NoTransaction: Transaction {
+    fn start() -> bool { false }
+    fn finish() -> bool { false }
+    fn cancel() -> bool { false }
+}
+
+test "schemas that differ in anything do not share a response" {
+    let variants: Vec<Schema> = [library()]
+    for i in 0..22 {
+        let s = library()
+        match i {
+            0 => { s.description = .None },
+            1 => { s.objects[3].description = .Some("Ink") },
+            2 => { s.objects[4].fields[1].description = .Some("") },
+            3 => { s.objects[4].fields[2].deprecated = .None },
+            4 => { s.objects[4].fields[1].ty.required = true },
+            5 => { s.objects[4].fields[2].ty.lists = [true] },
+            6 => { s.objects[4].fields[3].args[0].fallback = ijson("2.5") },
+            7 => { s.objects[4].fields[3].args[0].deprecated = .None },
+            8 => { s.objects[4].fields[3].args[1].description = .None },
+            9 => { s.unions[0].description = .None },
+            10 => { s.unions[0].members = ["Book", "Pen"] },
+            11 => { s.inputs[0].fields[0].ty.required = false },
+            12 => { s.inputs[1].one_of = false },
+            13 => { s.enums[0].notes[0].deprecated = .Some("Old") },
+            14 => { s.enums[0].values = ["BLUE", "RED", "PLAID"] },
+            15 => { s.scalars[0].specified_by_url = .None },
+            16 => { s.scalars[0].description = .None },
+            17 => { s.directives[0].repeatable = false },
+            18 => { s.directives[1].locations = ["MUTATION"] },
+            19 => { s.directives[0].args[0].name = "title" },
+            20 => { s.subscription = .None },
+            _ => { s.interfaces[0].description = .None },
+        }
+        variants.push(move s)
+    }
+    provide { Unrestricted, IntrospectionCache.Memory(IntrospectionCacheConfig { entries: 100 }), Watched } {
+        let query = WHOLE.replace("queryType { name }", "queryType { name } subscriptionType { name }").replace("directives { name", "directives { name isRepeatable locations")
+        let seen: Set<str> = Set.new()
+        for s in move variants {
+            let r = Registry.build(move s)?
+            let plain = run_plain(r, query)
+            assert seen.insert(plain.clone())
+            assert run_kept(r, query) == plain
+            assert Uses.take() == "miss store "
+            assert run_kept(r, query) == plain
+            assert Uses.take() == "hit "
+        }
+    }
+}
+
+test "variables, operation names and limits lead to their own response" {
+    let r = Registry.build(library())?
+    let two = "query A { __schema { types { name } } } query B { __schema { types { kind } } }"
+    provide { NoData, Unrestricted, IntrospectionCache.Memory(IntrospectionCacheConfig {}), Watched, CachedIntrospection } {
+        let old = r.execute(WHOLE, "{}")?
+        let current = r.execute(WHOLE, r#"{"old":false}"#)?
+        assert old != current && current == run_plain(r, WHOLE, r#"{"old":false}"#)
+        let a = r.execute_operation(two, .Some("A"), "{}")?
+        let b = r.execute_operation(two, .Some("B"), "{}")?
+        assert a.contains("\"name\"") && b.contains("\"kind\"")
+        assert Uses.take() == "miss store miss store miss store miss store "
+        let short = r.with_limits(Limits { response_bytes: old.len() })
+        assert short.execute(WHOLE, "{}")? == run_plain(short, WHOLE)
+        let tight = short.with_limits(Limits { response_bytes: old.len() - 1 })
+        let cut = tight.execute(WHOLE, "{}")?
+        assert cut == run_plain(tight, WHOLE) && cut.contains("LIMIT_EXCEEDED")
+        for limits in [Limits { depth: 3 }, Limits { fields: 5 }, Limits { selections: 5 }, Limits { document_bytes: 10 }] {
+            tight = tight.with_limits(limits)
+            assert (try tight.execute(WHOLE, "{}")).is_err()
+        }
+    }
+}
+
+test "only whole and correct lists of types are kept" {
+    let r = Registry.build(library())?
+    provide { Unrestricted, IntrospectionCache.Memory(IntrospectionCacheConfig {}), Watched } {
+        for source in [
+            "{ __typename }", r#"{ __type(name: "Book") { name } }"#, "{ __schema { queryType { name } } }",
+            "{ node { id } __schema { types { name } } }", "mutation { __typename }",
+        ] {
+            assert run_kept(r, source) == run_plain(r, source)
+            assert Uses.take() == ""
+        }
+        let small = Registry.build(library())?.with_limits(Limits { response_bytes: 2000 })
+        assert run_kept(small, WHOLE).contains("LIMIT_EXCEEDED")
+        assert Uses.take() == "miss "
+    }
+}
+
+test "the cache stays within its limits" {
+    let r = Registry.build(library())?
+    let queries: Vec<str> = []
+    for i in 0..4 { queries.push("{ a$i: __schema { types { name } } }") }
+    provide { Unrestricted } {
+        provide { IntrospectionCache.Memory(IntrospectionCacheConfig { entries: 2 }), Watched } {
+            for i in [0u64, 1, 0, 2, 0, 1] { assert run_kept(r, queries[i]) == run_plain(r, queries[i]) }
+            // The third query replaced the second, which was not used for longest.
+            assert Uses.take() == "miss store miss store hit miss store hit miss store "
+        }
+        for config in [IntrospectionCacheConfig { entries: 0 }, IntrospectionCacheConfig { bytes: 0 }] {
+            provide { IntrospectionCache.Memory(config), Watched } {
+                assert run_kept(r, NAMES) == run_plain(r, NAMES)
+                assert Uses.take() == ""
+            }
+        }
+        provide { IntrospectionCache.Memory(IntrospectionCacheConfig { bytes: 3000 }), Watched } {
+            for _ in 0..2 { assert run_kept(r, NAMES) == run_plain(r, NAMES) }
+            assert Uses.take() == "miss miss "
+        }
+        // Room for one of them at a time.
+        provide { IntrospectionCache.Memory(IntrospectionCacheConfig { bytes: 15000 }), Watched } {
+            for i in [0u64, 0, 1, 1, 0] { assert run_kept(r, queries[i]) == run_plain(r, queries[i]) }
+            assert Uses.take() == "miss store hit miss store hit miss store "
+        }
+    }
+}
+
+test "observers see requests that a kept response answers" {
+    let r = Registry.build(library())?
+    provide {
+        NoData, Unrestricted, Recorder, Observation.Request, IntrospectionCache.Memory(IntrospectionCacheConfig {}), Watched, CachedIntrospection, ObservedResolver,
+    } {
+        let _ = r.execute(WHOLE, "{}")?
+        let first = Reports.text()
+        assert first == "start\nquery [Whole] complete batches=0 statements=0\n"
+        let _ = r.execute(WHOLE, "{}")?
+        assert Reports.text() == first
+        assert Uses.take() == "miss store hit "
+    }
+}

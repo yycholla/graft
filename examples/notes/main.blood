@@ -16,7 +16,7 @@ pub struct NoteRow {
     @graft.Object(scalar: "UUID") @graphed.PgModel(column: "author_id", assign: "create", format: "text", filter: true, group: true) pub authorId: str,
     @graft.Object(expose: true) @graphed.PgModel(create: true, update: true, filter: true, sort: true) pub title: str,
     @graft.Object(expose: true) @graphed.PgModel(create: true, update: true) pub body: Option<str>,
-    @graft.Object(scalar: "DateTime") @graphed.PgModel(column: "created_at", format: "utc", filter: true, sort: true, aggregate: true, periods: "day,month") pub createdAt: str,
+    @graft.Object(scalar: "DateTime") @graphed.PgModel(column: "created_at", format: "utc", type: "timestamptz", filter: true, sort: true, aggregate: true, periods: "day,month") pub createdAt: str,
 }
 
 @derive(graphed.PgGraph)
@@ -26,7 +26,8 @@ pub struct NotesGraph {
     @graphed.PgGraph(owner: "NoteRow", parent: "authorId", filterable: true) pub author: MemberRow,
     @graphed.PgGraph(owner: "MemberRow", parent: "id", result: "authorId", many: true, page: "NoteConnection", cursors: true, name: "notes", order: "-created_at,id", filterable: true)
     pub memberNotes: NoteRow,
-    @graphed.PgGraph(aggregate: true) pub noteStats: NoteRow,
+    // The policy limits the tenant, and `notes_by_age` starts with it.
+    @graphed.PgGraph(aggregate: true, indexed: true) pub noteStats: NoteRow,
     @graphed.PgGraph(write: "create") pub createNote: NoteRow,
     @graphed.PgGraph(write: "update") pub updateNote: NoteRow,
     @graphed.PgGraph(write: "delete") pub deleteNote: NoteRow,
@@ -100,6 +101,10 @@ priv fn schema() -> graft.Registry fails { graft.SchemaError } {
     NotesGraph.pg_schema()?.with_limits(limits)
 }
 
+/// Built by the compiler and shared by all requests, so it holds nothing about
+/// one of them. `main` refuses to start when it is `.None`.
+priv const REGISTRY: Option<graft.Registry> = (try schema()).ok()
+
 priv fn unauthorized() -> http.Response {
     http.Response.error_json(401, "unauthorized", "Send a valid bearer token").with_header("WWW-Authenticate", "Bearer")
 }
@@ -110,7 +115,7 @@ priv fn no_database() -> http.Response {
 
 // Sign in, and then answer one operation or a batch of them.
 priv fn answer(registry: graft.Registry, meta: http.RequestMeta, req: http.Request) -> http.Outcome
-    needs { sql.Db, graft.Observation, graft.http.Streams, graft.http.UserQuota, graft.http.Documents }
+    needs { sql.Db, graft.Observation, graft.IntrospectionCache, graft.http.Streams, graft.http.UserQuota, graft.http.Documents }
 {
     let .Some(token) = req.bearer() else { return .Reply(unauthorized()) }
     let .Ok(session) = try sign_in(token) else { return .Reply(no_database()) }
@@ -131,33 +136,32 @@ priv fn answer(registry: graft.Registry, meta: http.RequestMeta, req: http.Reque
 
 // Run one operation inside the member's limits.
 priv fn execute(registry: graft.Registry, me: Viewer, ready: http.Request) -> http.Response
-    needs { sql.Db, graft.Observation, graft.http.UserQuota, graft.http.Documents }
+    needs { sql.Db, graft.Observation, graft.IntrospectionCache, graft.http.UserQuota, graft.http.Documents }
 {
     graft.http.limited(me.id) {
         graft.http.remember(registry, ready, me.id)
-        provide { MemberPolicy(me), sql.QueryBudget(STATEMENTS), graphed.SqlTransaction, NotesGraph.Routes, graphed.PgResolver, graft.ObservedResolver } {
+        provide { MemberPolicy(me), sql.QueryBudget(STATEMENTS), graphed.SqlTransaction, NotesGraph.Routes, graphed.PgResolver, graft.CachedIntrospection, graft.ObservedResolver } {
             graft.http.respond_atomic(registry, ready)
         }
     }
 }
 
-/// Handles one request on a worker thread. Requests share only the connection
-/// pool. A registry holds codec functions, which cannot cross threads in Blood,
-/// so each request builds its own. That takes about 80 microseconds here.
+/// Handles one request on a worker thread. Requests share the schema, introspection cache and
+/// the connection pool.
 ///
 /// Subscriptions use `events`, so that a change with many subscribers cannot
 /// take the connections of requests.
 layer Worker(pool: sql.pg.Pool, events: sql.pg.Pool): http.WorkerHandler, graft.http.StreamHandler
-    needs { graft.Observer, graft.otel.Traces, graft.Topics, graft.http.Streams, graft.http.UserQuota, graft.http.Documents, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { graft.Observer, graft.IntrospectionCache, graft.otel.Traces, graft.Topics, graphed.RowReads, graft.http.Streams, graft.http.UserQuota, graft.http.Documents, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
 {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
-        let .Ok(registry) = try schema() else { return .Reply(http.Response.status(500)) }
+        let .Some(registry) = REGISTRY else { return .Reply(http.Response.status(500)) }
         provide { sql.pg.Pooled(pool), graft.Observation.Request, graft.otel.Traced(graft.otel.Origin.request(meta), graft.otel.SpanConfig {}), graphed.ObservedDb } { answer(registry, meta, req) }
     }
 
     // Runs on the thread of one subscription.
     fn stream(meta: http.RequestMeta, req: http.Request, out: graft.http.EventStream) {
-        let .Ok(registry) = try schema() else { return }
+        let .Some(registry) = REGISTRY else { return }
         provide { sql.pg.Pooled(events), graft.Observation.Request, graft.otel.Traced(graft.otel.Origin.subscription(meta), graft.otel.SpanConfig {}), graphed.ObservedDb } { watch(registry, req, out) }
     }
 }
@@ -169,7 +173,7 @@ priv const RECHECK_NS: u64 = 5_000_000_000
 /// `complete` event when the session ends or changes. The client then connects
 /// again and gets the new policy or 401.
 priv fn watch(registry: graft.Registry, req: http.Request, out: graft.http.EventStream)
-    needs { sql.Db, graft.Observation, graft.Topics, graft.http.Streams, graft.http.UserQuota, graft.http.Documents, std.sys.Clock }
+    needs { sql.Db, graft.Observation, graft.Topics, graphed.RowReads, graft.http.Streams, graft.http.UserQuota, graft.http.Documents, std.sys.Clock }
 {
     let token = req.bearer() ?? ""
     let .Ok(session) = try sign_in(token) else {
@@ -183,14 +187,15 @@ priv fn watch(registry: graft.Registry, req: http.Request, out: graft.http.Event
     graft.http.limited_stream(me.id, out) {
         graft.http.remember(registry, req, me.id)
         let checked = std.sys.Clock.now()
-        provide { MemberPolicy(me), NotesGraph.Streams } {
+        provide { MemberPolicy(me), NotesGraph.SharedStreams } {
             graft.http.stream_with(registry, req, out, { mut s => {
                 if std.sys.Clock.now() - checked >= RECHECK_NS {
                     if (try sign_in(token)) != .Ok(.Some(me.clone())) { return false }
                     checked = std.sys.Clock.now()
                 }
-                // Each event gets its own budget. The read of the changed row counts too.
-                provide { sql.QueryBudget(STATEMENTS), sql.ReadOnly, NotesGraph.Streams, NotesGraph.Routes, graphed.PgResolver, graft.ObservedResolver } {
+                // Each event gets its own budget. The read of the changed row counts for
+                // the subscriber that runs it.
+                provide { sql.QueryBudget(STATEMENTS), sql.ReadOnly, NotesGraph.SharedStreams, NotesGraph.Routes, graphed.PgResolver, graft.ObservedResolver } {
                     graft.http.send_next(mut s, out)
                 }
             } })
@@ -324,12 +329,17 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("USER_RUNNING, USER_STREAMS and USER_PER_MINUTE must be numbers")
             return 2
         }
-        let .Ok(registry) = try schema() else {
+        let .Some(registry) = REGISTRY else {
             std.sys.Stdio.eprintln("Invalid GraphQL schema")
             return 1
         }
         let .Some(slow) = setting("SLOW_MS", 500) else {
             std.sys.Stdio.eprintln("SLOW_MS must be a number")
+            return 2
+        }
+        let capacity = setting("STREAM_CAPACITY", 64) ?? 0
+        if capacity == 0 || capacity > 64 {
+            std.sys.Stdio.eprintln("STREAM_CAPACITY must be between 1 and 64")
             return 2
         }
         let page = std.sys.Env.var("METRICS_TOKEN")
@@ -361,11 +371,15 @@ pub fn main() -> u8 {
         defer shared.close()
         provide {
             std.tasks.PoolTasks, graft.Topics.Memory(graft.TopicLimits { waiting: 1000 }),
+            // Safe because all subscribers use the pool `events`, and the tenant in
+            // `MemberPolicy.rows` is a parameter. The database has no row-level security.
+            graphed.RowReads.Shared(graphed.RowReadLimits {}),
+            graft.IntrospectionCache.Memory(graft.IntrospectionCacheConfig {}),
             std.Log.Null, log.Stderr(log.Stderr.Config { format: .Json }),
             graft.observe.Timer, graft.observe.Metrics.Memory(graft.observe.MetricsConfig {}),
             graft.observe.SlowLog(graft.observe.SlowLogConfig { threshold_ms: slow }),
             graft.otel.Traces.Memory(graft.otel.TraceConfig { on: traced, ratio: traces.ratio }),
-            graft.http.Streams.Threads(graft.http.StreamConfig {}), graft.http.ObservedStreams,
+            graft.http.Streams.Threads(graft.http.StreamConfig { streams: capacity }), graft.http.ObservedStreams,
             graft.http.Sockets.Threads(graft.http.SocketConfig { threads: SOCKET_THREADS }),
             graft.http.UserQuota.Memory(limits), graft.http.Documents.Memory(graft.http.DocumentConfig { strict: listed.is_some() }, trusted),
             graft.shared.Store.Postgres(shared, graft.shared.Config { server: std.sys.Env.var("SERVER_NAME") ?? "" }),

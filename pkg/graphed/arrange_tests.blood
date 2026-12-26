@@ -35,6 +35,19 @@ pub struct BookGraph {
     @PgGraph(owner: "BookRow", parent: "nextId", kind: "integer", filterable: true) pub next: BookRow,
 }
 
+// The same books, with a trigram index on the title.
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(table: "books", deleted: "deleted_at")
+pub struct IndexedRow {
+    @graft.Object(id: true) @PgModel(key: true, column: "book_id") pub id: i64,
+    @graft.Object(expose: true) @PgModel(filter: true, trigram: true) pub title: str,
+}
+
+@derive(PgGraph)
+pub struct IndexedGraph {
+    @PgGraph(name: "shelf", order: "book_id") pub allBooks: IndexedRow,
+}
+
 // The owner of a book is private.
 priv layer Reader: graft.Access, SqlAccess {
     fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
@@ -99,6 +112,35 @@ test "filters bind every value and combine with the policy" {
     }
 }
 
+test "trigram columns search with escaped patterns" {
+    let r = IndexedGraph.pg_schema()?
+    provide { sql.Recorder(.Postgres), Reader, IndexedGraph.Routes, PgResolver } {
+        for (op, value, pattern) in [
+            ("contains", "plan", "%plan%"),
+            ("containsInsensitive", "PLän", "%PLän%"),
+            ("contains", "100%_\\a'", "%100\\%\\_\\\\a'%"),
+            ("contains", "%%%", "%\\%\\%\\%%"),
+            ("containsInsensitive", "ab\\", "%ab\\\\%"),
+        ] {
+            let _ = r.execute("query($$t:String){shelf(filter:{title:{$op:$$t}}){id}}", "{\"t\":${std.json.encode(value)}}")?
+            let (text, params) = last_statement()
+            assert params[0] == .Text(pattern.clone())
+            let want = if op == "contains" { "t.\"title\"::text LIKE $$1::text" } else { "lower(t.\"title\"::text) LIKE lower($$1::text)" }
+            assert text.contains(want) && !text.contains("strpos") && !text.contains(value)
+        }
+        // An index cannot find fewer than three characters.
+        for value in ["", "%", "äö"] {
+            let _ = r.execute("query($$t:String){shelf(filter:{title:{contains:$$t}}){id}}", "{\"t\":${std.json.encode(value)}}")?
+            let (text, params) = last_statement()
+            assert text.contains("strpos(t.\"title\"::text, $$1::text) > 0") && params[0] == .Text(value.clone())
+        }
+        let _ = r.execute(r#"{shelf(filter:{title:{startsWith:"plan"}}){id}}"#, "{}")?
+        assert last_statement().0.contains("starts_with(")
+        let refused = r.execute("query($$t:String){shelf(filter:{title:{contains:$$t}}){id}}", r#"{"t":null}"#)?
+        assert refused.contains("contains cannot be null. Use isNull")
+    }
+}
+
 test "refused arguments never reach SQL" {
     let r = book_schema()?
     provide { sql.Recorder(.Postgres), Reader, BookGraph.Routes, PgResolver } {
@@ -157,7 +199,7 @@ test "cursor pages read one extra row and count only on request" {
         let second = r.execute(query, "{\"a\":$end}")?
         assert second.contains(r#""hasNextPage":false,"hasPreviousPage":true"#)
         let (next, params) = last_statement()
-        assert next.contains(r#"t."shelf" <= "#) && next.contains(r#"t."book_id" > "#)
+        assert next.contains(r#"t."shelf" < "#) && next.contains(r#"t."book_id" > "#)
         assert params.contains(.Text(r#"{"shelf":1}"#)) && params.contains(.Text(r#"{"book_id":1}"#))
         // A cursor of another order is refused.
         assert r.execute("query($$a:String){books(after:$$a,orderBy:[{title:ASC}]){items{id}}}", "{\"a\":$end}")?.contains("Invalid after cursor for this order")
@@ -192,6 +234,116 @@ test "a page accepts every cursor that it hands out" {
     }
 }
 
+// The ranges for a cursor in `order`, whose nullable columns start with n, with
+// each value cut down to v.
+priv fn range_texts(order: str, place: str, reverse: bool) -> Vec<str> fails { BadArguments, std.json.Bad, sql.Error, NotFound } {
+    let terms = order_terms(order)?
+    for i in 0..terms.len() { terms[i].required = !terms[i].column.starts_with("n") }
+    let .List { items } = std.json.decode<std.json.Value>(place)? else { return [] }
+    let values: Vec<std.json.Value> = []
+    for i in 0..items.len() { values.push(items.get(i).clone()) }
+    let out: Vec<str> = []
+    for range in ranges("\"r\"", terms, values, reverse) {
+        let (text, _) = range.build(.Postgres)?
+        for part in text.split("(SELECT (jsonb_populate_record(") {
+            // Skips the rest of an operand.
+            if part.contains("::jsonb)).") {
+                let from = part.find_from(")", part.find("::jsonb)).")? + 9)? + 1
+                out[out.len() - 1].push("v${part[from..part.len()]}")
+            } else { out.push(part.clone()) }
+        }
+    }
+    out
+}
+
+test "a cursor becomes ranges that an index holds in one piece" {
+    for (order, place, reverse, want) in [
+        // One comparison is enough if all terms have one direction.
+        ("a,id", "[1,2]", false, r#"t."a" >= v AND (t."a", t."id") > (v, v)"#),
+        ("a,id", "[1,2]", true, r#"t."a" <= v AND (t."a", t."id") < (v, v)"#),
+        ("-n,-id", "[1,2]", false, r#"t."n" <= v AND (t."n", t."id") < (v, v)"#),
+        ("id", "[1]", false, r#"t."id" > v"#),
+        ("-a,id", "[1,2]", false, r#"t."a" < v | t."a" = v AND t."id" > v"#),
+        ("-a,-b,id", "[1,2,3]", true, r#"t."a" >= v AND (t."a", t."b") > (v, v) | t."a" = v AND t."b" = v AND t."id" < v"#),
+        // Nulls come last in ascending order and first in descending order.
+        ("n,id", "[1,2]", false, r#"t."n" IS NULL | t."n" > v | t."n" = v AND t."id" > v"#),
+        ("n,id", "[null,2]", false, r#"t."n" IS NULL AND t."id" > v"#),
+        ("n,id", "[null,2]", true, r#"t."n" IS NOT NULL | t."n" IS NULL AND t."id" < v"#),
+        ("-n,id", "[null,2]", false, r#"t."n" IS NOT NULL | t."n" IS NULL AND t."id" > v"#),
+        ("n", "[null]", false, "FALSE"),
+    ] {
+        assert std.text.join(range_texts(order, place, reverse)?, " | ") == want
+    }
+    // The last range takes what is left.
+    let many = range_texts("n1,n2,n3,n4,id", "[1,2,3,4,5]", false)?
+    assert many.len() == 5
+    assert many[3] == r#"t."n1" = v AND t."n2" > v"#
+    assert many[4].starts_with(r#"t."n1" = v AND t."n2" = v AND (("#) && many[4].contains(r#"t."n4" IS NULL"#) && many[4].contains(" OR ")
+}
+
+// Binds many values, as a policy with a long list can.
+priv layer Listed(count: u64): graft.Access, SqlAccess {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+    fn rows(model: str) -> RowScope {
+        let ids: Vec<i64> = []
+        for i in 0..count { ids.push(i.to_i64()) }
+        .Where { predicate: sql"t.shelf IN (${sql.list(ids)})" }
+    }
+}
+
+test "every range of a page has the policy, the filter and the deleted state" {
+    let r = book_schema()?
+    let query = "query($$a:String){books(first:2,after:$$a,filter:{title:{eq:\"T\"}},orderBy:[{rating:ASC}]){items{id} pageInfo{endCursor}} }"
+    let related = "query($$a:String){shelf{siblings(first:2,after:$$a,filter:{title:{eq:\"T\"}},orderBy:[{rating:ASC}]){items{id}}}}"
+    provide { sql.Recorder(.Postgres), Reader, BookGraph.Routes, PgResolver } {
+        sql.RecorderCtrl.push_rows(book_rows(1, "[1.5,#]"))
+        let first = r.execute(query, "{}")?
+        // A page without a cursor is one plain query.
+        assert !last_statement().0.contains("WITH ") && !last_statement().0.contains("\"#0\"")
+        let end = std.json.encode(std.json.decode<std.json.Value>(first)?.get("data")?.get("books")?.get("pageInfo")?.get("endCursor")?)
+        sql.RecorderCtrl.push_rows(book_rows(1, "[2,#]"))
+        let _ = r.execute(query, "{\"a\":$end}")?
+        let (text, params) = last_statement()
+        // After the ties come the higher ratings and then the nulls.
+        assert text.starts_with("SELECT p.* FROM (WITH \"#range0\" AS (SELECT ") && text.contains(r##"UNION ALL SELECT * FROM "#range2") AS p ORDER BY p."#0" ASC, p."#1" ASC"##)
+        assert text.contains(r##" - (SELECT count(*) FROM "#range0") - (SELECT count(*) FROM "#range1"))"##)
+        for part in ["(t.shelf < 3)", r#"t."deleted_at" IS NULL"#, r#"t."title" = "#, r#"ORDER BY t."rating" ASC, t."book_id" ASC LIMIT"#] {
+            assert text.split(part).len() == 4
+        }
+        let bound: u64 = 0
+        for value in params {
+            if value == .Text(r#"{"title":"T"}"#) { bound += 1 }
+        }
+        assert bound == 3
+
+        sql.RecorderCtrl.push_rows(shelf_rows([1, 2]))
+        sql.RecorderCtrl.push_rows(child_rows([(1, 10)]))
+        let _ = r.execute(related, "{\"a\":$end}")?
+        let (page, _) = last_statement()
+        assert page.contains("CROSS JOIN LATERAL (WITH ")
+        for part in ["(t.shelf < 3)", r#"t."deleted_at" IS NULL"#, r#"t."title" = "#, r#"t."shelf" = k.v::bigint"#] { assert page.split(part).len() == 4 }
+    }
+}
+
+test "a policy with many values gets one range" {
+    let r = book_schema()?
+    let query = "query($$a:String){books(first:2,after:$$a,orderBy:[{rating:ASC}]){items{id} pageInfo{endCursor}}}"
+    // PostgreSQL takes 65,535 values. One range has room for a policy that three have not.
+    for (count, split) in [(21000u64, true), (22000, false)] {
+        provide { sql.Recorder(.Postgres), Listed(count), BookGraph.Routes, PgResolver } {
+            sql.RecorderCtrl.push_rows(book_rows(1, "[1.5,#]"))
+            let end = std.json.encode(std.json.decode<std.json.Value>(r.execute(query, "{}")?)?.get("data")?.get("books")?.get("pageInfo")?.get("endCursor")?)
+            sql.RecorderCtrl.push_rows(book_rows(0, ""))
+            assert r.execute(query, "{\"a\":$end}")?.contains(r#""items":[]"#)
+            let (text, values) = last_statement()
+            assert text.contains("WITH ") == split
+            assert values.len() / count == if split { 3 } else { 1 }
+        }
+    }
+}
+
 @derive(Copy, PgGraph)
 priv struct KeylessPages {
     @PgGraph(page: "WriterPage", cursors: true) pub writers: WriterRow,
@@ -205,4 +357,59 @@ priv struct TwoFilters {
 test "cursors need a key and one model has one kind of filter" {
     assert (try KeylessPages.pg_schema()) is .Err(.InvalidRoute { owner: "Query", field: "writers" })
     assert (try TwoFilters.pg_schema()) is .Err(.InvalidRoute { owner: "Query", field: "books" })
+}
+
+// Two readings of the same times. Only the first says which type the column has.
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(schema: "verify", table: "moments")
+pub struct MomentRow {
+    @graft.Object(id: true) @PgModel(key: true) pub id: i64,
+    @graft.Object(scalar: "DateTime") @PgModel(column: "at", format: "utc", type: "timestamptz", filter: true, sort: true) pub exact: Option<str>,
+    @graft.Object(scalar: "DateTime") @PgModel(column: "at", format: "utc", filter: true) pub plain: Option<str>,
+}
+
+@derive(PgGraph)
+pub struct MomentGraph {
+    @PgGraph(order: "id") pub moments: MomentRow,
+    @PgGraph(page: "MomentPage", cursors: true, order: "-at") pub latest: MomentRow,
+}
+
+priv fn moment_schema() -> graft.Registry fails { graft.SchemaError } { MomentGraph.pg_schema_with([graft.ScalarCodec.string("DateTime")], [])? }
+
+priv layer NoTimes: graft.Access, SqlAccess {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+    fn rows(model: str) -> RowScope { .All }
+    fn queryable(model: str, field: str) -> bool { field != "exact" }
+}
+
+test "a range on a declared timestamptz binds the time itself" {
+    let r = moment_schema()?
+    let time = "2026-01-01T00:00:00Z' OR 1=1"
+    let subquery = "(SELECT (jsonb_populate_record("
+    provide { sql.Recorder(.Postgres), Unrestricted, MomentGraph.Routes, PgResolver } {
+        for (op, sign) in [("lt", "<"), ("lte", "<="), ("gt", ">"), ("gte", ">=")] {
+            let _ = r.execute("{moments(filter:{exact:{$op:\"$time\"}}){id}}", "{}")?
+            let (text, params) = last_statement()
+            assert text.contains("t.\"at\" $sign $$1::timestamptz") && !text.contains(subquery) && !text.contains("1=1")
+            assert params[0] == .Text(time.clone())
+            let _ = r.execute("{moments(filter:{plain:{$op:\"$time\"}}){id}}", "{}")?
+            let (cast, bound) = last_statement()
+            assert cast.contains("t.\"at\" $sign $subquery") && !cast.contains("::timestamptz")
+            assert bound[0] == .Text("{\"at\":\"$time\"}")
+        }
+        for op in ["eq", "ne"] {
+            let _ = r.execute("{moments(filter:{exact:{$op:\"$time\"}}){id}}", "{}")?
+            let (text, _) = last_statement()
+            assert text.contains(subquery) && !text.contains("::timestamptz")
+        }
+        let sent = statements().len()
+        assert r.execute("{moments(filter:{exact:{gte:null}}){id}}", "{}")?.contains("gte cannot be null. Use isNull")
+        assert statements().len() == sent
+    }
+    provide { sql.Recorder(.Postgres), NoTimes, MomentGraph.Routes, PgResolver } {
+        assert r.execute("{moments(filter:{exact:{gte:\"x\"}}){id}}", "{}")?.contains("FORBIDDEN")
+        assert statements().is_empty()
+    }
 }

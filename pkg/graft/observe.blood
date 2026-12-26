@@ -248,6 +248,7 @@ pub layer ObservedResolver: Resolver needs { Resolver, Observation } {
     fn operation_planned(kind: OperationKind, name: str) { Observation.plan(kind, name) }
     fn operation_errors(codes: Vec<str>) { Observation.errors(codes) }
     fn operation_finished(refusal: str) { Observation.finish(refusal) }
+    ..
 }
 
 priv fn since(start: u64, now: u64) -> u64 { std.u64.saturating_sub(now, start) }

@@ -28,19 +28,41 @@ priv fn atomic_plan(r: Registry, plan: Plan) -> str needs { Access, Resolver, Tr
             if f.parent == 0 && f.name != "" && !f.name.starts_with("__") { writes = true }
         }
     }
+    if !writes { return execute_authorized(r, plan, false)? }
     let work = start_work(r, plan)
-    work.atomic = writes
-    if !writes { return complete_operation(r, plan, std.json.object().finish(), mut work)? }
-    if !Transaction.start() { fail .TransactionFailed }
+    work.atomic = true
+    let tx = begin_transaction() catch { _ => fail .TransactionFailed }
     let result = try complete_operation(r, plan, std.json.object().finish(), mut work)
-    if result.is_err() || !work.errors.is_empty() {
-        if !Transaction.cancel() { fail .TransactionFailed }
-    } else if !Transaction.finish() {
-        let _ = Transaction.cancel()
-        fail .TransactionFailed
-    }
+    // A successful return can still contain GraphQL field errors.
+    let rollback = result.is_err() || !work.errors.is_empty()
+    close_transaction(move tx, rollback) catch { _ => fail .TransactionFailed }
     match result {
-        .Ok(response) => response.clone(),
-        .Err(error) => fail error.clone(),
+        .Ok(response) => move response,
+        .Err(error) => fail move error,
+    }
+}
+
+// Keep the service ABI stable. Only a successful start creates an obligation
+// to close. Never infer that a failed commit was undone by cleanup.
+priv linear struct ActiveTransaction {}
+
+@derive(Copy)
+priv enum TransactionFailure {
+    Begin,
+    Rollback,
+    CommitUnknown { cleanup_succeeded: bool },
+}
+
+priv fn begin_transaction() -> ActiveTransaction needs { Transaction } fails { TransactionFailure } {
+    if !Transaction.start() { fail .Begin }
+    ActiveTransaction {}
+}
+
+priv fn close_transaction(move tx: ActiveTransaction, rollback: bool) needs { Transaction } fails { TransactionFailure } {
+    let ActiveTransaction {} = move tx
+    if rollback {
+        if !Transaction.cancel() { fail .Rollback }
+    } else if !Transaction.finish() {
+        fail .CommitUnknown { cleanup_succeeded: Transaction.cancel() }
     }
 }

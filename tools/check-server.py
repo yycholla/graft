@@ -1,6 +1,6 @@
-"""Drive the PostgreSQL notes server over HTTP in the disposable PostgreSQL from tools/compose.yml.
+"""Drive the PostgreSQL notes server over HTTP in a disposable PostgreSQL instance.
 
-Creates and drops its own database and role. Usage: check-server.py [COMPOSE [SERVER_BINARY]]
+Creates and drops its own database and role. Usage: check-server.py [COMPOSE|--local [SERVER_BINARY]]
 """
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -17,17 +17,12 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from check_postgres import PGPORT, psql
+
 ROOT = Path(__file__).resolve().parents[1]
-COMPOSE = sys.argv[1] if len(sys.argv) > 1 else str(ROOT / "tools/compose.yml")
 DB = f"notes_check_{os.getpid()}"
 ROLE = f"notes_app_{os.getpid()}"
 ADA, LIN, EVE, ROOT_ID = (f"00000000-0000-0000-0000-00000000000{n}" for n in (1, 2, 3, 4))
-
-
-def psql(sql, db="postgres"):
-    return subprocess.run(
-        ["docker", "compose", "-f", COMPOSE, "exec", "-T", "pg", "psql", "-XqAt", "-U", "postgres",
-         "-v", "ON_ERROR_STOP=1", "-d", db], input=sql, text=True, check=True, stdout=subprocess.PIPE).stdout.strip()
 
 
 def count(where):
@@ -163,7 +158,7 @@ def limits(server):
 
 def environment(**settings):
     return dict(os.environ, PORT=str(port),
-                DATABASE_URL=f"postgres://{ROLE}:local-check@127.0.0.1:15434/{DB}?sslmode=disable", **settings)
+                DATABASE_URL=f"postgres://{ROLE}:local-check@127.0.0.1:{PGPORT}/{DB}?sslmode=disable", **settings)
 
 
 def start(binary, stderr=None, **settings):
@@ -335,6 +330,8 @@ def scenarios(server):
     newest = "SELECT to_char(max(created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS') FROM notes WHERE tenant_id = 1 AND deleted_at IS NULL"
     total = send("{noteStats{count max{createdAt}}}")[1]["data"]["noteStats"]
     check("stats without groups", [(row["count"], row["max"]["createdAt"][:19]) for row in total], [(2, psql(newest, DB))])
+    only = send("{noteStats{max{createdAt}}}")[1]["data"]["noteStats"]
+    check("extremes without a count", only, [{"max": row["max"]} for row in total])
     psql("DELETE FROM notes WHERE title IN ('Gone', 'By Lin', 'By Eve')", DB)
 
     # A client sends the hash first, and the text only if the server asks.

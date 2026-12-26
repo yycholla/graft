@@ -1,19 +1,30 @@
 #!/usr/bin/env bash
 # Run generated writes, filters, orders, pages and shared stores against a scratch database in
-# the disposable PostgreSQL from tools/compose.yml. The arguments are another
+# a disposable PostgreSQL instance. The arguments are --local or another
 # compose file and part of the names of the tests to run.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 compose="${1:-$root/tools/compose.yml}"
 db="graphed_writes_$$"
-work=$(mktemp -d "${TMPDIR:-/tmp}/graphed-writes.XXXXXX")
-pg() { docker compose -f "$compose" exec -T pg psql -XqU postgres -v ON_ERROR_STOP=1 "$@"; }
+port=15434
+if [[ "$compose" == --local ]]; then
+    port=${PGPORT:?Set PGPORT for the disposable PostgreSQL instance}
+    pg() { psql -v local=true -h 127.0.0.1 -p "$port" -XqU postgres -v ON_ERROR_STOP=1 "$@"; }
+else
+    pg() { docker compose -f "$compose" exec -T pg psql -XqU postgres -v ON_ERROR_STOP=1 "$@"; }
+fi
 cleanup() {
     pg -c "DROP DATABASE IF EXISTS $db WITH (FORCE)" || true
     rm -rf "$work"
 }
+work=$(mktemp -d "${TMPDIR:-/tmp}/graphed-writes.XXXXXX")
 trap cleanup EXIT
-pg -c "CREATE DATABASE $db"
+if [[ "$compose" == --local ]]; then
+    # The Altar cluster starts with locale C. Use Unicode case folding for ILIKE.
+    pg -c "CREATE DATABASE $db TEMPLATE template0 LOCALE_PROVIDER builtin BUILTIN_LOCALE 'C.UTF-8'"
+else
+    pg -c "CREATE DATABASE $db"
+fi
 pg -d "$db" <<'SQL'
 CREATE TYPE note_level AS ENUM ('LOW', 'HIGH');
 CREATE TABLE notes (
@@ -76,6 +87,12 @@ CREATE TABLE book_links (from_id bigint NOT NULL, to_id bigint NOT NULL, PRIMARY
 INSERT INTO book_links SELECT a, b FROM generate_series(1, 6) a, generate_series(1, 45) b WHERE b % a = 0 AND b > a;
 UPDATE books SET title = '100%_"a\b'' ÄÖ' WHERE book_id = 9;
 
+-- Enough rows for the far offsets of tools/queries.blood.in. Both parts have the same numbers.
+CREATE TABLE leaves (part_id integer, n integer, rank integer, seen timestamptz, gone_at timestamptz, PRIMARY KEY (part_id, n));
+INSERT INTO leaves SELECT p, n, NULLIF(n % 5, 0), timestamptz '2026-01-01' + (n % 3) * interval '1 day', CASE WHEN n % 9 = 0 THEN now() END
+FROM generate_series(1, 2) p, generate_series(1, 4000) n;
+CREATE VIEW leaf_view AS SELECT part_id * 10000 + n AS n, part_id, rank, seen, gone_at FROM leaves;
+
 -- For tools/schema.blood.in. The first tables fit their models.
 CREATE SCHEMA verify;
 CREATE DOMAIN verify.code AS text NOT NULL;
@@ -102,6 +119,11 @@ CREATE VIEW verify.shelf AS SELECT id, title, pages > 100 AS tall FROM verify.no
 CREATE TABLE verify.visits (id bigint PRIMARY KEY, novel_id bigint NOT NULL) PARTITION BY HASH (id);
 CREATE TABLE verify.visits_0 PARTITION OF verify.visits FOR VALUES WITH (MODULUS 1, REMAINDER 0);
 CREATE INDEX ON verify.visits (novel_id);
+-- Times around the edges of what PostgreSQL stores, and one null.
+CREATE TABLE verify.moments (id bigint PRIMARY KEY, at timestamptz);
+INSERT INTO verify.moments VALUES (1, '2026-01-01+00'), (2, '2026-01-01 00:00:00.000001+00'), (3, '2025-12-31 23:59:59.999999+00'),
+    (4, '2026-01-01 00:00:00.000002+00'), (5, '2026-03-29 01:30+00'), (6, 'infinity'), (7, '-infinity'), (8, '0044-03-15+00 BC'),
+    (9, '4714-11-24+00 BC'), (10, '294276-12-31 23:59:59.999999+00'), (11, '12026-01-01+00'), (12, 'epoch'), (13, '2026-07-01+00'), (14, NULL);
 -- These have the mistakes.
 CREATE TABLE verify.bad (
     id bigint PRIMARY KEY,
@@ -132,7 +154,18 @@ CREATE TABLE verify.samples AS SELECT true AS a_bool, 1::smallint AS an_int2, 1 
     'x'::char(3) AS a_bpchar, 'x'::name AS a_name, '\x01'::bytea AS a_bytea, gen_random_uuid() AS a_uuid, 'LOW'::note_level AS an_enum,
     now() AS a_timestamptz, now()::timestamp AS a_timestamp, current_date AS a_date, '1:00'::time AS a_time, '1 day'::interval AS an_interval,
     '1'::json AS a_json, '1'::jsonb AS a_jsonb, ARRAY[1] AS an_array, int4range(1, 2) AS a_range, ROW(1, 'x')::verify.pair AS a_pair,
-    '::1'::inet AS an_inet, 1::verify.tiny AS a_domain, '(1,2)'::point AS a_point, '<a/>'::xml AS an_xml;
+    '::1'::inet AS an_inet, 1::verify.tiny AS a_domain, '(1,2)'::point AS a_point;
+-- Minimal PostgreSQL builds can lack libxml. Keep the Compose CI fixture strict.
+\if :{?local}
+DO $$
+BEGIN
+    ALTER TABLE verify.samples ADD COLUMN an_xml xml DEFAULT '<a/>'::xml;
+EXCEPTION WHEN feature_not_supported THEN
+    RAISE NOTICE 'PostgreSQL lacks libxml. Omitting the XML sample.';
+END $$;
+\else
+ALTER TABLE verify.samples ADD COLUMN an_xml xml DEFAULT '<a/>'::xml;
+\endif
 SQL
 pg -d "$db" < "$root/pkg/graft_shared/schema.sql"
 mkdir "$work/site"
@@ -143,5 +176,5 @@ cp "$root/tools/queries.blood.in" "$work/pkg/graphed/live_query_tests.blood"
 cp "$root/tools/schema.blood.in" "$work/pkg/graphed/live_schema_tests.blood"
 cp "$root/tools/shared.blood.in" "$work/pkg/graft_shared/live_tests.blood"
 cd "$work"
-GRAPHED_WRITE_URL="postgres://postgres:postgres@127.0.0.1:15434/$db?sslmode=disable" \
+GRAPHED_WRITE_URL="postgres://postgres:postgres@127.0.0.1:$port/$db?sslmode=disable" \
     blood test -k "${2:-live}" --engine native --show-output

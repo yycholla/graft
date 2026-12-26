@@ -15,6 +15,8 @@ pub struct PgColumn {
     pub assign_update: bool = false,
     pub filter: bool = false,
     pub sort: bool = false,
+    /// The database has trigram indexes for `contains` and `containsInsensitive`.
+    pub trigram: bool = false,
     pub aggregate: bool = false,
     pub group: bool = false,
     /// The output format of PgAttrs.
@@ -22,6 +24,8 @@ pub struct PgColumn {
     /// Lengths of time that aggregates can group by, such as `day,month`. The
     /// column is a `date` if its format is `text`, and else a `timestamptz`.
     pub periods: str = "",
+    /// The exact type of the column, or empty if the model does not say.
+    pub type: str = "",
 }
 
 @derive(Copy, Eq)

@@ -15,6 +15,7 @@ pub struct ArgumentAttrs {
 /// Use InputType for separately registered input objects with opt-in exposure.
 @deriver(graft.derive_arguments, attrs: graft.ArgumentAttrs, uses: [
     graft.derived_input, graft.list_argument, graft.read_argument, graft.read_json_argument,
+    graft.patch_argument, graft.patch_json_argument,
     graft.documented_input, graft.nested_input, graft.has_member, graft.enum_input,
 ])
 pub trait Arguments {
@@ -90,7 +91,8 @@ impl<T: ArgumentValue> ArgumentValue for Box<T> {
 }
 
 pub fn read_argument<T: ArgumentValue>(args: std.json.Value, name: str) -> T fails { QueryError } {
-    let .Some(item) = T.read(args.get(name) ?? .Null) else { fail .InvalidInput { name: name.clone() } }
+    let read = if args.get_view(name) is .Some(value) { T.read(value) } else { T.read(.Null) }
+    let .Some(item) = read else { fail .InvalidInput { name: name.clone() } }
     item
 }
 
@@ -204,4 +206,18 @@ priv fn project_result<T: Object, E: Failure>(result: Result<T, E>) -> Result<st
         .Ok(row) => .Ok(T.project(row)),
         .Err(error) => .Err(E.fault(error)),
     }
+}
+
+pub fn patch_argument<T: ArgumentValue>(args: std.json.Value, name: str) -> std.FieldPatch<T> fails { QueryError } {
+    let .Some(value) = args.get_view(name) else { return .Unchanged }
+    if value == .Null { return .Clear }
+    let .Some(item) = T.read(value) else { fail .InvalidInput { name: name.clone() } }
+    .Set { value: item }
+}
+
+pub fn patch_json_argument<T: std.Json>(args: std.json.Value, name: str) -> std.FieldPatch<T> fails { QueryError } {
+    let .Some(value) = args.get_view(name) else { return .Unchanged }
+    if value == .Null { return .Clear }
+    let .Ok(item) = try decode_args<T>(value) else { fail .InvalidInput { name: name.clone() } }
+    .Set { value: item }
 }

@@ -1,6 +1,6 @@
 # Send live updates
 
-A `watch` field in a [generated graph](generate-a-postgresql-api.md) tells subscribers which rows of a model changed. PostgreSQL announces the change, and each subscriber then reads the row under its own policy.
+A `watch` field in a [generated graph](generate-a-postgresql-api.md) tells subscribers which rows of a model changed. PostgreSQL announces the change, and the row is then read under the policy of each subscriber.
 
 You need a server that [streams subscriptions](stream-subscriptions-over-http.md), and the `graphed.pg` package from `pkg/graphed_pg`:
 
@@ -63,6 +63,15 @@ Connect to PostgreSQL directly. PgBouncer in transaction mode does not deliver n
 
 Provide `NotesGraph.Streams` with `NotesGraph.Routes` and `PgResolver` for `stream_with`.
 
-## 6. Prepare the clients
+## 6. Share reads between subscribers (optional)
+
+By default each subscriber reads the changed row for itself. If many subscribers have the same row policy, let them share the read:
+
+1. Provide `graphed.RowReads.Shared(graphed.RowReadLimits {})` next to `graft.Topics.Memory`. Pass the `graft.Topics` that it provides to both `listen` and the subscribers.
+2. Provide `NotesGraph.SharedStreams` in place of `NotesGraph.Streams`.
+
+**Only do this if the SQL text and its parameters alone decide which rows a subscriber sees.** [When reads can be shared](../deep-dives/subscription-delivery.md#sharing-the-read-of-a-row) lists what to check.
+
+## 7. Prepare the clients
 
 **Clients must read the current state again after they reconnect.** Subscribe first and then query, so that nothing falls in between. [Subscription delivery](../deep-dives/subscription-delivery.md#changes-in-postgresql) explains which changes are not reported.

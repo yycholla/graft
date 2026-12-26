@@ -1,0 +1,264 @@
+// Lets the subscribers of one notification share the read of its row.
+//
+// A subscriber may join a read only before it starts, and no result is kept for
+// later. So every row was read after its subscriber had the notification, just
+// as if the subscriber had read it alone.
+namespace graphed
+
+/// Decides how the generated `SharedStreams` layer reads a changed row. The
+/// generated `Streams` layer always reads it once for each subscriber.
+pub shareable service RowReads {
+    /// Ask before running `statement` for a notification. May wait for other subscribers.
+    fn join(delivery: str, statement: str, params: Vec<sql.Val>) -> RowRead
+    /// End a `Lead`. `.None` means that the read failed.
+    fn finish(read: u64, rows: Option<sql.Rows>)
+}
+
+pub enum RowRead {
+    /// Run the statement for this subscriber only.
+    Alone,
+    /// Run the statement now, and then call `finish` in every case.
+    Lead { read: u64 },
+    /// Another subscriber ran it.
+    Shared { rows: sql.Rows },
+}
+
+/// Every subscriber reads for itself.
+pub layer RowReads.Each: RowReads {
+    fn join(delivery: str, statement: str, params: Vec<sql.Val>) -> RowRead { .Alone }
+    fn finish(read: u64, rows: Option<sql.Rows>) {}
+}
+
+@derive(Copy)
+pub struct RowReadLimits {
+    /// Most reads open at once. Each one holds its statement, its parameters and
+    /// the rows, until the last subscriber that waits has them. Subscribers
+    /// beyond this read for themselves.
+    pub reads: u64 = 64,
+    /// The longest that a subscriber waits for others. Then it reads for itself.
+    pub wait_ms: u64 = 2000,
+}
+
+@derive(Copy)
+priv enum Stage {
+    // Others can join. The read before it is still running.
+    Gathering,
+    Running,
+    Finished,
+}
+
+priv struct OpenRead {
+    // Zero when the place is free.
+    priv id: u64 = 0,
+    priv uses: u64 = 0,
+    priv delivery: str = "",
+    priv statement: str = "",
+    priv params: Vec<sql.Val> = [],
+    priv stage: Stage = .Running,
+    // Who waits for the end of this read, and keeps its place taken.
+    priv waiting: u64 = 0,
+    priv rows: Option<sql.Rows> = .None,
+}
+
+@derive(Copy)
+priv enum Admission {
+    Full,
+    Follow { read: u64 },
+    // `after` is a read that must end first, or zero.
+    Lead { read: u64, after: u64 },
+}
+
+// `==` alone would take 0.0 and -0.0 for the same value.
+priv fn same_value(a: sql.Val, b: sql.Val) -> bool {
+    if a is .Real(x) && b is .Real(y) { return std.f64.to_bits(x) == std.f64.to_bits(y) }
+    a == b
+}
+
+priv fn same_read(read: OpenRead, delivery: str, statement: str, params: Vec<sql.Val>) -> bool {
+    if read.id == 0 || read.delivery != delivery || read.statement != statement || read.params.len() != params.len() { return false }
+    for i in 0..params.len() {
+        if !same_value(read.params[i], params[i]) { return false }
+    }
+    true
+}
+
+priv fn admit_read(mut reads: Vec<OpenRead>, delivery: str, statement: str, params: Vec<sql.Val>) -> Admission {
+    let free: Option<u64> = .None
+    let after: u64 = 0
+    for i in 0..reads.len() {
+        if reads[i].id == 0 {
+            if free.is_none() { free = .Some(i) }
+            continue
+        }
+        if !same_read(reads[i], delivery, statement, params) { continue }
+        match reads[i].stage {
+            .Gathering => {
+                reads[i].waiting += 1
+                return .Follow { read: reads[i].id }
+            },
+            // Too late to join, because the row may already be read.
+            .Running => { after = reads[i].id },
+            .Finished => (),
+        }
+    }
+    let .Some(i) = free else { return .Full }
+    if after != 0 { reads[after % reads.len()].waiting += 1 }
+    // Never repeats an id, so a late call cannot reach the next read.
+    let uses = reads[i].uses + 1
+    let id = uses * reads.len() + i
+    reads[i] = OpenRead {
+        id, uses, delivery: delivery.clone(), statement: statement.clone(), params: params.clone(),
+        stage: if after != 0 { .Gathering } else { .Running },
+    }
+    .Lead { read: id, after }
+}
+
+// Returns how many subscribers wait for this. Without any, the place is free again.
+priv fn end_read(mut read: OpenRead, rows: Option<sql.Rows>) -> u64 {
+    if read.waiting == 0 {
+        read = OpenRead { uses: read.uses }
+        return 0
+    }
+    read.stage = .Finished
+    read.rows = rows.clone()
+    read.waiting
+}
+
+// Stop waiting for a read. `.None` when it did not end or has failed.
+priv fn leave_read(mut read: OpenRead, wanted: bool) -> Option<sql.Rows> {
+    read.waiting -= 1
+    if !(read.stage is .Finished) { return .None }
+    let last = read.waiting == 0
+    let rows: Option<sql.Rows> = .None
+    if wanted { rows = if last { std.mem.replace<Option<sql.Rows>>(mut read.rows, .None) } else { read.rows.clone() } }
+    if last { read = OpenRead { uses: read.uses } }
+    rows
+}
+
+/// Runs one read for all subscribers that wait for the same notification with
+/// the same statement and the same parameters.
+///
+/// Provide it above the layer that holds the topics, and give the result to the
+/// listener and the subscribers. It replaces the `delivery` of each published
+/// object with a random id, so whoever writes a payload cannot choose it. The
+/// read of a notification without an id is not shared.
+///
+/// **Only provide it if the statement and its parameters alone decide what a
+/// subscriber may see.** All subscribers must use the same database, role and
+/// session settings. Do not use it if a row-level security policy, a view or
+/// `SqlAccess.rows` depends on `current_user`, `SET ROLE`, `current_setting`,
+/// or a function that can answer differently for two subscribers. Bind such
+/// values as parameters instead. `Access` still runs for each subscriber.
+pub layer RowReads.Shared(limits: RowReadLimits): RowReads, graft.Topics needs { graft.Topics, std.sys.Random } {
+    let state: std.sync.Mutex<Vec<OpenRead>> = no_reads(limits)
+    // One per place. Gets a permit for each waiting subscriber when the read ends.
+    let ended: Vec<std.sync.Semaphore> = unfinished(limits)
+
+    fn publish(topic: str, value: std.json.Value) -> u64 { graft.Topics.publish(topic, stamped(value)) }
+
+    fn join(delivery: str, statement: str, params: Vec<sql.Val>) -> RowRead {
+        if delivery == "" { return .Alone }
+        let admission = state.with { mut reads => {
+            let found = admit_read(mut reads, delivery, statement, params)
+            // Left over from subscribers that stopped waiting. Nobody waits for the new read yet.
+            if found is .Lead { read, .. } { while ended[read % reads.len()].try_acquire_one() {} }
+            found
+        } }
+        match admission {
+            .Full => .Alone,
+            .Follow { read } => {
+                let i = read % limits.reads
+                let _ = ended[i].acquire_timeout(1, millis(limits.wait_ms))
+                match state.with({ mut reads => leave_read(mut reads[i], true) }) {
+                    .Some(rows) => .Shared { rows },
+                    .None => .Alone,
+                }
+            },
+            .Lead { read, after } => {
+                if after != 0 {
+                    // Half, so that the subscribers that joined can still get the rows in time.
+                    let before = after % limits.reads
+                    let _ = ended[before].acquire_timeout(1, millis(limits.wait_ms / 2))
+                    state.with { mut reads => {
+                        let _ = leave_read(mut reads[before], false)
+                        reads[read % limits.reads].stage = .Running
+                    } }
+                }
+                .Lead { read }
+            },
+        }
+    }
+
+    fn finish(read: u64, rows: Option<sql.Rows>) {
+        if limits.reads == 0 { return }
+        let i = read % limits.reads
+        state.with { mut reads => {
+            if read != 0 && reads[i].id == read { ended[i].release(end_read(mut reads[i], rows)) }
+        } }
+    }
+
+    fn listen(topic: str) -> Option<u64> { graft.Topics.listen(topic) }
+    fn next(stream: u64) -> graft.SourceEvent { graft.Topics.next(stream) }
+    fn close(stream: u64) { graft.Topics.close(stream) }
+    fn interrupt() { graft.Topics.interrupt() }
+}
+
+priv fn no_reads(limits: RowReadLimits) -> std.sync.Mutex<Vec<OpenRead>> {
+    let out: Vec<OpenRead> = []
+    for _ in 0..limits.reads { out.push(OpenRead {}) }
+    std.sync.Mutex.new(move out)
+}
+
+priv fn unfinished(limits: RowReadLimits) -> Vec<std.sync.Semaphore> {
+    let out: Vec<std.sync.Semaphore> = []
+    for _ in 0..limits.reads { out.push(std.sync.Semaphore.new(0)) }
+    out
+}
+
+// Clamped, because the multiplication could overflow.
+priv fn millis(ms: u64) -> std.time.Duration { std.time.nanos(std.num.min<u64>(ms, 60000) * 1000000) }
+
+// Without random bytes there is no id, and nothing is shared.
+priv fn stamped(value: std.json.Value) -> std.json.Value needs { std.sys.Random } {
+    let .Object { keys, values } = value else { return value.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        if keys.get(i) != "delivery" { out.push(keys.get(i), values.get(i).clone()) }
+    }
+    if (try std.sys.Random.bytes(16)) is .Ok(random) {
+        let id = std.bytes.Bytes.new()
+        for byte in random { id.push_hex(byte.to_u64(), 2, .Lower) }
+        out.push("delivery", graft.string_value(id.to_str() ?? ""))
+    }
+    out.finish()
+}
+
+// Run the query, or take the rows of a subscriber who ran it for this notification.
+priv fn read_shared(delivery: str, query: sql.Query) -> sql.Rows needs { sql.Db, RowReads } fails { sql.Error } {
+    let (statement, params) = query.build(sql.Db.dialect())?
+    match RowReads.join(delivery, statement, params) {
+        .Shared { rows } => rows,
+        .Alone => run_read(statement, params)?,
+        .Lead { read } => {
+            let result = try run_read(statement, params)
+            RowReads.finish(read, if result is .Ok(rows) { .Some(rows.clone()) } else { .None })
+            result?
+        },
+    }
+}
+
+// The same call that `query_as` makes for a query with dynamic parts.
+priv fn run_read(statement: str, params: Vec<sql.Val>) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(.Auto, .Query, statement, params, 0)? {
+        .Rows { rows } => rows,
+        .Exec { .. } => fail .Internal,
+    }
+}
+
+priv fn decode_rows<T: sql.Row>(rows: sql.Rows) -> Vec<T> fails { sql.Error } {
+    let out: Vec<T> = []
+    if rows.is_empty() { return out }
+    let map = sql.resolve_columns(T.columns(), rows.columns)?
+    for row in rows.items { out.push(T.from_indexed(row, map)?) }
+    out
+}

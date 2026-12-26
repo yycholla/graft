@@ -252,3 +252,35 @@ test "the policy decides about the graph's own filter" {
         }
     }
 }
+
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(table: "visits")
+pub struct VisitRow {
+    @graft.Object(scalar: "UUID") @PgModel(key: true, format: "text") pub id: str,
+    @graft.Object(scalar: "DateTime") @PgModel(format: "utc", filter: true, sort: true) pub at: str,
+}
+
+@derive(PgGraph)
+pub struct VisitGraph {
+    @PgGraph(page: "VisitPage", cursors: true, order: "id") pub visits: VisitRow,
+}
+
+priv const VISITS: Option<graft.Registry> = (try VisitGraph.pg_schema()).ok()
+
+test "a generated graph with its own string scalars can be a constant" {
+    let .Some(fixed) = VISITS else {
+        assert false
+        return
+    }
+    assert fixed.sdl() == VisitGraph.pg_schema()?.sdl()
+    assert fixed.sdl().contains("scalar UUID") && fixed.sdl().contains("scalar DateTime")
+}
+
+test "a codec replaces the string scalar of a generated graph" {
+    let own = graft.ScalarCodec { name: "UUID", parse: ticket_code, serialize: ticket_code, description: .Some("Ours") }
+    let r = VisitGraph.pg_schema_with([own], [])?
+    assert r.sdl().split("scalar UUID").len() == 2 && r.sdl().contains("Ours")
+    assert r.sdl().contains("scalar DateTime")
+    let twice: Vec<graft.ScalarCodec> = [graft.ScalarCodec.string("UUID"), graft.ScalarCodec.string("UUID")]
+    assert (try VisitGraph.pg_schema_with(move twice, [])) is .Err(.DuplicateType { .. })
+}

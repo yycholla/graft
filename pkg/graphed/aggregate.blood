@@ -41,6 +41,8 @@ priv struct Grouping {
     priv zone: str,
     // Only for a single key, which is a period.
     priv span: Option<Span>,
+    // False if the statement may leave out the count.
+    priv counted: bool,
     priv limit: u64,
     priv offset: u64,
 }
@@ -115,6 +117,15 @@ priv fn part_name(part: str) -> str {
     match part { "key" => "Key", "sum" => "Sum", "avg" => "Avg", "min" => "Min", _ => "Max" }.clone()
 }
 
+// Whether `indexed: true` can do anything here.
+priv fn has_extremes(route: PgRoute) -> bool {
+    if !route.spec.aggregate || route.spec.owner != route.spec.query { return false }
+    for c in route.columns {
+        if aggregates(c, "min") { return true }
+    }
+    false
+}
+
 // The registry refuses two different types with one name.
 priv fn add_same(mut types: Vec<graft.ObjectType>, move ty: graft.ObjectType) {
     for known in types {
@@ -128,7 +139,7 @@ priv fn direction(name: str) -> graft.Input {
 }
 
 // Describes a field with `aggregate: true` and the types it needs.
-priv fn aggregate_field(route: PgRoute, routes: Vec<PgRoute>, mut types: Vec<graft.ObjectType>, mut inputs: Vec<graft.InputObject>) -> graft.Field {
+priv fn aggregate_field(route: PgRoute, routes: Vec<PgRoute>, mut types: Vec<graft.ObjectType>, mut walk: FilterWalk, mut inputs: Vec<graft.InputObject>) -> graft.Field {
     let model = route.model.name
     let row = "${model}Aggregate"
     let result = graft.ObjectType { name: row.clone(), fields: [graft.describe_field("count", "Int", true)] }
@@ -162,7 +173,7 @@ priv fn aggregate_field(route: PgRoute, routes: Vec<PgRoute>, mut types: Vec<gra
     }
     add_same(mut types, move result)
     let field = graft.Field { name: route.spec.name.clone(), ty: graft.TypeRef { name: row.clone(), required: true }.list(true) }
-    filter_arg(route, routes, mut field, mut inputs)
+    filter_arg(route, routes, mut field, mut walk, mut inputs)
     if names.is_empty() { return field }
     field.args.push(graft.Input { name: "groupBy", ty: graft.TypeRef { name: "${model}GroupColumn", required: true }.list(false), variants: names })
     add_input(mut inputs, graft.InputObject { name: "${row}Order", one_of: true, fields: orders })
@@ -306,7 +317,7 @@ priv fn result_cells(t: Target, groups: Vec<Measure>, selected: Vec<str>, filled
     out
 }
 
-priv fn read_grouping(t: Target, edges: Vec<PgEdge>, args: std.json.Value, selected: Vec<str>) -> Grouping needs { SqlAccess } fails { BadArguments } {
+priv fn read_grouping(t: Target, edges: Vec<PgEdge>, args: std.json.Value, selected: Vec<str>, indexed: bool) -> Grouping needs { SqlAccess } fails { BadArguments } {
     let filter = args.get("filter") ?? .Null
     let left = Budget {}
     let clause = if filter == .Null { sql"TRUE" } else { filter_sql(t, edges, filter, mut left)? }
@@ -325,7 +336,23 @@ priv fn read_grouping(t: Target, edges: Vec<PgEdge>, args: std.json.Value, selec
         if selected.contains(part) { parts.push(part.clone()) }
     }
     let span = read_span(groups, args.get("emptyPeriods") ?? .Null)?
-    Grouping { zone, keys, parts, cells: result_cells(t, groups, selected, span.is_some()), order, span, filter: clause, limit: limit ?? PAGE_DEFAULT, offset }
+    let cells = result_cells(t, groups, selected, span.is_some())
+    let counted = !indexed || selected.contains("count") || filter != .Null || !groups.is_empty() || !only_extremes(cells)
+    Grouping { zone, keys, parts, cells, order, span, counted, filter: clause, limit: limit ?? PAGE_DEFAULT, offset }
+}
+
+// PostgreSQL reads `min` and `max` from the ends of an index, but only in a
+// statement without other aggregates. If the index does not cover a condition,
+// it may walk the whole index instead. So a field has to opt in, and a client's
+// filter keeps the count. Without any aggregate every row would be returned.
+priv fn only_extremes(cells: Vec<AggregateCell>) -> bool {
+    let found = false
+    for cell in cells {
+        if cell.missing.is_some() { continue }
+        if cell.part != "min" && cell.part != "max" { return false }
+        found = true
+    }
+    found
 }
 
 priv fn read_span(groups: Vec<Measure>, value: std.json.Value) -> Option<Span> fails { BadArguments } {
@@ -374,7 +401,7 @@ priv fn zone_name(value: std.json.Value) -> str fails { BadArguments } {
 priv fn aggregate_query(g: Grouping, table: str, join: sql.Query, scoped: sql.Query, ranked: bool) -> sql.Query {
     let source = if g.zone == "" { join.clone() } else { sql"$join CROSS JOIN (SELECT ${g.zone}::text AS name) AS \"#zone\"" }
     if g.span is .Some(span) { return filled_query(g, span, table, source, scoped, ranked) }
-    let columns: Vec<str> = ["count(*) AS \"#count\""]
+    let columns: Vec<str> = ["${if g.counted { "count(*)" } else { "NULL::bigint" }} AS \"#count\""]
     let order = order_text(g.order)
     if ranked { columns.push("row_number() OVER ($order) AS \"#rank\"") }
     for i in 0..g.cells.len() {
@@ -495,12 +522,15 @@ priv fn cell_value(kind: str, value: sql.Val) -> std.json.Value fails { sql.Erro
     }
 }
 
-// `values` starts with the count. The other values follow the cells that the
-// statement computed.
+// `values` starts with the count, or null if the statement left it out. The
+// other values follow the cells that the statement computed.
 priv fn aggregate_row(g: Grouping, values: [sql.Val]) -> std.json.Value fails { sql.Error } {
-    let .Int(count) = values[0] else { fail .Decode }
     let row = std.json.object()
-    row.push("count", pg_json(count)?)
+    match values[0] {
+        .Int(count) => row.push("count", pg_json(count)?),
+        .Null if !g.counted => {},
+        _ => fail .Decode,
+    }
     let at: u64 = 1
     for part in g.parts {
         let object = std.json.object()
@@ -532,7 +562,7 @@ pub fn aggregate_route<T: PgModel + graft.Object + sql.Row, G: PgGraph>(spec: Pg
     if count == 0 { return [] }
     let t = arranged<T>()
     let edges: Vec<PgEdge> = if (args.get("filter") ?? .Null) == .Null { [] } else { PgGraph.pg_edges<G>() }
-    let g = match (try read_grouping(t, edges, args, selected)) {
+    let g = match (try read_grouping(t, edges, args, selected, spec.indexed)) {
         .Ok(value) => value,
         .Err(.Refused { fault }) => return Vec.filled<Result<std.json.Value, graft.Fault>>(count, .Err(fault.clone())),
         .Err(.InvalidGraph) => fail .Usage,

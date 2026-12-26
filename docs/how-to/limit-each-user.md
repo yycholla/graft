@@ -4,12 +4,12 @@
 
 ## 1. Wrap the work
 
-Use `limited` for requests, and `limited_stream` for subscriptions:
+Use `limited` for requests, and `limited_stream` for subscriptions. `REGISTRY` is the schema [as a constant](serve-over-http.md#build-the-schema-once):
 
 ```blood
 fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
     let .Some(user) = sign_in(req, token) else { return .Reply(unauthorized()) }
-    let .Ok(registry) = try Board.schema() else { return .Reply(http.Response.status(500)) }
+    let .Some(registry) = REGISTRY else { return .Reply(http.Response.status(500)) }
     if graft.http.start(registry, meta, req) is .Some(outcome) { return outcome }
     let answer = graft.http.limited(user) {
         provide { graft.Unrestricted, Board.Session(user), Board.Routes } { graft.http.respond(registry, req) }

@@ -86,3 +86,104 @@ test "empty postgres relation and negative pagination never query" {
         }
     }
 }
+
+@derive(Copy, PgModel, sql.Row, std.Json, graft.Object)
+@PgModel(table: "leaves", deleted: "gone_at")
+priv struct LeafRow {
+    @graft.Object(expose: true) @PgModel(key: true, column: "part_id") pub part: i32,
+    @graft.Object(expose: true) @PgModel(key: true, sort: true) pub n: i32,
+    @graft.Object(expose: true) @PgModel(sort: true) pub rank: Option<i32>,
+}
+
+@derive(Copy, PgGraph)
+priv struct LeafGraph {
+    @PgGraph(order: "-rank,part_id,n") pub leaves: LeafRow,
+    @PgGraph(name: "leafPage", page: "LeafPage", order: "-rank,part_id,n") pub leafPage: LeafRow,
+    @PgGraph(name: "ranked", order: "-rank,n") pub ranked: LeafRow,
+}
+
+priv layer Leafy: graft.Access, SqlAccess {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+    fn rows(model: str) -> RowScope {
+        let least: i64 = 7
+        .Where { predicate: sql"t.part_id > $least" }
+    }
+}
+
+// Rows as (n, place). Without places they answer the plain statement.
+priv fn leaf_rows(rows: Vec<(i64, str)>, places: bool) -> sql.Rows {
+    let items: Vec<sql.Record> = []
+    for (n, place) in rows {
+        let vals: Vec<sql.Val> = [.Int(8), .Int(n), .Null]
+        if places { vals.push(.Text(place.clone())) }
+        items.push(sql.Record { vals })
+    }
+    let columns: Vec<str> = ["part", "n", "rank"]
+    if places { columns.push("#cursor") }
+    sql.Rows { columns, items }
+}
+
+test "a far offset skips rows by key" {
+    let r = LeafGraph.pg_schema()?
+    provide { sql.Recorder(.Postgres), Leafy, LeafGraph.Routes, PgResolver } {
+        sql.RecorderCtrl.push_rows(leaf_rows([(5, "1"), (4, "2")], true))
+        assert r.execute("{leaves(limit:50,offset:3000){n}}", "{}")? == r#"{"data":{"leaves":[{"n":5},{"n":4}]}}"#
+        let (text, params) = last_statement()
+        assert statements().len() == 1
+        let inner = r##"FROM (SELECT k.*, row_number() OVER () AS "#place" FROM (SELECT t."part_id" AS "#0", t."n" AS "#1" FROM "public"."leaves" AS t WHERE "##
+        assert text.contains(inner)
+        assert text.contains(r#"ORDER BY t."rank" DESC, t."part_id" ASC, t."n" ASC LIMIT "#)
+        assert text.contains(r##"LEFT JOIN "public"."leaves" AS t ON t."part_id" = k."#0" AND t."n" = k."#1" AND (t.part_id > "##)
+        assert text.contains(r##"ORDER BY k."#place" LIMIT "##)
+        assert params == [.Int(7), .Int(50), .Int(3000), .Int(7), .Int(51)]
+        // The count stays its own plain statement.
+        sql.RecorderCtrl.push_rows(leaf_rows([(5, "1")], true))
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["count"], items: [sql.Record { vals: [.Int(9)] }] })
+        assert r.execute("{leafPage(offset:5000){totalCount items{n}}}", "{}")? == r#"{"data":{"leafPage":{"totalCount":9,"items":[{"n":5}]}}}"#
+        let (count, _) = last_statement()
+        assert count.starts_with(r#"SELECT count(*) FROM "public"."leaves" AS t WHERE "#) && !count.contains("#place")
+    }
+}
+
+test "near offsets, orders without the whole key and application SQL keep the plain statement" {
+    let r = LeafGraph.pg_schema()?
+    provide { sql.Recorder(.Postgres), Leafy, LeafGraph.Routes, PgResolver } {
+        for field in ["leaves", "leaves(offset:0)", "leaves(offset:2999)", "leaves(limit:301,offset:3009)", "leaves(limit:5000,offset:9999)", "ranked(offset:100000)"] {
+            sql.RecorderCtrl.push_rows(leaf_rows([(1, "")], false))
+            assert r.execute("{$field{n}}", "{}")?.contains(r#"[{"n":1}]"#)
+            assert !last_statement().0.contains("#place")
+        }
+        // The caller's order gets the whole key.
+        for field in ["leaves(limit:300,offset:3000)", "leaves(limit:5000,offset:10000)", "ranked(offset:100000,orderBy:[{rank:ASC}])"] {
+            sql.RecorderCtrl.push_rows(leaf_rows([(1, "1")], true))
+            assert r.execute("{$field{n}}", "{}")?.contains(r#"[{"n":1}]"#)
+            assert last_statement().0.contains("#place")
+        }
+        let args = std.json.decode<std.json.Value>(r#"{"offset":100000}"#)?
+        sql.RecorderCtrl.push_rows(leaf_rows([(1, "")], false))
+        let _ = pg_page<LeafRow>(args, sql"TRUE", sql"ORDER BY t.part_id, t.n", false)?
+        assert !last_statement().0.contains("#place")
+    }
+}
+
+test "a key that is not unique falls back to the plain statement" {
+    let r = LeafGraph.pg_schema()?
+    provide { sql.Recorder(.Postgres), Leafy, LeafGraph.Routes, PgResolver } {
+        let gap = leaf_rows([(1, "1")], true)
+        gap.items[0].vals[1] = .Null
+        for wrong in [leaf_rows([(1, "1"), (2, "1")], true), leaf_rows([(1, "1"), (2, "2"), (3, "2")], true), gap] {
+            let before = statements().len()
+            sql.RecorderCtrl.push_rows(wrong)
+            sql.RecorderCtrl.push_rows(leaf_rows([(6, ""), (7, "")], false))
+            assert r.execute("{leaves(offset:3000){n}}", "{}")? == r#"{"data":{"leaves":[{"n":6},{"n":7}]}}"#
+            assert statements().len() == before + 2 && !last_statement().0.contains("#place")
+        }
+        // Other failures are not read twice.
+        let before = statements().len()
+        sql.RecorderCtrl.push_rows_err(.Connection)
+        assert r.execute("{leaves(offset:3000){n}}", "{}")?.contains("Database read failed")
+        assert statements().len() == before + 1
+    }
+}

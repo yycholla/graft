@@ -26,11 +26,12 @@ You need Blood on `PATH`, plus Clang and `wasm-ld`. `bun build.ts --page` reuses
 | [src/stalker.ts](src/stalker.ts) | Decides when the thing among the trees may move |
 | [src/night.ts](src/night.ts) | The shader that adds the moon and the flashlight, and prints the forest |
 | [engine/run.blood](engine/run.blood) | WebAssembly exports, called by [src/engine.ts](src/engine.ts) |
+| [src/load.ts](src/load.ts) | Retries the engine download, and hears about fonts that arrive late |
 | [src/limb.ts](src/limb.ts) | Grows the branches under highlights and tabs |
 | [src/query.ts](src/query.ts) | Edits the query when you click a branch or a field |
 | [src/demos.ts](src/demos.ts) | The queries on the page |
 
-`build.ts` runs the engine and prints its answers into `index.html`, so the page reads well without JavaScript. Without WebGL 2, a plain moon stands in for the forest. The fog stays still for readers who prefer reduced motion, and a button stills it for everyone else. The Blood code on the page is cut from `orchard.blood` and `ledger.blood` between `// [name]` markers, the schema is Graft's own SDL, and the status table comes from [CONFORMANCE.md](../CONFORMANCE.md).
+`build.ts` runs the engine and prints its answers into `index.html`, so the page reads well without JavaScript. The examples start as soon as the engine is ready, without waiting for fonts. If the engine cannot be downloaded in three tries, they keep the printed answers. Without WebGL 2, a plain moon stands in for the forest. The fog stays still for readers who prefer reduced motion, and a button stills it for everyone else. The Blood code on the page is cut from `orchard.blood` and `ledger.blood` between `// [name]` markers, the schema is Graft's own SDL, and the status table comes from [CONFORMANCE.md](../CONFORMANCE.md).
 
 After changing the Blood tests, run `blood run gdev.main -- ratchet` from the repository root.
 

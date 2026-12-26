@@ -1,0 +1,385 @@
+namespace graphed
+
+priv fn one_row(title: str) -> sql.Rows {
+    sql.Rows { columns: ["id", "title", "parentId"], items: [sql.Record { vals: [.Int(1), .Text(title.clone()), .Null] }] }
+}
+
+priv fn admitted(mut reads: Vec<OpenRead>, delivery: str, statement: str, params: Vec<sql.Val>) -> str {
+    match admit_read(mut reads, delivery, statement, params) {
+        .Full => "full",
+        .Follow { read } => "follow $read",
+        .Lead { read, after } => "lead $read after $after",
+    }
+}
+
+priv fn free_places(reads: Vec<OpenRead>) -> u64 {
+    let free: u64 = 0
+    for read in reads {
+        if read.id == 0 && read.statement == "" && read.params.is_empty() && read.rows.is_none() { free += 1 }
+    }
+    free
+}
+
+test "a subscriber joins only a read that has not started" {
+    let reads: Vec<OpenRead> = [OpenRead {}, OpenRead {}, OpenRead {}]
+    assert admitted(mut reads, "d", "S", [.Int(7)]) == "lead 3 after 0"
+    // The first read is already running, so the next two gather for another one.
+    assert admitted(mut reads, "d", "S", [.Int(7)]) == "lead 4 after 3"
+    assert admitted(mut reads, "d", "S", [.Int(7)]) == "follow 4"
+    assert end_read(mut reads[0], .Some(one_row("old"))) == 1
+    // The rows of the first read are not for anyone who came later.
+    assert leave_read(mut reads[0], false).is_none()
+    assert free_places(reads) == 2
+    reads[1].stage = .Running
+    assert admitted(mut reads, "d", "S", [.Int(7)]) == "lead 6 after 4"
+
+    assert end_read(mut reads[1], .Some(one_row("new"))) == 2
+    // A finished read is not kept for later subscribers either.
+    assert admitted(mut reads, "d", "S", [.Int(7)]) == "follow 6"
+    assert leave_read(mut reads[1], true) == .Some(one_row("new"))
+    assert leave_read(mut reads[1], false).is_none()
+    assert free_places(reads) == 2
+}
+
+test "only the same notification, statement and parameters share a read" {
+    let reads: Vec<OpenRead> = []
+    for _ in 0..12 { reads.push(OpenRead {}) }
+    let cases: Vec<(str, str, Vec<sql.Val>)> = [
+        ("d", "S", [.Int(7), .Real(0.0)]),
+        ("e", "S", [.Int(7), .Real(0.0)]),
+        ("d", "S ", [.Int(7), .Real(0.0)]),
+        ("d", "S", [.Int(8), .Real(0.0)]),
+        ("d", "S", [.Int(7), .Real(-0.0)]),
+        ("d", "S", [.Text("7"), .Real(0.0)]),
+        ("d", "S", [.Int(7)]),
+        ("d", "S", [.Int(7), .Real(0.0), .Null]),
+        ("d", "S", []),
+    ]
+    for (delivery, statement, params) in cases {
+        assert admitted(mut reads, delivery, statement, params).ends_with("after 0")
+    }
+    for other in ["f", "g", "h"] { let _ = admitted(mut reads, other, "S", []) }
+    assert admitted(mut reads, "y", "S", []) == "full"
+}
+
+test "a read that ends without a waiting subscriber leaves nothing behind" {
+    for rows in [Option<sql.Rows>.None, .Some(one_row("x"))] {
+        let reads: Vec<OpenRead> = [OpenRead {}]
+        assert admitted(mut reads, "d", "S", [.Int(7)]) == "lead 1 after 0"
+        assert end_read(mut reads[0], rows) == 0
+        assert free_places(reads) == 1
+        // One subscriber gives up, and another waits until the read has failed or ended.
+        assert admitted(mut reads, "d", "S", [.Int(7)]) == "lead 2 after 0"
+        reads[0].waiting = 2
+        assert leave_read(mut reads[0], true).is_none()
+        assert end_read(mut reads[0], rows) == 1
+        assert leave_read(mut reads[0], true) == rows
+        assert free_places(reads) == 1
+    }
+}
+
+// Lets a test see what subscribers would receive.
+priv layer LastPublished: graft.Topics {
+    let last: std.sync.Mutex<std.json.Value> = std.sync.Mutex.new<std.json.Value>(.Null)
+    fn publish(topic: str, value: std.json.Value) -> u64 {
+        last.with { mut v => { v = value.clone() } }
+        0
+    }
+    fn listen(topic: str) -> Option<u64> { .None }
+    fn next(stream: u64) -> graft.SourceEvent { .Value { value: last.with { v => v.clone() } } }
+    fn close(stream: u64) {}
+    fn interrupt() {}
+}
+
+priv fn passed_on(text: str) -> std.json.Value needs { graft.Topics } {
+    let _ = graft.Topics.publish("t", notice(text))
+    match graft.Topics.next(0) {
+        .Value { value } => value.clone(),
+        _ => .Null,
+    }
+}
+
+test "whoever writes a payload cannot choose its delivery" {
+    provide { std.sys.Random.Live, LastPublished, RowReads.Shared(RowReadLimits {}) } {
+        let forged = r#"{"delivery":"a","action":"UPDATED","delivery":"b","key":{"delivery":"c"}}"#
+        let first = std.json.encode(passed_on(forged))
+        let second = std.json.encode(passed_on(forged))
+        assert first != second
+        for text in [first, second] {
+            assert text.starts_with(r#"{"action":"UPDATED","key":{"delivery":"c"},"delivery":""#)
+            assert !text.contains(r#""a""#) && !text.contains(r#""b""#)
+            assert text.len() == r#"{"action":"UPDATED","key":{"delivery":"c"},"delivery":""}"#.len() + 32
+        }
+        for other in ["7", "[1]", "null"] { assert std.json.encode(passed_on(other)) == other }
+    }
+}
+
+// Runs in a task, because native tests wait only on real threads.
+priv fn one_place() needs { RowReads } {
+    assert RowReads.join("", "S", []) is .Alone
+    let .Lead { read } = RowReads.join("d", "S", []) else {
+        assert false
+        return
+    }
+    assert RowReads.join("e", "S", []) is .Alone
+    RowReads.finish(read, .None)
+    RowReads.finish(read, .None)
+    RowReads.finish(0, .None)
+    assert RowReads.join("e", "S", []) is .Lead { .. }
+}
+
+priv fn no_place() needs { RowReads } {
+    assert RowReads.join("d", "S", []) is .Alone
+    RowReads.finish(1, .None)
+}
+
+test "a notification without a delivery is never shared, and places can run out" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Random.Fixed, LastPublished, RowReads.Shared(RowReadLimits { reads: 1, wait_ms: 1 }) } {
+        scope {
+            let task = fork { one_place() }
+            std.tasks.Task.join_ok(move task)
+        }
+    }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Random.Fixed, LastPublished, RowReads.Shared(RowReadLimits { reads: 0 }) } {
+        scope {
+            let task = fork { no_place() }
+            std.tasks.Task.join_ok(move task)
+        }
+    }
+}
+
+// The row of memo 1. Each statement reads it at once and answers a while later.
+@derive(Copy)
+priv struct Book {
+    priv version: u64 = 0,
+    priv secret: bool = false,
+    priv reads: u64 = 0,
+    // This read fails, counted from one. All fail for the highest number.
+    priv broken: u64 = 0,
+}
+
+// Shows the tenant in the title, so that a row of the wrong scope is noticed.
+// Tenant 9 sees no rows.
+priv layer SlowBook(book: std.sync.Mutex<Book>): sql.Db needs { sql.Db } {
+    fn run(scope: sql.TxScope, kind: sql.BatchKind, statement: str, params: [sql.Val], stmt: u64) -> sql.BatchOut fails { sql.Error } {
+        let tenant = params[1].as_i64() ?? 0
+        let (title, ok) = book.with { mut b => {
+            b.reads += 1
+            let mark = if b.secret { "secret" } else { "v" }
+            ("$mark${b.version} for $tenant", b.broken != b.reads && b.broken != std.u64.MAX)
+        } }
+        let pause = std.sync.Semaphore.new(0)
+        let _ = pause.acquire_timeout(1, std.time.nanos(30_000_000))
+        if !ok { fail .Connection }
+        if tenant == 9 { return .Rows { rows: sql.Rows { columns: ["id", "title", "parentId"], items: [] } } }
+        .Rows { rows: one_row(title) }
+    }
+    ..
+}
+
+@derive(Copy)
+priv struct Follower {
+    priv tenant: i64 = 7,
+    priv secrets: bool = true,
+    priv titles: bool = true,
+    // Leaves after this many events.
+    priv events: u64 = 1,
+}
+
+// Everyone listens to the same topic, so only the rows differ.
+priv layer FollowerPolicy(me: Follower): graft.Access, SqlAccess, SqlWatch {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { me.titles || field != "title" }
+    fn visible(model: str, row: std.json.Value) -> bool {
+        let .Ok(.Str { value: title }) = try row.get("title") else { return true }
+        me.secrets || !title.starts_with("secret")
+    }
+    fn rows(model: str) -> RowScope {
+        let tenant = me.tenant
+        .Where { predicate: sql"t.tenant_id = $tenant" }
+    }
+    fn topic(model: str) -> Option<str> { .Some("memos") }
+}
+
+// Subscribes on a thread of its own and returns what it heard.
+priv fn hear(me: Follower, book: std.sync.Mutex<Book>, ready: std.sync.Semaphore) -> Vec<str> needs { graft.Topics, RowReads } {
+    let heard: Vec<str> = []
+    let .Ok(r) = try MemoGraph.pg_schema() else { return heard }
+    provide { sql.Recorder(.Postgres), SlowBook(book), FollowerPolicy(me), MemoGraph.Routes, PgResolver, MemoGraph.SharedStreams } {
+        let .Ok(s) = try r.subscribe("subscription{memoChanged{action row{title}}}", .None, "{}") else { return heard }
+        ready.release(1)
+        // Each quiet turn takes 10 ms, so this ends if an event never comes.
+        let quiet: u64 = 0
+        while heard.len() < me.events && quiet < 200 {
+            let event = told(s.next())
+            if event == "waiting" { quiet += 1 } else { heard.push(event.clone()) }
+            if event == "interrupted" { break }
+        }
+        s.cancel()
+    }
+    heard
+}
+
+@derive(Copy)
+priv enum Step {
+    Update,
+    Delete,
+    // Many updates. Some come at once, and some during a read.
+    Often,
+    // Give everyone time to read, and then make the row public.
+    Reveal,
+}
+
+priv fn play(steps: Vec<Step>, book: std.sync.Mutex<Book>) needs { graft.Topics } {
+    let pause = std.sync.Semaphore.new(0)
+    for step in steps {
+        match step {
+            .Update => change(book, "UPDATED"),
+            .Delete => change(book, "DELETED"),
+            .Often => {
+                for i in 0..12 {
+                    change(book, "UPDATED")
+                    if i % 3 == 0 { let _ = pause.acquire_timeout(1, std.time.nanos(20_000_000)) }
+                }
+            },
+            .Reveal => {
+                let _ = pause.acquire_timeout(1, std.time.nanos(600_000_000))
+                book.with { mut b => { b.secret = false } }
+            },
+        }
+    }
+}
+
+// Plays the steps once all readers listen.
+priv fn hear_all(readers: Vec<Follower>, book: std.sync.Mutex<Book>, steps: Vec<Step>) -> Vec<Vec<str>> needs { graft.Topics, RowReads, std.tasks.Tasks } {
+    let ready = std.sync.Semaphore.new(0)
+    let out: Vec<Vec<str>> = []
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<Vec<str>, std.tasks.NoError>>()
+        for i in 0..readers.len() {
+            let task = fork { hear(readers[i], book, ready) }
+            tasks.push_linear(move task)
+        }
+        ready.acquire(readers.len())
+        play(steps, book)
+        for task in move tasks { out.push(std.tasks.Task.join_ok(move task)) }
+    }
+    out
+}
+
+priv fn change(book: std.sync.Mutex<Book>, action: str) needs { graft.Topics } {
+    book.with { mut b => { b.version += 1 } }
+    let _ = graft.Topics.publish("memos", notice("{\"action\":\"$action\",\"key\":{\"memo_id\":1}}"))
+}
+
+priv fn update_event(title: str) -> str { "{\"data\":{\"memoChanged\":{\"action\":\"UPDATED\",\"row\":{\"title\":\"$title\"}}}}" }
+
+priv const PLACES: graft.TopicLimits = graft.TopicLimits { subscribers: 8, wait_ms: 10 }
+
+test "subscribers with the same policy share a read" {
+    let fewest: u64 = 6
+    for _ in 0..5 {
+        let book = std.sync.Mutex.new(Book {})
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Random.Live, graft.Topics.Memory(PLACES), RowReads.Shared(RowReadLimits {}) } {
+            for heard in hear_all(Vec.filled<Follower>(6, Follower {}), book, [.Update]) {
+                assert heard == [update_event("v1 for 7")]
+            }
+        }
+        fewest = std.num.min<u64>(fewest, std.sync.Mutex.into_inner(move book).reads)
+    }
+    // Usually two: the first subscriber alone, and then everyone who came during its read.
+    assert fewest <= 3
+}
+
+test "subscribers with different scopes never share a read" {
+    let book = std.sync.Mutex.new(Book {})
+    let readers: Vec<Follower> = [Follower {}, Follower { tenant: 8 }, Follower { tenant: 9 }, Follower { tenant: 10 }]
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Random.Live, graft.Topics.Memory(PLACES), RowReads.Shared(RowReadLimits {}) } {
+        let heard = hear_all(readers, book, [.Update])
+        assert heard == [[update_event("v1 for 7")], [update_event("v1 for 8")], [], [update_event("v1 for 10")]]
+    }
+    assert std.sync.Mutex.into_inner(move book).reads == 4
+}
+
+// Event number n was caused by version n, so it must show that version or a later one.
+priv fn never_older(heard: Vec<str>) -> bool {
+    for i in 0..heard.len() {
+        let fresh = false
+        for version in i + 1..=12 { if heard[i] == update_event("v$version for 7") { fresh = true } }
+        if !fresh { return false }
+    }
+    true
+}
+
+test "quick updates of one row each deliver a row that is fresh enough" {
+    let readers = Vec.filled<Follower>(6, Follower { events: 12 })
+    // One subscriber leaves while the others go on.
+    readers[0].events = 3
+    // With fixed bytes every notification has the same delivery. Even then
+    // nobody may get a row that was read before its notification.
+    for fixed in [false, true] {
+        let book = std.sync.Mutex.new(Book {})
+        let heard = if fixed {
+            provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Random.Fixed, graft.Topics.Memory(PLACES), RowReads.Shared(RowReadLimits {}) } {
+                hear_all(readers, book, [.Often])
+            }
+        } else {
+            provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Random.Live, graft.Topics.Memory(PLACES), RowReads.Shared(RowReadLimits {}) } {
+                hear_all(readers, book, [.Often])
+            }
+        }
+        for i in 0..readers.len() {
+            assert heard[i].len() == readers[i].events
+            assert never_older(heard[i])
+        }
+        let _ = std.sync.Mutex.into_inner(move book)
+    }
+}
+
+test "sharers of a deleted row learn only that it is gone" {
+    let book = std.sync.Mutex.new(Book {})
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Random.Live, graft.Topics.Memory(PLACES), RowReads.Shared(RowReadLimits {}) } {
+        for heard in hear_all(Vec.filled<Follower>(5, Follower {}), book, [.Delete]) {
+            assert heard == [r#"{"data":{"memoChanged":{"action":"DELETED","row":null}}}"#]
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move book)
+}
+
+test "a failed read interrupts only its own subscriber" {
+    // The second read is the one that others wait for.
+    let cases: Vec<(u64, u64)> = [(1, 1), (2, 1), (std.u64.MAX, 6)]
+    for (broken, lost) in cases {
+        let book = std.sync.Mutex.new(Book { broken })
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Random.Live, graft.Topics.Memory(PLACES), RowReads.Shared(RowReadLimits {}) } {
+            let interrupted: u64 = 0
+            for heard in hear_all(Vec.filled<Follower>(6, Follower {}), book, [.Update]) {
+                if heard == ["interrupted"] { interrupted += 1 } else { assert heard == [update_event("v1 for 7")] }
+            }
+            assert interrupted == lost
+        }
+        let _ = std.sync.Mutex.into_inner(move book)
+    }
+}
+
+test "subscribers that cannot wait long enough read for themselves" {
+    let book = std.sync.Mutex.new(Book {})
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Random.Live, graft.Topics.Memory(PLACES), RowReads.Shared(RowReadLimits { wait_ms: 2 }) } {
+        for heard in hear_all(Vec.filled<Follower>(6, Follower { events: 12 }), book, [.Often]) {
+            assert heard.len() == 12 && never_older(heard)
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move book)
+}
+
+test "access is asked for every sharer" {
+    let book = std.sync.Mutex.new(Book { secret: true })
+    let readers: Vec<Follower> = [Follower { events: 2 }, Follower { secrets: false }, Follower { titles: false }, Follower { events: 2 }, Follower { events: 2 }]
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Random.Live, graft.Topics.Memory(PLACES), RowReads.Shared(RowReadLimits {}) } {
+        let heard = hear_all(readers, book, [.Update, .Reveal, .Update])
+        for i in [0u64, 3, 4] { assert heard[i] == [update_event("secret1 for 7"), update_event("v2 for 7")] }
+        assert heard[1] == [update_event("v2 for 7")]
+        assert heard[2].len() == 1 && heard[2][0].contains("Forbidden") && !heard[2][0].contains("secret1")
+    }
+    let _ = std.sync.Mutex.into_inner(move book)
+}

@@ -460,6 +460,7 @@ graphed.a change that the subscriber may not see gives no event
 graphed.a column names each period once
 graphed.a declared type must be the exact type of the column
 graphed.a denied model has nothing to count
+graphed.a failed read interrupts only its own subscriber
 graphed.a failed read or a lost connection interrupts the stream
 graphed.a foreign table can be read but not merged into
 graphed.a generated graph publishes enum documentation
@@ -467,6 +468,7 @@ graphed.a hard delete gives no event because no policy can be checked
 graphed.a matching database gives no problems in four bound statements
 graphed.a missing table is reported once and hides nothing else
 graphed.a not-null domain matters only to a create without a default
+graphed.a notification without a delivery is never shared, and places can run out
 graphed.a number that JSON cannot hold is a field error and not null
 graphed.a page accepts every cursor that it hands out
 graphed.a plain relationship list hands out a bounded number of rows
@@ -474,6 +476,7 @@ graphed.a policy borrows the row without its children
 graphed.a policy sees null when the row is missing
 graphed.a policy without a topic refuses the subscription
 graphed.a range on a declared timestamptz binds the time itself
+graphed.a read that ends without a waiting subscriber leaves nothing behind
 graphed.a refused column fails only where a query selects it
 graphed.a related row without a parent is an error
 graphed.a relationship finds a uuid in any spelling
@@ -482,12 +485,14 @@ graphed.a single relationship needs a unique key
 graphed.a soft delete needs a column that can hold a time
 graphed.a sorted column needs an order and not only equality
 graphed.a stream id that leaves no room for the field is refused
+graphed.a subscriber joins only a read that has not started
 graphed.a total binds its filter and applies the policy and soft delete
 graphed.a trigger may supply what a create omits
 graphed.a uuid relationship needs parent keys that can be a uuid
 graphed.a watched model adds a subscription root and a change type
 graphed.a watched model needs a key
 graphed.a wider unique index does not make the key unique
+graphed.access is asked for every sharer
 graphed.aggregates describe only columns that opted in
 graphed.aliases and merged selections share reads and escape text
 graphed.aliases of one aggregate share a statement with all their values
@@ -547,6 +552,7 @@ graphed.no parent rows skip the child lookup
 graphed.numbers that JSON cannot hold are field errors
 graphed.one statement reads a page for every parent
 graphed.one statement serves every parent
+graphed.only the same notification, statement and parameters share a read
 graphed.operation selection precedes SQL and isolates relationship reads
 graphed.opted-in columns get filter and order types
 graphed.page aliases authorize only selected parents and skip empty relationship reads
@@ -559,6 +565,7 @@ graphed.pg.a server that never answers LISTEN counts as lost
 graphed.pg.only objects with a topic are forwarded
 graphed.plain relationship lists accept a limit
 graphed.postgres resolver keeps driver failures private
+graphed.quick updates of one row each deliver a row that is fresh enough
 graphed.refused aggregates never reach SQL
 graphed.refused arguments never reach SQL
 graphed.refused relationship filters never reach SQL
@@ -574,10 +581,14 @@ graphed.scope cannot be widened by an OR filter or empty policy
 graphed.selecting more fields does not copy every row again
 graphed.service batches SQL and never emits hidden join keys
 graphed.shared root batches preserve public policy rows and enforce child field denial
+graphed.sharers of a deleted row learn only that it is gone
 graphed.sharing the described models keeps every input and their order
 graphed.single object requires exactly one row
 graphed.skipped root and relationship fragments avoid database work
 graphed.statements are reported with their field, rows, transaction and failure
+graphed.subscribers that cannot wait long enough read for themselves
+graphed.subscribers with different scopes never share a read
+graphed.subscribers with the same policy share a read
 graphed.text keys need one spelling
 graphed.the policy decides about the graph's own filter
 graphed.the utc format keeps an infinite timestamp as text
@@ -589,6 +600,7 @@ graphed.update and delete stay inside the read scope
 graphed.update keeps omitted columns and rejects null for required ones
 graphed.updates and deletes by filter count, check and change in one statement
 graphed.views have no indexes or not-null columns to compare
+graphed.whoever writes a payload cannot choose its delivery
 graphed.write policy denies before SQL and scopes both row versions
 graphed.write registration requires keys, allowlists and a separate root
 notes.a member over the limit cannot store queries

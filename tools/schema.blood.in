@@ -252,7 +252,7 @@ test "live generated statements work beside a not-null domain" {
             for title in ["F", "G"] {
                 assert r.execute("mutation {putParcel(input:{id:\"2\",title:\"$title\"}){title code}}", "{}")? == "{\"data\":{\"putParcel\":{\"title\":\"$title\",\"code\":\"x\"}}}"
             }
-            provide { sql.ReadOnly } {
+            provide { sql.ReadOnly, RowReads.Each } {
                 let notice = std.json.decode<std.json.Value>(r#"{"action":"UPDATED","key":{"id":2}}"#)?
                 assert read_change<ParcelRow>(notice)?.is_some()
             }

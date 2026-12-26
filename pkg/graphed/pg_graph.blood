@@ -27,12 +27,12 @@ pub struct PgGraphAttrs {
     pub aggregate: bool = false,
 }
 
-@deriver(graphed.derive_graph, attrs: graphed.PgGraphAttrs, outputs: ["default", "layer {T}.Routes", "layer {T}.Streams"], uses: [
+@deriver(graphed.derive_graph, attrs: graphed.PgGraphAttrs, outputs: ["default", "layer {T}.Routes", "layer {T}.Streams", "layer {T}.SharedStreams"], uses: [
     graphed.pg_route, graphed.register_graph_with_root, graphed.load_route, graft.properties, graphed.PgRoutes, sql.Db, graphed.PgGraphAttrs, graphed.SqlAccess, graphed.register_graph_with_leaves,
     graphed.write_route, graphed.SqlWrite,
     graft.EventSource, graphed.open_watch, graphed.next_change, graphed.close_watch, graft.Topics, graphed.SqlWatch, graft.Access, graphed.unknown_watch, graphed.no_change,
     graphed.count_route, graphed.pages_of, graphed.pg_edge, graphed.aggregate_route,
-    graphed.broad_route,
+    graphed.broad_route, graphed.next_shared_change, graphed.RowReads,
 ])
 pub trait PgGraph {
     fn pg_schema() -> graft.Registry fails { graft.SchemaError }
@@ -87,6 +87,7 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let stream = std.meta.param(mut b, 0)
     let open: std.meta.Expr = quote { $(s.uses[18])($opened) }
     let next: std.meta.Expr = quote { $(s.uses[19])($stream) }
+    let shared: std.meta.Expr = quote { $(s.uses[19])($stream) }
     for f in fields {
         let a = f.attrs
         for attr in a {
@@ -108,6 +109,7 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
             routes.push(route)
             open = quote { if $opened == $label { $(s.uses[12])::<$(f.ty)>($watches, $total) } else { $open } }
             next = quote { if $stream % $total == $watches { $(s.uses[13])::<$(f.ty)>($stream, $total, $label) } else { $next } }
+            shared = quote { if $stream % $total == $watches { $(s.uses[25])::<$(f.ty)>($stream, $total, $label) } else { $shared } }
             watches += 1
             continue
         }
@@ -215,6 +217,8 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         feeds = [db, access]
         for i in 15..18 { feeds.push(std.meta.named_ty(mut b, s.uses[i])) }
     }
+    let sharing = feeds.clone()
+    if total > 0 { sharing.push(std.meta.named_ty(mut b, s.uses[26])) }
     std.meta.items(b, [
         .Impl { trait_def: s.trait_def, self_type: model, fns: [
             std.meta.ImplFn { name: "pg_schema", overflow: .Default, body: schema },
@@ -228,6 +232,12 @@ priv fn graph_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         .Layer { name: "${info.name}.Streams", params: [], needs: feeds, target: .Some(s.uses[11]), ops: [
             std.meta.ImplFn { name: "open", overflow: .Default, body: open },
             std.meta.ImplFn { name: "next", overflow: .Default, body: next },
+            std.meta.ImplFn { name: "close", overflow: .Default, body: close },
+        ] },
+        // Like `Streams`, but subscribers can share reads through `RowReads`.
+        .Layer { name: "${info.name}.SharedStreams", params: [], needs: sharing, target: .Some(s.uses[11]), ops: [
+            std.meta.ImplFn { name: "open", overflow: .Default, body: open },
+            std.meta.ImplFn { name: "next", overflow: .Default, body: shared },
             std.meta.ImplFn { name: "close", overflow: .Default, body: close },
         ] },
     ])

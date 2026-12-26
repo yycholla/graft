@@ -71,3 +71,48 @@ test "ink reaches the bottom left of a tall tree" {
     for y in 7800..7990 { if ink[(y * 16 + 8) * 4] > 100 { bright = true } }
     assert bright
 }
+
+test "only an edit that shows on the tree changes its arrangement" {
+    let b = Book.new(sample_schema())
+    let text = "{ notes { items { title } } }"
+    let old = schema_grove(b, Draft { query: text.clone() }, "query", "", 700.0, 600.0, 200.0)
+    // Spaces, and a field below the ones that show.
+    for same in [text.clone(), "{ notes  { items { title } } }", "{ notes { items { titl } } }", "{ notes { items { title body } } }"] {
+        assert schema_grove(b, Draft { query: same.clone() }, "query", "", 700.0, 600.0, 200.0) == old
+    }
+    for other in ["{ notes { item { title } } }", "{ notes { items { title } totalCount } }", "{ notes { items { title } } members { id } }", ""] {
+        assert schema_grove(b, Draft { query: other.clone() }, "query", "", 700.0, 600.0, 200.0) != old
+    }
+    let d = Draft { query: text.clone() }
+    assert schema_grove(b, d, "query", "notes", 700.0, 600.0, 200.0) != old
+    assert schema_grove(b, d, "mutation", "", 700.0, 600.0, 200.0) != old
+    assert schema_grove(b, d, "query", "", 701.0, 600.0, 200.0) != old
+    assert schema_grove(b, d, "query", "", 700.0, 601.0, 200.0) != old
+    let wider = sample_schema()
+    wider.objects[0].fields[1].deprecated = .Some("Use notes")
+    assert schema_grove(Book.new(wider), d, "query", "", 700.0, 600.0, 200.0) != old
+}
+
+test "everything that is drawn or labelled counts as a change" {
+    let old = schema_grove(Book.new(sample_schema()), Draft {}, "query", "", 700.0, 600.0, 200.0)
+    let all: Vec<Grove> = Vec.filled<Grove>(9, old.clone())
+    all[0].branches[1].path = "query:other"
+    all[1].branches[1].label = "other"
+    all[2].branches[1].detail = "Other"
+    all[3].branches[1].kind = .Cut
+    all[4].branches[1].red = true
+    all[5].branches[1].deep = false
+    all[6].branches[1].deprecated = true
+    all[7].branches[1].shape.y1 += 0.5
+    all[8].hidden = 1
+    for g in all { assert g != old }
+    assert old.clone() == old
+}
+
+priv fn grown(t: str) -> Grove fails { std.json.Bad } { response_grove(std.json.decode<std.json.Value>(t)?, 500.0, 500.0, 100.0) }
+
+test "equal answers grow equal trees" {
+    let old = grown("{\"a\":1,\"b\":null}")?
+    assert grown("{ \"a\": 1, \"b\": null }")? == old
+    for other in ["{\"a\":2,\"b\":null}", "{\"a\":1,\"b\":0}", "{\"a\":1,\"c\":null}"] { assert grown(other)? != old }
+}

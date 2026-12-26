@@ -29,8 +29,8 @@ priv fn fit(mut s: Stage, size: ui.Size, now: u64, still: bool) {
         let key = "${s.desk.keyword} ${s.desk.perch} $w $h ${s.desk.query.text}"
         if key != s.crown.key {
             let reach = std.num.max(40.0, std.num.min(w * 0.3, w / 2.0 - 230.0))
-            turn(mut s.crown, key, graft.explorer.schema_grove(b, s.desk.draft(), s.desk.keyword, s.desk.perch, w, h, reach), w, h, now, still)
-            s.hover = .None
+            let grove = graft.explorer.schema_grove(b, s.desk.draft(), s.desk.keyword, s.desk.perch, w, h, reach)
+            if turn(mut s.crown, key, grove, w, h, now, still) { s.hover = .None }
         }
     }
     if s.desk.mode is .Workbench && s.desk.reply_tab is .Tree && s.desk.answer is .Some(a) {
@@ -39,7 +39,7 @@ priv fn fit(mut s: Stage, size: ui.Size, now: u64, still: bool) {
         let key = "${a.id} $w $h"
         if key != s.answer.key {
             let reach = std.num.max(40.0, std.num.min(w * 0.26, w / 2.0 - 150.0))
-            turn(mut s.answer, key, graft.explorer.response_grove(s.desk.data, w, h, reach), w, h, now, still)
+            let _ = turn(mut s.answer, key, graft.explorer.response_grove(s.desk.data, w, h, reach), w, h, now, still)
         }
     }
 }

@@ -1,0 +1,353 @@
+namespace graft.http
+
+@derive(graft.Arguments)
+priv struct Topic { pub room: str }
+
+@derive(graft.Arguments)
+priv struct Note {
+    pub room: str,
+    pub text: str,
+}
+
+@derive(graft.Query)
+priv service Club {
+    fn who() -> str
+    @graft.mutation
+    fn say(input: Note) -> Option<i32>
+    @graft.subscription(name: "said")
+    fn listen(input: Topic) -> Result<graft.Stream<str>, str>
+}
+
+// "bye" ends a stream, "cut" interrupts it, and "+" makes a large event.
+priv layer Club.Live(user: str): Club, graft.EventFeed needs { graft.Topics } {
+    fn who() -> str { user.clone() }
+    fn say(input: Note) -> Option<i32> { .Some(graft.Topics.publish(input.room, graft.event("said", input.text)).to_i32()) }
+    fn listen(input: Topic) -> Result<graft.Stream<str>, str> {
+        if input.room == "closed" { return .Err("The room is closed") }
+        let .Some(id) = graft.Topics.listen(input.room) else { return .Err("The room is full") }
+        .Ok(graft.Stream { id })
+    }
+    fn next(stream: u64) -> graft.SourceEvent {
+        match graft.Topics.next(stream) {
+            .Value { value } => {
+                let line = std.json.encode(value)
+                if line == r#"{"said":"bye"}"# { return .Done }
+                if line == r#"{"said":"cut"}"# { return .Interrupted }
+                if line.starts_with(r#"{"said":"+"#) { return .Value { value: graft.event("said", "z".repeat(BIG)) } }
+                .Value { value: value.clone() }
+            },
+            .Failed { fault } => .Failed { fault: fault.clone() },
+            .Waiting => .Waiting,
+            .Done => .Done,
+            .Interrupted => .Interrupted,
+        }
+    }
+    fn close(stream: u64) { graft.Topics.close(stream) }
+}
+
+// The same handler serves HTTP and WebSockets.
+priv layer Porter: http.WorkerHandler, StreamHandler needs { graft.Topics, Streams } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let .Ok(r) = try Club.schema() else { return .Abort }
+        let user = req.bearer() ?? ""
+        if user == "" { return .Reply(http.Response.status(401)) }
+        if start(r, meta, req) is .Some(outcome) { return outcome }
+        provide { graft.Unrestricted, Club.Live(user), Club.Routes } { .Reply(respond(r, req)) }
+    }
+    fn stream(meta: http.RequestMeta, req: http.Request, out: EventStream) {
+        let .Ok(r) = try Club.schema() else { return }
+        provide { graft.Unrestricted, Club.Live(req.bearer() ?? ""), Club.Routes, Club.Streams } { stream(r, req, out) }
+    }
+}
+
+priv const SECOND_NS: u64 = 1_000_000_000
+
+priv fn dial(port: u16, headers: Vec<(str, str)>) -> http.WsConn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { http.WsConnError }
+{
+    let config = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 5000 }
+    http.WsConn.connect("ws://127.0.0.1:$port/socket", headers, .Some(SUBPROTOCOL), config)?
+}
+
+// The next message, or how the server closed the socket. Pings are left out.
+priv fn heard(mut c: http.WsConn) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { http.WsConnError } {
+    loop {
+        let .Some(event) = c.next_event(std.sys.Clock.now() + 5 * SECOND_NS)? else { return "over" }
+        match event {
+            .Message(.Text(text)) => return text.clone(),
+            .Closed(.Clean(.Status { code, reason })) => return "$code $reason",
+            .Closed(_) => return "gone",
+            _ => continue,
+        }
+    }
+}
+
+priv fn put(mut c: http.WsConn, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { http.WsConnError } {
+    c.send_text(text, std.sys.Clock.now() + 5 * SECOND_NS)?
+}
+
+priv const HELLO_ADA: str = r#"{"type":"connection_init","payload":{"Authorization":"Bearer ada"}}"#
+priv const ACK: str = r#"{"type":"connection_ack"}"#
+
+priv fn asks(id: str, query: str) -> str { "{\"id\":\"$id\",\"type\":\"subscribe\",\"payload\":{\"query\":${std.json.encode(query)}}}" }
+priv fn next_of(id: str, data: str) -> str { "{\"id\":\"$id\",\"type\":\"next\",\"payload\":{\"data\":$data}}" }
+priv fn end_of(id: str) -> str { "{\"id\":\"$id\",\"type\":\"complete\"}" }
+priv fn listens(id: str, room: str) -> str { asks(id, "subscription{said(room:\"$room\")}") }
+priv fn says(id: str, room: str, text: str) -> str { asks(id, "mutation{say(room:\"$room\",text:\"$text\")}") }
+
+// Says something until as many streams as wanted have heard it.
+priv fn say_until(mut c: http.WsConn, room: str, text: str, wanted: u64) -> bool
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { http.WsConnError }
+{
+    let limit = std.sys.Clock.now() + 5 * SECOND_NS
+    while std.sys.Clock.now() < limit {
+        put(mut c, says("s", room, text))?
+        let answer = heard(mut c)?
+        if heard(mut c)? != end_of("s") { return false }
+        if answer == next_of("s", "{\"say\":$wanted}") { return true }
+        std.tasks.sleep(std.time.millis(5)) ?? ()
+    }
+    false
+}
+
+priv fn listen_and_leave(port: u16, mut speaker: http.WsConn) -> bool
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { http.WsConnError }
+{
+    let c = dial(port, [])?
+    defer c.abort()
+    put(mut c, HELLO_ADA)?
+    put(mut c, listens("x", "hall"))?
+    say_until(mut speaker, "hall", "hello", 1)?
+}
+
+priv fn converse(port: u16) -> str
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { http.WsConnError }
+{
+    let a = dial(port, [])?
+    defer a.abort()
+    let b = dial(port, [])?
+    defer b.abort()
+    for each in [HELLO_ADA] {
+        put(mut a, each)?
+        put(mut b, each)?
+    }
+    if heard(mut a)? != ACK || heard(mut b)? != ACK { return "ack" }
+    put(mut a, r#"{"type":"ping"}"#)?
+    if heard(mut a)? != r#"{"type":"pong"}"# { return "pong" }
+    put(mut a, asks("q", "{who}"))?
+    if heard(mut a)? != next_of("q", r#"{"who":"ada"}"#) || heard(mut a)? != end_of("q") { return "query" }
+
+    // Two streams and a mutation on one socket.
+    put(mut a, listens("x", "hall"))?
+    put(mut a, listens("y", "yard"))?
+    if !say_until(mut b, "hall", "one", 1)? { return "nobody in the hall" }
+    if heard(mut a)? != next_of("x", r#"{"said":"one"}"#) { return "first event" }
+    if !say_until(mut b, "yard", "two", 1)? { return "nobody in the yard" }
+    if heard(mut a)? != next_of("y", r#"{"said":"two"}"#) { return "second stream" }
+    // An event that is larger than every buffer on the way.
+    if !say_until(mut b, "hall", "+", 1)? { return "large event" }
+    if heard(mut a)?.len() != BIG + next_of("x", r#"{"said":""}"#).len() { return "large event was cut" }
+
+    // The client ends one, and the source ends the other.
+    put(mut a, end_of("x"))?
+    if !say_until(mut b, "hall", "gone", 0)? { return "the source stayed open" }
+    if !say_until(mut b, "yard", "bye", 1)? || heard(mut a)? != end_of("y") { return "complete" }
+    // The name is free again.
+    put(mut a, listens("x", "closed"))?
+    if heard(mut a)? != r#"{"id":"x","type":"error","payload":[{"message":"The room is closed","locations":[{"line":1,"column":14}],"extensions":{"code":"APPLICATION_ERROR"}}]}"# { return "refused stream" }
+    put(mut a, asks("x", "{nothing}"))?
+    if !heard(mut a)?.starts_with(r#"{"id":"x","type":"error","payload":[{"message":"#) { return "invalid query" }
+
+    // Leaving closes the sources.
+    if !listen_and_leave(port, mut b)? { return "nobody came in" }
+    if !say_until(mut b, "hall", "gone", 0)? { return "the source outlived its client" }
+
+    // The interruption of a stream closes the socket, so that the client subscribes again.
+    let d = dial(port, [])?
+    defer d.abort()
+    put(mut d, HELLO_ADA)?
+    put(mut d, listens("x", "hall"))?
+    if !say_until(mut b, "hall", "cut", 1)? { return "nobody to interrupt" }
+    if heard(mut d)? != ACK || heard(mut d)? != "1012 Subscription interrupted" { return "interrupted" }
+    "ok"
+}
+
+priv fn misbehave(port: u16) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { http.WsConnError }
+{
+    let twice = listens("x", "hall")
+    let cases: Vec<(Vec<str>, str)> = [
+        ([asks("q", "{who}")], "4401 Unauthorized"),
+        ([HELLO_ADA, HELLO_ADA], "4429 Too many initialisation requests"),
+        ([HELLO_ADA, twice.clone(), twice], "4409 Subscriber for x already exists"),
+        ([HELLO_ADA, r#"{"type":"start"}"#], "4400 Invalid message"),
+        ([HELLO_ADA, r#"{"id":"","type":"subscribe","payload":{}}"#], "4400 Invalid message"),
+        ([HELLO_ADA, r#"{"id":"x","type":"subscribe","payload":7}"#], "4400 Invalid message"),
+        (["{"], "4400 Invalid message"),
+        ([r#"{"type":"connection_init","payload":{"authorization":"Bearer a\r\nX: y"}}"#], "4400 Invalid Authorization"),
+        (["x".repeat(5000)], "1009 Message too big"),
+        // Nobody signed in, which only the handler can know.
+        ([r#"{"type":"connection_init"}"#, asks("q", "{who}")], "4401 Unauthorized"),
+        ([], "4408 Connection initialisation timeout"),
+    ]
+    for (messages, wanted) in cases {
+        let c = dial(port, [])?
+        defer c.abort()
+        for text in messages { put(mut c, text)? }
+        let last = heard(mut c)?
+        if last == ACK { last = heard(mut c)? }
+        if last != wanted { return "$last instead of $wanted" }
+    }
+    // Headers of the opening request count too, and more operations than allowed are refused one by one.
+    let c = dial(port, [("Authorization", "Bearer lin")])?
+    defer c.abort()
+    put(mut c, r#"{"type":"connection_init"}"#)?
+    if heard(mut c)? != ACK { return "ack" }
+    put(mut c, asks("q", "{who}"))?
+    if heard(mut c)? != next_of("q", r#"{"who":"lin"}"#) || heard(mut c)? != end_of("q") { return "header" }
+    for i in 0..3 { put(mut c, listens("$i", "hall"))? }
+    if heard(mut c)? != r#"{"id":"2","type":"error","payload":[{"message":"At most 2 operations can run on one connection","extensions":{"code":"LIMIT_EXCEEDED"}}]}"# { return "too many" }
+    "ok"
+}
+
+priv fn greeted(port: u16, headers: str) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET /socket HTTP/1.1\r\nHost: local:80\r\n$headers\r\n")?
+    let out = std.bytes.Bytes.new()
+    while !holds(out, 0, "\r\n\r\n") { if std.sys.Net.recv_upto(fd, mut out, 4096)? == 0 { break } }
+    let text = out.to_str()?
+    text[0..text.find("\r\n") ?? 0].clone()
+}
+
+priv const OPENING: str = "Connection: keep-alive, Upgrade\r\nUpgrade: WebSocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+priv const SPOKEN: str = "Sec-WebSocket-Protocol: graphql-ws, graphql-transport-ws\r\n"
+
+priv fn knock(port: u16) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    for (headers, wanted) in [
+        ("", "426"), (OPENING, "400"), ("${OPENING}Sec-WebSocket-Protocol: graphql-ws\r\n", "400"),
+        ("$OPENING$SPOKEN", "101"), ("$OPENING${SPOKEN}Origin: http://LOCAL:80\r\n", "101"), ("$OPENING${SPOKEN}Origin: https://app.example.com\r\n", "101"),
+        ("$OPENING${SPOKEN}Origin: https://evil.example\r\n", "403"), ("$OPENING${SPOKEN}Origin: null\r\n", "403"),
+        ("${OPENING.replace("13", "8")}$SPOKEN", "400"), ("${OPENING.replace("dGhl", "")}$SPOKEN", "400"),
+    ] {
+        let line = greeted(port, headers)?
+        if !line.starts_with("HTTP/1.1 $wanted") { return "$headers: $line" }
+    }
+    "ok"
+}
+
+// What the next client gets.
+priv fn take_last_place(port: u16) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { http.WsConnError, std.sys.IoError, std.Malformed }
+{
+    let c = dial(port, [])?
+    defer c.abort()
+    put(mut c, HELLO_ADA)?
+    if heard(mut c)? != ACK { return "ack" }
+    greeted(port, "$OPENING$SPOKEN")?
+}
+
+// Fills the server, and then finds room again when a client leaves.
+priv fn crowd_in(port: u16) -> str
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { http.WsConnError, std.sys.IoError, std.Malformed }
+{
+    let a = dial(port, [])?
+    defer a.abort()
+    let b = dial(port, [])?
+    defer b.abort()
+    if !take_last_place(port)?.starts_with("HTTP/1.1 503") { return "not full" }
+    let limit = std.sys.Clock.now() + 5 * SECOND_NS
+    while std.sys.Clock.now() < limit {
+        if greeted(port, "$OPENING$SPOKEN")?.starts_with("HTTP/1.1 101") { return "ok" }
+        std.tasks.sleep(std.time.millis(5)) ?? ()
+    }
+    "still full"
+}
+
+priv fn stay(port: u16, handle: http.ServerHandle) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { http.WsConnError }
+{
+    let a = dial(port, [])?
+    defer a.abort()
+    put(mut a, HELLO_ADA)?
+    put(mut a, listens("x", "hall"))?
+    if heard(mut a)? != ACK { return "ack" }
+    put(mut a, asks("q", "{who}"))?
+    if heard(mut a)? != next_of("q", r#"{"who":"ada"}"#) || heard(mut a)? != end_of("q") { return "query" }
+    handle.shutdown()
+    let last = heard(mut a)?
+    // Whichever thread notices first.
+    if last == "1001 Server is stopping" || last == "1012 Subscription interrupted" { "ok" } else { last }
+}
+
+@derive(Copy)
+priv enum Visit { Converse, Misbehave, Knock, Crowd, Stay }
+
+priv fn open_club(visit: Visit) -> str
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals }
+    fails { std.sys.IoError }
+{
+    let config = SocketConfig { threads: 2, ping_ms: 100, origins: ["https://app.example.com"] }
+    if visit is .Misbehave {
+        config.message_bytes = 4096
+        config.operations = 2
+        config.init_ms = 100
+    }
+    if visit is .Crowd { config.connections = 3 }
+    provide {
+        http.LiteralLookup, graft.Topics.Memory(graft.TopicLimits { wait_ms: 20 }), Streams.Threads(StreamConfig { streams: 4 }), Sockets.Threads(config),
+        Porter, StreamEndpoint("/graphql"), SocketEndpoint("/socket"),
+    } {
+        let signals = std.sys.Signals.open([.Term])?
+        defer signals.close() ?? ()
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 5000 })?
+        defer handle.release()
+        let port = handle.port()
+        let workers = http.WorkerConfig { workers: 2, offload: http.OffloadOptions { max_in_flight: 8 } }
+        scope {
+            let client = fork {
+                let said = try {
+                    match visit {
+                        .Converse => converse(port)?,
+                        .Misbehave => misbehave(port)?,
+                        .Knock => knock(port)?,
+                        .Crowd => crowd_in(port)?,
+                        .Stay => stay(port, handle)?,
+                    }
+                } catch {
+                    std.sys.IoError { kind, .. } => "client failed: $kind",
+                    std.Malformed { .. } => "reply is not UTF-8",
+                    http.WsConnError.Protocol(error) => "protocol: ${std.text.show(error)}",
+                    http.WsConnError.Transport(_) => "transport failed",
+                }
+                handle.shutdown()
+                said
+            }
+            let served: Option<()> = try serve_sockets(move server, workers, signals)
+            let said = std.tasks.Task.join_ok(move client)
+            if served.is_some() { said } else { "server failed" }
+        }
+    }
+}
+
+test "a WebSocket carries queries, mutations and several subscriptions" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Signals.Test } { assert open_club(.Converse)? == "ok" }
+}
+
+test "a client that breaks the WebSocket protocol is told why" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Signals.Test } { assert open_club(.Misbehave)? == "ok" }
+}
+
+test "a WebSocket opens only for a known protocol and origin" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Signals.Test } { assert open_club(.Knock)? == "ok" }
+}
+
+test "a full server refuses WebSockets until a client leaves" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Signals.Test } { assert open_club(.Crowd)? == "ok" }
+}
+
+test "stopping the server closes WebSockets so that clients return" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Signals.Test } { assert open_club(.Stay)? == "ok" }
+}

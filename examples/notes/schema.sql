@@ -55,3 +55,7 @@ CREATE TRIGGER note_changed AFTER UPDATE ON notes
 GRANT SELECT ON members, sessions, notes TO notes_app;
 GRANT INSERT (tenant_id, author_id, title, body) ON notes TO notes_app;
 GRANT UPDATE (title, body, deleted_at) ON notes TO notes_app;
+
+-- What the servers share. Its tables come from pkg/graft_shared/schema.sql.
+GRANT USAGE ON SCHEMA graft TO notes_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA graft TO notes_app;

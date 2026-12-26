@@ -108,25 +108,37 @@ priv fn no_database() -> http.Response {
     http.Response.error_json(503, "unavailable", "Database unavailable").with_header("Retry-After", "1")
 }
 
-// Sign in, look up a persisted query and run the request inside the member's limits.
+// Sign in, and then answer one operation or a batch of them.
 priv fn answer(registry: graft.Registry, meta: http.RequestMeta, req: http.Request) -> http.Outcome
     needs { sql.Db, graft.Observation, graft.IntrospectionCache, graft.http.Streams, graft.http.UserQuota, graft.http.Documents }
 {
     let .Some(token) = req.bearer() else { return .Reply(unauthorized()) }
     let .Ok(session) = try sign_in(token) else { return .Reply(no_database()) }
     let .Some(me) = session else { return .Reply(unauthorized()) }
+    // Each operation of a batch has its own limits, statement budget and transaction.
+    let answers = graft.http.batch(req, graft.http.BatchConfig {}, { one => match graft.http.look_up(one, me.id) {
+        .Ok(ready) => execute(registry, me, ready),
+        .Err(refusal) => refusal,
+    } })
+    if answers is .Some(response) { return .Reply(response) }
     let ready = match graft.http.look_up(req, me.id) {
         .Ok(value) => value,
         .Err(refusal) => return .Reply(refusal),
     }
     if graft.http.start(registry, meta, ready) is .Some(outcome) { return outcome }
-    let response = graft.http.limited(me.id) {
+    .Reply(execute(registry, me, ready))
+}
+
+// Run one operation inside the member's limits.
+priv fn execute(registry: graft.Registry, me: Viewer, ready: http.Request) -> http.Response
+    needs { sql.Db, graft.Observation, graft.IntrospectionCache, graft.http.UserQuota, graft.http.Documents }
+{
+    graft.http.limited(me.id) {
         graft.http.remember(registry, ready, me.id)
         provide { MemberPolicy(me), sql.QueryBudget(STATEMENTS), graphed.SqlTransaction, NotesGraph.Routes, graphed.PgResolver, graft.CachedIntrospection, graft.ObservedResolver } {
             graft.http.respond_atomic(registry, ready)
         }
     }
-    .Reply(response)
 }
 
 /// Handles one request on a worker thread. Requests share only the connection
@@ -137,17 +149,17 @@ priv fn answer(registry: graft.Registry, meta: http.RequestMeta, req: http.Reque
 /// Subscriptions use `events`, so that a change with many subscribers cannot
 /// take the connections of requests.
 layer Worker(pool: sql.pg.Pool, events: sql.pg.Pool): http.WorkerHandler, graft.http.StreamHandler
-    needs { graft.Observer, graft.IntrospectionCache, graft.Topics, graft.http.Streams, graft.http.UserQuota, graft.http.Documents, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { graft.Observer, graft.IntrospectionCache, graft.otel.Traces, graft.Topics, graft.http.Streams, graft.http.UserQuota, graft.http.Documents, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
 {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         let .Ok(registry) = try schema() else { return .Reply(http.Response.status(500)) }
-        provide { sql.pg.Pooled(pool), graft.Observation.Request, graphed.ObservedDb } { answer(registry, meta, req) }
+        provide { sql.pg.Pooled(pool), graft.Observation.Request, graft.otel.Traced(graft.otel.Origin.request(meta), graft.otel.SpanConfig {}), graphed.ObservedDb } { answer(registry, meta, req) }
     }
 
     // Runs on the thread of one subscription.
     fn stream(meta: http.RequestMeta, req: http.Request, out: graft.http.EventStream) {
         let .Ok(registry) = try schema() else { return }
-        provide { sql.pg.Pooled(events), graft.Observation.Request, graphed.ObservedDb } { watch(registry, req, out) }
+        provide { sql.pg.Pooled(events), graft.Observation.Request, graft.otel.Traced(graft.otel.Origin.subscription(meta), graft.otel.SpanConfig {}), graphed.ObservedDb } { watch(registry, req, out) }
     }
 }
 
@@ -189,8 +201,12 @@ priv fn watch(registry: graft.Registry, req: http.Request, out: graft.http.Event
 
 // A request holds at most one connection at a time, so one per worker is enough.
 priv const WORKERS: u64 = 8
+// Threads that answer queries and mutations sent over WebSockets.
+priv const SOCKET_THREADS: u64 = 4
 // Subscriptions only need a connection for a moment after each change.
 priv const EVENT_CONNECTIONS: u64 = 4
+// The shared limits and queries need theirs only for a moment too.
+priv const STORE_CONNECTIONS: u64 = 4
 
 priv fn database(url: str) -> pg.Config fails { pg.Error } {
     let config = pg.Config.from_url(url)?
@@ -224,9 +240,9 @@ priv fn setting(name: str, fallback: u64) -> Option<u64> needs { std.sys.Env } {
 
 priv const METRICS_ROUTE: u32 = 2
 
-/// Serves the metrics at `/metrics` to whoever has the token. Without a token
+/// Serves the metrics of all servers at `/metrics` to whoever has the token. Without a token
 /// there is no such page, because it shows how the service is used.
-layer MetricsPage(token: Option<str>): http.Exchange needs { http.Exchange, graft.observe.Metrics } {
+layer MetricsPage(token: Option<str>): http.Exchange needs { http.Exchange, graft.observe.Metrics, graft.shared.Store } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.Exchange.routes(mut b)?
         if token.is_some() { b.add(.Get, "/metrics", METRICS_ROUTE)? }
@@ -237,7 +253,7 @@ layer MetricsPage(token: Option<str>): http.Exchange needs { http.Exchange, graf
         let given = token_hash(req.bearer() ?? "")
         let .Some(expected) = token else { return .Reply(http.Response.status(404)) }
         if given != token_hash(expected) { return .Reply(unauthorized()) }
-        .Reply(http.Response.text(200, graft.observe.Metrics.prometheus()).with_header("Content-Type", graft.observe.PROMETHEUS))
+        .Reply(http.Response.text(200, graft.shared.all_metrics(graft.observe.Metrics.prometheus())).with_header("Content-Type", graft.observe.PROMETHEUS))
     }
     ..
 }
@@ -255,6 +271,33 @@ priv fn trusted_queries(registry: graft.Registry, path: str) -> Option<graft.htt
             return .None
         },
     })
+}
+
+/// Where the traces go. Uses the standard `OTEL_*` variables.
+struct Collector {
+    priv target: otel.OtlpHttpConfig,
+    priv resource: otel.Resource,
+    priv ratio: f64,
+}
+
+// `on` is false unless an endpoint is set.
+priv fn collector() -> Option<(bool, Collector)> needs { std.sys.Env, std.sys.Stdio } {
+    let on = std.sys.Env.var("OTEL_EXPORTER_OTLP_ENDPOINT").is_some() || std.sys.Env.var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT").is_some()
+    let target: Option<otel.OtlpHttpConfig> = try otel.OtlpHttpConfig.from_env()
+    let ratio: Option<f64> = try std.num.parse_f64(std.sys.Env.var("OTEL_TRACES_SAMPLER_ARG") ?? "1")
+    let .Some(found) = target else {
+        std.sys.Stdio.eprintln("The OTEL_EXPORTER_OTLP variables are not valid")
+        return .None
+    }
+    let .Some(part) = ratio else {
+        std.sys.Stdio.eprintln("OTEL_TRACES_SAMPLER_ARG must be a number")
+        return .None
+    }
+    let resource = otel.resource_from_env()
+    let named = false
+    for one in resource.attributes { named = named || one.key == "service.name" }
+    if !named { resource.attributes.push(otel.Attribute.str("service.name", "notes")) }
+    .Some((on, Collector { target: found.clone(), resource, ratio: part }))
 }
 
 // A wrong column would otherwise only show when a query needs it.
@@ -306,24 +349,33 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("Set DATABASE_URL to a PostgreSQL connection URL")
             return 2
         }
-        let requests: Option<sql.pg.Pool> = try open_pool(config, WORKERS)
+        let .Some((traced, traces)) = collector() else { return 2 }
+        let requests: Option<sql.pg.Pool> = try open_pool(config, WORKERS + SOCKET_THREADS)
         let .Some(pool) = requests else { return 2 }
         defer pool.close()
         if !matches_database(pool) { return 1 }
         let changes: Option<sql.pg.Pool> = try open_pool(config, EVENT_CONNECTIONS)
         let .Some(events) = changes else { return 2 }
         defer events.close()
+        let stores: Option<sql.pg.Pool> = try open_pool(config, STORE_CONNECTIONS)
+        let .Some(shared) = stores else { return 2 }
+        defer shared.close()
         provide {
             std.tasks.PoolTasks, graft.Topics.Memory(graft.TopicLimits { waiting: 1000 }),
             graft.IntrospectionCache.Memory(graft.IntrospectionCacheConfig {}),
             std.Log.Null, log.Stderr(log.Stderr.Config { format: .Json }),
             graft.observe.Timer, graft.observe.Metrics.Memory(graft.observe.MetricsConfig {}),
             graft.observe.SlowLog(graft.observe.SlowLogConfig { threshold_ms: slow }),
-            graft.http.Streams.Threads(graft.http.StreamConfig {}), graft.http.ObservedStreams, graft.http.UserQuota.Memory(limits),
-            graft.http.Documents.Memory(graft.http.DocumentConfig { strict: listed.is_some() }, trusted), Worker(pool, events), graft.http.StreamEndpoint("/graphql"),
+            graft.otel.Traces.Memory(graft.otel.TraceConfig { on: traced, ratio: traces.ratio }),
+            graft.http.Streams.Threads(graft.http.StreamConfig {}), graft.http.ObservedStreams,
+            graft.http.Sockets.Threads(graft.http.SocketConfig { threads: SOCKET_THREADS }),
+            graft.http.UserQuota.Memory(limits), graft.http.Documents.Memory(graft.http.DocumentConfig { strict: listed.is_some() }, trusted),
+            graft.shared.Store.Postgres(shared, graft.shared.Config { server: std.sys.Env.var("SERVER_NAME") ?? "" }),
+            graft.shared.SharedQuota(limits), graft.shared.SharedDocuments,
+            Worker(pool, events), graft.otel.TracedWorker, graft.http.StreamEndpoint("/graphql"), graft.http.SocketEndpoint("/graphql/socket"),
             MetricsPage(page), graft.http.ObservedExchange,
         } {
-            serve(port.to_u16(), config, events) catch { _ => {
+            serve(port.to_u16(), config, events, traces) catch { _ => {
                 std.sys.Stdio.eprintln("Could not serve on port $port")
                 return 1
             } }
@@ -332,9 +384,10 @@ pub fn main() -> u8 {
     0
 }
 
-priv fn serve(port: u16, config: pg.Config, events: sql.pg.Pool)
+priv fn serve(port: u16, config: pg.Config, events: sql.pg.Pool, traces: Collector)
     needs {
-        http.Exchange, http.WorkerHandler, graft.Topics, graft.http.Streams, graft.http.StreamHandler, std.tasks.Tasks, std.sys.Net,
+        http.Exchange, http.WorkerHandler, graft.Topics, graft.http.Streams, graft.http.StreamHandler, graft.http.Sockets,
+        graft.observe.Metrics, graft.otel.Traces, graft.shared.Store, std.tasks.Tasks, std.sys.Net,
         std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, std.sys.Stdio,
     }
     fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded }
@@ -350,11 +403,15 @@ priv fn serve(port: u16, config: pg.Config, events: sql.pg.Pool)
     defer stop.close()
     scope {
         let listening = fork { follow_changes(config, events, stop) }
+        let sharing = fork { keep_shared(stop) }
+        let tracing = fork { send_traces(traces, stop) }
         defer {
             stop.notify_all()
             std.tasks.Task.join_ok(move listening)
+            std.tasks.Task.join_ok(move sharing)
+            std.tasks.Task.join_ok(move tracing)
         }
-        graft.http.serve_streams(move server, workers, signals)?
+        graft.http.serve_sockets(move server, workers, signals)?
     }
 }
 
@@ -366,6 +423,26 @@ priv fn follow_changes(config: pg.Config, events: sql.pg.Pool, stop: std.sync.Wa
         graphed.pg.listen(graphed.pg.ListenConfig { pg: config.clone() }, stop, { event => match event {
             .Listening => std.sys.Stdio.eprintln("Listening for note changes"),
             .Lost { reason } => std.sys.Stdio.eprintln("Lost the note changes: $reason"),
+        } })
+    }
+}
+
+// Renews this server's part of the shared limits and publishes its metrics.
+priv fn keep_shared(stop: std.sync.WaitFlag) needs { graft.shared.Store, graft.observe.Metrics, std.sys.Stdio } {
+    graft.shared.maintain(stop, { => graft.observe.Metrics.prometheus() }, { event => match event {
+        .Reached => std.sys.Stdio.eprintln("Sharing limits and queries with other servers"),
+        .Lost { .. } => std.sys.Stdio.eprintln("Lost the shared limits, so this server limits by itself"),
+    } })
+}
+
+priv fn send_traces(traces: Collector, stop: std.sync.WaitFlag)
+    needs { graft.otel.Traces, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
+{
+    // Collectors often run beside the server, without TLS.
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        graft.otel.export(stop, traces.target, traces.resource, graft.otel.ExportConfig {}, { event => match event {
+            .Reached => std.sys.Stdio.eprintln("Sending traces"),
+            .Lost { .. } => std.sys.Stdio.eprintln("Could not send traces"),
         } })
     }
 }

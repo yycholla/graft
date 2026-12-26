@@ -82,20 +82,31 @@ priv layer LoadedRows(roots: Vec<RootValue>, model: str, edge: str): graft.Resol
         }
         if owner != model { return graft.properties(field, parents) }
         if field == edge { return graft.properties("children", parents) }
-        let rows: Vec<std.json.Value> = []
-        for parent in parents { rows.push(parent.get("row") ?? .Null) }
-        graft.properties(field, rows)
+        // Borrow each row. This runs once per selected field, so a copy would cost rows times fields.
+        let out: Vec<Result<std.json.Value, graft.Fault>> = []
+        for parent in parents {
+            if parent.get_view("row") is .Some(row) {
+                if (try row.get(field)) is .Ok(value) {
+                    out.push(.Ok(value))
+                    continue
+                }
+            }
+            out.push(.Err(graft.fault(graft.INTERNAL, "Missing field")))
+        }
+        out
     }
 }
 
 priv layer LoadedAccess(model: str): graft.Access needs { graft.Access } {
     fn visible(owner: str, row: std.json.Value) -> bool {
-        if owner == model { return graft.Access.visible(owner, row.get("row") ?? .Null) }
-        graft.Access.visible(owner, row)
+        if owner != model { return graft.Access.visible(owner, row) }
+        if row.get_view("row") is .Some(own) { return graft.Access.visible(owner, own) }
+        graft.Access.visible(owner, .Null)
     }
     fn read_field(owner: str, field: str, parent: std.json.Value) -> bool {
-        if owner == model { return graft.Access.read_field(owner, field, parent.get("row") ?? .Null) }
-        graft.Access.read_field(owner, field, parent)
+        if owner != model { return graft.Access.read_field(owner, field, parent) }
+        if parent.get_view("row") is .Some(own) { return graft.Access.read_field(owner, field, own) }
+        graft.Access.read_field(owner, field, .Null)
     }
     ..
 }

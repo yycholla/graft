@@ -156,7 +156,8 @@ priv fn listen_in(port: u16) -> str needs { std.sys.Net, std.sys.Clock } fails {
     if !until_quiet(port, "b")? { return "source stayed open" }
 
     if say(port, "a", "!")? != reached(1) { return "failing" }
-    if !hear(a, mut heard, "event: next\ndata: {\"errors\":[{\"message\":\"The radio broke\",\"extensions\":{\"code\":\"TEST\"}}]}\n\nevent: complete\ndata: \n\n")? { return "failure" }
+    if !hear(a, mut heard, "event: next\ndata: {\"errors\":[{\"message\":\"The radio broke\",\"extensions\":{\"code\":\"TEST\"}}]}\n\n")? { return "failure" }
+    if !hear(a, mut heard, "event: complete\ndata: \n\n")? { return "complete after a failure" }
     if hear(a, mut heard, "never")? { return "open after complete" }
 
     let c = call_on(port, EVENTS, watch("c"))?
@@ -205,8 +206,25 @@ priv fn read_late(port: u16) -> str needs { std.sys.Net } fails { std.sys.IoErro
     "ok"
 }
 
+// Two streams fill the server. Whoever reads `complete` has a free place at once.
+priv fn return_at_once(port: u16) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let other = call_on(port, EVENTS, watch("other"))?
+    defer std.sys.Net.close_quiet(move other)
+    let unused = std.bytes.Bytes.new()
+    if !hear(other, mut unused, "\r\n\r\n")? { return "no head" }
+    for i in 0..100 {
+        let a = call_on(port, EVENTS, watch("a"))?
+        defer std.sys.Net.close_quiet(move a)
+        let heard = std.bytes.Bytes.new()
+        if !hear(a, mut heard, "\r\n\r\n")? || !heard.view_of().starts_with("HTTP/1.1 200") { return "refused at visit $i" }
+        if say(port, "a", "bye")? != reached(1) { return "last event" }
+        if !hear(a, mut heard, "event: complete")? { return "cut off" }
+    }
+    "ok"
+}
+
 @derive(Copy)
-priv enum Script { Listen, Stop, Late }
+priv enum Script { Listen, Stop, Late, Return }
 
 priv fn on_air(script: Script) -> str
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
@@ -229,6 +247,7 @@ priv fn on_air(script: Script) -> str
                         .Listen => listen_in(port)?,
                         .Stop => stay_until_stopped(port, handle)?,
                         .Late => read_late(port)?,
+                        .Return => return_at_once(port)?,
                     }
                 } catch {
                     std.sys.IoError { kind, .. } => "client failed: $kind",
@@ -265,6 +284,14 @@ test "a client that reads late holds up nobody and misses nothing" {
         std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test,
     } {
         assert on_air(.Late)? == "ok"
+    }
+}
+
+test "a client can subscribe again as soon as its stream completes" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test,
+    } {
+        assert on_air(.Return)? == "ok"
     }
 }
 
@@ -330,12 +357,14 @@ test "a stream ends only when its seat is free" {
     let _ = admit(mut s, 7, http.RequestMeta {}, request())
     s.all[0].phase = .Open
     assert write_seat(mut s.all[0], "bye", 0)
+    assert write_seat(mut s.all[0], COMPLETE, 0)
     assert read_seat(mut s.all[0], mut out).0 == .More
     assert read_seat(mut s.all[0], mut out).0 == .Wait
+    assert out.view_of() == std.bytes.of_str("bye").view_of()
     assert admit(mut s, 8, http.RequestMeta {}, request()) == 0
     assert give_up_thread(mut s.all[0], 0)
     assert read_seat(mut s.all[0], mut out).0 == .Done
-    assert out.to_str()? == "bye"
+    assert out.to_str()? == "bye$COMPLETE"
     // The event loop reports the closed connection later, and must not end the next stream.
     assert admit(mut s, 8, http.RequestMeta {}, request()) != 0
     assert leave_seat(mut s, 7).is_none()
@@ -377,7 +406,7 @@ priv layer Notebook: Streams {
     fn finish(out: EventStream) {}
     fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep { .Done }
     fn closed(meta: http.RequestMeta) {}
-    fn watch(handle: http.ServerHandle) {}
+    fn watch(handle: http.ServerHandle, sockets: std.sys.Waker) {}
     fn stop() {}
 }
 

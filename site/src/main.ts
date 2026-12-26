@@ -2,6 +2,7 @@ import {access, batching, chips, examples, mutation, snoop, type Example} from "
 import {Engine, type Body, type Found, type Json, type Viewer} from "./engine"
 import {highlight, type Lang} from "./highlight"
 import {stamp} from "./limb"
+import {download, eachFont} from "./load"
 import {night} from "./night"
 import {calls, orchard, problems, response, snooping} from "./parts"
 import {fields, graft, prune} from "./query"
@@ -43,10 +44,13 @@ function hero(engine: Engine) {
       update()
     },
   })
-  const update = () => {
-    ink.innerHTML = highlight(box.value, "graphql") + "\n"
+  const fit = () => {
     box.style.height = "0"
     box.style.height = `${box.scrollHeight}px`
+  }
+  const update = () => {
+    ink.innerHTML = highlight(box.value, "graphql") + "\n"
+    fit()
     try { draw(engine.run(box.value).body) }
     catch (error) {
       console.error(error)
@@ -91,6 +95,8 @@ function hero(engine: Engine) {
   })
   box.disabled = false
   update()
+  // The tree follows the size of its box, so only the query needs another look.
+  eachFont(document.fonts, fit)
 }
 
 function batches(engine: Engine) {
@@ -158,11 +164,8 @@ for (const code of document.querySelectorAll<HTMLElement>("code[data-lang]")) {
 }
 
 try {
-  const reply = await fetch(document.documentElement.dataset.engine!)
-  if (!reply.ok) throw new Error(`The engine answered ${reply.status}`)
-  const engine = await Engine.load(await reply.arrayBuffer())
+  const engine = await Engine.load(await download(document.documentElement.dataset.engine!))
   night(engine, $<HTMLCanvasElement>("#night"), $<HTMLButtonElement>("#still"))
-  await document.fonts.ready
   for (const demo of [hero, batches, policies, filters, mutations]) demo(engine)
   document.documentElement.dataset.live = ""
 } catch (error) {

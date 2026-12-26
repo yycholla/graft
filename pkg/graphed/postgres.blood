@@ -15,6 +15,7 @@ pub struct PgAttrs {
     pub assign: str = "",
     pub filter: bool = false,
     pub sort: bool = false,
+    pub trigram: bool = false,
     pub aggregate: bool = false,
     pub group: bool = false,
     pub periods: str = "",
@@ -161,6 +162,7 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
         let assign_update = false
         let filter = false
         let sort = false
+        let trigram = false
         let aggregate = false
         let group = false
         let periods = ""
@@ -187,6 +189,8 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
                 filter = value
             } else if a.key == "sort" && a.value is .Bool { value } {
                 sort = value
+            } else if a.key == "trigram" && a.value is .Bool { value } {
+                trigram = value
             } else if a.key == "aggregate" && a.value is .Bool { value } {
                 aggregate = value
             } else if a.key == "group" && a.value is .Bool { value } {
@@ -200,7 +204,7 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
                     return .Refuse { field: f.name.clone(), reason: "expected assign: create, update or both" }
                 }
             } else {
-                return .Refuse { field: f.name.clone(), reason: "expected column, joined, format, key, create, update, optional, assign, filter, sort, aggregate, group or periods" }
+                return .Refuse { field: f.name.clone(), reason: "expected column, joined, format, key, create, update, optional, assign, filter, sort, trigram, aggregate, group or periods" }
             }
         }
         if !pg_ident(column) || !pg_ident(f.name) {
@@ -216,6 +220,9 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
         }
         if filter && (f.name == "and" || f.name == "or" || f.name == "not") {
             return .Refuse { field: f.name.clone(), reason: "and, or and not combine filters" }
+        }
+        if trigram && (!filter || pg_input_scalar(s, ty) != "String") {
+            return .Refuse { field: f.name.clone(), reason: "trigram applies to str columns with filter: true" }
         }
         if (aggregate || group) && (alias == "j" || format == "upper") {
             return .Refuse { field: f.name.clone(), reason: "a joined or upper column cannot be aggregated or grouped" }
@@ -264,7 +271,7 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
             name: $(f.name), column: $column, scalar: $scalar, required: $required,
             key: $is_key, create: $create, update: $update, optional: $optional,
             assign_create: $assign_create, assign_update: $assign_update,
-            filter: $filter, sort: $sort, aggregate: $aggregate, group: $group, format: $format, periods: $periods,
+            filter: $filter, sort: $sort, trigram: $trigram, aggregate: $aggregate, group: $group, format: $format, periods: $periods,
         } })
         let shape = pg_shape_type(s, ty)
         let bridged = alias == "j"

@@ -113,6 +113,26 @@ test "live generated queries filter like plain SQL" {
     }
 }
 
+test "live generated trigram filters match the same rows as strpos" {
+    provide { std.sys.Host } {
+        let plain = book_schema()?
+        let indexed = IndexedGraph.pg_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        for text in ["Book", "book", "BOOK 1", "ok ", "", "%", "%%%", "___", "0%_", "100%", "%_\"a", "a\\b", "\\b'", "b' ÄÖ", "B' äö", " äö", "\\\\\\", "ab\\", "' OR 1=1; --"] {
+            for op in ["contains", "containsInsensitive"] {
+                let query = "query($$t:String){shelf(orderBy:[{id:ASC}],filter:{title:{$op:$$t}}){id}}"
+                let vars = "{\"t\":${std.json.encode(text)}}"
+                let want = ""
+                provide { sql.pg.Pooled(pool), sql.ReadOnly, Unrestricted, BookGraph.Routes, PgResolver } { want = listed(plain.execute(query, vars)?, "shelf", "")? }
+                provide { sql.pg.Pooled(pool), sql.ReadOnly, Unrestricted, IndexedGraph.Routes, PgResolver } {
+                    assert listed(indexed.execute(query.replace("orderBy:[{id:ASC}],", ""), vars)?, "shelf", "")? == want
+                }
+            }
+        }
+    }
+}
+
 // Follows the pages of every shelf separately, because each has its own cursor.
 priv fn walk_shelf(r: graft.Registry, book: str, order: str, backward: bool, size: u64) -> str
     needs { graft.Access, graft.Resolver } fails { graft.QueryError, std.json.Bad, NotFound }

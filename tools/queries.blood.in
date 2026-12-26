@@ -68,6 +68,133 @@ test "live generated queries page through every order" {
     }
 }
 
+// Hides rows with bound values and a second table t, as policies can.
+priv layer Narrow: graft.Access, SqlAccess {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+    fn rows(model: str) -> RowScope {
+        let (hidden, most): (i64, i64) = (11, 38)
+        .Where { predicate: sql"t.book_id < $hidden OR t.book_id > $hidden AND t.book_id IN (SELECT t.book_id FROM books t WHERE t.book_id <= $most)" }
+    }
+}
+
+priv fn dice(mut state: u64, sides: u64) -> u64 {
+    state = (state * 1103515245 + 12345) % 2147483648
+    (state / 65536) % sides
+}
+
+// A random order of one to five terms, as GraphQL and as SQL.
+priv fn random_order(mut state: u64) -> (str, str) {
+    let columns = [("title", "title"), ("rating", "rating"), ("level", "level"), ("added", "added"), ("id", "book_id")]
+    let asked: Vec<str> = []
+    let plain: Vec<str> = []
+    for _ in 0..1 + dice(mut state, 5) {
+        let (name, column) = columns[dice(mut state, 5)].clone()
+        let way = if dice(mut state, 2) == 0 { "ASC" } else { "DESC" }
+        asked.push("{$name:$way}")
+        // A repeated column changes neither order.
+        plain.push("$column $way")
+    }
+    (std.text.join(asked, ","), "${std.text.join(plain, ", ")}, book_id")
+}
+
+// `ids` between two positions, as `first` or `last` cuts them. A position is one
+// more than the index of the row that the cursor names, and zero without cursor.
+priv fn between(ids: Vec<str>, after: u64, before: u64, backward: bool, size: u64) -> (str, bool) {
+    let end = if before == 0 { ids.len() } else { before - 1 }
+    if after >= end { return ("", false) }
+    let room = end - after
+    if room <= size { return (std.text.join(ids.slice(after, end), ","), false) }
+    (std.text.join(if backward { ids.slice(end - size, end) } else { ids.slice(after, after + size) }, ","), true)
+}
+
+test "live generated cursors cut random orders like plain SQL" {
+    provide { std.sys.Host } {
+        let r = book_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), sql.ReadOnly, Narrow, BookGraph.Routes, PgResolver } {
+            let state: u64 = 7
+            for round in 0..60 {
+                let (order, tail) = random_order(mut state)
+                let (filter, condition) = [("{}", "TRUE"), ("{title:{ne:\"Book 1\"}}", "title <> 'Book 1'"), ("{rating:{isNull:true}}", "rating IS NULL"), ("{id:{in:[\"4\",\"8\",\"12\"]}}", "book_id IN (4, 8, 12)")][dice(mut state, 4)].clone()
+                let rows = "book_id <> 11 AND book_id <= 38"
+                let all = wanted("$rows AND $condition ORDER BY $tail")?.split(",")
+                let whole = std.json.decode<std.json.Value>(r.execute("{books(first:1000,filter:$filter,orderBy:[$order]){items{id} edges{cursor}}}", "{}")?)?.get("data")?.get("books")?
+                assert ids_of(whole.get("items")?)? == std.text.join(all, ",")
+                for _ in 0..12 {
+                    let after = dice(mut state, all.len() + 1)
+                    let before = dice(mut state, all.len() + 1)
+                    let backward = dice(mut state, 2) == 1
+                    let size = [0u64, 1, 2, 5, 1000][dice(mut state, 5)]
+                    let args = "${if backward { "last" } else { "first" }}:$size,filter:$filter,orderBy:[$order]"
+                    for (name, at) in [("after", after), ("before", before)] {
+                        if at > 0 { args = "$args,$name:${std.json.encode(whole.get("edges")?.at(at - 1)?.get("cursor")?)}" }
+                    }
+                    let page = std.json.decode<std.json.Value>(r.execute("{books($args){items{id} edges{cursor} pageInfo{hasNextPage hasPreviousPage startCursor endCursor}}}", "{}")?)?.get("data")?.get("books")?
+                    let (want, more) = between(all, after, before, backward, size)
+                    if ids_of(page.get("items")?)? != want { std.sys.Stdio.eprintln("round $round: $args") }
+                    assert ids_of(page.get("items")?)? == want
+                    let info = page.get("pageInfo")?
+                    assert info.get("hasNextPage")? == .Bool { value: if backward { before > 0 } else { more } }
+                    assert info.get("hasPreviousPage")? == .Bool { value: if backward { more } else { after > 0 } }
+                    let count = if want == "" { 0u64 } else { want.split(",").len() }
+                    if count == 0 {
+                        assert info.get("startCursor")? == .Null && info.get("endCursor")? == .Null
+                    } else {
+                        assert info.get("startCursor")? == page.get("edges")?.at(0)?.get("cursor")?
+                        assert info.get("endCursor")? == page.get("edges")?.at(count - 1)?.get("cursor")?
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "live generated cursors cut random relationship pages like plain SQL" {
+    provide { std.sys.Host } {
+        let r = book_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), sql.ReadOnly, Narrow, BookGraph.Routes, PgResolver } {
+            let state: u64 = 11
+            for _ in 0..40 {
+                let (order, tail) = random_order(mut state)
+                let rows = "book_id <> 11 AND book_id <= 38 AND title <> 'Book 1'"
+                let filter = "filter:{title:{ne:\"Book 1\"}},orderBy:[$order]"
+                // A cursor of the root fits the relationship, and applies to every parent.
+                let edges = std.json.decode<std.json.Value>(r.execute("{books(first:1000,$filter){edges{cursor}}}", "{}")?)?.get("data")?.get("books")?.get("edges")?
+                let all = wanted("$rows ORDER BY $tail")?.split(",")
+                let at = 1 + dice(mut state, all.len())
+                let cursor = std.json.encode(edges.at(at - 1)?.get("cursor")?)
+                for backward in [false, true] {
+                    // The cursor starts the page, or only ends it.
+                    for starts in [true, false] {
+                        let after = starts != backward
+                        let size = 1 + dice(mut state, 4)
+                        let args = "${if backward { "last" } else { "first" }}:$size,${if after { "after" } else { "before" }}:$cursor,$filter"
+                        let answer = r.execute("{shelf(orderBy:[{id:ASC}],limit:3){siblings($args){items{id} pageInfo{hasNextPage hasPreviousPage}}}}", "{}")?
+                        let parents = std.json.decode<std.json.Value>(answer)?.get("data")?.get("shelf")?
+                        for i in 0u64..3 {
+                            let mine = wanted("$rows AND shelf = ${(i + 1) % 3} ORDER BY $tail")?.split(",")
+                            let part: Vec<str> = []
+                            for k in 0..all.len() {
+                                if (if after { k >= at } else { k + 1 < at }) && mine.contains(all[k]) { part.push(all[k].clone()) }
+                            }
+                            let (want, more) = between(part, 0, 0, backward, size)
+                            let page = parents.at(i)?.get("siblings")?
+                            assert ids_of(page.get("items")?)? == want
+                            let name = if backward { "hasPreviousPage" } else { "hasNextPage" }
+                            assert page.get("pageInfo")?.get(name)? == .Bool { value: more }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 test "live generated queries filter like plain SQL" {
     provide { std.sys.Host } {
         let r = book_schema()?

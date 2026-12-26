@@ -69,6 +69,8 @@ A relationship returns at most 100,000 rows for all parents together, with or wi
 
 A cursor page starts at a value in an index, while `offset` makes PostgreSQL read and discard every row before the page.
 
+The rows after a cursor can lie in several places of the index: first those that tie with it, then the others, and after those the nulls. If one comparison cannot describe them, the statement has a subquery for each place, up to six, and each has the whole policy and filter. PostgreSQL reads the next place only if the page is not full. Without an index on the order, each place that it reads can take a scan of its own.
+
 ### Offsets
 
 From an offset of 3,000 rows and 10 page sizes on, a generated root list first picks the keys of its page, and then reads only those rows by key. Skipped rows cost less, but the time still grows with the offset.
@@ -99,4 +101,3 @@ These times were measured on one computer. Compare them with each other, not wit
 
 - **`totalCount` visits every matching row**, whatever the page size. It took 340 ms for the 300,000 notes above. It runs only if it is selected.
 - Inside `or`, a relationship cannot narrow the rows to read. Counting such notes took 146 ms.
-- In ascending order, a fast cursor needs a first column that the model has as a non-`Option` field.

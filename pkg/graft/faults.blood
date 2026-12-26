@@ -18,6 +18,8 @@ pub const PERSISTED_QUERY_NOT_FOUND: str = "PERSISTED_QUERY_NOT_FOUND"
 pub const PERSISTED_QUERY_NOT_SUPPORTED: str = "PERSISTED_QUERY_NOT_SUPPORTED"
 /// The endpoint runs only documents that the application listed.
 pub const PERSISTED_QUERY_NOT_IN_LIST: str = "PERSISTED_QUERY_NOT_IN_LIST"
+/// The client did not sign in, or its session has ended.
+pub const UNAUTHENTICATED: str = "UNAUTHENTICATED"
 /// The access policy refused.
 pub const FORBIDDEN: str = "FORBIDDEN"
 /// The row does not exist, or the caller may not know that it does.

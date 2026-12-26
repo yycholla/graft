@@ -49,6 +49,17 @@ Lock {
       path: "pkg/metrics"
     }
     LockedDep {
+      name: "otel"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.22"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:22907d654c1bbe7feacf0481d272299d733ab645f31474da40d1036ad7975f33"
+      path: "pkg/otel"
+      deps: ["http", "proto"]
+      caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    }
+    LockedDep {
       name: "pg"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -66,6 +77,14 @@ Lock {
       commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
       hash: "blake3:8bf96649a7c0dd84efb280bc3f5b8a3cfc7f1a64b8c5008d9975e89c57204ed7"
       path: "pkg/pool"
+    }
+    LockedDep {
+      name: "proto"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:dfb959e8c8c49993b2bed696ea277723ee2680dcf99e37c8852206644191d219"
+      path: "pkg/proto"
     }
     LockedDep {
       name: "schedule"

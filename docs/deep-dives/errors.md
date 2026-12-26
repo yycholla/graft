@@ -34,6 +34,7 @@ Every error in a GraphQL response has a code in `extensions.code`. Clients shoul
 | `PERSISTED_QUERY_NOT_FOUND` | `PERSISTED_QUERY_NOT_FOUND` | The server does not know this hash. Send the text with it |
 | `PERSISTED_QUERY_NOT_SUPPORTED` | `PERSISTED_QUERY_NOT_SUPPORTED` | The endpoint does not look up [persisted queries](../how-to/use-persisted-queries.md) |
 | `PERSISTED_QUERY_NOT_IN_LIST` | `PERSISTED_QUERY_NOT_IN_LIST` | The endpoint runs only listed documents |
+| `UNAUTHENTICATED` | `UNAUTHENTICATED` | An operation in a [batch](../how-to/batch-requests.md) got HTTP status 401 |
 | `FORBIDDEN` | `FORBIDDEN` | An access policy refused |
 | `NOT_FOUND` | `NOT_FOUND` | No such row, or none that the caller may change |
 | `CONFLICT` | `CONFLICT` | A database constraint refused the write |

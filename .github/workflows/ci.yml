@@ -41,6 +41,8 @@ jobs:
         if: ${{ !cancelled() }}
       - run: python3 tools/check-live.py
         if: ${{ !cancelled() }}
+      - run: python3 tools/check-shared.py
+        if: ${{ !cancelled() }}
       - run: docker compose -f tools/compose.yml logs
         if: failure()
 

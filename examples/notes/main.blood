@@ -152,7 +152,7 @@ priv fn execute(registry: graft.Registry, me: Viewer, ready: http.Request) -> ht
 /// Subscriptions use `events`, so that a change with many subscribers cannot
 /// take the connections of requests.
 layer Worker(pool: sql.pg.Pool, events: sql.pg.Pool): http.WorkerHandler, graft.http.StreamHandler
-    needs { graft.Observer, graft.IntrospectionCache, graft.otel.Traces, graft.Topics, graphed.RowReads, graft.http.Streams, graft.http.UserQuota, graft.http.Documents, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { graft.Observer, graft.IntrospectionCache, graft.otel.Traces, graft.Topics, graft.http.Streams, graft.http.UserQuota, graft.http.Documents, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
 {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         let .Some(registry) = REGISTRY else { return .Reply(http.Response.status(500)) }
@@ -173,7 +173,7 @@ priv const RECHECK_NS: u64 = 5_000_000_000
 /// `complete` event when the session ends or changes. The client then connects
 /// again and gets the new policy or 401.
 priv fn watch(registry: graft.Registry, req: http.Request, out: graft.http.EventStream)
-    needs { sql.Db, graft.Observation, graft.Topics, graphed.RowReads, graft.http.Streams, graft.http.UserQuota, graft.http.Documents, std.sys.Clock }
+    needs { sql.Db, graft.Observation, graft.Topics, graft.http.Streams, graft.http.UserQuota, graft.http.Documents, std.sys.Clock }
 {
     let token = req.bearer() ?? ""
     let .Ok(session) = try sign_in(token) else {
@@ -187,15 +187,14 @@ priv fn watch(registry: graft.Registry, req: http.Request, out: graft.http.Event
     graft.http.limited_stream(me.id, out) {
         graft.http.remember(registry, req, me.id)
         let checked = std.sys.Clock.now()
-        provide { MemberPolicy(me), NotesGraph.SharedStreams } {
+        provide { MemberPolicy(me), NotesGraph.Streams } {
             graft.http.stream_with(registry, req, out, { mut s => {
                 if std.sys.Clock.now() - checked >= RECHECK_NS {
                     if (try sign_in(token)) != .Ok(.Some(me.clone())) { return false }
                     checked = std.sys.Clock.now()
                 }
-                // Each event gets its own budget. The read of the changed row counts for
-                // the subscriber that runs it.
-                provide { sql.QueryBudget(STATEMENTS), sql.ReadOnly, NotesGraph.SharedStreams, NotesGraph.Routes, graphed.PgResolver, graft.ObservedResolver } {
+                // Each event gets its own budget. The read of the changed row counts too.
+                provide { sql.QueryBudget(STATEMENTS), sql.ReadOnly, NotesGraph.Streams, NotesGraph.Routes, graphed.PgResolver, graft.ObservedResolver } {
                     graft.http.send_next(mut s, out)
                 }
             } })
@@ -371,9 +370,6 @@ pub fn main() -> u8 {
         defer shared.close()
         provide {
             std.tasks.PoolTasks, graft.Topics.Memory(graft.TopicLimits { waiting: 1000 }),
-            // Safe because all subscribers use the pool `events`, and the tenant in
-            // `MemberPolicy.rows` is a parameter. The database has no row-level security.
-            graphed.RowReads.Shared(graphed.RowReadLimits {}),
             graft.IntrospectionCache.Memory(graft.IntrospectionCacheConfig {}),
             std.Log.Null, log.Stderr(log.Stderr.Config { format: .Json }),
             graft.observe.Timer, graft.observe.Metrics.Memory(graft.observe.MetricsConfig {}),

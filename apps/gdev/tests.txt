@@ -487,6 +487,7 @@ graphed.a page accepts every cursor that it hands out
 graphed.a plain relationship list hands out a bounded number of rows
 graphed.a policy borrows the row without its children
 graphed.a policy sees null when the row is missing
+graphed.a policy sees the count of extremes unless the field is indexed
 graphed.a policy with many values gets one range
 graphed.a policy without a topic refuses the subscription
 graphed.a range on a declared timestamptz binds the time itself
@@ -541,6 +542,7 @@ graphed.different pages cannot share a type name and cursors need a key
 graphed.empty periods come from a bounded series
 graphed.empty postgres relation and negative pagination never query
 graphed.every range of a page has the policy, the filter and the deleted state
+graphed.extremes alone leave out the count
 graphed.filters bind every value and combine with the policy
 graphed.filters that match every row or need hidden columns never reach SQL
 graphed.filters that share a name are refused
@@ -606,6 +608,7 @@ graphed.subscribers that cannot wait long enough read for themselves
 graphed.subscribers with different scopes never share a read
 graphed.subscribers with the same policy share a read
 graphed.text keys need one spelling
+graphed.the count stays where something needs it
 graphed.the policy decides about the graph's own filter
 graphed.the utc format keeps an infinite timestamp as text
 graphed.totalCount repeats a relationship filter

@@ -275,3 +275,12 @@ test "a generated graph with its own string scalars can be a constant" {
     assert fixed.sdl() == VisitGraph.pg_schema()?.sdl()
     assert fixed.sdl().contains("scalar UUID") && fixed.sdl().contains("scalar DateTime")
 }
+
+test "a codec replaces the string scalar of a generated graph" {
+    let own = graft.ScalarCodec { name: "UUID", parse: ticket_code, serialize: ticket_code, description: .Some("Ours") }
+    let r = VisitGraph.pg_schema_with([own], [])?
+    assert r.sdl().split("scalar UUID").len() == 2 && r.sdl().contains("Ours")
+    assert r.sdl().contains("scalar DateTime")
+    let twice: Vec<graft.ScalarCodec> = [graft.ScalarCodec.string("UUID"), graft.ScalarCodec.string("UUID")]
+    assert (try VisitGraph.pg_schema_with(move twice, [])) is .Err(.DuplicateType { .. })
+}

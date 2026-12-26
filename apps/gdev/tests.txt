@@ -1,6 +1,7 @@
 gdev.ratchet rejects replacements even with an unchanged count
 graft.a client schema reports the server's own problems
 graft.a code cannot break out of the response
+graft.a codec built on the string codec keeps its own check
 graft.a codec keeps its own function in one direction
 graft.a custom scalar literal is not weighed past the values limit
 graft.a deeply nested default survives the trip
@@ -408,6 +409,7 @@ graft.spec 7.2 a scalar cannot write text that is not a JSON number
 graft.statements belong to the field whose resolver ran them
 graft.strict execution refuses denied reads, and writes before they run
 graft.surrogate checks tolerate malformed JSON
+graft.text scalars share the names of all types and follow the codecs
 graft.the cost of an argument does not grow with the groups that read it
 graft.the fields limit counts only the executed operation
 graft.the largest limits hold
@@ -431,6 +433,7 @@ graphed.a bulk create assigns keys for each row and other values once
 graphed.a bulk create is one ordered statement with one payload
 graphed.a change is read again under the subscriber's policy
 graphed.a change that the subscriber may not see gives no event
+graphed.a codec replaces the string scalar of a generated graph
 graphed.a column names each period once
 graphed.a denied model has nothing to count
 graphed.a failed read or a lost connection interrupts the stream

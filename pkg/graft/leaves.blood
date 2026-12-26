@@ -12,51 +12,37 @@ pub struct ScalarCodec {
 
 priv fn codec_string(v: std.json.Value) -> Option<std.json.Value> from {} {
     if v is .Str { .. } { return .Some(v.clone()) }
-    if v is .Object { keys, .. } && keys.len() == 1 && keys.get(0) == TEXT { return .Some(.Str { value: TEXT }) }
     .None
-}
-
-// Functions cannot be compared, so `codec_string` identifies itself by its
-// answer to an object with this member. That answer is text too, so a request
-// gains nothing by sending the object.
-priv const TEXT: str = "\u{0}text"
-
-/// How a registry keeps a `ScalarCodec`.
-priv struct Scalar {
-    priv convert: Convert,
-    priv specified_by_url: Option<str>,
-    priv description: Option<str>,
-}
-
-// A constant cannot hold functions, so a schema can be one if all its codecs are `Text`.
-@derive(Copy)
-priv enum Convert {
-    Text,
-    Custom { parse: fn(std.json.Value) -> Option<std.json.Value>, serialize: fn(std.json.Value) -> Option<std.json.Value> },
-}
-
-priv fn is_text(c: ScalarCodec, output: bool) -> bool {
-    let convert = if output { c.serialize } else { c.parse }
-    let probe = std.json.object()
-    probe.push(TEXT, .Null)
-    convert(probe.finish()) == .Some(.Str { value: TEXT })
-}
-
-priv fn scalar(c: ScalarCodec) -> Scalar {
-    let text = is_text(c, false) && is_text(c, true)
-    Scalar {
-        convert: if text { .Text } else { .Custom { parse: c.parse, serialize: c.serialize } },
-        specified_by_url: c.specified_by_url.clone(), description: c.description.clone(),
-    }
 }
 
 pub fn ScalarCodec.string(name: str) -> ScalarCodec {
     ScalarCodec { name: name.clone(), parse: codec_string, serialize: codec_string }
 }
 
+/// A scalar that accepts any text. It holds no functions, so unlike a
+/// `ScalarCodec` it can be part of a constant `Registry`.
+pub struct TextScalar {
+    pub name: str,
+    pub specified_by_url: Option<str> = .None,
+    pub description: Option<str> = .None,
+}
+
+@derive(Copy)
+priv enum Convert {
+    Text,
+    Custom { parse: fn(std.json.Value) -> Option<std.json.Value>, serialize: fn(std.json.Value) -> Option<std.json.Value> },
+}
+
+// How a registry keeps either kind of scalar.
+priv struct Scalar {
+    priv convert: Convert,
+    priv specified_by_url: Option<str>,
+    priv description: Option<str>,
+}
+
 priv fn run_codec(c: Scalar, v: std.json.Value, output: bool) -> Option<std.json.Value> {
     match c.convert {
-        .Text => if v is .Str { .. } { .Some(v.clone()) } else { .None },
+        .Text => codec_string(v).clone(),
         .Custom { parse, serialize } => {
             let convert = if output { serialize } else { parse }
             convert(v).clone()

@@ -409,6 +409,7 @@ pub fn register_graph_with_leaves(query: str, routes: Vec<PgRoute>, move codecs:
         subscription = .Some(events.name.clone())
         types.push(move events)
     }
+    let text_scalars: Vec<graft.TextScalar> = []
     for name in strings {
         if inferred.contains(name) { continue }
         let registered = false
@@ -418,10 +419,11 @@ pub fn register_graph_with_leaves(query: str, routes: Vec<PgRoute>, move codecs:
         for def in enums {
             if def.name == name { registered = true }
         }
-        if !registered { codecs.push(graft.ScalarCodec.string(name)) }
+        if !registered { text_scalars.push(graft.TextScalar { name: name.clone() }) }
     }
     graft.Registry.build(graft.Schema {
-        query: query.clone(), mutation, subscription, objects: types, scalars: move codecs, enums: enums.clone(), inputs,
+        query: query.clone(), mutation, subscription, objects: types, scalars: move codecs, text_scalars,
+        enums: enums.clone(), inputs,
     })?
 }
 

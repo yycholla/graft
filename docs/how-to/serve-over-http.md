@@ -92,10 +92,10 @@ The compiler builds a registry in a `const`, so a request spends nothing on it.
 
 - An invalid schema makes the constant `.None`. Check it in `main` and refuse to start, or every request gets a 500.
 - A constant is the same for all requests. Keep users and tokens in the layers that you provide for each request.
-- A constant cannot hold functions. With a [codec of your own](add-scalars-and-enums.md#add-a-scalar), the compiler reports `unsupported const field type`. Scalars from `ScalarCodec.string`, and those that a PostgreSQL graph adds itself, are fine.
+- A constant cannot hold functions, so it cannot hold a `ScalarCodec`, including `ScalarCodec.string`. The compiler reports `unsupported const field type`. It can hold [text scalars](add-scalars-and-enums.md#add-a-scalar-without-checks), the scalars that a PostgreSQL graph adds itself, and the names given to `Registry.new`.
 - The compiler gives a constant 64 MiB to work with. A schema of 600 types with eight fields each fits, but not one of 800. A PostgreSQL graph of 40 models linked by `filterable` relationships fits, but not one of 60. Above that it reports `VM byte cap spent`.
 
-If the schema cannot be a constant, build the registry inside `handle` after signing in, and once in `main` to report an error early.
+If the schema cannot be a constant, each request builds its own. Build the registry inside `handle` after signing in, and once in `main` to report an error early.
 
 [Server capacity](../deep-dives/server-capacity.md) helps you to choose the number of workers.
 

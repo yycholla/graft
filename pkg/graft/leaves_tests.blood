@@ -6,8 +6,10 @@ pub enum Season { SPRING, SUMMER }
 test "derived enum and string codec" {
     assert Season.enum_type().values == ["SPRING", "SUMMER"]
     assert std.json.encode(Season.SPRING) == r#""SPRING""#
-    let codec = scalar(ScalarCodec.string("Day"))
-    assert run_codec(codec, .Str { value: "x" }, true) == .Some(.Str { value: "x" })
+    let codec = ScalarCodec.string("Day")
+    let convert = codec.serialize
+    assert convert(.Str { value: "x" }) == .Some(.Str { value: "x" })
+    assert convert(.Bool { value: true }).is_none()
 }
 
 @derive(Copy, Object, InputType)
@@ -43,17 +45,17 @@ test "derived input and output enums register once and reject conflicting defini
     assert (try Registry.with_leaves("Query", [q], [], [mismatch], [])) is .Err(.DuplicateType { .. })
 }
 
-priv fn days(move scalars: Vec<ScalarCodec>) -> Registry fails { SchemaError } {
+priv fn days(move scalars: Vec<ScalarCodec>, text_scalars: Vec<TextScalar>) -> Registry fails { SchemaError } {
     let day = Field { name: "day", ty: TypeRef { name: "Day" }, args: [Input { name: "after", ty: TypeRef { name: "Day" } }] }
-    Registry.build(Schema { objects: [ObjectType { name: "Query", fields: [day] }], scalars: move scalars })?
+    Registry.build(Schema { objects: [ObjectType { name: "Query", fields: [day] }], scalars: move scalars, text_scalars: text_scalars.clone() })?
 }
 
 priv fn plain_days() -> Registry fails { SchemaError } {
-    days([ScalarCodec { description: .Some("A date"), specified_by_url: .Some("https://example.org/day"), ..ScalarCodec.string("Day") }])?
+    days([], [TextScalar { name: "Day", description: .Some("A date"), specified_by_url: .Some("https://example.org/day") }])?
 }
 
 priv const DAYS: Option<Registry> = (try plain_days()).ok()
-priv const NO_DAYS: Option<Registry> = (try days([])).ok()
+priv const NO_DAYS: Option<Registry> = (try days([], [])).ok()
 
 priv layer Echo(answer: std.json.Value): Resolver {
     fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, Fault>> {
@@ -73,13 +75,13 @@ test "a schema with string codecs is the same as a constant" {
         assert false
         return
     }
-    let built = plain_days()?
+    // Codecs say the same and run as functions.
+    let built = days([ScalarCodec { description: .Some("A date"), specified_by_url: .Some("https://example.org/day"), ..ScalarCodec.string("Day") }], [])?
+    assert fixed.sdl() == plain_days()?.sdl()
     assert fixed.sdl() == built.sdl()
     assert echoed(fixed, "{day}", .Str { value: "x" }) == r#"{"data":{"day":"x"}}"#
     assert echoed(fixed, r#"{day(after:"y")}"#, .Null) == r#"{"data":{"day":"y"}}"#
-    let marker = std.json.object()
-    marker.push(TEXT, .Null)
-    for bad in [std.json.Value.Bool { value: true }, .List { items: std.buf.new<std.json.Value>() }, marker.finish()] {
+    for bad in [std.json.Value.Bool { value: true }, .List { items: std.buf.new<std.json.Value>() }] {
         assert echoed(fixed, "{day}", bad).contains("Invalid result for Day")
         assert echoed(fixed, "{day}", bad) == echoed(built, "{day}", bad)
     }
@@ -92,7 +94,7 @@ test "a schema with string codecs is the same as a constant" {
 
 test "an invalid schema is an absent constant" {
     assert NO_DAYS.is_none()
-    assert (try days([])) is .Err(.UnknownType { .. })
+    assert (try days([], [])) is .Err(.UnknownType { .. })
 }
 
 priv fn short(v: std.json.Value) -> Option<std.json.Value> from {} {
@@ -101,10 +103,36 @@ priv fn short(v: std.json.Value) -> Option<std.json.Value> from {} {
 }
 
 test "a codec keeps its own function in one direction" {
-    let reads = days([ScalarCodec { parse: short, ..ScalarCodec.string("Day") }])?
+    let reads = days([ScalarCodec { parse: short, ..ScalarCodec.string("Day") }], [])?
     assert echoed(reads, r#"{day(after:"long")}"#, .Null) == "refused: Invalid input Day"
     assert echoed(reads, "{day}", .Str { value: "long" }) == r#"{"data":{"day":"long"}}"#
-    let writes = days([ScalarCodec { serialize: short, ..ScalarCodec.string("Day") }])?
+    let writes = days([ScalarCodec { serialize: short, ..ScalarCodec.string("Day") }], [])?
     assert echoed(writes, r#"{day(after:"ok")}"#, .Null) == r#"{"data":{"day":"ok"}}"#
     assert echoed(writes, r#"{day(after:"long")}"#, .Null).contains("Invalid result for Day")
+}
+
+priv fn brief(v: std.json.Value) -> Option<std.json.Value> from {} {
+    let text = ScalarCodec.string("Day")
+    let convert = text.parse
+    let .Some(day) = convert(v) else { return .None }
+    if day is .Str { value } && value.len() <= 50 { return .Some(day.clone()) }
+    .None
+}
+
+test "a codec built on the string codec keeps its own check" {
+    let r = days([ScalarCodec { name: "Day", parse: brief, serialize: brief }], [])?
+    let long = "x".repeat(51)
+    assert echoed(r, r#"{day(after:"ok")}"#, .Null) == r#"{"data":{"day":"ok"}}"#
+    assert echoed(r, "{day(after:\"$long\")}", .Null) == "refused: Invalid input Day"
+    assert echoed(r, "{day}", .Str { value: long }).contains("Invalid result for Day")
+}
+
+test "text scalars share the names of all types and follow the codecs" {
+    let both = days([ScalarCodec.string("Zone")], [TextScalar { name: "Day" }, TextScalar { name: "Area" }])?.sdl()
+    assert both.find("scalar Zone")? < both.find("scalar Day")?
+    assert both.find("scalar Day")? < both.find("scalar Area")?
+    assert (try days([ScalarCodec.string("Day")], [TextScalar { name: "Day" }])) is .Err(.DuplicateType { .. })
+    assert (try days([], [TextScalar { name: "Day" }, TextScalar { name: "Query" }])) is .Err(.DuplicateType { .. })
+    assert (try days([], [TextScalar { name: "Day" }, TextScalar { name: "String" }])) is .Err(.DuplicateType { .. })
+    assert (try days([], [TextScalar { name: "Day" }, TextScalar { name: "no name" }])) is .Err(.InvalidName { .. })
 }

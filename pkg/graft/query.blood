@@ -214,7 +214,10 @@ priv fn query_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         }
         let nested = !write && !stream && source != root
         let first = if nested { 1u64 } else { 0u64 }
-        if !sig.fails.is_empty() || sig.params.len() < first || sig.params.len() > first + 1 {
+        if !sig.fails.is_empty() && (nested || stream || sig.fails.len() != 1) {
+            return .Refuse { field: sig.name.clone(), reason: "only root queries and mutations support a single fails type implementing Failure; use Result for per-parent failures" }
+        }
+        if sig.params.len() < first || sig.params.len() > first + 1 {
             return .Refuse { field: sig.name.clone(), reason: "use optional Arguments after any parent batch and return Result<T, E> with an E: Failure, such as str, for public errors" }
         }
         for param in sig.params {
@@ -261,6 +264,9 @@ priv fn query_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
             continue
         }
         let result: std.meta.Expr = quote { $(s.uses[5])($parents, $call) }
+        if !sig.fails.is_empty() {
+            result = quote { try { $(s.uses[5])($parents, $call?) } catch { error => $(s.uses[8])($parents, error) } }
+        }
         if nested {
             let .Some(key) = std.meta.instance_item(s, sig.params[0].ty, "std.Vec") else {
                 return .Refuse { field: sig.name.clone(), reason: "object fields take Vec<ParentKey> first" }

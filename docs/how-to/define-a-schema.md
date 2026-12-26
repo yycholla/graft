@@ -60,7 +60,8 @@ In a checkout of Graft, `blood run viewer.main` runs this example.
 
 - Root operations take zero parameters or one read-only `Arguments` record. Add `@graft.Query(root: "Catalog")` to the service to rename the root. Use `@graft.field(name: "people")` on an operation to rename its field.
 - Use `str`, `bool`, `i32`, `f64`, derived objects or derived enums as results. `Option` makes its position nullable and `Vec` adds a list. `Option<Vec<Option<Viewer>>>` becomes `[Viewer]`. For custom scalar mappings on models or arguments, pass `graft.QueryOptions { codecs: [code] }` to `Directory.schema_with`.
-- Handle application failures inside the service layer and return `Result<T, E>` for a public field error, where `E` is `str`, `graft.Fault` or a type with [its own codes](../deep-dives/errors.md#codes). The message reaches the client. Generated operations cannot declare `fails`.
+- For a root query or mutation, declare a single mapped failure, for example `fn book(input: Lookup) -> Option<Book> fails { BookError }`. Implement `graft.Failure` for `BookError` with a safe public message and [code](../deep-dives/errors.md#codes). The route catches it at the field boundary. The return type still determines nullability. A field error also rolls back an atomic mutation.
+- You can still return `Result<T, E>`. Use per-parent results for batch errors and `Result<Stream<T>, E>` for subscription setup. Combine multiple domain failures into one explicitly mapped type before exposing them.
 
 ## Add a related or computed field
 
@@ -102,3 +103,17 @@ Access checks, resolver dispatch, type conditions, SDL and introspection use the
 ## Print the schema
 
 `registry.sdl()` returns the schema in GraphQL's schema language. Graft prints this language but does not read it.
+
+## Update only supplied fields
+
+Use `std.FieldPatch<T>` on an `Arguments` field or an exposed `InputType` member.
+
+```blood
+@derive(graft.Arguments)
+priv struct Edit {
+    pub title: std.FieldPatch<str>,
+    pub tags: std.FieldPatch<Vec<str>>,
+}
+```
+
+The schema exposes `title: String` and `tags: [String!]`. Match on `.Unchanged` to leave a value alone, `.Clear` to remove it, or `.Set { value }` to replace it. An omitted variable with a GraphQL default supplies that default. A missing key without a default stays unchanged. Keep the wrapped type non-optional and use ordinary `Option` members for one-of inputs.

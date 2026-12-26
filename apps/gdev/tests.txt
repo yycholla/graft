@@ -176,6 +176,7 @@ graft.http.places are kept only for as many streams as there can be threads
 graft.http.request errors use the recommended status codes before any resolver
 graft.http.requests that no worker accepted are reported with the others
 graft.http.running requests and streams count separately for each user
+graft.http.shutdown closes interrupted WebSocket operations without an error frame
 graft.http.slow requests leave the server responsive and overload is refused
 graft.http.stopping the server closes WebSockets so that clients return
 graft.http.stopping the server ends open subscriptions without completing them

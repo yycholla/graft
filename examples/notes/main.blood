@@ -16,7 +16,7 @@ pub struct NoteRow {
     @graft.Object(scalar: "UUID") @graphed.PgModel(column: "author_id", assign: "create", format: "text", filter: true, group: true) pub authorId: str,
     @graft.Object(expose: true) @graphed.PgModel(create: true, update: true, filter: true, sort: true) pub title: str,
     @graft.Object(expose: true) @graphed.PgModel(create: true, update: true) pub body: Option<str>,
-    @graft.Object(scalar: "DateTime") @graphed.PgModel(column: "created_at", format: "utc", type: "timestamptz", filter: true, sort: true, aggregate: true, periods: "day,month") pub createdAt: str,
+    @graft.Object(scalar: "DateTime") @graphed.PgModel(column: "created_at", format: "utc", filter: true, sort: true, aggregate: true, periods: "day,month") pub createdAt: str,
 }
 
 @derive(graphed.PgGraph)
@@ -26,7 +26,7 @@ pub struct NotesGraph {
     @graphed.PgGraph(owner: "NoteRow", parent: "authorId", filterable: true) pub author: MemberRow,
     @graphed.PgGraph(owner: "MemberRow", parent: "id", result: "authorId", many: true, page: "NoteConnection", cursors: true, name: "notes", order: "-created_at,id", filterable: true)
     pub memberNotes: NoteRow,
-    // The policy limits the tenant, and `notes_by_age` starts with it.
+    // The policy limits the tenant, and the index `notes_by_age` starts with it.
     @graphed.PgGraph(aggregate: true, indexed: true) pub noteStats: NoteRow,
     @graphed.PgGraph(write: "create") pub createNote: NoteRow,
     @graphed.PgGraph(write: "update") pub updateNote: NoteRow,
@@ -44,7 +44,7 @@ pub struct Viewer {
 
 /// Members read their own tenant. They create and edit only their own notes.
 /// Administrators edit and delete any note in the tenant.
-layer MemberPolicy(me: Viewer): graft.Access, graphed.SqlAccess, graphed.SqlWrite, graphed.SqlWatch {
+layer MemberPolicy(me: Viewer, found: Vec<graphed.PgIndex>): graft.Access, graphed.SqlAccess, graphed.SqlWrite, graphed.SqlWatch {
     fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
     fn read_field(owner: str, field: str, parent: std.json.Value) -> bool {
         if owner != "MemberRow" || field != "email" || me.admin { return true }
@@ -59,6 +59,7 @@ layer MemberPolicy(me: Viewer): graft.Access, graphed.SqlAccess, graphed.SqlWrit
     }
     // A filter would reveal the addresses that `read_field` hides.
     fn queryable(model: str, field: str) -> bool { field != "email" || me.admin }
+    fn indexes() -> Vec<graphed.PgIndex> { found.clone() }
     fn write_rows(model: str, action: graphed.WriteAction, args: std.json.Value) -> graphed.RowScope {
         if model != "NoteRow" || (action == .Delete && !me.admin) { return .Deny }
         let tenant = me.tenant
@@ -114,7 +115,7 @@ priv fn no_database() -> http.Response {
 }
 
 // Sign in, and then answer one operation or a batch of them.
-priv fn answer(registry: graft.Registry, meta: http.RequestMeta, req: http.Request) -> http.Outcome
+priv fn answer(registry: graft.Registry, found: Vec<graphed.PgIndex>, meta: http.RequestMeta, req: http.Request) -> http.Outcome
     needs { sql.Db, graft.Observation, graft.IntrospectionCache, graft.http.Streams, graft.http.UserQuota, graft.http.Documents }
 {
     let .Some(token) = req.bearer() else { return .Reply(unauthorized()) }
@@ -122,7 +123,7 @@ priv fn answer(registry: graft.Registry, meta: http.RequestMeta, req: http.Reque
     let .Some(me) = session else { return .Reply(unauthorized()) }
     // Each operation of a batch has its own limits, statement budget and transaction.
     let answers = graft.http.batch(req, graft.http.BatchConfig {}, { one => match graft.http.look_up(one, me.id) {
-        .Ok(ready) => execute(registry, me, ready),
+        .Ok(ready) => execute(registry, found, me, ready),
         .Err(refusal) => refusal,
     } })
     if answers is .Some(response) { return .Reply(response) }
@@ -131,16 +132,16 @@ priv fn answer(registry: graft.Registry, meta: http.RequestMeta, req: http.Reque
         .Err(refusal) => return .Reply(refusal),
     }
     if graft.http.start(registry, meta, ready) is .Some(outcome) { return outcome }
-    .Reply(execute(registry, me, ready))
+    .Reply(execute(registry, found, me, ready))
 }
 
 // Run one operation inside the member's limits.
-priv fn execute(registry: graft.Registry, me: Viewer, ready: http.Request) -> http.Response
+priv fn execute(registry: graft.Registry, found: Vec<graphed.PgIndex>, me: Viewer, ready: http.Request) -> http.Response
     needs { sql.Db, graft.Observation, graft.IntrospectionCache, graft.http.UserQuota, graft.http.Documents }
 {
     graft.http.limited(me.id) {
         graft.http.remember(registry, ready, me.id)
-        provide { MemberPolicy(me), sql.QueryBudget(STATEMENTS), graphed.SqlTransaction, NotesGraph.Routes, graphed.PgResolver, graft.CachedIntrospection, graft.ObservedResolver } {
+        provide { MemberPolicy(me, found), sql.QueryBudget(STATEMENTS), graphed.SqlTransaction, NotesGraph.Routes, graphed.PgResolver, graft.CachedIntrospection, graft.ObservedResolver } {
             graft.http.respond_atomic(registry, ready)
         }
     }
@@ -151,12 +152,12 @@ priv fn execute(registry: graft.Registry, me: Viewer, ready: http.Request) -> ht
 ///
 /// Subscriptions use `events`, so that a change with many subscribers cannot
 /// take the connections of requests.
-layer Worker(pool: sql.pg.Pool, events: sql.pg.Pool): http.WorkerHandler, graft.http.StreamHandler
+layer Worker(pool: sql.pg.Pool, events: sql.pg.Pool, found: Vec<graphed.PgIndex>): http.WorkerHandler, graft.http.StreamHandler
     needs { graft.Observer, graft.IntrospectionCache, graft.otel.Traces, graft.Topics, graphed.RowReads, graft.http.Streams, graft.http.UserQuota, graft.http.Documents, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
 {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         let .Some(registry) = REGISTRY else { return .Reply(http.Response.status(500)) }
-        provide { sql.pg.Pooled(pool), graft.Observation.Request, graft.otel.Traced(graft.otel.Origin.request(meta), graft.otel.SpanConfig {}), graphed.ObservedDb } { answer(registry, meta, req) }
+        provide { sql.pg.Pooled(pool), graft.Observation.Request, graft.otel.Traced(graft.otel.Origin.request(meta), graft.otel.SpanConfig {}), graphed.ObservedDb } { answer(registry, found, meta, req) }
     }
 
     // Runs on the thread of one subscription.
@@ -187,7 +188,7 @@ priv fn watch(registry: graft.Registry, req: http.Request, out: graft.http.Event
     graft.http.limited_stream(me.id, out) {
         graft.http.remember(registry, req, me.id)
         let checked = std.sys.Clock.now()
-        provide { MemberPolicy(me), NotesGraph.SharedStreams } {
+        provide { MemberPolicy(me, []), NotesGraph.SharedStreams } {
             graft.http.stream_with(registry, req, out, { mut s => {
                 if std.sys.Clock.now() - checked >= RECHECK_NS {
                     if (try sign_in(token)) != .Ok(.Some(me.clone())) { return false }
@@ -304,17 +305,21 @@ priv fn collector() -> Option<(bool, Collector)> needs { std.sys.Env, std.sys.St
     .Some((on, Collector { target: found.clone(), resource, ratio: part }))
 }
 
-// A wrong column would otherwise only show when a query needs it.
-priv fn matches_database(pool: sql.pg.Pool) -> bool
+// A wrong column would otherwise only show when a query needs it. Returns the
+// indexes for `noteStats`.
+priv fn matches_database(pool: sql.pg.Pool) -> Option<Vec<graphed.PgIndex>>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio }
 {
     provide { sql.pg.Pooled(pool), sql.ReadOnly } {
         let .Ok(problems) = try graphed.pg_check<NotesGraph>() else {
             std.sys.Stdio.eprintln("Could not check the database")
-            return false
+            return .None
         }
         for problem in problems { std.sys.Stdio.eprintln(problem.text()) }
-        !graphed.has_errors(problems)
+        if graphed.has_errors(problems) { return .None }
+        let found: Option<Vec<graphed.PgIndex>> = try graphed.pg_indexes<NotesGraph>()
+        if found.is_none() { std.sys.Stdio.eprintln("Could not read the indexes") }
+        found
     }
 }
 
@@ -362,7 +367,7 @@ pub fn main() -> u8 {
         let requests: Option<sql.pg.Pool> = try open_pool(config, WORKERS + SOCKET_THREADS)
         let .Some(pool) = requests else { return 2 }
         defer pool.close()
-        if !matches_database(pool) { return 1 }
+        let .Some(found) = matches_database(pool) else { return 1 }
         let changes: Option<sql.pg.Pool> = try open_pool(config, EVENT_CONNECTIONS)
         let .Some(events) = changes else { return 2 }
         defer events.close()
@@ -384,7 +389,7 @@ pub fn main() -> u8 {
             graft.http.UserQuota.Memory(limits), graft.http.Documents.Memory(graft.http.DocumentConfig { strict: listed.is_some() }, trusted),
             graft.shared.Store.Postgres(shared, graft.shared.Config { server: std.sys.Env.var("SERVER_NAME") ?? "" }),
             graft.shared.SharedQuota(limits), graft.shared.SharedDocuments,
-            Worker(pool, events), graft.otel.TracedWorker, graft.http.StreamEndpoint("/graphql"), graft.http.SocketEndpoint("/graphql/socket"),
+            Worker(pool, events, found), graft.otel.TracedWorker, graft.http.StreamEndpoint("/graphql"), graft.http.SocketEndpoint("/graphql/socket"),
             MetricsPage(page), graft.http.ObservedExchange,
         } {
             serve(port.to_u16(), config, events, traces) catch { _ => {

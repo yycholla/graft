@@ -117,7 +117,9 @@ test "whoever writes a payload cannot choose its delivery" {
 // Runs in a task, because native tests wait only on real threads.
 priv fn one_place() needs { RowReads } {
     assert RowReads.join("", "S", []) is .Alone
-    let .Lead { read } = RowReads.join("d", "S", []) else {
+    RowReads.refuse("R")
+    assert RowReads.join("d", "R", []) is .Alone
+    let .Lead { read, joined: false } = RowReads.join("d", "S", []) else {
         assert false
         return
     }
@@ -156,6 +158,8 @@ priv struct Book {
     priv reads: u64 = 0,
     // This read fails, counted from one. All fail for the highest number.
     priv broken: u64 = 0,
+    // What the database says about other sessions.
+    priv alike: bool = true,
 }
 
 // Shows the tenant in the title, so that a row of the wrong scope is noticed.
@@ -163,16 +167,21 @@ priv struct Book {
 priv layer SlowBook(book: std.sync.Mutex<Book>): sql.Db needs { sql.Db } {
     fn run(scope: sql.TxScope, kind: sql.BatchKind, statement: str, params: [sql.Val], stmt: u64) -> sql.BatchOut fails { sql.Error } {
         let tenant = params[1].as_i64() ?? 0
-        let (title, ok) = book.with { mut b => {
+        let (title, ok, alike) = book.with { mut b => {
             b.reads += 1
             let mark = if b.secret { "secret" } else { "v" }
-            ("$mark${b.version} for $tenant", b.broken != b.reads && b.broken != std.u64.MAX)
+            ("$mark${b.version} for $tenant", b.broken != b.reads && b.broken != std.u64.MAX, b.alike)
         } }
         let pause = std.sync.Semaphore.new(0)
         let _ = pause.acquire_timeout(1, std.time.nanos(30_000_000))
         if !ok { fail .Connection }
-        if tenant == 9 { return .Rows { rows: sql.Rows { columns: ["id", "title", "parentId"], items: [] } } }
-        .Rows { rows: one_row(title) }
+        if !statement.contains("relrowsecurity") {
+            return .Rows { rows: if tenant == 9 { sql.Rows { columns: ["id", "title", "parentId"], items: [] } } else { one_row(title) } }
+        }
+        let vals: Vec<sql.Val> = [.Bool(alike)]
+        let found: Vec<sql.Val> = [.Bool(true), .Int(1), .Text(title), .Null]
+        for value in found { vals.push(if tenant == 9 { sql.Val.Null } else { value.clone() }) }
+        .Rows { rows: sql.Rows { columns: ["alike", "found", "id", "title", "parentId"], items: [sql.Record { vals }] } }
     }
     ..
 }
@@ -182,6 +191,8 @@ priv struct Follower {
     priv tenant: i64 = 7,
     priv secrets: bool = true,
     priv titles: bool = true,
+    // The policy reads a setting of the session, not only its parameter.
+    priv settings: bool = false,
     // Leaves after this many events.
     priv events: u64 = 1,
 }
@@ -196,6 +207,7 @@ priv layer FollowerPolicy(me: Follower): graft.Access, SqlAccess, SqlWatch {
     }
     fn rows(model: str) -> RowScope {
         let tenant = me.tenant
+        if me.settings { return .Where { predicate: sql"t.tenant_id = $tenant AND t.owner = current_setting('app.user')" } }
         .Where { predicate: sql"t.tenant_id = $tenant" }
     }
     fn topic(model: str) -> Option<str> { .Some("memos") }
@@ -289,6 +301,39 @@ test "subscribers with the same policy share a read" {
     }
     // Usually two: the first subscriber alone, and then everyone who came during its read.
     assert fewest <= 3
+}
+
+// Everyone must read alone, or some would get the rows of another session.
+test "a read that another session could answer differently is never shared" {
+    let cases: Vec<(Follower, bool)> = [(Follower { settings: true }, true), (Follower {}, false)]
+    for (reader, alike) in cases {
+        let book = std.sync.Mutex.new(Book { alike })
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Random.Live, graft.Topics.Memory(PLACES), RowReads.Shared(RowReadLimits {}) } {
+            for heard in hear_all(Vec.filled<Follower>(6, reader), book, [.Update]) {
+                assert heard == [update_event("v1 for 7")]
+            }
+        }
+        assert std.sync.Mutex.into_inner(move book).reads == 6
+    }
+}
+
+test "only a policy of columns and parameters can share reads" {
+    let plain: Vec<(str, Vec<str>)> = [
+        ("t.tenant_id = $1", ["tenant_id"]),
+        ("(t.Tenant_ID=$1 AND NOT (t.\"Owner\" = $2::uuid)) or t.level >= 3", ["tenant_id", "Owner", "level"]),
+        ("t.gone IS NOT NULL AND t.a <> t.b AND TRUE", ["gone", "a", "b"]),
+    ]
+    for (text, columns) in plain { assert plain_columns(text) == .Some(columns.clone()) }
+    for text in [
+        "t.owner = current_user", "t.owner = CURRENT_ROLE", "t.owner = session_user", "t.owner = user",
+        "t.tenant_id = current_setting('app.tenant')::int", "t.tenant_id = $1 AND allowed(t.id)", "allowed(t)",
+        "t.allowed(1)", "t.allowed (1)", "t.\"allowed\"\n(1)", "app.t.x", "x.y = $1", "tenant_id = $1",
+        "EXISTS (SELECT 1 FROM grants)", "t.day < now()", "t.day = $1::timestamptz", "t.day = 'today'", "t.day::text = $1",
+        "t.id = $1 -- x", "t.id = $1 /* x */", "t.id === $1", "t.id @> $1", "t.id + 1 = $1", "t.id = -1",
+        "t.\"a\"\"b\" = $1", "t.\"a b\" = $1", "t. id = $1", "t.id = $1::", "t.id = $1::app.kind", "t.id = 1e5", "t.é", "t.id = $1;",
+    ] {
+        assert plain_columns(text).is_none()
+    }
 }
 
 test "subscribers with different scopes never share a read" {

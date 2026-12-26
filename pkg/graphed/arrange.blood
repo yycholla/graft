@@ -337,6 +337,36 @@ priv fn operand(relation: str, column: str, value: std.json.Value) -> sql.Query 
     sql"(SELECT (jsonb_populate_record(${blank_row(relation)}, $text::jsonb)).${sql.ident(column)})"
 }
 
+// PostgreSQL cannot see into the subquery of `operand` when it plans, and guesses
+// how many rows match. A bound value of the column's exact type is read by the
+// same input function and matches the same rows.
+priv fn typed_value(ty: str, value: std.json.Value) -> Option<sql.Query> {
+    if ty == "" { return .None }
+    let .Some(text) = input_text(value) else { return .None }
+    .Some(sql"$text::${sql.frag(ty)}")
+}
+
+// One bound array for all values, however many there are.
+priv fn typed_list(ty: str, items: buf<std.json.Value>) -> Option<sql.Query> {
+    if ty == "" { return .None }
+    let quoted: Vec<str> = []
+    for i in 0..items.len() {
+        let .Some(text) = input_text(items.get(i)) else { return .None }
+        // Quotes keep commas, spaces, braces and the word NULL as they are.
+        quoted.push("\"${text.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
+    }
+    let list = "{${std.text.join(quoted, ",")}}"
+    .Some(sql"$list::${sql.frag(ty)}[]")
+}
+
+// The text that jsonb would hand to the column's type.
+priv fn input_text(value: std.json.Value) -> Option<str> {
+    if value is .Str { value: text } { return .Some(text.clone()) }
+    if value.as_bool() is .Some(flag) { return .Some("$flag") }
+    if value.as_i64() is .Some(number) { return .Some("$number") }
+    .None
+}
+
 priv fn all_of(parts: Vec<sql.Query>) -> sql.Query {
     let out = sql"TRUE"
     for i in 0..parts.len() { out = if i == 0 { parts[i].clone() } else { sql"$out AND ${parts[i]}" } }
@@ -401,6 +431,47 @@ priv fn filter_sql(t: Target, edges: Vec<PgEdge>, filter: std.json.Value, mut le
     all_of(parts)
 }
 
+// PostgreSQL cannot see the value in `operand` when it plans, and assumes that a
+// third of the rows match a range. This adds a wider range that it can see.
+// `clause` still decides which rows match, so a bound that is too wide costs
+// nothing but a rougher estimate. Beside any other condition the estimate could
+// draw PostgreSQL away from a better index, so those filters stay as they are.
+priv fn planned(t: Target, filter: std.json.Value, clause: sql.Query) -> sql.Query {
+    let .Object { keys, values } = filter else { return clause.clone() }
+    if keys.len() != 1 { return clause.clone() }
+    let out = clause.clone()
+    for c in t.columns {
+        if c.name != keys.get(0) || c.format != "utc" || c.type != "" { continue }
+        let .Object { keys: ops, values: times } = values.get(0) else { continue }
+        for k in 0..ops.len() {
+            let .Str { value: time } = times.get(k) else { continue }
+            let .Some(wall) = wall_clock(time) else { continue }
+            let op = ops.get(k)
+            let column = sql"t.${sql.ident(c.column)}"
+            // The column may be a `timestamp`, read in any time zone, or a `date`,
+            // which drops the hours. A precision may round to the next second.
+            if op == "gt" || op == "gte" {
+                out = sql"$out AND $column >= to_timestamp(${wall - 41 * 3600})"
+            } else if op == "lt" || op == "lte" {
+                out = sql"$out AND $column <= to_timestamp(${wall + 17 * 3600})"
+            }
+        }
+    }
+    out
+}
+
+// The date and time as written, in seconds as if they were UTC. `.None` unless
+// this and PostgreSQL surely read the text alike.
+priv fn wall_clock(text: str) -> Option<i64> {
+    let .Ok(moment) = try std.time.parse_rfc3339(text) else { return .None }
+    let .Ok(wall) = try std.time.parse_rfc3339("${text[0..19]}Z") else { return .None }
+    let seconds = wall.ns / 1000000000
+    let offset = seconds - moment.ns / 1000000000
+    // PostgreSQL refuses larger offsets.
+    if offset <= -16 * 3600 || offset >= 16 * 3600 { return .None }
+    .Some(seconds)
+}
+
 priv fn edge_at(t: Target, edges: Vec<PgEdge>, name: str) -> Option<u64> {
     for i in 0..edges.len() {
         if edges[i].spec.owner == t.model && edges[i].spec.name == name { return .Some(i) }
@@ -428,6 +499,19 @@ priv fn related_sql(t: Target, edges: Vec<PgEdge>, at: u64, filter: std.json.Val
     sql"EXISTS (SELECT 1 FROM (SELECT $column AS key FROM ${sql.frag(target.table)} $join $scoped) AS r WHERE r.key = $source)"
 }
 
+// The part of `text` that an index looks up: its last word of three characters or
+// more. An index reads the matches of every trigram in the whole table, so a long
+// phrase costs more than one word. Lowercase forms can depend on the letters
+// around them, so only an ASCII word is shortened.
+priv fn indexed_word(text: str) -> str {
+    let found = ""
+    for word in text.split(" ") {
+        if std.text.char_count(word) >= 3 { found = word.clone() }
+    }
+    if found.len() > 12 && std.text.char_count(found) == found.len() { found = found[found.len() - 12..].clone() }
+    found
+}
+
 // Matches text that contains `text` as written.
 priv fn like_pattern(text: str) -> str {
     let escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -443,6 +527,7 @@ priv fn compare(relation: str, c: PgColumn, op: str, value: std.json.Value) -> s
     }
     if op == "in" {
         let .List { items } = value else { fail .Refused { fault: bad_input("in needs a list") } }
+        if typed_list(c.type, items) is .Some(list) { return sql"$column = ANY($list)" }
         let rows = std.buf.new<std.json.Value>()
         for i in 0..items.len() {
             let row = std.json.object()
@@ -454,27 +539,24 @@ priv fn compare(relation: str, c: PgColumn, op: str, value: std.json.Value) -> s
     }
     if text_operators().contains(op) {
         let .Str { value: text } = value else { fail .Refused { fault: bad_input("$op needs text") } }
-        // strpos matches the same rows, but no index can serve it. Without a trigram
-        // index LIKE can be much slower: PostgreSQL expects few matches and then reads
-        // the whole table instead of stopping early.
-        if c.trigram && op != "startsWith" && std.text.char_count(text) >= 3 {
-            let pattern = like_pattern(text)
-            if op == "contains" { return sql"$column::text LIKE $pattern::text" }
-            return sql"lower($column::text) LIKE lower($pattern::text)"
-        }
         // Exact matches need no pattern syntax, so nothing has to be escaped.
-        return match op {
+        let exact = match op {
             "contains" => sql"strpos($column::text, $text::text) > 0",
             "startsWith" => sql"starts_with($column::text, $text::text)",
             _ => sql"strpos(lower($column::text), lower($text::text)) > 0",
         }
+        let word = if c.trigram && op != "startsWith" { indexed_word(text) } else { "" }
+        if word == "" { return exact }
+        // Without a trigram index this can be much slower: PostgreSQL expects few
+        // matches and then reads the whole table instead of stopping early.
+        let pattern = like_pattern(word)
+        let served = if op == "contains" { sql"$column::text LIKE $pattern::text" } else { sql"lower($column::text) LIKE lower($pattern::text)" }
+        if word == text { return served }
+        return sql"$exact AND $served"
     }
     let right = operand(relation, c.column, value)
-    // PostgreSQL cannot estimate a range from a subquery, and assumes a third of
-    // the rows. A bound value of the same type matches the same rows.
-    if c.type == "timestamptz" && op != "eq" && op != "ne" && value is .Str { value: time } {
-        right = sql"$time::timestamptz"
-    }
+    // No index helps `ne`, so it has nothing to gain.
+    if op != "ne" && typed_value(c.type, value) is .Some(bound) { right = bound }
     match op {
         "eq" => sql"$column = $right",
         "ne" => sql"$column IS DISTINCT FROM $right",

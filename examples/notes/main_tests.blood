@@ -7,7 +7,7 @@ priv layer Api: http.App needs { sql.Db, graft.http.Streams, graft.http.UserQuot
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { graft.http.routes(mut b, "/graphql", 0, 1)? }
     fn handle(mut req: http.Request) -> http.Response {
         let .Some(registry) = REGISTRY else { return http.Response.status(500) }
-        let outcome = provide { graft.Observer.None, graft.Observation.Request, graft.IntrospectionCache.Memory(graft.IntrospectionCacheConfig {}) } { answer(registry, http.RequestMeta {}, req) }
+        let outcome = provide { graft.Observer.None, graft.Observation.Request, graft.IntrospectionCache.Memory(graft.IntrospectionCacheConfig {}) } { answer(registry, [], http.RequestMeta {}, req) }
         match outcome {
             .Reply(response) => response,
             _ => http.Response.status(500),
@@ -74,7 +74,7 @@ test "one request cannot run an unbounded number of statements" {
 }
 
 test "subscribers follow only the notes of their own tenant" {
-    provide { MemberPolicy(Viewer { id: "m1", tenant: 7, admin: true }) } {
+    provide { MemberPolicy(Viewer { id: "m1", tenant: 7, admin: true }, []) } {
         assert graphed.SqlWatch.topic("NoteRow") == .Some("notes:7")
         assert graphed.SqlWatch.topic("MemberRow").is_none()
     }

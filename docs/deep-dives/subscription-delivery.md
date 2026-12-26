@@ -39,13 +39,20 @@ Subscribing first means that a change between the two steps arrives as an event.
 
 ## Sharing the read of a row
 
-[`graphed.RowReads.Shared`](../../pkg/graphed/row_reads.blood) runs one statement for all subscribers that wait for the same notification. It is off unless you [turn it on](../how-to/send-live-updates.md#6-share-reads-between-subscribers-optional), because equal SQL does not always show equal rows.
+[`graphed.RowReads.Shared`](../../pkg/graphed/row_reads.blood) runs one statement for all subscribers that wait for the same notification. It is off unless you [turn it on](../how-to/send-live-updates.md#6-share-reads-between-subscribers-optional).
 
-**It is safe when all of these are true:**
+Equal SQL can give two sessions different rows. So a read is shared only if **all** of these are true, and otherwise each subscriber reads for itself:
 
-- All subscribers use the same database, role and session settings, for example one connection pool.
-- No row-level security policy, view or function behind the statement depends on `current_user`, `SET ROLE` or `current_setting`, unless the value is the same for all subscribers.
-- `SqlAccess.rows` binds everything that differs between subscribers as a parameter. It does not call a function that can answer differently for two subscribers.
+- `SqlAccess.rows` returns `.All`, `.Deny` or a predicate made only of columns of `t`, parameters, whole numbers, `=`, `<>`, `<`, `>`, `<=`, `>=`, `AND`, `OR`, `NOT`, `IS NULL`, `TRUE`, `FALSE` and parentheses. A parameter may have a cast to `uuid`, `text`, `boolean` or an integer type. Anything else, such as `current_user`, `current_setting(...)`, another function or a subquery, is not shared.
+- The model reads an ordinary table without row-level security, not a view.
+- The columns in the policy and the model are Booleans, numbers, text, `uuid`, JSON or enums. The text of other types can depend on settings such as `TimeZone`. A timestamp with the `utc` format is fine, but not in the policy.
+- Every role that the login can take with `SET ROLE` may read the whole table. A superuser can take roles that may not, so its reads are never shared.
+
+PostgreSQL checks the last three in the statement that reads the row. If it refuses, all subscribers read for themselves until the server restarts.
+
+**One rule is yours: all subscribers must use the same database and login**, for example one connection pool. Graphed cannot see which connection another subscriber would have used.
+
+To see whether reads are shared, compare `calls` in `pg_stat_statements` before and after a change. Sharing works if it grows by less than the number of subscribers.
 
 How it works:
 

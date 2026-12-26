@@ -35,7 +35,7 @@ Your worker or app layer must declare `graft.Observer` in its `needs`.
 ```blood
 provide {
     sql.pg.Pooled(pool), graft.Observation.Request, graphed.ObservedDb,
-    MemberPolicy(me), graphed.SqlTransaction, NotesGraph.Routes, graphed.PgResolver, graft.ObservedResolver,
+    MemberPolicy(me, found), graphed.SqlTransaction, NotesGraph.Routes, graphed.PgResolver, graft.ObservedResolver,
 } { graft.http.respond_atomic(registry, req) }
 ```
 

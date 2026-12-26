@@ -1,0 +1,134 @@
+// Decides whether `min` and `max` can be read from the ends of an index. Without
+// the right index PostgreSQL may walk past the rows of every other tenant, so
+// the statement leaves out its count only for an index that startup found.
+namespace graphed
+
+/// An index of the connected database that fits a field with `indexed: true`.
+/// Only `pg_indexes` makes one, so it cannot claim an index that is not there.
+pub struct PgIndex {
+    priv model: str,
+    priv columns: Vec<str>,
+}
+
+@derive(sql.Row)
+priv struct LiveOrder {
+    priv id: str,
+    // The condition of a partial index, or empty.
+    priv covers: str,
+    // A JSON list.
+    priv names: str,
+    // How many of them can limit rows or be aggregated.
+    priv width: i64,
+}
+
+/// Find the indexes for the graph's fields with `indexed: true`. Call it at
+/// startup, after migrations, and return the result from `SqlAccess.indexes`.
+pub fn pg_indexes<G: PgGraph>() -> Vec<PgIndex> needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() != .Postgres { fail .Usage }
+    fitting_indexes(PgGraph.pg_routes<G>())?
+}
+
+priv fn fitting_indexes(routes: Vec<PgRoute>) -> Vec<PgIndex> needs { sql.Db } fails { sql.Error } {
+    let indexed: Vec<PgRoute> = []
+    for route in routes {
+        if route.spec.indexed { indexed.push(route.clone()) }
+    }
+    let out: Vec<PgIndex> = []
+    if indexed.is_empty() { return out }
+    let live = read_orders(std.json.encode(table_names(indexed)))?
+    let seen: Set<str> = Set.new()
+    for route in indexed {
+        if !seen.insert(route.model.name.clone()) { continue }
+        // Other partial indexes miss rows. A full index of a table with soft deletes has
+        // rows that the read skips one by one.
+        let covers = if route.deleted == "" { "" } else { "(${route.deleted} IS NULL)" }
+        for index in live {
+            if index.id != table_id(route.relation) || index.covers.replace("\"", "") != covers { continue }
+            let columns: Vec<str> = []
+            for name in std.json.decode<Vec<str>>(index.names) ?? [] {
+                if columns.len().to_i64() < index.width { columns.push(name.clone()) }
+            }
+            out.push(PgIndex { model: route.model.name.clone(), columns })
+        }
+    }
+    out
+}
+
+// Tables whose rows are all in one place, and B-trees with the order that
+// `min` and `max` use. A column of another type than the listed ones ends the
+// index, because `=` may cast it and then cannot use what follows.
+priv fn read_orders(names: str) -> Vec<LiveOrder> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT w.schema || '.' || w.relation AS id, coalesce(pg_get_expr(i.indpred, i.indrelid), '') AS covers, k.names, k.width
+        FROM ${wanted_tables(names)}
+        JOIN pg_catalog.pg_index i ON i.indrelid = c.oid AND i.indisvalid
+        JOIN pg_catalog.pg_class x ON x.oid = i.indexrelid
+        JOIN pg_catalog.pg_am m ON m.oid = x.relam AND m.amname = 'btree'
+        CROSS JOIN LATERAL (
+            SELECT json_agg(a.attname::text ORDER BY k.at)::text AS names,
+                coalesce(min(k.at) FILTER (WHERE format_type(a.atttypid, NULL) NOT IN
+                    ('smallint', 'integer', 'bigint', 'uuid', 'text', 'character varying')), i.indnkeyatts)::bigint AS width,
+                bool_and(coalesce(o.opcdefault AND a.attcollation = k.sorted, false)) AS plain
+            FROM unnest(i.indkey::int2[], i.indclass::oid[], i.indcollation::oid[]) WITH ORDINALITY AS k(attnum, class, sorted, at)
+            LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum
+            LEFT JOIN pg_catalog.pg_opclass o ON o.oid = k.class
+            WHERE k.at <= i.indnkeyatts
+        ) AS k
+        WHERE c.relkind = 'r' AND NOT c.relhassubclass AND NOT c.relrowsecurity AND k.plain
+        """.query_as<LiveOrder>()?
+}
+
+// The columns that a row policy fixes to one value each, if it does nothing else.
+priv fn scope_columns(scope: RowScope) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let predicate = match scope {
+        .All => return .Some(out),
+        .Deny => return .None,
+        .Where { predicate } => predicate.clone(),
+    }
+    let .Ok((text, _)) = try predicate.build(.Postgres) else { return .None }
+    for term in text.split(" AND ") {
+        let sides = term.split(" = ")
+        if sides.len() != 2 || !sides[0].starts_with("t.") || !bound_value(sides[1]) { return .None }
+        let column = sides[0].replace("\"", "")[2..].clone()
+        if !pg_ident(column) { return .None }
+        if !out.contains(column) { out.push(column) }
+    }
+    .Some(out)
+}
+
+priv const PLAIN_CASTS: Vec<str> = ["smallint", "integer", "int", "bigint", "uuid", "text"]
+
+// Such as `$1` or `$1::bigint`. Another cast could also cast the column.
+priv fn bound_value(text: str) -> bool {
+    let parts = text.split("::")
+    if parts.len() > 2 || !parts[0].starts_with("$$") { return false }
+    let number: Option<u64> = try std.num.parse_u64(parts[0][1..])
+    if number.is_none() { return false }
+    parts.len() == 1 || PLAIN_CASTS.contains(parts[1])
+}
+
+// Whether each extreme has an index that starts with the columns of the policy.
+priv fn index_fits(indexes: Vec<PgIndex>, t: Target, scope: RowScope, cells: Vec<AggregateCell>) -> bool {
+    let .Some(fixed) = scope_columns(scope) else { return false }
+    for cell in cells {
+        if cell.missing.is_some() { continue }
+        let found = false
+        for c in t.columns {
+            if c.name != cell.name { continue }
+            for index in indexes {
+                if index.model == t.model && index.begins(fixed, c.column) { found = true }
+            }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn PgIndex.begins(index: PgIndex, fixed: Vec<str>, next: str) -> bool {
+    if index.columns.len() <= fixed.len() || index.columns[fixed.len()] != next { return false }
+    for i in 0..fixed.len() {
+        if !fixed.contains(index.columns[i]) { return false }
+    }
+    true
+}

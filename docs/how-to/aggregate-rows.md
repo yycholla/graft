@@ -69,9 +69,21 @@ Every matching row is read. Index the filter and relationship keys, and set a st
 @PgGraph(aggregate: true, indexed: true) pub noteStats: NoteRow,
 ```
 
-Turn it on only if both of these hold:
+```sql
+CREATE INDEX notes_by_age ON notes (tenant_id, created_at) WHERE deleted_at IS NULL;
+```
 
-- **An index fits.** It begins with the columns that the row policy compares and continues with the aggregated column, such as `(tenant_id, created_at)`. With an index on `created_at` alone, these queries can become [several times slower](../deep-dives/postgresql-aggregates.md#extremes-without-a-count). A column without any index gains and loses nothing.
-- **No policy needs the count.** `visible` and `read_field` for `NoteRowAggregate` do not see a `count` that the query does not select, so they cannot hide small totals by it.
+At startup, `pg_indexes` finds the indexes that fit. Return them from the policy:
+
+```blood
+let found = graphed.pg_indexes<NotesGraph>()?
+
+layer MemberPolicy(me: Viewer, found: Vec<graphed.PgIndex>): graft.Access, graphed.SqlAccess {
+    fn indexes() -> Vec<graphed.PgIndex> { found.clone() }
+    // ...
+}
+```
+
+The field runs its usual statement unless an index fits the [row policy and the selected columns](../deep-dives/postgresql-aggregates.md#extremes-without-a-count), so a missing index costs nothing. [`pg_check`](check-the-database-at-startup.md) warns if no index can fit. Restart the server after you drop such an index.
 
 [PostgreSQL aggregates](../deep-dives/postgresql-aggregates.md) covers the result types, nulls, daylight saving time and limits.

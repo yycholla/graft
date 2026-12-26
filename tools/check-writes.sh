@@ -87,11 +87,30 @@ CREATE TABLE book_links (from_id bigint NOT NULL, to_id bigint NOT NULL, PRIMARY
 INSERT INTO book_links SELECT a, b FROM generate_series(1, 6) a, generate_series(1, 45) b WHERE b % a = 0 AND b > a;
 UPDATE books SET title = '100%_"a\b'' ÄÖ' WHERE book_id = 9;
 
--- Enough rows for the far offsets of tools/queries.blood.in. Both parts have the same numbers.
-CREATE TABLE leaves (part_id integer, n integer, rank integer, seen timestamptz, gone_at timestamptz, PRIMARY KEY (part_id, n));
-INSERT INTO leaves SELECT p, n, NULLIF(n % 5, 0), timestamptz '2026-01-01' + (n % 3) * interval '1 day', CASE WHEN n % 9 = 0 THEN now() END
-FROM generate_series(1, 2) p, generate_series(1, 4000) n;
-CREATE VIEW leaf_view AS SELECT part_id * 10000 + n AS n, part_id, rank, seen, gone_at FROM leaves;
+-- Enough rows for the far offsets of tools/queries.blood.in, with ties and nulls. Both parts have the same numbers.
+CREATE TABLE leaves (part_id integer, n integer, rank integer, spot text, seen timestamptz, gone_at timestamptz, PRIMARY KEY (part_id, n));
+INSERT INTO leaves SELECT p, n, NULLIF(n % 5, 0), CASE WHEN n % 4 > 0 THEN 'Spot ' || n % 7 END,
+    CASE n % 3 WHEN 0 THEN 'infinity' ELSE timestamptz '2026-01-01' + (n % 3) * interval '1 microsecond' END, CASE WHEN n % 9 = 0 THEN now() END
+FROM generate_series(1, 2) p, generate_series(1, 12500) n;
+-- Keys that a page may be found by, and keys that only look unique.
+CREATE SCHEMA keys;
+CREATE TABLE keys.whole (a integer PRIMARY KEY, b integer);
+CREATE TABLE keys.pair (a integer, b integer, PRIMARY KEY (a, b));
+CREATE TABLE keys.parts (a integer PRIMARY KEY) PARTITION BY HASH (a);
+CREATE TABLE keys.parts_0 PARTITION OF keys.parts FOR VALUES WITH (MODULUS 1, REMAINDER 0);
+CREATE TABLE keys.extra (a integer NOT NULL, b integer);
+CREATE UNIQUE INDEX ON keys.extra (a) INCLUDE (b);
+CREATE TABLE keys.none (a integer NOT NULL);
+CREATE INDEX ON keys.none (a);
+CREATE TABLE keys.empty (a integer UNIQUE);
+CREATE TABLE keys.partial (a integer NOT NULL, b integer);
+CREATE UNIQUE INDEX ON keys.partial (a) WHERE b IS NULL;
+CREATE TABLE keys.computed (a integer NOT NULL);
+CREATE UNIQUE INDEX ON keys.computed (abs(a));
+CREATE TABLE keys.late (a integer NOT NULL UNIQUE DEFERRABLE);
+CREATE TABLE keys.parent (a integer PRIMARY KEY);
+CREATE TABLE keys.child () INHERITS (keys.parent);
+CREATE VIEW keys.view AS SELECT a FROM keys.whole;
 
 -- For tools/schema.blood.in. The first tables fit their models.
 CREATE SCHEMA verify;
@@ -119,11 +138,21 @@ CREATE VIEW verify.shelf AS SELECT id, title, pages > 100 AS tall FROM verify.no
 CREATE TABLE verify.visits (id bigint PRIMARY KEY, novel_id bigint NOT NULL) PARTITION BY HASH (id);
 CREATE TABLE verify.visits_0 PARTITION OF verify.visits FOR VALUES WITH (MODULUS 1, REMAINDER 0);
 CREATE INDEX ON verify.visits (novel_id);
--- Times around the edges of what PostgreSQL stores, and one null.
-CREATE TABLE verify.moments (id bigint PRIMARY KEY, at timestamptz);
-INSERT INTO verify.moments VALUES (1, '2026-01-01+00'), (2, '2026-01-01 00:00:00.000001+00'), (3, '2025-12-31 23:59:59.999999+00'),
-    (4, '2026-01-01 00:00:00.000002+00'), (5, '2026-03-29 01:30+00'), (6, 'infinity'), (7, '-infinity'), (8, '0044-03-15+00 BC'),
-    (9, '4714-11-24+00 BC'), (10, '294276-12-31 23:59:59.999999+00'), (11, '12026-01-01+00'), (12, 'epoch'), (13, '2026-07-01+00'), (14, NULL);
+-- The same times in every type that the utc format reads: each half hour around a new year, and the edges.
+CREATE DOMAIN verify.modern AS timestamptz CHECK (VALUE >= '1700-01-01+00' OR VALUE < '0001-01-01+00');
+CREATE TABLE verify.moments (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, exact timestamptz, rounded timestamptz(0), checked verify.modern, local timestamp, day date);
+INSERT INTO verify.moments (exact, rounded, checked, local, day) SELECT v, v, v, v AT TIME ZONE 'UTC', (v AT TIME ZONE 'UTC')::date FROM (
+    SELECT timestamptz '2026-01-01+00' + n * interval '30 minutes' + (n % 3) * interval '0.5 seconds' AS v FROM generate_series(-160, 160) n
+    UNION ALL SELECT unnest(ARRAY['infinity', '-infinity', '0044-03-15+00 BC', '1700-01-01+00', '9999-01-01+00', 'epoch', NULL]::timestamptz[])) AS m;
+-- Values that an array or a cast could change. One column ignores case.
+CREATE COLLATION verify.caseless (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+CREATE TABLE verify.facts (id bigint PRIMARY KEY, word text, folded text COLLATE verify.caseless, code uuid, big bigint, small integer, flag boolean);
+INSERT INTO verify.facts SELECT n, w, w, ('00000000-0000-0000-0000-0000000000' || (ARRAY['ab', 'cd'])[n % 2 + 1])::uuid,
+    (ARRAY[-9223372036854775808, 0, 9223372036854775807])[n % 3 + 1], (ARRAY[-2147483648, 0, 2147483647])[n % 3 + 1], n % 2 = 0
+FROM unnest(ARRAY['a', 'A', '', ' ', 'a ', 'a,b', '{a}', '{}', 'NULL', 'null', 'q"\', E'a\nb', E'\u00e4', E'a\u0308', '100%_', NULL]) WITH ORDINALITY AS u(w, n);
+INSERT INTO verify.facts VALUES (17);
+CREATE EXTENSION citext;
+CREATE TABLE verify.lookalikes (id bigint PRIMARY KEY, a_varchar varchar(9), a_char char(9), a_citext citext, a_domain verify.word, an_enum note_level, a_name name, an_int integer, a_flag integer);
 -- These have the mistakes.
 CREATE TABLE verify.bad (
     id bigint PRIMARY KEY,

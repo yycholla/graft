@@ -33,7 +33,7 @@ priv shareable service Uses { fn take() -> str }
 priv layer Watched: IntrospectionCache, Uses needs { IntrospectionCache } {
     let lines: std.sync.Mutex<str> = std.sync.Mutex.new<str>("")
     fn take() -> str { lines.with { mut s => std.mem.take(mut s) } }
-    fn room() -> u64 { IntrospectionCache.room() }
+    fn room(key: [u8; 32]) -> u64 { IntrospectionCache.room(key) }
     fn find(key: [u8; 32]) -> Option<std.sync.Shared<KeptAnswer>> {
         let found = IntrospectionCache.find(key)
         let mark = if found.is_some() { "hit " } else { "miss " }
@@ -54,11 +54,18 @@ priv fn run_kept(r: Registry, source: str, json: str = "{}") -> str needs { Acce
     provide { NoData, CachedIntrospection } { r.execute(source, json) catch { e => "refused ${e.code()}" } }
 }
 
-test "a kept response is the same text" {
+// The second of these is kept.
+priv fn run_twice(r: Registry, source: str, json: str = "{}") needs { Access, IntrospectionCache } {
+    for _ in 0..2 { let _ = run_kept(r, source, json) }
+}
+
+test "a response is kept when it is asked for again" {
     let r = Registry.build(library())?
     provide { Unrestricted, IntrospectionCache.Memory(IntrospectionCacheConfig {}), Watched } {
         let plain = run_plain(r, WHOLE)
         assert plain.starts_with("{\"data\":{\"__schema\"") && !plain.contains("\"errors\":[")
+        assert run_kept(r, WHOLE) == plain
+        assert Uses.take() == "miss "
         assert run_kept(r, WHOLE) == plain
         assert Uses.take() == "miss store "
         assert run_kept(r, WHOLE) == plain
@@ -71,7 +78,7 @@ test "a kept response is the same text" {
 test "every policy is asked the same questions with and without a kept response" {
     let r = Registry.build(library())?
     provide { IntrospectionCache.Memory(IntrospectionCacheConfig {}), Watched } {
-        provide { Unrestricted } { let _ = run_kept(r, WHOLE) }
+        provide { Unrestricted } { run_twice(r, WHOLE) }
         // Nobody, someone early, in the middle, at the end, and a leaf that is not null.
         for refused in [("", ""), ("__schema", ""), ("fields", "Book"), ("description", "code"), ("defaultValue", "old"), ("kind", "Date"), ("name", "live")] {
             let (field, hidden) = refused
@@ -91,7 +98,9 @@ test "a refused response is never kept for someone else" {
     let r = Registry.build(library())?
     provide { IntrospectionCache.Memory(IntrospectionCacheConfig {}), Watched } {
         let less = provide { Policy("fields", "Book") } { run_kept(r, WHOLE) }
-        assert Uses.take() == "miss "
+        // Only requests 2, 4 and 8 try to keep it, and pay for that.
+        for _ in 0..6 { assert provide { Policy("fields", "Book") } { run_kept(r, WHOLE) } == less }
+        assert Uses.take() == "miss miss miss miss miss miss miss "
         let all = provide { Unrestricted } { run_kept(r, WHOLE) }
         assert Uses.take() == "miss store "
         assert less != all && !all.contains("FORBIDDEN")
@@ -107,6 +116,7 @@ test "a refused response is never kept for someone else" {
 test "strict and atomic execution use kept responses too" {
     let make = library()
     provide { NoData, IntrospectionCache.Memory(IntrospectionCacheConfig {}), Watched, CachedIntrospection } {
+        provide { Unrestricted } { let _ = Registry.build(library())?.execute(WHOLE, "{}")? }
         let all = provide { Unrestricted } { Registry.build(library())?.execute(WHOLE, "{}")? }
         provide { Policy("fields", "Book") } {
             let e = prepare_execution(Registry.build(library())?, WHOLE, .None, "{}")?
@@ -116,7 +126,7 @@ test "strict and atomic execution use kept responses too" {
             provide { Unrestricted } { assert e.execute_strict()? == all }
         }
         provide { Unrestricted, NoTransaction } { assert Registry.build(make)?.execute_atomic(WHOLE, .None, "{}")? == all }
-        assert Uses.take() == "miss store hit hit hit hit "
+        assert Uses.take() == "miss miss store hit hit hit hit "
     }
 }
 
@@ -163,8 +173,8 @@ test "schemas that differ in anything do not share a response" {
             let r = Registry.build(move s)?
             let plain = run_plain(r, query)
             assert seen.insert(plain.clone())
-            assert run_kept(r, query) == plain
-            assert Uses.take() == "miss store "
+            for _ in 0..2 { assert run_kept(r, query) == plain }
+            assert Uses.take() == "miss miss store "
             assert run_kept(r, query) == plain
             assert Uses.take() == "hit "
         }
@@ -175,6 +185,9 @@ test "variables, operation names and limits lead to their own response" {
     let r = Registry.build(library())?
     let two = "query A { __schema { types { name } } } query B { __schema { types { kind } } }"
     provide { NoData, Unrestricted, IntrospectionCache.Memory(IntrospectionCacheConfig {}), Watched, CachedIntrospection } {
+        for json in ["{}", r#"{"old":false}"#] { let _ = r.execute(WHOLE, json)? }
+        for name in ["A", "B"] { let _ = r.execute_operation(two, .Some(name.clone()), "{}")? }
+        assert Uses.take() == "miss miss miss miss "
         let old = r.execute(WHOLE, "{}")?
         let current = r.execute(WHOLE, r#"{"old":false}"#)?
         assert old != current && current == run_plain(r, WHOLE, r#"{"old":false}"#)
@@ -183,8 +196,9 @@ test "variables, operation names and limits lead to their own response" {
         assert a.contains("\"name\"") && b.contains("\"kind\"")
         assert Uses.take() == "miss store miss store miss store miss store "
         let short = r.with_limits(Limits { response_bytes: old.len() })
-        assert short.execute(WHOLE, "{}")? == run_plain(short, WHOLE)
+        for _ in 0..3 { assert short.execute(WHOLE, "{}")? == run_plain(short, WHOLE) }
         let tight = short.with_limits(Limits { response_bytes: old.len() - 1 })
+        let _ = tight.execute(WHOLE, "{}")?
         let cut = tight.execute(WHOLE, "{}")?
         assert cut == run_plain(tight, WHOLE) && cut.contains("LIMIT_EXCEEDED")
         for limits in [Limits { depth: 3 }, Limits { fields: 5 }, Limits { selections: 5 }, Limits { document_bytes: 10 }] {
@@ -201,12 +215,12 @@ test "only whole and correct lists of types are kept" {
             "{ __typename }", r#"{ __type(name: "Book") { name } }"#, "{ __schema { queryType { name } } }",
             "{ node { id } __schema { types { name } } }", "mutation { __typename }",
         ] {
-            assert run_kept(r, source) == run_plain(r, source)
+            for _ in 0..2 { assert run_kept(r, source) == run_plain(r, source) }
             assert Uses.take() == ""
         }
         let small = Registry.build(library())?.with_limits(Limits { response_bytes: 2000 })
-        assert run_kept(small, WHOLE).contains("LIMIT_EXCEEDED")
-        assert Uses.take() == "miss "
+        for _ in 0..2 { assert run_kept(small, WHOLE).contains("LIMIT_EXCEEDED") }
+        assert Uses.take() == "miss miss "
     }
 }
 
@@ -216,25 +230,37 @@ test "the cache stays within its limits" {
     for i in 0..4 { queries.push("{ a$i: __schema { types { name } } }") }
     provide { Unrestricted } {
         provide { IntrospectionCache.Memory(IntrospectionCacheConfig { entries: 2 }), Watched } {
-            for i in [0u64, 1, 0, 2, 0, 1] { assert run_kept(r, queries[i]) == run_plain(r, queries[i]) }
+            for i in [0u64, 0, 1, 1, 0, 2, 2, 0, 1, 1] { assert run_kept(r, queries[i]) == run_plain(r, queries[i]) }
             // The third query replaced the second, which was not used for longest.
-            assert Uses.take() == "miss store miss store hit miss store hit miss store "
+            assert Uses.take() == "miss miss store miss miss store hit miss miss store hit miss miss store "
         }
-        for config in [IntrospectionCacheConfig { entries: 0 }, IntrospectionCacheConfig { bytes: 0 }] {
+        for config in [IntrospectionCacheConfig { entries: 0 }, IntrospectionCacheConfig { bytes: 0 }, IntrospectionCacheConfig { bytes: 3000 }] {
             provide { IntrospectionCache.Memory(config), Watched } {
-                assert run_kept(r, NAMES) == run_plain(r, NAMES)
-                assert Uses.take() == ""
+                for _ in 0..3 { assert run_kept(r, NAMES) == run_plain(r, NAMES) }
+                assert Uses.take() == "miss miss miss "
             }
-        }
-        provide { IntrospectionCache.Memory(IntrospectionCacheConfig { bytes: 3000 }), Watched } {
-            for _ in 0..2 { assert run_kept(r, NAMES) == run_plain(r, NAMES) }
-            assert Uses.take() == "miss miss "
         }
         // Room for one of them at a time.
         provide { IntrospectionCache.Memory(IntrospectionCacheConfig { bytes: 15000 }), Watched } {
-            for i in [0u64, 0, 1, 1, 0] { assert run_kept(r, queries[i]) == run_plain(r, queries[i]) }
-            assert Uses.take() == "miss store hit miss store hit miss store "
+            for i in [0u64, 0, 0, 1, 1, 1, 0] { assert run_kept(r, queries[i]) == run_plain(r, queries[i]) }
+            assert Uses.take() == "miss miss store hit miss miss store hit miss "
         }
+    }
+}
+
+test "only the latest requests are remembered" {
+    let r = Registry.build(library())?
+    provide { Unrestricted, IntrospectionCache.Memory(IntrospectionCacheConfig {}), Watched } {
+        let _ = run_kept(r, "{ a: __schema { types { name } } }")
+        for i in 0..MISSED - 1 { let _ = run_kept(r, "{ b$i: __schema { types { name } } }") }
+        let _ = Uses.take()
+        let _ = run_kept(r, "{ a: __schema { types { name } } }")
+        assert Uses.take() == "miss store "
+        let _ = run_kept(r, "{ b0: __schema { types { kind } } }")
+        for i in 0..MISSED { let _ = run_kept(r, "{ c$i: __schema { types { name } } }") }
+        let _ = Uses.take()
+        let _ = run_kept(r, "{ b0: __schema { types { kind } } }")
+        assert Uses.take() == "miss "
     }
 }
 
@@ -246,8 +272,226 @@ test "observers see requests that a kept response answers" {
         let _ = r.execute(WHOLE, "{}")?
         let first = Reports.text()
         assert first == "start\nquery [Whole] complete batches=0 statements=0\n"
-        let _ = r.execute(WHOLE, "{}")?
-        assert Reports.text() == first
-        assert Uses.take() == "miss store hit "
+        for _ in 0..2 {
+            let _ = r.execute(WHOLE, "{}")?
+            assert Reports.text() == first
+        }
+        assert Uses.take() == "miss miss store hit "
+    }
+}
+
+// Random numbers that are the same in every run. The roll number `other` gives a
+// different result, which makes a second schema that differs a little.
+@derive(Copy)
+priv struct Dice {
+    priv state: u64,
+    priv rolls: u64 = 0,
+    priv other: u64 = 0,
+}
+
+priv fn roll(mut d: Dice, sides: u64) -> u64 {
+    d.state = d.state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    d.rolls += 1
+    let n = d.state / 4294967296 + (if d.rolls == d.other { 1 } else { 0 })
+    n % sides
+}
+
+priv fn pick(mut d: Dice, from: Vec<str>) -> str { from[roll(mut d, from.len())].clone() }
+
+priv fn some_text(mut d: Dice) -> Option<str> {
+    let i = roll(mut d, 7)
+    if i < 3 { .None } else { .Some(["", "Book", "a \"b\"\n", "Größe"][i - 3].clone()) }
+}
+
+priv fn some_type(mut d: Dice, names: Vec<str>) -> TypeRef {
+    let ty = TypeRef { name: pick(mut d, names), required: roll(mut d, 2) == 0 }
+    for _ in 0..roll(mut d, 3) { ty.lists.push(roll(mut d, 2) == 0) }
+    ty
+}
+
+priv fn some_inputs(mut d: Dice, least: u64) -> Vec<Input> {
+    let inputs: Vec<Input> = []
+    for i in 0..least + roll(mut d, 3) {
+        let input = Input { name: "in$i", ty: some_type(mut d, ["String", "Int", "Color", "Filter", "Date"]), description: some_text(mut d) }
+        if roll(mut d, 3) == 0 {
+            input.ty = TypeRef { name: "Int" }
+            input.fallback = ijson("${roll(mut d, 5)}")
+        }
+        if !input.ty.required { input.deprecated = some_text(mut d) }
+        inputs.push(move input)
+    }
+    inputs
+}
+
+// The library with more types of every kind.
+priv fn some_schema(mut d: Dice) -> Schema {
+    let s = library()
+    s.description = some_text(mut d)
+    let count = roll(mut d, 4)
+    let names: Vec<str> = ["String", "ID", "Color", "Date", "Book", "Hit", "Node"]
+    for i in 0..count { names.push("T$i") }
+    for i in 0..count {
+        let fields: Vec<Field> = [Field { name: "id", ty: ireq("ID") }]
+        for j in 0..roll(mut d, 4) {
+            fields.push(Field { name: "f$j", ty: some_type(mut d, names), args: some_inputs(mut d, 0), description: some_text(mut d), deprecated: some_text(mut d) })
+        }
+        let interfaces: Vec<str> = if roll(mut d, 2) == 0 { ["Node"] } else { [] }
+        s.objects.push(ObjectType { name: "T$i", fields, interfaces, description: some_text(mut d) })
+        if roll(mut d, 2) == 0 { s.unions[0].members.push("T$i") }
+    }
+    if roll(mut d, 2) == 0 { s.inputs.push(InputObject { name: "Extra", fields: some_inputs(mut d, 1), description: some_text(mut d) }) }
+    if roll(mut d, 2) == 0 {
+        let notes: Vec<EnumNote> = [EnumNote { value: "A", description: some_text(mut d), deprecated: some_text(mut d) }]
+        s.enums.push(EnumType { name: "Extra2", values: if roll(mut d, 2) == 0 { ["A"] } else { ["A", "B"] }, notes, description: some_text(mut d) })
+    }
+    if roll(mut d, 2) == 0 { s.directives.push(DirectiveDef { name: "extra", locations: ["FIELD"], args: some_inputs(mut d, 0), repeatable: roll(mut d, 2) == 0 }) }
+    if roll(mut d, 4) == 0 { s.limits = Limits { response_bytes: 500 + roll(mut d, 20000) } }
+    s
+}
+
+// Selects some fields of an introspection type, each under its own name or an alias.
+priv fn some_fields(mut d: Dice, owner: str, depth: u64) -> str {
+    let (leaves, nested): (Vec<str>, Vec<(str, str, bool)>) = match owner {
+        "__Type" => (["kind", "name", "description", "specifiedByURL", "isOneOf"], [
+            ("fields", "__Field", true), ("inputFields", "__InputValue", true), ("enumValues", "__EnumValue", true),
+            ("interfaces", "__Type", false), ("possibleTypes", "__Type", false), ("ofType", "__Type", false),
+        ]),
+        "__Field" => (["name", "description", "isDeprecated", "deprecationReason"], [("args", "__InputValue", true), ("type", "__Type", false)]),
+        "__InputValue" => (["name", "description", "defaultValue", "isDeprecated"], [("type", "__Type", false)]),
+        "__EnumValue" => (["name", "description", "isDeprecated", "deprecationReason"], []),
+        "__Directive" => (["name", "description", "isRepeatable", "locations"], [("args", "__InputValue", true)]),
+        _ => (["description", "__typename"], [("types", "__Type", false), ("queryType", "__Type", false), ("mutationType", "__Type", false), ("directives", "__Directive", false)]),
+    }
+    let out = "{ __typename"
+    for _ in 0..1 + roll(mut d, 4) {
+        if roll(mut d, 3) == 0 { out.push(" a${d.rolls}:") }
+        out.push(" ${pick(mut d, leaves)}")
+    }
+    if depth > 0 && nested.len() > 0 {
+        for _ in 0..1 + roll(mut d, 3) {
+            let (name, below, old) = nested[roll(mut d, nested.len())]
+            out.push(" a${d.rolls}: $name")
+            if old && roll(mut d, 2) == 0 { out.push("(includeDeprecated: ${roll(mut d, 2) == 0})") }
+            out.push(" ${some_fields(mut d, below, depth - 1)}")
+        }
+    }
+    out.push(" }")
+    out
+}
+
+priv fn some_query(mut d: Dice) -> str {
+    let out = "{ __schema { types ${some_fields(mut d, "__Type", 1 + roll(mut d, 3))} }"
+    if roll(mut d, 3) == 0 { out.push(" more: __schema ${some_fields(mut d, "__Schema", 2)}") }
+    if roll(mut d, 3) == 0 { out.push(" one: __type(name: \"Book\") ${some_fields(mut d, "__Type", 2)}") }
+    out.push(" }")
+    out
+}
+
+@derive(Copy)
+priv enum Mood {
+    Yes,
+    // Refuses one in `of` questions, always the same ones.
+    Fixed { of: u64 },
+    // Refuses one in `of` calls, whatever they ask.
+    Changing { of: u64 },
+    // Takes the permission away during a request, or gives it.
+    Until { call: u64 },
+    From { call: u64 },
+}
+
+// Writes down every question.
+priv layer Moody(mood: Mood, seed: u64): Access, Asks {
+    let lines: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    fn list() -> Vec<str> { lines.with { s => s.clone() } }
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool {
+        lines.with { mut s => s.push("select $owner.$field ${std.json.encode(args)}") }
+        true
+    }
+    fn read_field(owner: str, name: str, parent: std.json.Value) -> bool {
+        let line = "read $owner.$name ${std.json.encode(parent)}"
+        let call = lines.with { mut s => {
+            s.push(line.clone())
+            s.len()
+        } }
+        match mood {
+            .Yes => true,
+            .Fixed { of } => number_of("$seed $line") % of != 0,
+            .Changing { of } => number_of("$seed $call") % of != 0,
+            .Until { call: last } => call < last,
+            .From { call: first } => call >= first,
+        }
+    }
+    fn visible(model: str, row: std.json.Value) -> bool { false }
+}
+
+priv fn number_of(text: str) -> u64 {
+    let hash = std.crypto.sha256(std.bytes.of_str(text))
+    hash[0].to_u64() + hash[1].to_u64() * 256 + hash[2].to_u64() * 65536
+}
+
+priv fn some_mood(mut d: Dice) -> Mood {
+    match roll(mut d, 8) {
+        0 => .Fixed { of: 2 + roll(mut d, 2000) },
+        1 => .Changing { of: 2 + roll(mut d, 2000) },
+        2 => .Until { call: roll(mut d, 1500) },
+        3 => .From { call: roll(mut d, 20) },
+        _ => .Yes,
+    }
+}
+
+test "random schemas, queries and policies give the same response and questions" {
+    let d = Dice { state: 41 }
+    let hits: u64 = 0
+    let refused: u64 = 0
+    // One cache for all of them, so that a key which misses something is found.
+    provide { IntrospectionCache.Memory(IntrospectionCacheConfig { entries: 6 }), Watched } {
+        for _ in 0..220 {
+            let seed = roll(mut d, 1000000)
+            let registries: Vec<Registry> = []
+            for other in [0u64, 1 + roll(mut d, 40)] {
+                let schema = some_schema(mut Dice { state: seed, other })
+                if (try Registry.build(move schema)) is .Ok(r) { registries.push(r) }
+            }
+            if registries.is_empty() { continue }
+            let query = some_query(mut d)
+            for _ in 0..10 {
+                let r = registries[roll(mut d, registries.len())]
+                let mood = some_mood(mut d)
+                let salt = roll(mut d, 1000000)
+                let (plain, expected) = provide { Moody(mood, salt) } { (run_plain(r, query), Asks.list()) }
+                let _ = Uses.take()
+                let (kept, asked) = provide { Moody(mood, salt) } { (run_kept(r, query), Asks.list()) }
+                assert kept == plain
+                assert asked == expected
+                if Uses.take() == "hit " {
+                    hits += 1
+                    if plain.contains("FORBIDDEN") { refused += 1 }
+                }
+            }
+        }
+    }
+    // The test means nothing if few of the requests found a response.
+    assert hits > 300 && refused > 100
+}
+
+test "a policy may change its answer at any call of a request" {
+    let r = Registry.build(library())?
+    let query = "{ __schema { types { name fields { name } } } }"
+    provide { IntrospectionCache.Memory(IntrospectionCacheConfig {}), Watched } {
+        provide { Unrestricted } { run_twice(r, query) }
+        let calls = provide { Moody(.Yes, 0) } {
+            let _ = run_plain(r, query)
+            Asks.list().len()
+        }
+        assert calls > 100
+        for call in 0..calls + 2 {
+            for mood in [Mood.Until { call }, Mood.From { call }] {
+                let (plain, expected) = provide { Moody(mood, 0) } { (run_plain(r, query), Asks.list()) }
+                let _ = Uses.take()
+                let (kept, asked) = provide { Moody(mood, 0) } { (run_kept(r, query), Asks.list()) }
+                assert kept == plain && asked == expected
+                assert Uses.take() == "hit "
+            }
+        }
     }
 }

@@ -208,3 +208,34 @@ test "a built-in scalar stays a scalar when a schema redefines it" {
     let d = Draft {}.toggle_field(Book.new(schema), "query", "notes.items.title")
     assert d.has("query", "notes.items.title")
 }
+
+priv fn used(b: Book, name: str) -> str {
+    let out: Vec<str> = []
+    for u in b.uses(name) { out.push(u.clone()) }
+    std.text.join(out, " ")
+}
+
+test "a type's page lists every use in reading order" {
+    let b = Book.new(sample_schema())
+    assert used(b, "Note") == "Mutation.updateNote Mutation.deleteNote NotePage.items Member.notes"
+    assert used(b, "Int") == "Query.notes(limit) Query.notes(offset) Query.members(limit) Query.members(offset) NotePage.totalCount"
+    assert used(b, "State") == "Note.state NoteInput.state"
+    assert used(b, "NoteInput") == "Mutation.updateNote(input)"
+    assert b.uses("Query").len() == 0 && b.uses("Missing").len() == 0 && b.uses("").len() == 0
+}
+
+test "an interface lists its objects once each, in the schema's order" {
+    let schema = sample_schema()
+    let shared: Vec<graft.Field> = [graft.Field { name: "id", ty: need("UUID") }]
+    schema.interfaces.push(graft.ObjectType { name: "Node", fields: shared.clone() })
+    schema.interfaces.push(graft.ObjectType { name: "Unused", fields: shared.clone() })
+    // An interface that implements another is not a type an answer can have.
+    schema.interfaces.push(graft.ObjectType { name: "Entity", interfaces: ["Node"], fields: shared.clone() })
+    schema.objects.push(graft.ObjectType { name: "Tag", interfaces: ["Entity", "Node", "Node", "Missing"], fields: shared.clone() })
+    schema.objects.push(graft.ObjectType { name: "Badge", interfaces: ["Node"], fields: shared.clone() })
+    let b = Book.new(schema)
+    assert std.text.join(b.members("Node"), " ") == "Tag Badge"
+    assert std.text.join(b.members("Entity"), " ") == "Tag"
+    assert std.text.join(b.members("Found"), " ") == "Note Member"
+    assert b.members("Unused").len() == 0 && b.members("Missing").len() == 0 && b.members("Note").len() == 0
+}

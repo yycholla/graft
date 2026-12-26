@@ -27,6 +27,10 @@ pub struct Book {
     /// Named types in reading order: roots first, then as the schema lists them.
     pub names: Vec<str> = [],
     priv entries: Map<str, Entry> = Map.new(),
+    /// Where each type is used, and which objects implement each interface.
+    /// Pages ask on every frame, so both are worked out once.
+    priv used: Map<str, Vec<str>> = Map.new(),
+    priv implementers: Map<str, Vec<str>> = Map.new(),
 }
 
 pub fn Book.new(move schema: graft.Schema) -> Book {
@@ -48,11 +52,46 @@ pub fn Book.new(move schema: graft.Schema) -> Book {
         let owned = book.names_of(kind)
         for name in owned { if seen.insert(name.clone()) { book.names.push(name.clone()) } }
     }
+    book.used = uses_in(book)
+    book.implementers = implementers_in(book.schema)
     if (try graft.Registry.build(from.clone())) is .Ok(registry) {
         book.sdl = registry.sdl()
         book.registry = .Some(registry)
     }
     book
+}
+
+// `Owner.field` or `Owner.field(argument)` by the type found there, in reading order.
+priv fn uses_in(b: Book) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    for owner in b.names {
+        let .Some(e) = b.entries.get_view(owner) else { continue }
+        match e.kind {
+            .Object => add_uses(owner, b.schema.objects[e.at].fields, mut out),
+            .Interface => add_uses(owner, b.schema.interfaces[e.at].fields, mut out),
+            .Input => { for f in b.schema.inputs[e.at].fields { out.push_entry(f.ty.name.clone(), "$owner.${f.name}") } },
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn add_uses(owner: str, fields: Vec<graft.Field>, mut out: Map<str, Vec<str>>) {
+    for f in fields {
+        out.push_entry(f.ty.name.clone(), "$owner.${f.name}")
+        for a in f.args { out.push_entry(a.ty.name.clone(), "$owner.${f.name}(${a.name})") }
+    }
+}
+
+priv fn implementers_in(schema: graft.Schema) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    for t in schema.objects {
+        for i in 0..t.interfaces.len() {
+            // A schema from a server can name an interface twice.
+            if !t.interfaces.slice(0, i).contains(t.interfaces[i]) { out.push_entry(t.interfaces[i].clone(), t.name.clone()) }
+        }
+    }
+    out
 }
 
 pub fn Book.names_of(b: Book, kind: Kind) -> Vec<str> {
@@ -138,7 +177,7 @@ pub fn Book.members(b: Book, name: str) -> Vec<str> {
     let .Some(e) = b.entries.get_view(name) else { return [] }
     match e.kind {
         .Union => b.schema.unions[e.at].members.clone(),
-        .Interface => b.schema.objects.filter({ t => t.interfaces.contains(name) }).map({ t => t.name.clone() }),
+        .Interface => b.implementers.lookup(name) ?? [],
         _ => [],
     }
 }
@@ -165,16 +204,9 @@ pub fn Book.description(b: Book, name: str) -> str {
 }
 
 /// `Owner.field` for every place that returns or accepts the type.
-pub fn Book.uses(b: Book, name: str) -> Vec<str> {
-    let out: Vec<str> = []
-    for owner in b.names {
-        for f in b.fields(owner) {
-            if f.ty.name == name { out.push("$owner.${f.name}") }
-            for a in f.args { if a.ty.name == name { out.push("$owner.${f.name}(${a.name})") } }
-        }
-        if b.input(owner) is .Some(def) { for f in def.fields { if f.ty.name == name { out.push("$owner.${f.name}") } } }
-    }
-    out
+pub fn Book.uses(b: Book, name: str) -> [str] {
+    if b.used.get_view(name) is .Some(all) { return all.view_of() }
+    b.names[0..0]
 }
 
 /// The type at the end of a path from an operation root. An empty path is the root.

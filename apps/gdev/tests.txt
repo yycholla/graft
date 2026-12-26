@@ -8,12 +8,13 @@ graft.a custom scalar literal is not weighed past the values limit
 graft.a deeply nested default survives the trip
 graft.a depth above the maximum is lowered wherever limits enter
 graft.a document that repeats shared fragments validates in bounded time
-graft.a kept response is the same text
 graft.a planned execution is reported and errors of dropped branches are not counted
+graft.a policy may change its answer at any call of a request
 graft.a read-only request cannot reach the mutation root through other types
 graft.a read-only subscription cannot reach the mutation root
 graft.a refusal stays small, whatever the client wrote
 graft.a refused response is never kept for someone else
+graft.a response is kept when it is asked for again
 graft.a response that is not introspection says what is missing
 graft.a root field answers every parent of a batch
 graft.a schema survives the trip through introspection
@@ -255,6 +256,7 @@ graft.observers see requests that a kept response answers
 graft.omission and explicit null have different semantics
 graft.one conflict is reported once, in document order
 graft.only id, scalar and expose expose a field
+graft.only the latest requests are remembered
 graft.only the slowest batches are kept, slowest first
 graft.only whole and correct lists of types are kept
 graft.operation kind follows the chosen operation
@@ -269,6 +271,7 @@ graft.prepare variables
 graft.prepared execution isolates loader edits and rechecks the active policy
 graft.query output wrappers preserve enum names and independent nullability
 graft.query-only execution refuses the selected mutation before access and resolvers
+graft.random schemas, queries and policies give the same response and questions
 graft.recursive object fields and nested list wrappers
 graft.refused requests have a code and only names that are safe to print
 graft.refused requests say which part is wrong
@@ -491,15 +494,17 @@ graphed.a codec replaces the string scalar of a generated graph
 graphed.a column names each period once
 graphed.a cursor becomes ranges that an index holds in one piece
 graphed.a declared type must be the exact type of the column
+graphed.a deep offset finds the page by key only behind the proof
 graphed.a denied model has nothing to count
 graphed.a failed read interrupts only its own subscriber
 graphed.a failed read or a lost connection interrupts the stream
-graphed.a far offset skips rows by key
+graphed.a far offset formats only the rows of its page
+graphed.a field declares only a type that its Blood type can hold
+graphed.a filter by time alone adds a wider range that can be planned
 graphed.a foreign table can be read but not merged into
 graphed.a generated graph publishes enum documentation
 graphed.a generated graph with its own string scalars can be a constant
 graphed.a hard delete gives no event because no policy can be checked
-graphed.a key that is not unique falls back to the plain statement
 graphed.a matching database gives no problems in four bound statements
 graphed.a missing table is reported once and hides nothing else
 graphed.a not-null domain matters only to a create without a default
@@ -508,11 +513,13 @@ graphed.a number that JSON cannot hold is a field error and not null
 graphed.a page accepts every cursor that it hands out
 graphed.a plain relationship list hands out a bounded number of rows
 graphed.a policy borrows the row without its children
+graphed.a policy has to fix each leading column to one value
 graphed.a policy sees null when the row is missing
 graphed.a policy sees the count of extremes unless the field is indexed
 graphed.a policy with many values gets one range
 graphed.a policy without a topic refuses the subscription
 graphed.a range on a declared timestamptz binds the time itself
+graphed.a read that another session could answer differently is never shared
 graphed.a read that ends without a waiting subscriber leaves nothing behind
 graphed.a refused column fails only where a query selects it
 graphed.a related row without a parent is an error
@@ -563,6 +570,7 @@ graphed.derived schema and values exclude storage fields
 graphed.different pages cannot share a type name and cursors need a key
 graphed.empty periods come from a bounded series
 graphed.empty postgres relation and negative pagination never query
+graphed.eq and in on a declared type bind the values themselves
 graphed.every range of a page has the policy, the filter and the deleted state
 graphed.extremes alone leave out the count
 graphed.filters bind every value and combine with the policy
@@ -588,13 +596,17 @@ graphed.missing privileges name the columns
 graphed.models without soft deletion or updatable columns
 graphed.near offsets, orders without the whole key and application SQL keep the plain statement
 graphed.nested payload completion reads pending SQL and can abort the operation
+graphed.no cursor and no order reads a table without the policy
 graphed.no parent rows skip the child lookup
 graphed.numbers that JSON cannot hold are field errors
 graphed.one statement reads a page for every parent
 graphed.one statement serves every parent
+graphed.only a found index that fits the policy leaves out the count
+graphed.only a policy of columns and parameters can share reads
 graphed.only the same notification, statement and parameters share a read
 graphed.operation selection precedes SQL and isolates relationship reads
 graphed.opted-in columns get filter and order types
+graphed.other filters and doubtful times keep one exact condition
 graphed.page aliases authorize only selected parents and skip empty relationship reads
 graphed.pagination variables and aliases share one SQL read
 graphed.parents that share a key count its groups each time
@@ -625,6 +637,7 @@ graphed.sharers of a deleted row learn only that it is gone
 graphed.sharing the described models keeps every input and their order
 graphed.single object requires exactly one row
 graphed.skipped root and relationship fragments avoid database work
+graphed.startup keeps only indexes that cover the rows of the model
 graphed.statements are reported with their field, rows, transaction and failure
 graphed.subscribers that cannot wait long enough read for themselves
 graphed.subscribers with different scopes never share a read
@@ -635,12 +648,14 @@ graphed.the policy decides about the graph's own filter
 graphed.the utc format keeps an infinite timestamp as text
 graphed.totalCount repeats a relationship filter
 graphed.totalCount repeats the graph's own filter
+graphed.trigram columns need an index for each filter
 graphed.trigram columns search with escaped patterns
 graphed.types that convert themselves are left alone
 graphed.unlisted write inputs fail before SQL
 graphed.update and delete stay inside the read scope
 graphed.update keeps omitted columns and rejects null for required ones
 graphed.updates and deletes by filter count, check and change in one statement
+graphed.values without a plain text keep the subquery
 graphed.views have no indexes or not-null columns to compare
 graphed.whoever writes a payload cannot choose its delivery
 graphed.write policy denies before SQL and scopes both row versions

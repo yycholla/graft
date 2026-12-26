@@ -152,6 +152,94 @@ test "live generated cursors cut random orders like plain SQL" {
     }
 }
 
+// The rows after `place` as one plain condition, which shares no code with ranges.
+priv fn plain_beyond(t: Target, terms: Vec<OrderTerm>, place: str, reverse: bool) -> sql.Query fails { std.json.Bad } {
+    let .List { items } = std.json.decode<std.json.Value>(place)? else { return sql"FALSE" }
+    let (any, same) = (sql"FALSE", sql"TRUE")
+    for i in 0..terms.len() {
+        let column = sql"t.${sql.ident(terms[i].column)}"
+        let value = operand(t.relation, terms[i].column, items.get(i))
+        let desc = terms[i].desc != reverse
+        // Nulls count as greater than every value.
+        let past = if items.get(i) == .Null { if desc { sql"$column IS NOT NULL" } else { sql"FALSE" } } else if desc { sql"$column < $value" } else {
+            sql"($column > $value OR $column IS NULL)"
+        }
+        any = sql"$any OR ($same AND $past)"
+        same = if items.get(i) == .Null { sql"$same AND $column IS NULL" } else { sql"$same AND $column = $value" }
+    }
+    sql"($any)"
+}
+
+priv fn page_ids(slice: Slice, terms: Vec<OrderTerm>, predicate: sql.Query) -> str needs { sql.Db, SqlAccess } fails { sql.Error } {
+    let from = PageSource {
+        projection: sql"t.book_id, ${sql.unsafe_raw(sort_columns(terms))}", table: sql.frag(PgModel.pg_table<BookRow>()), predicate: predicate.clone(),
+        scope: SqlAccess.rows("BookRow"), chosen: true, most: slice.size + 1,
+    }
+    sql"SELECT coalesce(string_agg(p.book_id::text, ',' ORDER BY ${sql.unsafe_raw(sort_again(terms, slice.backward))}), '') FROM (${page_sql(from, slice, terms)?}) AS p".scalar<str>()?
+}
+
+// Clients can change a cursor, so its values need not be those of a row.
+test "live generated cursors read the same rows in ranges as with one condition" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), sql.ReadOnly, Narrow } {
+            let t = arranged<BookRow>()
+            let spec = PgGraphAttrs { page: "BookConnection", cursors: true }
+            let values: Vec<(str, bool, Vec<str>)> = [
+                ("title", true, ["null", "\"\"", "\"Book 1\"", "\"Book 3\"", "\"Book 33\"", "\"zzz\""]),
+                ("rating", false, ["null", "null", "0", "0.6666666666666666", "1", "-7", "\"NaN\""]),
+                ("level", false, ["null", "null", "\"LOW\"", "\"HIGH\""]),
+                ("added", false, ["null", "null", "\"2025-12-31T22:00:00.000002Z\"", "\"2025-12-31T22:00:00.000003Z\"", "\"infinity\""]),
+                ("shelf", true, ["null", "0", "1", "2", "9"]),
+                ("book_id", true, ["null", "0", "12", "20", "31", "99"]),
+            ]
+            let state: u64 = 5
+            let (split, filled) = (0u64, 0u64)
+            for _ in 0..1500 {
+                let terms: Vec<OrderTerm> = []
+                let picks: Vec<u64> = []
+                for _ in 0..1 + dice(mut state, 5) {
+                    let pick = dice(mut state, 5)
+                    if picks.contains(pick) { continue }
+                    picks.push(pick)
+                    terms.push(OrderTerm { column: values[pick].0.clone(), desc: dice(mut state, 2) == 1, required: values[pick].1 })
+                }
+                picks.push(5)
+                terms.push(OrderTerm { column: "book_id", desc: dice(mut state, 2) == 1, required: true })
+                let args = std.json.object()
+                args.push(if dice(mut state, 2) == 1 { "last" } else { "first" }, std.json.decode<std.json.Value>("${[0u64, 1, 3, 10, 1000][dice(mut state, 5)]}")?)
+                let given = 1 + dice(mut state, 3)
+                let bounds = sql"TRUE"
+                for (name, bit) in [("after", 1u64), ("before", 2)] {
+                    if given != bit && given != 3 { continue }
+                    let place: Vec<str> = []
+                    for pick in picks {
+                        let choices = values[pick].2
+                        place.push(choices[dice(mut state, choices.len())].clone())
+                    }
+                    let text = "[${std.text.join(place, ",")}]"
+                    args.push(name, encode_cursor(order_mark(terms), text))
+                    bounds = sql"$bounds AND ${plain_beyond(t, terms, text, name == "before")?}"
+                }
+                let .Ok(slice) = read_slice(t, spec, args.finish(), terms) else {
+                    assert false
+                    return
+                }
+                let predicate = [sql"t.deleted_at IS NULL", sql"t.deleted_at IS NULL AND (t.title <> ${"Book 1"} OR t.rating IS NULL)"][dice(mut state, 2)].clone()
+                let one = page_ids(Slice { size: slice.size, backward: slice.backward, bounds }, terms, predicate)?
+                let cut = page_ids(slice, terms, predicate)?
+                if one != cut { std.sys.Stdio.eprintln(sort_columns(terms)) }
+                assert cut == one
+                if slice.ranges.len() > 1 { split += 1 }
+                if one != "" { filled += 1 }
+            }
+            // Enough pages were cut, and enough had rows.
+            assert split > 500 && filled > 500
+        }
+    }
+}
+
 test "live generated cursors cut random relationship pages like plain SQL" {
     provide { std.sys.Host } {
         let r = book_schema()?
@@ -246,7 +334,8 @@ test "live generated trigram filters match the same rows as strpos" {
         let indexed = IndexedGraph.pg_schema()?
         let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
         defer pool.close()
-        for text in ["Book", "book", "BOOK 1", "ok ", "", "%", "%%%", "___", "0%_", "100%", "%_\"a", "a\\b", "\\b'", "b' ÄÖ", "B' äö", " äö", "\\\\\\", "ab\\", "' OR 1=1; --"] {
+        for text in ["Book", "book", "BOOK 1", "ok ", "", "%", "%%%", "___", "0%_", "100%", "%_\"a", "a\\b", "\\b'", "b' ÄÖ", "B' äö", " äö", "\\\\\\", "ab\\", "' OR 1=1; --",
+            "Book 1", "book 1", "00%_\"a\\b' äö", "100%_\"a\\b' ÄÖ", "a\\b' ÄÖ", "Book  1", "x\"a\\b' ÄÖ", "100%_\"a\\b'xÄÖ"] {
             for op in ["contains", "containsInsensitive"] {
                 let query = "query($$t:String){shelf(orderBy:[{id:ASC}],filter:{title:{$op:$$t}}){id}}"
                 let vars = "{\"t\":${std.json.encode(text)}}"
@@ -532,10 +621,17 @@ test "live generated extremes without a count match plain SQL" {
         let r = sale_schema()?
         let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
         defer pool.close()
-        provide { sql.pg.Pooled(pool) } { stock_sales()? }
+        let found = provide { sql.pg.Pooled(pool) } {
+            stock_sales()?
+            for column in ["sales_place", "level", "units", "price"] {
+                sql.Db.exec_script("CREATE INDEX ON sales (tenant_id, $column) WHERE deleted_at IS NULL")?
+            }
+            pg_indexes<SaleGraph>()?
+        }
+        assert found.len() == 4
         // The last tenant has no rows.
         for tenant in [1i64, 2, 99] {
-            provide { sql.pg.Pooled(pool), sql.ReadOnly, Seller(tenant, false), SaleGraph.Routes, PgResolver } {
+            provide { sql.pg.Pooled(pool), sql.ReadOnly, Seller(tenant, false), WithIndexes(found), SaleGraph.Routes, PgResolver } {
                 let values = "min(sales_place), min(level), min(units), min(price), max(sales_place), max(level), max(units), max(price)"
                 let wanted = plain("SELECT json_build_array($values) AS a FROM sales WHERE deleted_at IS NULL AND tenant_id = $tenant")?
                 for name in ["saleStats", "indexedStats"] {
@@ -543,6 +639,60 @@ test "live generated extremes without a count match plain SQL" {
                     assert flat(data_of(answer, name)?) == wanted
                     assert r.execute("{$name{__typename}}", "{}")? == "{\"data\":{\"$name\":[{\"__typename\":\"SaleRowAggregate\"}]}}"
                 }
+            }
+        }
+    }
+}
+
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(table: "gauges", deleted: "gone_at")
+pub struct GaugeRow {
+    @graft.Object(id: true) pub id: i64,
+    @graft.Object(expose: true) @PgModel(aggregate: true) pub level: i32,
+    @graft.Object(expose: true) @PgModel(aggregate: true) pub label: str,
+}
+
+@derive(PgGraph)
+pub struct GaugeGraph {
+    @PgGraph(aggregate: true, indexed: true) pub gaugeStats: GaugeRow,
+}
+
+test "live generated extremes need an index that PostgreSQL can use" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let table = "CREATE TABLE gauges (id bigint, tenant integer, code char(3), level integer, label text, gone_at timestamptz)"
+            let live = "WHERE gone_at IS NULL"
+            // What each table offers, as the columns of the indexes.
+            for (setup, wanted) in [
+                ("$table; CREATE INDEX ON gauges (tenant, level DESC, id) $live", "tenant,level,id"),
+                ("$table; CREATE UNIQUE INDEX ON gauges (tenant, label) INCLUDE (id) $live", "tenant,label"),
+                // Comparing char(3) with a bound text casts the column.
+                ("$table; CREATE INDEX ON gauges (code, level) $live", "code"),
+                ("$table", ""),
+                ("$table; CREATE INDEX ON gauges (tenant, level)", ""),
+                ("$table; CREATE INDEX ON gauges (tenant, level) WHERE gone_at IS NOT NULL", ""),
+                ("$table; CREATE INDEX ON gauges (tenant, level) $live AND id > 5", ""),
+                ("$table; CREATE INDEX ON gauges (tenant, abs(level)) $live", ""),
+                ("$table; CREATE INDEX ON gauges (tenant, label text_pattern_ops) $live", ""),
+                ("$table; CREATE INDEX ON gauges (tenant, label COLLATE \"C\") $live", ""),
+                ("$table; CREATE INDEX ON gauges USING hash (level) $live", ""),
+                ("$table; CREATE INDEX ON gauges (tenant, level) $live; ALTER TABLE gauges ENABLE ROW LEVEL SECURITY", ""),
+                ("$table; CREATE INDEX ON gauges (tenant, level) $live; CREATE TABLE more_gauges () INHERITS (gauges)", ""),
+                ("$table PARTITION BY LIST (tenant); CREATE INDEX ON gauges (tenant, level) $live", ""),
+                ("$table; CREATE INDEX ON gauges (tenant, level) $live; UPDATE pg_index SET indisvalid = false WHERE indrelid = 'gauges'::regclass", ""),
+            ] {
+                sql.Db.exec_script("DROP TABLE IF EXISTS gauges CASCADE; $setup")?
+                let found: Vec<str> = []
+                for index in pg_indexes<GaugeGraph>()? { found.push(std.text.join(index.columns, ",")) }
+                assert std.text.join(found, "|") == wanted
+                // Startup also says so.
+                let warned = false
+                for p in pg_check<GaugeGraph>()? {
+                    if p.message.contains("fits `indexed`") { warned = p.severity == .Warning && p.field == "gaugeStats" }
+                }
+                assert warned == (wanted == "" || wanted == "code")
             }
         }
     }
@@ -705,31 +855,37 @@ test "live generated aggregates hide refused columns and report NaN" {
     }
 }
 
-test "live generated ranges on a declared timestamptz match the same rows" {
+// A list compares only with the value itself, as every filter did before `planned`.
+test "live generated ranges that can be planned match the same rows" {
     provide { std.sys.Host } {
         let r = moment_schema()?
-        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
-        defer pool.close()
-        provide { sql.pg.Pooled(pool), sql.ReadOnly, Unrestricted, MomentGraph.Routes, PgResolver } {
-            for time in [
-                "2026-01-01T00:00:00Z", "2026-01-01T00:00:00.000001Z", "2026-01-01T00:00:00.0000005Z", "2025-12-31T22:00:00.000002-02:00",
-                "2026-01-01T05:45:00+05:45", "2026-01-01 00:00:00", "2026-01-01", "20260101T000000Z", "2026-03-29 02:30:00 Europe/Berlin",
-                "2026-06-30T23:59:60Z", "infinity", "-infinity", "epoch", "0044-03-15 00:00:00+00 BC", "4714-11-24 00:00:00+00 BC",
-                "294276-12-31T23:59:59.999999Z", "12026-01-01T00:00:00Z", "  2026-01-01T00:00:00Z ",
-            ] {
-                for (op, sign) in [("lt", "<"), ("lte", "<="), ("gt", ">"), ("gte", ">=")] {
-                    let want = sql"SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '') FROM verify.moments WHERE at ${sql.unsafe_raw(sign)} $time::timestamptz".scalar<str>()?
-                    for field in ["exact", "plain"] {
-                        assert listed(r.execute("{moments(filter:{$field:{$op:\"$time\"}}){id}}", "{}")?, "moments", "")? == want
+        let url = std.sys.Env.var("GRAPHED_WRITE_URL") ?? ""
+        // The zones that are furthest from UTC, for the columns without one.
+        for zone in ["UTC", "Pacific%2FKiritimati", "Etc%2FGMT%2B12", "%3C-1559%3E15:59", "%3C%2B1559%3E-15:59"] {
+            let pool = sql.pg.Pool.open_url("$url&options=-c%20TimeZone%3D$zone")?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool), sql.ReadOnly, Unrestricted, UnrestrictedWrites, MomentGraph.Routes, PgResolver } {
+                for field in ["exact", "rounded", "checked", "local", "day"] {
+                    for time in [
+                        "2026-01-01T00:00:00Z", "2026-01-01T12:00:00.5Z", "2026-01-01T23:59:59.9999995Z", "2026-01-01T23:30:00+15:59",
+                        "2026-01-01T00:30:00-15:59", "2026-01-01T05:45:00+05:45", "2025-12-31T23:59:60Z", "2026-01-01", "infinity", "-infinity", "epoch",
+                        "0044-03-15 00:00:00+00 BC", "1700-01-01T00:00:00Z", "2262-04-01T00:00:00Z", "9999-01-01T00:00:00Z",
+                    ] {
+                        for op in ["lt", "lte", "gt", "gte"] {
+                            let filter = "{$field:{$op:\"$time\"}}"
+                            let rows = listed(r.execute("{moments(limit:1000,filter:$filter){id}}", "{}")?, "moments", "")?
+                            let total = if rows == "" { 0u64 } else { rows.split(",").len() }
+                            assert r.execute("{momentStats(filter:$filter){count}}", "{}")? == "{\"data\":{\"momentStats\":[{\"count\":$total}]}}"
+                        }
+                    }
+                    for time in ["", "soon", "2026-02-30T00:00:00Z", "2026-01-01T00:00:00+16:00", "a\\u0000"] {
+                        assert r.execute("{momentStats(filter:{$field:{gte:\"$time\"}}){count}}", "{}")?.contains("Database read failed")
                     }
                 }
+                // The CHECK of a domain still refuses the value.
+                assert r.execute(r#"{momentStats(filter:{checked:{gte:"1600-01-01T00:00:00Z"}}){count}}"#, "{}")?.contains("Database read failed")
+                assert r.execute(r#"{momentStats(filter:{checked:{gte:"1690-01-01T00:00:00Z"}}){count}}"#, "{}")?.contains("Database read failed")
             }
-            for time in ["", "soon", "2026-02-30T00:00:00Z", "2026-01-01T25:00:00Z", "2026-01-01T00:00:00+99:00", "294277-01-01T00:00:00Z", "2026-01-01T00:00:00 Mars/Base", "a\\u0000"] {
-                let answer = r.execute("{moments(filter:{plain:{gte:\"$time\"}}){id}}", "{}")?
-                assert answer.contains("Database read failed")
-                assert r.execute("{moments(filter:{exact:{gte:\"$time\"}}){id}}", "{}")? == answer
-            }
-            assert r.execute("{latest(filter:{exact:{gt:\"2026-01-01T00:00:00Z\"}}){totalCount}}", "{}")? == r.execute("{latest(filter:{plain:{gt:\"2026-01-01T00:00:00Z\"}}){totalCount}}", "{}")?
         }
     }
 }
@@ -737,96 +893,183 @@ test "live generated ranges on a declared timestamptz match the same rows" {
 @derive(PgModel, sql.Row, std.Json, graft.Object)
 @PgModel(table: "leaves", deleted: "gone_at")
 priv struct LiveLeaf {
-    @graft.Object(expose: true) @PgModel(key: true, column: "part_id", filter: true, sort: true) pub part: i32,
+    @graft.Object(expose: true) @PgModel(key: true, column: "part_id", sort: true) pub part: i32,
     @graft.Object(expose: true) @PgModel(key: true, filter: true, sort: true) pub n: i32,
     @graft.Object(expose: true) @PgModel(filter: true, sort: true) pub rank: Option<i32>,
+    @graft.Object(expose: true) @PgModel(sort: true) pub spot: Option<str>,
     @graft.Object(expose: true) @PgModel(format: "utc", sort: true) pub seen: str,
+    @graft.Object(expose: true) @PgModel(column: "seen", format: "text") pub seenText: str,
 }
 
-// Its key is unique only within one part.
-@derive(Copy, PgModel, sql.Row, std.Json, graft.Object)
+// The same table with a key that repeats in the other part.
+@derive(PgModel, sql.Row, std.Json, graft.Object)
 @PgModel(table: "leaves", deleted: "gone_at")
 priv struct LooseLeaf {
-    @graft.Object(expose: true) @PgModel(column: "part_id") pub part: i32,
-    @graft.Object(expose: true) @PgModel(key: true, sort: true) pub n: i32,
-    @graft.Object(expose: true) @PgModel(sort: true) pub rank: Option<i32>,
-}
-
-@derive(Copy, PgModel, sql.Row, std.Json, graft.Object)
-@PgModel(table: "leaf_view", deleted: "gone_at")
-priv struct ViewLeaf {
-    @graft.Object(expose: true) @PgModel(key: true, sort: true) pub n: i32,
-    @graft.Object(expose: true) @PgModel(sort: true) pub rank: Option<i32>,
+    @graft.Object(expose: true) @PgModel(column: "part_id", sort: true) pub part: i32,
+    @graft.Object(expose: true) @PgModel(key: true, filter: true, sort: true) pub n: i32,
+    @graft.Object(expose: true) @PgModel(filter: true, sort: true) pub rank: Option<i32>,
+    @graft.Object(expose: true) @PgModel(sort: true) pub spot: Option<str>,
+    @graft.Object(expose: true) @PgModel(format: "utc", sort: true) pub seen: str,
+    @graft.Object(expose: true) @PgModel(column: "seen", format: "text") pub seenText: str,
 }
 
 @derive(PgGraph)
 priv struct LiveLeafGraph {
-    @PgGraph(order: "-rank,part_id,n") pub leaves: LiveLeaf,
-    @PgGraph(name: "loose", order: "rank,n") pub loose: LooseLeaf,
-    @PgGraph(name: "viewed", order: "rank,n") pub viewed: ViewLeaf,
+    @PgGraph(order: "part_id,n") pub leaves: LiveLeaf,
+    @PgGraph(name: "loose", order: "part_id,n") pub loose: LooseLeaf,
 }
 
-// A policy may leave out the alias of the table.
 priv layer FirstPart(least: i64): graft.Access, SqlAccess {
     fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
     fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
     fn visible(model: str, row: std.json.Value) -> bool { true }
+    // A policy may leave out the alias of the table.
     fn rows(model: str) -> RowScope { .Where { predicate: sql"part_id = 1 AND n > $least" } }
 }
 
-// The numbers of the plain page in SQL, as `part/n/rank`.
-priv fn leaf_page(table: str, tail: str) -> str needs { sql.Db } fails { sql.Error } {
-    sql"SELECT coalesce(string_agg(row, ','), '') FROM (SELECT concat(part_id, '/', n, '/', rank) AS row FROM ${sql.frag(table)} t WHERE gone_at IS NULL AND ${sql.frag(tail)}) AS p".scalar<str>()?
+// The same numbers in every run, below `most`.
+priv fn next_number(mut state: u64, most: u64) -> u64 {
+    state = state * 48271 % 2147483647
+    state % most
 }
 
-priv fn leaf_answer(r: graft.Registry, root: str, args: str) -> str needs { graft.Access, graft.Resolver } fails { graft.QueryError, std.json.Bad, NotFound } {
-    let part = if root == "viewed" { "" } else { "part " }
-    let .List { items } = std.json.decode<std.json.Value>(r.execute("{$root($args){${part}n rank}}", "{}")?)?.get("data")?.get(root)? else { fail std.NotFound {} }
-    let out: Vec<str> = []
-    for i in 0..items.len() {
-        let row = items.get(i)
-        let n = std.json.encode(row.get("n")?)
-        let rank = if row.get("rank")? == .Null { "" } else { std.json.encode(row.get("rank")?) }
-        let of = if root == "viewed" { if n.len() > 0 && n.byte(0) == '1' { "1" } else { "2" } } else { std.json.encode(row.get("part")?) }
-        out.push("$of/$n/$rank")
+// Pages of random orders, sizes and filters equal the plain statement. `rows` is
+// the policy written out as SQL, so that a page without it differs.
+priv fn compare_far_pages(r: graft.Registry, root: str, rows: str) needs { sql.Db, graft.Access, graft.Resolver } fails { sql.Error, graft.QueryError, std.json.Bad, NotFound } {
+    let state: u64 = 10
+    let full: u64 = 0
+    for _ in 0..150 {
+        let given: Vec<str> = []
+        let terms: Vec<str> = []
+        for (field, column) in [("rank", "rank"), ("spot", "spot"), ("seen", "seen"), ("n", "n"), ("part", "part_id")] {
+            if next_number(mut state, 2) == 0 { continue }
+            let way = if next_number(mut state, 2) == 0 { "ASC" } else { "DESC" }
+            // Either end of the list, so that columns come in different orders.
+            let at = if next_number(mut state, 2) == 0 { 0 } else { given.len() }
+            given.insert(at, "{$field:$way}")?
+            terms.insert(at, "t.$column $way")?
+        }
+        for key in ["t.part_id", "t.n"] {
+            let known = false
+            for term in terms { if term.starts_with("$key ") { known = true } }
+            if !known { terms.push("$key ASC") }
+        }
+        let (filter, condition) = match next_number(mut state, 3) {
+            0 => ("{rank:{gte:2}}", "t.rank >= 2"),
+            1 => ("{rank:{isNull:false}}", "t.rank IS NOT NULL"),
+            _ => ("{}", "TRUE"),
+        }
+        let limit = next_number(mut state, 40)
+        // Around each change of the statement, and past the last row.
+        let offset = match next_number(mut state, 3) {
+            0 => 980 + next_number(mut state, 40),
+            1 => 9980 + next_number(mut state, 40),
+            _ => 1000 + next_number(mut state, 11000),
+        }
+        let order = if given.is_empty() { "" } else { ",orderBy:[${std.text.join(given, ",")}]" }
+        let page = "WHERE t.gone_at IS NULL AND $rows AND $condition ORDER BY ${std.text.join(terms, ", ")} LIMIT $limit OFFSET $offset"
+        let plain = "SELECT ${PgModel.pg_projection<LiveLeaf>()} FROM leaves t $page"
+        let text = sql"SELECT coalesce(json_agg(row_to_json(p)), '[]')::text FROM (${sql.frag(plain)}) p".scalar<str>()?
+        let want = std.json.decode<std.json.Value>(text)?
+        if want is .List { items } { if items.len() > 0 { full += 1 } }
+        let query = "{$root(limit:$limit,offset:$offset,filter:$filter$order){part n rank spot seen seenText}}"
+        assert r.execute(query, "{}")? == "{\"data\":{\"$root\":${std.json.encode(want)}}}"
     }
-    std.text.join(out, ",")
+    // Enough pages must have rows for this to mean anything.
+    assert full > 90
 }
 
-test "live generated far offsets equal the plain pages" {
+test "live generated far offsets equal the plain pages and stay in scope" {
     provide { std.sys.Host } {
         let r = LiveLeafGraph.pg_schema()?
         let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
         defer pool.close()
         provide { sql.pg.Pooled(pool), sql.ReadOnly, Unrestricted, LiveLeafGraph.Routes, PgResolver } {
-            for (given, order) in [
-                ("", "rank DESC, part_id, n"),
-                (",orderBy:[{rank:ASC}]", "rank, part_id, n"),
-                (",orderBy:[{seen:DESC},{rank:DESC},{n:DESC}]", "seen DESC, rank DESC, n DESC, part_id"),
+            compare_far_pages(r, "leaves", "TRUE")?
+        }
+        // The other part has the same numbers and stays hidden.
+        provide { sql.pg.Pooled(pool), sql.ReadOnly, FirstPart(100), LiveLeafGraph.Routes, PgResolver } {
+            for root in ["leaves", "loose"] { compare_far_pages(r, root, "t.part_id = 1 AND t.n > 100")? }
+        }
+    }
+}
+
+test "live generated pages trust only a proven key" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), sql.ReadOnly } {
+            for (table, keys, sure) in [
+                ("whole", "a", true), ("whole", "a,b", false), ("whole", "b", false),
+                ("pair", "a,b", true), ("pair", "a", false), ("pair", "b", false),
+                ("parts", "a", true), ("extra", "a", true),
+                ("none", "a", false), ("empty", "a", false), ("partial", "a", false), ("computed", "a", false),
+                ("late", "a", false), ("parent", "a", false), ("view", "a", false),
             ] {
-                // Below, at and above the change of the statement, across the last row and after it.
-                for (limit, offset) in [(300u64, 2999u64), (300, 3000), (1, 3000), (7, 5555), (300, 7000), (300, 9000), (0, 3000)] {
-                    let tail = "TRUE ORDER BY $order LIMIT $limit OFFSET $offset"
-                    assert leaf_answer(r, "leaves", "limit:$limit,offset:$offset$given")? == leaf_page("leaves", tail)?
+                let proof = proven_key("\"keys\".\"$table\"", keys.split(","))
+                assert sql"SELECT $proof".scalar<bool>()? == sure
+            }
+        }
+    }
+}
+
+test "live generated eq and in on a declared type match the same rows" {
+    provide { std.sys.Host } {
+        let r = FactGraph.pg_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), sql.ReadOnly, Unrestricted, FactGraph.Routes, PgResolver } {
+            let words = r#""a","A",""," ","a ","a,b","{a}","{}","NULL","null","q\"\\","a\nb","\u00e4","a\u0308","100%_","Ab","x' OR 1=1""#
+            for (field, values, bad) in [
+                ("word", words.clone(), "\"a\\u0000\""), ("folded", words, "\"a\\u0000\""),
+                ("code", r#""00000000-0000-0000-0000-0000000000ab","00000000-0000-0000-0000-0000000000AB","{000000000000000000000000000000ab}","0000-0000-0000-0000-0000-0000-0000-00cd","00000000-0000-0000-0000-0000000000ef""#, "\"x\",\"\",\" 00000000-0000-0000-0000-0000000000ab\""),
+                ("big", "\"0\",\" 0 \",\"-0\",0,\"9223372036854775807\",\"-9223372036854775808\",\"5\"", "\"x\",\"\",\"1.0\",\"9223372036854775808\""),
+                ("small", "0,-2147483648,2147483647,5", ""),
+                ("flag", "true,false", ""),
+            ] {
+                // `not` also matches nulls, so it tells false from unknown.
+                let conditions: Vec<str> = []
+                let wrong: Vec<str> = []
+                for (list, refused) in [(values.clone(), false), (bad.clone(), true)] {
+                    if list == "" { continue }
+                    let .Ok(.List { items }) = try std.json.decode<std.json.Value>("[$list]") else { fail std.NotFound {} }
+                    for i in 0..items.len() {
+                        let one = std.json.encode(items.get(i))
+                        for op in ["eq", "ne", "lt", "gte", "in"] {
+                            if field == "flag" && op != "eq" && op != "ne" { continue }
+                            let condition = if op == "in" { "in:[$one,$one]" } else { "$op:$one" }
+                            if refused { wrong.push(move condition) } else { conditions.push(move condition) }
+                        }
+                    }
+                }
+                if field != "flag" {
+                    conditions.push("in:[]")
+                    conditions.push("in:[$values]")
+                }
+                for condition in conditions {
+                    for (before, after) in [("", ""), ("not:{", "}")] {
+                        let exact = r.execute("{facts(filter:{$before$field:{$condition}$after}){id}}", "{}")?
+                        assert !exact.contains("errors")
+                        assert exact == r.execute("{facts(filter:{$before${field}Plain:{$condition}$after}){id}}", "{}")?
+                    }
+                }
+                for condition in wrong {
+                    let answer = r.execute("{facts(filter:{${field}Plain:{$condition}}){id}}", "{}")?
+                    assert answer.contains("Database read failed")
+                    assert r.execute("{facts(filter:{$field:{$condition}}){id}}", "{}")? == answer
                 }
             }
-            let want = leaf_page("leaves", "rank > 1 ORDER BY rank DESC, part_id, n LIMIT 50 OFFSET 3100")?
-            assert want != "" && leaf_answer(r, "leaves", "limit:50,offset:3100,filter:{rank:{gt:1}}")? == want
-            // Two rows have each key, in an order that leaves their place open.
-            let loose = leaf_answer(r, "loose", "limit:100,offset:3000")?.split(",")
-            let rows: Set<str> = Set.new()
-            for row in loose { let _ = rows.insert(row.clone()) }
-            assert rows.len() == 100
-            for row in leaf_page("leaves", "TRUE ORDER BY rank, n LIMIT 100 OFFSET 3000")?.split(",") { assert rows.contains(row) }
-            let viewed = leaf_page("leaf_view", "TRUE ORDER BY rank, n LIMIT 50 OFFSET 3000")?
-            assert leaf_answer(r, "viewed", "limit:50,offset:3000")? == viewed
+            // The column's collation decides, although the bound value has none.
+            assert listed(r.execute("{facts(filter:{folded:{eq:\"A\"}}){id}}", "{}")?, "facts", "")? == "1,2"
+            assert listed(r.execute("{facts(filter:{folded:{in:[\"NuLL\"]}}){id}}", "{}")?, "facts", "")? == "9,10"
+            assert listed(r.execute("{facts(filter:{word:{eq:\"A\"}}){id}}", "{}")?, "facts", "")? == "2"
         }
-        // Rows of the other part have the same key and stay hidden, without a second read.
-        provide { sql.pg.Pooled(pool) } {
-            let want = leaf_page("leaves", "part_id = 1 AND n > 100 ORDER BY rank, n LIMIT 40 OFFSET 3000")?
-            provide { sql.QueryBudget(1), FirstPart(100), LiveLeafGraph.Routes, PgResolver } {
-                assert leaf_answer(r, "loose", "limit:40,offset:3000")? == want
-                assert sql.QueryBudgetCtrl.used() == 1
+        provide { sql.pg.Pooled(pool), sql.ReadOnly, Unrestricted, UnrestrictedWrites, MomentGraph.Routes, PgResolver } {
+            let moments = moment_schema()?
+            for time in ["2026-01-01T00:00:00Z", "2026-01-01T05:45:00+05:45", "2026-01-01T00:00:00.0000005Z", "infinity", "0044-03-15 00:00:00+00 BC", "2027-01-01"] {
+                for condition in ["eq:\"$time\"", "in:[\"$time\",\"epoch\"]"] {
+                    assert moments.execute("{moments(filter:{declared:{$condition}}){id}}", "{}")? == moments.execute("{moments(filter:{exact:{$condition}}){id}}", "{}")?
+                }
             }
         }
     }

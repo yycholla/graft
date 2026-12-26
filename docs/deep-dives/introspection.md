@@ -45,7 +45,8 @@ provide { graft.IntrospectionCache.Memory(graft.IntrospectionCacheConfig {}) } {
 - Kept are only responses without errors, to queries that select `types` of `__schema` and no application data.
 - The key is a hash of the schema, its limits and the planned operation with its arguments. So servers with different schemas can share one cache, and a changed schema needs no reset.
 - `entries` and `bytes` bound the memory, 16 responses and 32 MiB by default. The response that was unused for longest goes first. One that needs more than `bytes` is never kept. The full query needs about 1.5 MB for 100 types and 13 MB for 1,000.
-- Clients choose the queries, so they can push out each other's responses. A request that finds nothing kept takes up to 40% longer than without the cache, because the engine writes the questions down.
+- A response is kept when the same query is asked for again. The first request costs only the hash of the schema, and the second also writes the questions down. If none could be kept, the engine tries again after 4, 8, 16 and so on requests, so a policy that refuses everyone does not make each request slower.
+- Clients choose the queries, so they can push out each other's responses.
 
 ## What it reveals
 

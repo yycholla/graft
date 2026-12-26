@@ -1,5 +1,5 @@
 // Compares a graph with the real database before the server takes requests. The
-// catalogs are read in at most six statements, however large the graph is.
+// catalogs are read in at most seven statements, however large the graph is.
 namespace graphed
 
 @derive(Copy, Eq, Show)
@@ -91,6 +91,9 @@ priv struct LiveIndex {
     priv partial: bool,
     // A JSON list. An expression has an empty name.
     priv names: str,
+    // A JSON list of the columns and expressions with a trigram operator class,
+    // such as `title` and `lower(title)`.
+    priv trigrams: str,
 }
 
 @derive(Copy, Eq, sql.Row, std.Json)
@@ -234,6 +237,7 @@ priv fn check_routes(routes: Vec<PgRoute>) -> Vec<PgProblem> needs { sql.Db } fa
             if route.spec.owner != route.spec.query { check_edge(mut report, catalog, route, routes) }
         }
     }
+    if catalog.indexed { check_indexed(mut report, routes)? }
     let hidden = std.mem.take(mut report.hidden)
     for table in hidden {
         report.add(.Error, table.owner, "", "the role needs SELECT on ${table.id} (${std.text.join(table.columns, ", ")})")
@@ -329,7 +333,10 @@ priv fn read_indexes(names: str) -> Vec<LiveIndex> needs { sql.Db } fails { sql.
             (SELECT json_agg(coalesce(a.attname::text, '') ORDER BY k.at)
                 FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, at)
                 LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum
-                WHERE k.at <= i.indnkeyatts)::text AS names
+                WHERE k.at <= i.indnkeyatts)::text AS names,
+            (SELECT coalesce(json_agg(replace(replace(pg_get_indexdef(i.indexrelid, k.at::integer, true), '"', ''), '::text', '')), '[]')
+                FROM unnest(i.indclass::oid[]) WITH ORDINALITY AS k(class, at)
+                JOIN pg_catalog.pg_opclass o ON o.oid = k.class AND o.opcname IN ('gin_trgm_ops', 'gist_trgm_ops'))::text AS trigrams
         FROM ${wanted_tables(names)}
         JOIN pg_catalog.pg_index i ON i.indrelid = c.oid AND i.indisvalid
         """.query_as<LiveIndex>()?
@@ -475,8 +482,9 @@ priv fn check_model(mut r: Report, c: Catalog, route: PgRoute) {
             r.add(.Error, model, column.name, "$id.${column.column} has type ${live.shown}, but `periods` with `format: \"text\"` needs a date")
         }
         // A domain or a precision would change what a filter value means.
-        if column.type == "timestamptz" && c.columns.lookup("$id.${column.column}") is .Some(live) && live.shown != "timestamp with time zone" {
-            r.add(.Error, model, column.name, "$id.${column.column} has type ${live.shown}, but `type: \"timestamptz\"` needs exactly that type")
+        let exact = if column.type == "timestamptz" { "timestamp with time zone" } else { column.type.clone() }
+        if exact != "" && c.columns.lookup("$id.${column.column}") is .Some(live) && live.shown != exact {
+            r.add(.Error, model, column.name, "$id.${column.column} has type ${live.shown}, but `type: \"${column.type}\"` needs exactly that type")
         }
         if !column.filter && !column.sort && !column.group && !column.aggregate { continue }
         let .Some(live) = c.columns.lookup("$id.${column.column}") else { continue }
@@ -492,8 +500,23 @@ priv fn check_model(mut r: Report, c: Catalog, route: PgRoute) {
                 message: "PostgreSQL has no min and max for type ${live.shown}, so selecting them fails. Use `group` alone",
             } })
         }
+        if column.trigram { check_trigrams(mut r, c, id, column, model) }
     }
     check_unique(mut r, c, route, id, key_columns(route))
+}
+
+// The planner ignores the statistics of a partial index, so that one does not count.
+priv fn check_trigrams(mut r: Report, c: Catalog, id: str, column: PgColumn, model: str) {
+    let .Some(table) = known_table(c, id) else { return }
+    if !c.indexed || !stores_rows(table) { return }
+    for (op, key) in [("contains", column.column.clone()), ("containsInsensitive", "lower(${column.column})")] {
+        let found = false
+        for index in c.indexes {
+            let keys = std.json.decode<Vec<str>>(index.trigrams) ?? []
+            if index.id == id && !index.partial && keys.contains(key) { found = true }
+        }
+        if !found { r.add(.Warning, model, column.name, "`trigram` needs a trigram index on $key over all rows of $id. Without it, `$op` can read the whole table") }
+    }
 }
 
 priv fn key_columns(route: PgRoute) -> Vec<str> {
@@ -733,6 +756,21 @@ priv fn check_index(mut r: Report, c: Catalog, id: str, column: str, spec: PgGra
         if index.id == id && index_names(index).get_cloned(0) == .Some(column.clone()) { return }
     }
     r.add(.Warning, spec.owner, spec.name, "no index starts with $id.$column, so this relationship scans the whole table")
+}
+
+// Without an index the field works as if it were not indexed. Whether one
+// fits the row policy depends on the request.
+priv fn check_indexed(mut r: Report, routes: Vec<PgRoute>) needs { sql.Db } fails { sql.Error } {
+    let found = fitting_indexes(routes)?
+    for route in routes {
+        if !route.spec.indexed { continue }
+        let useful = false
+        for index in found {
+            if index.model != route.model.name { continue }
+            for c in route.columns { useful = useful || (aggregates(c, "min") && index.columns.contains(c.column)) }
+        }
+        if !useful { r.add(.Warning, route.spec.owner, route.spec.name, "no index of ${table_id(route.relation)} fits `indexed`, so `min` and `max` read every matching row") }
+    }
 }
 
 priv fn check_broad(mut r: Report, c: Catalog, route: PgRoute, kind: BroadWrite) {

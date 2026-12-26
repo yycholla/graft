@@ -21,7 +21,7 @@
 
 - `SqlAccess.rows` and soft deletes apply as for reads.
 - `SqlAccess.queryable` is asked for every column that is filtered, grouped, sorted or aggregated. It allows opted-in columns by default.
-- **`read_field` is not asked for the model's columns.** It sees the generated types instead: `NoteRowAggregate`, and `NoteRowKey`, `NoteRowSum`, `NoteRowAvg`, `NoteRowMin` and `NoteRowMax`. Like `visible`, it gets the selected values and always the `count`, except on a field with [`indexed: true`](#extremes-without-a-count).
+- **`read_field` is not asked for the model's columns.** It sees the generated types instead: `NoteRowAggregate`, and `NoteRowKey`, `NoteRowSum`, `NoteRowAvg`, `NoteRowMin` and `NoteRowMax`. Like `visible`, it gets the selected values and always the `count`, except where [`indexed: true`](#extremes-without-a-count) leaves it out.
 - A refused column in an argument fails the field before any SQL. A refused column among the values reports `Forbidden` where a query selects it, and the other values stay.
 
 ## Groups
@@ -34,9 +34,16 @@
 
 Every statement counts, also if the query does not ask for it. That makes PostgreSQL read all matching rows, even if an index knows the `min` and `max`. A root aggregate with `indexed: true` leaves the count out if a query selects only `min` and `max`, without `filter` or `groupBy`. Over a million notes of one tenant this read about 10 pages instead of 5,900.
 
-- **It needs an index** that begins with the columns of the row policy and continues with the aggregated column. With an index on the aggregated column alone, PostgreSQL may walk past the rows of every other tenant. For a tenant with a tenth of a million rows, all at the far end, that took 225 ms instead of 34 ms.
-- **Policies do not see the count.** `visible` and `read_field` for the aggregate type get no `count` unless the query selects it. Do not use it with a policy that hides small totals.
-- A `filter` keeps the count, because the index may not cover it.
+Without the right index, PostgreSQL may walk past the rows of every other tenant. So the count stays unless `pg_indexes` found, for each selected column, an index that
+
+- begins with the columns of the row policy, in any order, and continues with the selected column,
+- has the condition `deleted_at IS NULL` if the model has soft deletes, and otherwise none,
+- is a valid B-tree with the default order, on a table without partitions, child tables or row-level security.
+
+The policy must be `.All`, or compare columns with bound values and nothing else, such as `sql"t.tenant_id = $tenant AND t.author_id = $author"`. These columns must be integers, `uuid`, `text` or `varchar`. Any other policy keeps the count.
+
+- **The indexes are read once.** If one is dropped while the server runs, these queries can become several times slower until it restarts.
+- **Policies see a count of 1.** `visible` and `read_field` for the aggregate type get that instead of the real count if the query does not select it. A policy that hides small totals then hides these too.
 
 ## Periods
 

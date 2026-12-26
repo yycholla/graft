@@ -359,7 +359,7 @@ priv fn change_many<T: PgModel + sql.Row + std.Json + graft.Object>(t: Target, e
             .Err(error) => return .Err(error.clone()),
         }
     }
-    let query = change_many_query<T>(t, action, clause, cells, spec.limit, SqlAccess.rows(t.model), allowed)?
+    let query = change_many_query<T>(t, action, planned(t, filter, clause), cells, spec.limit, SqlAccess.rows(t.model), allowed)?
     let rows = match try query.returning_all<Changed<T>>() {
         .Ok(value) => value,
         .Err(error) => return .Err(write_error(error)),

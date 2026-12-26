@@ -171,19 +171,24 @@ priv fn alike(terms: Vec<OrderTerm>, place: Vec<std.json.Value>, reverse: bool, 
 }
 
 // The rows after `place` in `count` terms that are `alike`.
-priv fn compare_row(relation: str, terms: Vec<OrderTerm>, place: Vec<std.json.Value>, reverse: bool, from: u64, count: u64) -> sql.Query {
+priv fn compare_row(t: Target, terms: Vec<OrderTerm>, place: Vec<std.json.Value>, reverse: bool, from: u64, count: u64) -> sql.Query {
     let sign = sql.frag(if terms[from].desc != reverse { "<" } else { ">" })
     let column = sql"t.${sql.ident(terms[from].column)}"
-    let value = operand(relation, terms[from].column, place[from])
+    let value = operand(t.relation, terms[from].column, place[from])
     if count == 1 { return sql"$column $sign $value" }
-    let columns = column.clone()
-    let values = value.clone()
+    // Implied by the rest, but only it lets PostgreSQL skip partitions, which mostly
+    // go by time. PostgreSQL then expects too few rows, which can cost a parallel
+    // scan, so other columns do without.
+    let bound = sql""
+    for c in t.columns {
+        if c.column == terms[from].column && c.format == "utc" { bound = sql"$column $sign= $value AND " }
+    }
+    let (columns, values) = (move column, move value)
     for i in from + 1..from + count {
         columns = sql"$columns, t.${sql.ident(terms[i].column)}"
-        values = sql"$values, ${operand(relation, terms[i].column, place[i])}"
+        values = sql"$values, ${operand(t.relation, terms[i].column, place[i])}"
     }
-    // The first part is implied, but only it lets PostgreSQL skip partitions.
-    sql"$column $sign= $value AND ($columns) $sign ($values)"
+    sql"$bound($columns) $sign ($values)"
 }
 
 priv fn same_place(relation: str, term: OrderTerm, place: std.json.Value) -> sql.Query {
@@ -194,9 +199,9 @@ priv fn same_place(relation: str, term: OrderTerm, place: std.json.Value) -> sql
 // The rows after `place`, or before it when `reverse`, in the terms starting with
 // `from`. Compares term by term, because the directions can differ and values
 // can be null.
-priv fn beyond(relation: str, terms: Vec<OrderTerm>, place: Vec<std.json.Value>, reverse: bool, from: u64) -> sql.Query {
+priv fn beyond(t: Target, terms: Vec<OrderTerm>, place: Vec<std.json.Value>, reverse: bool, from: u64) -> sql.Query {
     if from + alike(terms, place, reverse, from) == terms.len() {
-        return compare_row(relation, terms, place, reverse, from, terms.len() - from)
+        return compare_row(t, terms, place, reverse, from, terms.len() - from)
     }
     let any: Vec<sql.Query> = []
     let same: Vec<sql.Query> = []
@@ -204,7 +209,7 @@ priv fn beyond(relation: str, terms: Vec<OrderTerm>, place: Vec<std.json.Value>,
     for i in from..terms.len() {
         let term = terms[i]
         let column = sql"t.${sql.ident(term.column)}"
-        let value = operand(relation, term.column, place[i])
+        let value = operand(t.relation, term.column, place[i])
         let desc = term.desc != reverse
         // Nulls come first in descending order and last in ascending order.
         let past = if place[i] == .Null {
@@ -219,7 +224,7 @@ priv fn beyond(relation: str, terms: Vec<OrderTerm>, place: Vec<std.json.Value>,
         let parts = same.clone()
         parts.push(move past)
         any.push(sql"(${all_of(parts)})")
-        same.push(same_place(relation, term, place[i]))
+        same.push(same_place(t.relation, term, place[i]))
     }
     let out = sql"(${any_of(any)})"
     if bound is .Some(range) { return sql"$range AND $out" }
@@ -229,7 +234,7 @@ priv fn beyond(relation: str, terms: Vec<OrderTerm>, place: Vec<std.json.Value>,
 // The same rows as `beyond`, cut into ranges that an index on the order holds in
 // one piece. With OR, PostgreSQL reads every row that ties with the cursor in the
 // first column. The ranges do not overlap, and the one next to `place` is last.
-priv fn ranges(relation: str, terms: Vec<OrderTerm>, place: Vec<std.json.Value>, reverse: bool) -> Vec<sql.Query> {
+priv fn ranges(t: Target, terms: Vec<OrderTerm>, place: Vec<std.json.Value>, reverse: bool) -> Vec<sql.Query> {
     let out: Vec<sql.Query> = []
     let same: Vec<sql.Query> = []
     let at: u64 = 0
@@ -237,13 +242,13 @@ priv fn ranges(relation: str, terms: Vec<OrderTerm>, place: Vec<std.json.Value>,
         let parts = same.clone()
         // A term adds at most two ranges, and what is left takes one.
         if out.len() + 3 > RANGES_MOST {
-            parts.push(beyond(relation, terms, place, reverse, at))
+            parts.push(beyond(t, terms, place, reverse, at))
             out.push(all_of(parts))
             return out
         }
         let count = alike(terms, place, reverse, at)
         if count > 0 {
-            parts.push(compare_row(relation, terms, place, reverse, at, count))
+            parts.push(compare_row(t, terms, place, reverse, at, count))
             out.push(all_of(parts))
         } else {
             // A null, or a column whose nulls follow the cursor.
@@ -253,14 +258,14 @@ priv fn ranges(relation: str, terms: Vec<OrderTerm>, place: Vec<std.json.Value>,
                 let nulls = same.clone()
                 nulls.push(sql"$column IS NULL")
                 out.push(all_of(nulls))
-                parts.push(sql"$column > ${operand(relation, terms[at].column, place[at])}")
+                parts.push(sql"$column > ${operand(t.relation, terms[at].column, place[at])}")
                 out.push(all_of(parts))
             } else if terms[at].desc != reverse {
                 parts.push(sql"$column IS NOT NULL")
                 out.push(all_of(parts))
             }
         }
-        for i in at..at + count { same.push(same_place(relation, terms[i], place[i])) }
+        for i in at..at + count { same.push(same_place(t.relation, terms[i], place[i])) }
         at += count
     }
     if out.is_empty() { out.push(sql"FALSE") }
@@ -307,8 +312,8 @@ priv fn read_slice(t: Target, spec: PgGraphAttrs, args: std.json.Value, terms: V
     for name in ["after", "before"] {
         let .Ok(.Str { value: text }) = try args.get(name) else { continue }
         let .Some(place) = decode_cursor(mark, terms.len(), text) else { return .Err(bad_input("Invalid $name cursor for this order")) }
-        let bound = beyond(t.relation, terms, place, name == "before", 0)
-        let parts = ranges(t.relation, terms, place, name == "before")
+        let bound = beyond(t, terms, place, name == "before", 0)
+        let parts = ranges(t, terms, place, name == "before")
         if name == start { parts.reverse() }
         if slice.ranges.is_empty() {
             slice.ranges = move parts

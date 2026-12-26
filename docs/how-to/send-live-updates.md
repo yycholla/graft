@@ -65,12 +65,14 @@ Provide `NotesGraph.Streams` with `NotesGraph.Routes` and `PgResolver` for `stre
 
 ## 6. Share reads between subscribers (optional)
 
-By default each subscriber reads the changed row for itself. If many subscribers have the same row policy, let them share the read:
+By default each subscriber reads the changed row for itself. If many subscribers have the same row policy, let them share the read.
 
 1. Provide `graphed.RowReads.Shared(graphed.RowReadLimits {})` next to `graft.Topics.Memory`. Pass the `graft.Topics` that it provides to both `listen` and the subscribers.
-2. Provide `NotesGraph.SharedStreams` in place of `NotesGraph.Streams`.
+2. Provide `NotesGraph.SharedStreams` in place of `NotesGraph.Streams`, and add `graphed.RowReads` to the `needs` of the functions in between.
+3. Let all subscribers read from one database with one login that is not a superuser.
+4. In `SqlAccess.rows`, only compare columns with parameters, as in `t.tenant_id = $tenant`.
 
-**Only do this if the SQL text and its parameters alone decide which rows a subscriber sees.** [When reads can be shared](../deep-dives/subscription-delivery.md#sharing-the-read-of-a-row) lists what to check.
+A read that could depend on the session, for example through row-level security or `current_setting`, is not shared. [Which reads are shared](../deep-dives/subscription-delivery.md#sharing-the-read-of-a-row) has the full list, and says how to see whether it works.
 
 ## 7. Prepare the clients
 

@@ -26,18 +26,20 @@ The statements of one request see different snapshots if other clients write in 
 - Nulls come last in ascending and first in descending order, as in PostgreSQL.
 - Filters on a relationship apply to every parent.
 
-### Time ranges
+### Equal values and lists
 
-PostgreSQL reads each value with the column's own type, inside a subquery. It cannot see such a value when it plans, so for `lt`, `lte`, `gt` and `gte` it assumes that a third of the rows match. For a short time window it may then read far too many rows. Declare the type to avoid that:
+For `eq` and `in`, declare the exact column type with `@PgModel(type: "uuid", filter: true)`. Supported types are `timestamptz`, `uuid` and `text` for a `str`, `bigint` and `integer` for an integer, and `boolean`. PostgreSQL then plans for the values themselves instead of an average one. **This can make a page faster or slower, so measure it with your data.**
 
-```blood
-@graft.Object(scalar: "DateTime") @PgModel(column: "created_at", format: "utc", type: "timestamptz", filter: true) pub createdAt: str,
-```
+| First 50 of 1,200,000 rows, on one computer | Undeclared | Declared |
+|---|---|---|
+| `in` with a value that no row has | 513 ms | 2 ms |
+| `eq` with an author of 80% of the rows, in another order | 3,517 ms | 3 ms |
+| `eq` with an author of 0.5% of the rows, all old, newest first | 33 ms | 429 ms |
 
-- The column must be exactly `timestamptz`. A precision such as `timestamptz(0)` rounds values and a domain can refuse them, so the declaration could change which rows match. [`pg_check`](../how-to/check-the-database-at-startup.md) reports an error for them.
-- Grouping the last day of 100,000 notes by author read 12 pages instead of 14,651. A window of a year read the same pages as before.
-- Keep the statistics fresh, as autovacuum does by default. After 50,000 rows newer than the last `ANALYZE`, PostgreSQL took a wide window for a short one, and a page in title order took 22 ms instead of 3 ms. A second filter that matches few rows suffers too: counting or listing the notes of one small author in the last hour took 20–24 ms instead of 2–3 ms after 48,000 new rows, which is too few for autovacuum's default threshold on 600,000 rows. The extra time grows with the rows in the window. If you insert in bulk, run `ANALYZE` afterwards.
-- A malformed time is always an error. Without the declaration, PostgreSQL may not notice it if no row gets that far.
+- The last row is the risk. PostgreSQL assumes that matching rows are spread evenly over the order, walks it, and finds them only at its end. An index on the column and then the order, such as `(author_id, created_at DESC, id)`, avoids that. Declare a column if it has such an index for the orders that clients use, or if they often ask for values that few rows have.
+- `totalCount` and aggregates read every match, so they do not have this risk.
+- `varchar(n)`, `char(n)`, `citext`, enums and domains cut, refuse or compare values in their own way, so they cannot be declared. `pg_check` reports a declaration that is not the exact type. A collation is fine, because the column's own still applies.
+- `ne` and values without a declaration keep the subquery.
 
 ### Filters on related rows
 
@@ -47,6 +49,14 @@ PostgreSQL reads each value with the column's own type, inside a subquery. It ca
 - The key columns need types that PostgreSQL can compare without a cast, such as `uuid` with `uuid`.
 
 A filter that follows a relationship [asks `queryable`](access-control.md#ways-around-read_field) at every step.
+
+### Time ranges
+
+Without a type declaration, PostgreSQL cannot see the filter value when it plans a query. It assumes that `lt`, `lte`, `gt` and `gte` each match a third of the rows, and may read the whole table for one hour of it.
+
+If a time range is the only condition in the `filter` of a root aggregate, `updateMany` or `deleteMany`, the SQL also has a second range that PostgreSQL can see. This needs a column with `format: "utc"` and no declared type. With `type: "timestamptz"`, PostgreSQL can plan the exact range directly. The second range is up to two days wider and never decides which rows match, so a `timestamp`, `date` or domain column keeps its own rules. Lists, and filters with another condition, do not get it, because the estimate could then draw PostgreSQL away from a better index.
+
+The estimate comes from the statistics of the table. After a large import, run `ANALYZE`, or a range over the new rows can take about twice as long as without this.
 
 ## Pages
 
@@ -73,11 +83,10 @@ The rows after a cursor can lie in several places of the index: first those that
 
 ### Offsets
 
-From an offset of 3,000 rows and 10 page sizes on, a generated root list first picks the keys of its page, and then reads only those rows by key. Skipped rows cost less, but the time still grows with the offset.
+A generated root list saves work on the rows that a large offset skips, but the time still grows with the offset. The order must contain every `key: true` column. An `orderBy` always does. Otherwise end the `order` of the graph with the key.
 
-- This needs an order that contains every `key: true` column. An `orderBy` always does. Otherwise end the `order` of the graph with the key.
-- The key needs a unique index, or one that starts with the columns of `rows`. Without an index, PostgreSQL may scan the whole table for the page.
-- If a key finds several rows, the page is read again with the plain statement.
+- From 1,000 rows on, only the rows of the page are formatted.
+- From 10,000 rows and 10 page sizes on, the page is found by key, so that the skipped rows can stay inside an index. The statement does this only if PostgreSQL proves that a key has one row: a unique index without a `WHERE` that has no other columns, and key columns that cannot be null.
 - Relationships and `pg_page` calls always use the plain statement.
 
 ## Indexes
@@ -102,7 +111,7 @@ These times were measured on one computer. Compare them with each other, not wit
 
 ### Trigram indexes
 
-`trigram: true` changes the SQL of `contains` and `containsInsensitive` from `strpos` to `LIKE`, which matches the same rows and can use a trigram index. Searches for fewer than three characters keep `strpos`, because the index cannot help them.
+`trigram: true` lets `contains` and `containsInsensitive` use a trigram index. The query uses `LIKE` on the last space-separated word with at least three characters, keeping only the last 12 characters of long ASCII words. When that covers only part of the search, `strpos` checks the full text. Searches without a qualifying word use only `strpos`.
 
 | One page of a list with an index for its order | `strpos` | `trigram` |
 |---|---|---|

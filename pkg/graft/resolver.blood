@@ -30,9 +30,10 @@ pub service Resolver {
 
     /// The engine asks these about operations that only introspect.
     /// `CachedIntrospection` answers them, and other layers need none of these.
-    /// The most memory a kept response may take. 0 turns the other two off.
-    fn introspection_room() -> u64 from {} { 0 }
+    /// The first turns the others on. They do what `IntrospectionCache` says.
+    fn keeps_introspection() -> bool from {} { false }
     fn find_introspection(key: [u8; 32]) -> Option<std.sync.Shared<KeptAnswer>> from {} { .None }
+    fn introspection_room(key: [u8; 32]) -> u64 from {} { 0 }
     fn keep_introspection(move answer: KeptAnswer) from {} {}
 }
 
@@ -954,8 +955,7 @@ priv fn execute_plan(r: Registry, plan: Plan, strict_access: bool) -> str needs 
 }
 
 priv fn execute_authorized(r: Registry, plan: Plan, strict_access: bool) -> str needs { Resolver, Access } fails { QueryError } {
-    let room = if only_introspects(plan) { Resolver.introspection_room() } else { 0 }
-    if room > 0 { return execute_introspection(r, plan, strict_access, room)? }
+    if Resolver.keeps_introspection() && only_introspects(plan) { return execute_introspection(r, plan, strict_access)? }
     let work = start_work(r, plan)
     work.strict_access = strict_access
     complete_operation(r, plan, std.json.object().finish(), mut work)?

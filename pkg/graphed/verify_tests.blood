@@ -37,7 +37,7 @@ priv fn crate_columns() -> Vec<LiveColumn> {
 }
 
 priv fn index(names: str, single: bool) -> LiveIndex {
-    LiveIndex { id: CRATES.clone(), single, partial: false, names: names.clone() }
+    LiveIndex { id: CRATES.clone(), single, partial: false, names: names.clone(), trigrams: "[]" }
 }
 
 priv fn crate_indexes() -> Vec<LiveIndex> { [index(r#"["id"]"#, true), index(r#"["shelf_id","label"]"#, false)] }
@@ -63,7 +63,7 @@ priv fn column_rows(columns: Vec<LiveColumn>) -> sql.Rows {
 
 priv fn index_rows(indexes: Vec<LiveIndex>) -> sql.Rows {
     let items: Vec<sql.Record> = []
-    for i in indexes { items.push(sql.Record { vals: [.Text(i.id.clone()), .Bool(i.single), .Bool(i.partial), .Text(i.names.clone())] }) }
+    for i in indexes { items.push(sql.Record { vals: [.Text(i.id.clone()), .Bool(i.single), .Bool(i.partial), .Text(i.names.clone()), .Text(i.trigrams.clone())] }) }
     sql.Rows { columns: sql.Row.columns<LiveIndex>(), items }
 }
 
@@ -180,6 +180,39 @@ test "a wider unique index does not make the key unique" {
     // It may cover exactly the rows that are not deleted.
     assert crate_problems(live_table(), crate_columns(), [partial, by_shelf.clone()], [])?.is_empty()
     assert crate_problems(live_table(), crate_columns(), [index(r#"["","id"]"#, true), by_shelf], [])?.len() == 1
+}
+
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(schema: "app", table: "crates", deleted: "gone_at")
+priv struct SearchRow {
+    @graft.Object(id: true) @PgModel(key: true) pub id: i64,
+    @graft.Object(expose: true) @PgModel(filter: true, trigram: true) pub label: str,
+}
+
+@derive(PgGraph)
+priv struct SearchGraph { pub crates: SearchRow }
+
+test "trigram columns need an index for each filter" {
+    let plain = "warning: SearchRow.label: `trigram` needs a trigram index on label over all rows of app.crates. Without it, `contains` can read the whole table"
+    let lower = "warning: SearchRow.label: `trigram` needs a trigram index on lower(label) over all rows of app.crates. Without it, `containsInsensitive` can read the whole table"
+    let key = index(r#"["id"]"#, true)
+    // Another kind of index on the same column does not help.
+    assert problems<SearchGraph>(live_table(), crate_columns(), [key.clone(), index(r#"["label"]"#, false)], [])? == [plain.clone(), lower.clone()]
+    let both = index(r#"["shelf_id","label",""]"#, false)
+    both.trigrams = r#"["label","lower(label)"]"#
+    assert problems<SearchGraph>(live_table(), crate_columns(), [key.clone(), both.clone()], [])?.is_empty()
+    let one = both.clone()
+    one.trigrams = r#"["label"]"#
+    assert problems<SearchGraph>(live_table(), crate_columns(), [key.clone(), one], [])? == [lower.clone()]
+    let partial = both.clone()
+    partial.partial = true
+    assert problems<SearchGraph>(live_table(), crate_columns(), [key.clone(), partial], [])? == [plain.clone(), lower.clone()]
+    let elsewhere = both.clone()
+    elsewhere.id = "app.other"
+    assert problems<SearchGraph>(live_table(), crate_columns(), [key.clone(), elsewhere], [])? == [plain, lower]
+    let view = live_table()
+    view.kind = "v"
+    assert problems<SearchGraph>(view, crate_columns(), [], [])?.is_empty()
 }
 
 test "missing privileges name the columns" {
@@ -423,7 +456,8 @@ test "an unsigned field cannot hold negative values" {
 @derive(PgModel, graft.Object, sql.Row, std.Json)
 @PgModel(schema: "app", table: "crates")
 priv struct TimedRow {
-    @graft.Object(id: true) @PgModel(key: true) pub id: i64,
+    @graft.Object(id: true) @PgModel(key: true, type: "bigint") pub id: i64,
+    @graft.Object(expose: true) @PgModel(type: "text", filter: true) pub label: str,
     @graft.Object(expose: true) @PgModel(column: "gone_at", format: "utc", type: "timestamptz", filter: true) pub goneAt: Option<str>,
 }
 
@@ -440,6 +474,16 @@ test "a declared type must be the exact type of the column" {
         columns[3].shown = shown.clone()
         assert problems<TimedGraph>(live_table(), columns, crate_indexes(), [])? == ["error: TimedRow.goneAt: app.crates.gone_at has type $shown, but `type: \"timestamptz\"` needs exactly that type"]
     }
+    columns[3].shown = "timestamp with time zone"
+    // These compare in another way, or cut or refuse a value.
+    for shown in ["character varying(9)", "character varying", "character(9)", "citext", "name", "\"char\"", "app.word", "public.text"] {
+        columns[1].shown = shown.clone()
+        assert problems<TimedGraph>(live_table(), columns, crate_indexes(), [])? == ["error: TimedRow.label: app.crates.label has type $shown, but `type: \"text\"` needs exactly that type"]
+    }
+    columns[1].shown = "text"
+    columns[0] = live("id", "integer", INT4, true)
+    assert problems<TimedGraph>(live_table(), columns, crate_indexes(), [])? == ["error: TimedRow.id: app.crates.id has type integer, but `type: \"bigint\"` needs exactly that type"]
+    columns[0] = live("id", "bigint", INT8, true)
     columns[3] = live("gone_at", "timestamp without time zone", TIMESTAMP, false)
     let zoneless = problems<TimedGraph>(live_table(), columns, crate_indexes(), [])?
     assert zoneless.len() == 2 && zoneless[1].contains("needs exactly that type")

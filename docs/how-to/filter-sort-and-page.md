@@ -29,7 +29,7 @@ Columns opt in on the model. Every root and `many` relationship of that model th
 
 Conditions side by side must all hold. Combine others with `and`, `or` and `not`.
 
-For a `timestamptz` column, also set `type: "timestamptz"`. [Short time windows are then much faster](../deep-dives/postgresql-reads.md#time-ranges).
+Declaring the exact column type [helps some filters and slows others](../deep-dives/postgresql-reads.md#equal-values-and-lists).
 
 **Filtering and sorting reveal values, even if `read_field` hides them.** Implement `SqlAccess.queryable(model, field)` to refuse columns per caller. The default allows every column that opted in. The [notes server](../../examples/notes/main.blood) lets only administrators filter by email.
 
@@ -115,13 +115,14 @@ These come from the [notes schema](../../examples/notes/schema.sql).
 ```sql
 CREATE EXTENSION pg_trgm;
 CREATE EXTENSION btree_gin;
-CREATE INDEX notes_contains ON notes USING gin (tenant_id, title gin_trgm_ops) WHERE deleted_at IS NULL;
-CREATE INDEX notes_contains_insensitive ON notes USING gin (tenant_id, lower(title) gin_trgm_ops) WHERE deleted_at IS NULL;
+CREATE INDEX notes_contains ON notes USING gin (tenant_id, title gin_trgm_ops);
+CREATE INDEX notes_contains_insensitive ON notes USING gin (tenant_id, lower(title) gin_trgm_ops);
 CREATE STATISTICS notes_lower_title ON lower(title) FROM notes;
 ANALYZE notes;
 ```
 
 - **Create all of them before you set `trigram`.** Without them, a search can become much slower than without `trigram`.
+- Use indexes that cover all rows. `pg_check` warns if either expression lacks a full trigram index.
 - Begin the index with the columns of `rows` that are equal for all results. Otherwise a search in a small tenant reads the matches of all tenants.
 
 [PostgreSQL reads](../deep-dives/postgresql-reads.md#indexes) has measurements.

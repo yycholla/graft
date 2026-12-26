@@ -1,0 +1,103 @@
+namespace graphed
+
+// Whether `indexedStats` leaves out its count, and the policy's answer stays the same.
+priv layer Scoped(scope: RowScope, found: Vec<PgIndex>): graft.Access, SqlAccess {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+    fn rows(model: str) -> RowScope { scope.clone() }
+    fn indexes() -> Vec<PgIndex> { found.clone() }
+}
+
+priv fn walks(scope: RowScope, found: Vec<PgIndex>, query: str) -> bool fails { graft.SchemaError, graft.QueryError } {
+    let r = sale_schema()?
+    provide { sql.Recorder(.Postgres), Scoped(scope, found), SaleGraph.Routes, PgResolver } {
+        let _ = r.execute(query, "{}")?
+        let (text, _) = last_statement()
+        assert text.starts_with("SELECT NULL::bigint") || text.starts_with("SELECT count(*)")
+        text.starts_with("SELECT NULL::bigint")
+    }
+}
+
+priv fn where_sql(predicate: sql.Query) -> RowScope { .Where { predicate: predicate.clone() } }
+
+test "only a found index that fits the policy leaves out the count" {
+    let tenant = where_sql(sql"t.tenant_id = ${7i64}")
+    let low = "{indexedStats{min{units}}}"
+    for (columns, fits) in [
+        ("tenant_id,units", true),
+        ("tenant_id,units,id", true),
+        // PostgreSQL would walk past the rows of other tenants.
+        ("units", false),
+        ("units,tenant_id", false),
+        ("shop_id,units", false),
+        // Each shop has its own smallest value.
+        ("tenant_id,shop_id,units", false),
+        ("tenant_id", false),
+        ("tenant_id,price", false),
+    ] {
+        assert walks(tenant, [sale_index(columns.split(","))], low)? == fits
+    }
+    // Nothing was found, or only for another model.
+    assert !walks(tenant, [], low)?
+    assert !walks(tenant, [PgIndex { model: "ShopRow", columns: ["tenant_id", "units"] }], low)?
+    // Every value needs its index. A column goes by its SQL name.
+    let both = "{indexedStats{min{units} max{place}}}"
+    assert !walks(tenant, [sale_index(["tenant_id", "units"])], both)?
+    assert walks(tenant, [sale_index(["tenant_id", "units"]), sale_index(["tenant_id", "sales_place"])], both)?
+}
+
+test "a policy has to fix each leading column to one value" {
+    let low = "{indexedStats{min{units}}}"
+    let found: Vec<PgIndex> = [sale_index(["units"]), sale_index(["tenant_id", "units"]), sale_index(["tenant_id", "shop_id", "units"])]
+    let n = 7i64
+    let name = "x"
+    for (scope, fits) in [
+        (RowScope.All, true),
+        (where_sql(sql"t.tenant_id = $n"), true),
+        (where_sql(sql"t.\"tenant_id\" = $n::bigint"), true),
+        (where_sql(sql"t.shop_id = $n AND t.tenant_id = $n"), true),
+        (where_sql(sql"t.shop_id = $n"), false),
+        (RowScope.Deny, false),
+        (where_sql(sql"t.tenant_id = $n AND t.owner = $name"), false),
+        (where_sql(sql"t.tenant_id = $n OR t.shop_id = $n"), false),
+        (where_sql(sql"(t.tenant_id = $n)"), false),
+        (where_sql(sql"t.tenant_id >= $n"), false),
+        (where_sql(sql"t.tenant_id = $n::numeric"), false),
+        (where_sql(sql"t.tenant_id::text = $name"), false),
+        (where_sql(sql"t.tenant_id = $n + 1"), false),
+        (where_sql(sql"t.tenant_id = 7"), false),
+        (where_sql(sql"t.tenant_id = $n AND NOT t.paid"), false),
+        (where_sql(sql"t.tenant_id = $n AND EXISTS (SELECT 1 FROM shops s WHERE s.id = t.shop_id)"), false),
+    ] {
+        assert walks(scope, found, low)? == fits
+    }
+}
+
+priv fn order_rows(rows: Vec<(str, str, str, i64)>) -> sql.Rows {
+    let items: Vec<sql.Record> = []
+    for (id, covers, names, width) in rows {
+        items.push(sql.Record { vals: [.Text(id.clone()), .Text(covers.clone()), .Text(names.clone()), .Int(width)] })
+    }
+    sql.Rows { columns: ["id", "covers", "names", "width"], items }
+}
+
+test "startup keeps only indexes that cover the rows of the model" {
+    provide { sql.Recorder(.Postgres) } {
+        sql.RecorderCtrl.push_rows(order_rows([
+            ("public.sales", "(deleted_at IS NULL)", r#"["tenant_id","units","id"]"#, 3),
+            ("public.sales", "(\"deleted_at\" IS NULL)", r#"["tenant_id","sold","units"]"#, 2),
+            ("public.sales", "", r#"["tenant_id","price"]"#, 2),
+            ("public.sales", "(paid AND (deleted_at IS NULL))", r#"["tenant_id","margin"]"#, 2),
+            ("public.shops", "(deleted_at IS NULL)", r#"["id"]"#, 1),
+        ]))
+        let found = pg_indexes<SaleGraph>()?
+        assert found.len() == 2 && statements().len() == 1
+        assert found[0].model == "SaleRow" && found[0].columns == ["tenant_id", "units", "id"]
+        assert found[1].columns == ["tenant_id", "sold"]
+    }
+    // Without an indexed field there is nothing to ask.
+    provide { sql.Recorder(.Postgres) } {
+        assert pg_indexes<BookGraph>()?.is_empty() && statements().is_empty()
+    }
+}

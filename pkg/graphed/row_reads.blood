@@ -12,13 +12,16 @@ pub shareable service RowReads {
     fn join(delivery: str, statement: str, params: Vec<sql.Val>) -> RowRead
     /// End a `Lead`. `.None` means that the read failed.
     fn finish(read: u64, rows: Option<sql.Rows>)
+    /// Never share this statement again. Another session could read other rows.
+    fn refuse(statement: str)
 }
 
 pub enum RowRead {
     /// Run the statement for this subscriber only.
     Alone,
-    /// Run the statement now, and then call `finish` in every case.
-    Lead { read: u64 },
+    /// Run the statement now, and then call `finish` in every case. `joined` says
+    /// whether others wait for the rows. Nobody can join any more.
+    Lead { read: u64, joined: bool },
     /// Another subscriber ran it.
     Shared { rows: sql.Rows },
 }
@@ -27,6 +30,7 @@ pub enum RowRead {
 pub layer RowReads.Each: RowReads {
     fn join(delivery: str, statement: str, params: Vec<sql.Val>) -> RowRead { .Alone }
     fn finish(read: u64, rows: Option<sql.Rows>) {}
+    fn refuse(statement: str) {}
 }
 
 @derive(Copy)
@@ -143,21 +147,21 @@ priv fn leave_read(mut read: OpenRead, wanted: bool) -> Option<sql.Rows> {
 /// object with a random id, so whoever writes a payload cannot choose it. The
 /// read of a notification without an id is not shared.
 ///
-/// **Only provide it if the statement and its parameters alone decide what a
-/// subscriber may see.** All subscribers must use the same database, role and
-/// session settings. Do not use it if a row-level security policy, a view or
-/// `SqlAccess.rows` depends on `current_user`, `SET ROLE`, `current_setting`,
-/// or a function that can answer differently for two subscribers. Bind such
-/// values as parameters instead. `Access` still runs for each subscriber.
+/// It is only used for reads that every subscriber would answer alike, whatever
+/// the role and the settings of its session. All others are read alone. See
+/// `shared_columns` and `guarded`. All subscribers must read from one database,
+/// with one login. `Access` still runs for each subscriber.
 pub layer RowReads.Shared(limits: RowReadLimits): RowReads, graft.Topics needs { graft.Topics, std.sys.Random } {
     let state: std.sync.Mutex<Vec<OpenRead>> = no_reads(limits)
     // One per place. Gets a permit for each waiting subscriber when the read ends.
     let ended: Vec<std.sync.Semaphore> = unfinished(limits)
+    // Saves the subscribers of such a statement from waiting in vain at each change.
+    let refused: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
 
     fn publish(topic: str, value: std.json.Value) -> u64 { graft.Topics.publish(topic, stamped(value)) }
 
     fn join(delivery: str, statement: str, params: Vec<sql.Val>) -> RowRead {
-        if delivery == "" { return .Alone }
+        if delivery == "" || refused.with({ known => known.contains(statement) }) { return .Alone }
         let admission = state.with { mut reads => {
             let found = admit_read(mut reads, delivery, statement, params)
             // Left over from subscribers that stopped waiting. Nobody waits for the new read yet.
@@ -175,6 +179,7 @@ pub layer RowReads.Shared(limits: RowReadLimits): RowReads, graft.Topics needs {
                 }
             },
             .Lead { read, after } => {
+                let joined = false
                 if after != 0 {
                     // Half, so that the subscribers that joined can still get the rows in time.
                     let before = after % limits.reads
@@ -182,9 +187,10 @@ pub layer RowReads.Shared(limits: RowReadLimits): RowReads, graft.Topics needs {
                     state.with { mut reads => {
                         let _ = leave_read(mut reads[before], false)
                         reads[read % limits.reads].stage = .Running
+                        joined = reads[read % limits.reads].waiting > 0
                     } }
                 }
-                .Lead { read }
+                .Lead { read, joined }
             },
         }
     }
@@ -195,6 +201,10 @@ pub layer RowReads.Shared(limits: RowReadLimits): RowReads, graft.Topics needs {
         state.with { mut reads => {
             if read != 0 && reads[i].id == read { ended[i].release(end_read(mut reads[i], rows)) }
         } }
+    }
+
+    fn refuse(statement: str) {
+        refused.with { mut known => { if known.len() < limits.reads && !known.contains(statement) { known.push(statement.clone()) } } }
     }
 
     fn listen(topic: str) -> Option<u64> { graft.Topics.listen(topic) }
@@ -233,18 +243,145 @@ priv fn stamped(value: std.json.Value) -> std.json.Value needs { std.sys.Random 
     out.finish()
 }
 
+// The columns that a policy compares, or `.None` if it could depend on more than
+// the row and its parameters. SQL can read the session in too many ways to list,
+// so this accepts only what cannot: columns of `t`, parameters, whole numbers,
+// comparisons, AND, OR, NOT, IS NULL, TRUE, FALSE and parentheses.
+priv fn plain_columns(predicate: str) -> Option<Vec<str>> {
+    let columns: Vec<str> = []
+    let i: u64 = 0
+    while i < predicate.len() {
+        let c = predicate.byte(i)
+        if blank(c) || c == '(' || c == ')' {
+            i += 1
+        } else if compares(c) {
+            let start = i
+            while i < predicate.len() && compares(predicate.byte(i)) { i += 1 }
+            // Any other operator could be one that an extension or the application defined.
+            if !one_of(["=", "<>", "<", ">", "<=", ">="], predicate[start..i]) { return .None }
+        } else if c == '$' {
+            i = word_end(predicate, i + 1)
+            if predicate[i..predicate.len()].starts_with("::") {
+                let start = i + 2
+                i = word_end(predicate, start)
+                // No setting changes the result of these casts.
+                if !one_of(["uuid", "text", "smallint", "integer", "int", "bigint", "boolean"], predicate[start..i]) { return .None }
+            }
+        } else if predicate[i..predicate.len()].starts_with("t.") {
+            let quoted = predicate[i..predicate.len()].starts_with("t.\"")
+            let start = if quoted { i + 3 } else { i + 2 }
+            i = word_end(predicate, start)
+            let name: str = predicate[start..i].clone()
+            if !pg_ident(name) { return .None }
+            columns.push(if quoted { name } else { std.text.ascii_lower_str(name).clone() })
+            if quoted {
+                if !predicate[i..predicate.len()].starts_with("\"") { return .None }
+                i += 1
+            }
+            while i < predicate.len() && blank(predicate.byte(i)) { i += 1 }
+            // This would call a function of a schema named t.
+            if predicate[i..predicate.len()].starts_with("(") { return .None }
+        } else {
+            let start = i
+            i = word_end(predicate, start)
+            let written: str = predicate[start..i].clone()
+            let word = std.text.ascii_lower_str(written)
+            if !whole_number(word) && !one_of(["and", "or", "not", "is", "null", "true", "false"], word) { return .None }
+        }
+    }
+    .Some(columns)
+}
+
+priv fn blank(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' }
+priv fn compares(c: u8) -> bool { c == '=' || c == '<' || c == '>' }
+
+// The end of the letters, digits and underscores from `start`.
+priv fn word_end(text: str, start: u64) -> u64 {
+    let end = start
+    while end < text.len() && (text.byte(end) == '_' || std.text.is_ascii_alpha(text.byte(end)) || std.text.is_ascii_digit(text.byte(end))) { end += 1 }
+    end
+}
+
+priv fn one_of(words: Vec<str>, word: str) -> bool { words.contains(word) }
+
+priv fn whole_number(word: str) -> bool {
+    for i in 0..word.len() { if !std.text.is_ascii_digit(word.byte(i)) { return false } }
+    word != ""
+}
+
+// The columns whose types decide whether every session reads the same row, or
+// `.None` if the policy alone rules that out.
+priv fn shared_columns<T: PgModel>(scope: RowScope) -> Option<Vec<str>> {
+    let names: Vec<str> = []
+    if scope is .Where { predicate } {
+        let .Ok((text, _)) = try predicate.build(.Postgres) else { return .None }
+        names = plain_columns(text)?
+    }
+    // The utc format is the same in every time zone.
+    for c in PgModel.pg_columns<T>() { if c.format != "utc" { names.push(c.column.clone()) } }
+    .Some(names)
+}
+
+// The statement, with a first column that says whether every session of this
+// login reads the same rows. PostgreSQL decides that for the same snapshot:
+// - An ordinary table without row-level security. A view can read the session.
+// - Each name is a column, as `t.name` could also call a function. Its type
+//   prints alike under all settings, unlike a timestamp.
+// - Every role that this login can take may read the table.
+// The second column tells no row from a row of nulls.
+priv fn guarded(relation: str, columns: Vec<str>, statement: str) -> str {
+    let names = std.text.join(columns, ",")
+    """
+    SELECT g.alike, r.* FROM (SELECT c.relkind IN ('r', 'p') AND NOT c.relrowsecurity
+        AND NOT EXISTS (SELECT FROM unnest('{$names}'::text[]) AS w (name) WHERE NOT EXISTS (
+            SELECT FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type y ON y.oid = a.atttypid
+            WHERE a.attrelid = c.oid AND a.attnum > 0 AND a.attname = w.name AND (y.typtype = 'e' OR a.atttypid = ANY (
+                '{bool,int2,int4,int8,float4,float8,numeric,text,varchar,uuid,json,jsonb}'::pg_catalog.regtype[]))))
+        AND NOT EXISTS (SELECT FROM pg_catalog.pg_roles o WHERE pg_catalog.pg_has_role(session_user, o.oid, 'MEMBER')
+            AND NOT pg_catalog.has_table_privilege(o.oid, c.oid, 'SELECT')) AS alike
+        FROM pg_catalog.pg_class c WHERE c.oid = '$relation'::pg_catalog.regclass) AS g
+    LEFT JOIN (SELECT TRUE AS found, q.* FROM ($statement) AS q) AS r ON TRUE
+    """
+}
+
+// Take the answer of `guarded` apart.
+priv fn guarded_rows(answer: sql.Rows) -> (bool, sql.Rows) fails { sql.Error } {
+    let items: Vec<sql.Record> = []
+    let alike = !answer.is_empty()
+    for row in answer.items {
+        if row.vals.len() != answer.columns.len() || row.vals.len() < 2 { fail .Decode }
+        if row.vals[0] != .Bool(true) { alike = false }
+        if row.vals[1] != .Null { items.push(sql.Record { vals: row.vals.slice(2, row.vals.len()) }) }
+    }
+    (alike, sql.Rows { columns: answer.columns.slice(2, answer.columns.len()), items })
+}
+
 // Run the query, or take the rows of a subscriber who ran it for this notification.
-priv fn read_shared(delivery: str, query: sql.Query) -> sql.Rows needs { sql.Db, RowReads } fails { sql.Error } {
+priv fn read_shared<T: PgModel>(delivery: str, scope: RowScope, query: sql.Query) -> sql.Rows needs { sql.Db, RowReads } fails { sql.Error } {
     let (statement, params) = query.build(sql.Db.dialect())?
+    let .Some(columns) = shared_columns<T>(scope) else { return run_read(statement, params)? }
     match RowReads.join(delivery, statement, params) {
         .Shared { rows } => rows,
         .Alone => run_read(statement, params)?,
-        .Lead { read } => {
-            let result = try run_read(statement, params)
-            RowReads.finish(read, if result is .Ok(rows) { .Some(rows.clone()) } else { .None })
-            result?
+        .Lead { read, joined } => {
+            // Only rows that others will get need the check of `guarded`.
+            if !joined {
+                let own = try run_read(statement, params)
+                RowReads.finish(read, .None)
+                return own?
+            }
+            let result = try read_guarded(guarded(PgModel.pg_relation<T>(), columns, statement), params)
+            if result is .Ok((false, _)) { RowReads.refuse(statement) }
+            // Without rows to share, the others read for themselves.
+            RowReads.finish(read, if result is .Ok((true, rows)) { .Some(rows.clone()) } else { .None })
+            let (_, rows) = result?
+            rows
         },
     }
+}
+
+priv fn read_guarded(statement: str, params: Vec<sql.Val>) -> (bool, sql.Rows) needs { sql.Db } fails { sql.Error } {
+    guarded_rows(run_read(statement, params)?)?
 }
 
 // The same call that `query_as` makes for a query with dynamic parts.

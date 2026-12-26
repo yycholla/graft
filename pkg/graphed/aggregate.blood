@@ -342,9 +342,8 @@ priv fn read_grouping(t: Target, edges: Vec<PgEdge>, args: std.json.Value, selec
 }
 
 // PostgreSQL reads `min` and `max` from the ends of an index, but only in a
-// statement without other aggregates. If the index does not cover a condition,
-// it may walk the whole index instead. So a field has to opt in, and a client's
-// filter keeps the count. Without any aggregate every row would be returned.
+// statement without other aggregates. A client's filter keeps the count, because
+// the index may not cover it. Without any aggregate every row would be returned.
 priv fn only_extremes(cells: Vec<AggregateCell>) -> bool {
     let found = false
     for cell in cells {
@@ -523,12 +522,13 @@ priv fn cell_value(kind: str, value: sql.Val) -> std.json.Value fails { sql.Erro
 }
 
 // `values` starts with the count, or null if the statement left it out. The
-// other values follow the cells that the statement computed.
+// query did not select it then, and a policy that hides small totals sees the
+// smallest. The other values follow the cells that the statement computed.
 priv fn aggregate_row(g: Grouping, values: [sql.Val]) -> std.json.Value fails { sql.Error } {
     let row = std.json.object()
     match values[0] {
         .Int(count) => row.push("count", pg_json(count)?),
-        .Null if !g.counted => {},
+        .Null if !g.counted => row.push("count", graft.int_value(1)),
         _ => fail .Decode,
     }
     let at: u64 = 1
@@ -568,8 +568,11 @@ pub fn aggregate_route<T: PgModel + graft.Object + sql.Row, G: PgGraph>(spec: Pg
         .Err(.InvalidGraph) => fail .Usage,
     }
     let live = if t.deleted == "" { sql"TRUE" } else { sql"t.${sql.ident(t.deleted)} IS NULL" }
-    let mine = sql"$live AND (${g.filter})"
+    // The keys of the parents may have a better index than the filter.
+    let filter = if root { planned(t, args.get("filter") ?? .Null, g.filter) } else { g.filter.clone() }
+    let mine = sql"$live AND ($filter)"
     let access = SqlAccess.rows(t.model)
+    if !g.counted && !index_fits(SqlAccess.indexes(), t, access, g.cells) { g.counted = true }
     let width: u64 = 1
     for cell in g.cells {
         if cell.missing.is_none() { width += 1 }

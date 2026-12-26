@@ -136,6 +136,18 @@ test "a total binds its filter and applies the policy and soft delete" {
     }
 }
 
+// What startup found in the database.
+priv layer WithIndexes(found: Vec<PgIndex>): SqlAccess needs { SqlAccess } {
+    fn indexes() -> Vec<PgIndex> { found.clone() }
+    ..
+}
+
+priv fn sale_index(columns: Vec<str>) -> PgIndex { PgIndex { model: "SaleRow", columns: columns.clone() } }
+
+priv fn tenant_indexes() -> Vec<PgIndex> {
+    [sale_index(["tenant_id", "units"]), sale_index(["tenant_id", "price", "id"]), sale_index(["tenant_id", "margin"])]
+}
+
 test "a refused column fails only where a query selects it" {
     let r = sale_schema()?
     provide { sql.Recorder(.Postgres), Seller(7, false), SaleGraph.Routes, PgResolver } {
@@ -154,7 +166,7 @@ test "a refused column fails only where a query selects it" {
 
 test "extremes alone leave out the count" {
     let r = sale_schema()?
-    provide { sql.Recorder(.Postgres), Seller(7, false), SaleGraph.Routes, PgResolver } {
+    provide { sql.Recorder(.Postgres), Seller(7, false), WithIndexes(tenant_indexes()), SaleGraph.Routes, PgResolver } {
         sql.RecorderCtrl.push_rows(records([[.Null, .Int(1), .Null]]))
         let answer = r.execute("{a:indexedStats{low:min{n:units}} b:indexedStats{__typename max{price margin}}}", "{}")?
         assert answer.contains(r#""data":{"a":[{"low":{"n":1}}],"b":[{"__typename":"SaleRowAggregate","max":{"price":null,"margin":null}}]}"#)
@@ -172,7 +184,7 @@ test "extremes alone leave out the count" {
 
 test "the count stays where something needs it" {
     let r = sale_schema()?
-    provide { sql.Recorder(.Postgres), Seller(7, false), SaleGraph.Routes, PgResolver } {
+    provide { sql.Recorder(.Postgres), Seller(7, false), WithIndexes(tenant_indexes()), SaleGraph.Routes, PgResolver } {
         for query in [
             // Without an aggregate there would be one row for every sale.
             "{indexedStats{__typename}}",
@@ -201,17 +213,18 @@ test "the count stays where something needs it" {
     }
 }
 
-// Hides totals of fewer than 5 rows. A total without a count stays hidden too.
+// Hides totals of fewer than 5 rows, and shows a row that has no count.
 priv layer Crowds: graft.Access, SqlAccess {
     fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
     fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { owner != "SaleRowAggregate" || crowded(parent) }
     fn visible(model: str, row: std.json.Value) -> bool { true }
     fn rows(model: str) -> RowScope { .All }
     fn queryable(model: str, field: str) -> bool { true }
+    fn indexes() -> Vec<PgIndex> { [sale_index(["units"])] }
 }
 
 priv fn crowded(row: std.json.Value) -> bool {
-    let .Number { value } = row.get("count") ?? .Null else { return false }
+    let .Number { value } = row.get("count") ?? .Null else { return true }
     (std.num.parse_u64(value.text) ?? 0) >= 5
 }
 

@@ -19,6 +19,10 @@ pub service SqlAccess {
     /// named by their GraphQL field. A filter column that is no field of the model
     /// goes by the name of the filter.
     fn queryable(model: str, field: str) -> bool from {} { true }
+
+    /// What `pg_indexes` found at startup, for fields with `indexed: true`. Such a
+    /// field runs its usual statement unless one of these fits the row policy.
+    fn indexes() -> Vec<PgIndex> from {} { [] }
 }
 
 /// Explicit opt-in for public datasets and trusted test fixtures.

@@ -227,6 +227,67 @@ test "live generated schema check reports each mistake" {
     }
 }
 
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(schema: "verify", table: "searched", deleted: "deleted_at")
+priv struct SearchedRow {
+    @graft.Object(id: true) @PgModel(key: true) pub id: i64,
+    @graft.Object(expose: true) @PgModel(filter: true, trigram: true) pub title: str,
+    @graft.Object(expose: true) @PgModel(column: "Name", filter: true, trigram: true) pub name: str,
+}
+
+@derive(PgGraph)
+priv struct SearchedGraph { pub searched: SearchedRow }
+
+test "live generated schema check finds the indexes that serve trigram columns" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("GRAPHED_WRITE_URL") ?? ""
+        let pool = sql.pg.Pool.open_url(url)?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.Db.exec_script("""
+                CREATE TABLE verify.searched (id bigint PRIMARY KEY, tenant_id bigint NOT NULL, title text NOT NULL, "Name" varchar(40) NOT NULL, deleted_at timestamptz);
+                INSERT INTO verify.searched SELECT n, n % 9, 'word ' || md5(n::text), 'Name ' || md5(n::text) FROM generate_series(1, 5000) n
+                """)?
+            let missing = problems_of<SearchedGraph>(url)?
+            assert missing.split("\n").len() == 4 && missing.contains("SearchedRow.name: `trigram` needs a trigram index on lower(Name) over all rows of verify.searched")
+            // PostgreSQL can come without its extensions.
+            if sql"SELECT count(*) FROM pg_available_extensions WHERE name IN ('pg_trgm', 'btree_gin')".scalar<i64>()? < 2 { return }
+            // None of these serves the filters: they skip rows, change the text, are not valid or have another operator class.
+            sql.Db.exec_script("""
+                CREATE EXTENSION pg_trgm;
+                CREATE EXTENSION btree_gin;
+                CREATE INDEX ON verify.searched USING gin (title gin_trgm_ops, "Name" gin_trgm_ops) WHERE tenant_id = 1;
+                CREATE INDEX ON verify.searched USING gin (upper(title) gin_trgm_ops, upper("Name") gin_trgm_ops);
+                CREATE INDEX ON verify.searched USING gin (title, "Name", lower(title), lower("Name"));
+                CREATE INDEX broken ON verify.searched USING gin (title gin_trgm_ops, "Name" gin_trgm_ops, lower(title) gin_trgm_ops, lower("Name") gin_trgm_ops);
+                UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'verify.broken'::regclass
+                """)?
+            assert problems_of<SearchedGraph>(url)? == missing
+            sql.Db.exec_script("""
+                DROP INDEX verify.broken;
+                CREATE INDEX ON verify.searched USING gin (tenant_id, title gin_trgm_ops);
+                CREATE INDEX ON verify.searched USING gin (tenant_id, lower(title) gin_trgm_ops);
+                CREATE INDEX ON verify.searched USING gin (tenant_id, "Name" gin_trgm_ops);
+                CREATE INDEX ON verify.searched USING gin (tenant_id, lower("Name") gin_trgm_ops);
+                ANALYZE verify.searched
+                """)?
+            assert problems_of<SearchedGraph>(url)? == ""
+        }
+        // PostgreSQL agrees that these indexes serve the generated conditions.
+        let planner = sql.pg.Pool.open_url("$url&options=-c%20enable_seqscan%3Doff")?
+        defer planner.close()
+        provide { sql.pg.Pooled(planner) } {
+            for name in ["title", "Name"] {
+                for (op, index) in [("contains", "searched_tenant_id_${name}_idx"), ("containsInsensitive", "searched_tenant_id_lower_idx")] {
+                    let filter = compare("", PgColumn { name: name.clone(), column: name.clone(), trigram: true }, op, .Str { value: "word abcde" })?
+                    let plan = sql"EXPLAIN (FORMAT JSON) SELECT * FROM verify.searched t WHERE t.tenant_id = 1 AND $filter".scalar<str>()?
+                    assert plan.contains(index) && plan.contains("Bitmap Index Scan")
+                }
+            }
+        }
+    }
+}
+
 // Every statement here leaves out the column with the NOT NULL domain.
 test "live generated statements work beside a not-null domain" {
     provide { std.sys.Host } {
@@ -466,5 +527,112 @@ priv struct DatedSamples {
 test "live generated schema check wants a date for periods without a time zone" {
     provide { std.sys.Host } {
         assert problems_of<DatedSamples>(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")? == "error: DatedSample.a_uuid: verify.samples.a_uuid has type uuid, but `periods` with `format: \"text\"` needs a date"
+    }
+}
+
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(schema: "shared", table: "memos")
+priv struct SharedMemo {
+    @graft.Object(id: true) @PgModel(key: true) pub id: i64,
+    @graft.Object(expose: true) pub owner: Option<str>,
+    @graft.Object(expose: true) @PgModel(format: "utc") pub at: Option<str>,
+}
+
+// Subscribers share a row only if every session of the login reads the same one.
+// The role is one of PostgreSQL's own, so nothing outlives the scratch database.
+test "live shared reads refuse what a session can change" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("GRAPHED_WRITE_URL") ?? ""
+        let admin = sql.pg.Pool.open_url(url)?
+        defer admin.close()
+        // Uses one connection at a time, so all of it runs as the role set below.
+        let app = sql.pg.Pool.open_url(url)?
+        defer app.close()
+        provide { sql.pg.Pooled(admin) } {
+            sql.Db.exec_script("""
+                CREATE SCHEMA shared;
+                CREATE TABLE shared.memos (id bigint PRIMARY KEY, owner text, level note_level, at timestamptz DEFAULT now());
+                INSERT INTO shared.memos VALUES (1, 'a', 'LOW');
+                CREATE TABLE shared.walled (LIKE shared.memos);
+                ALTER TABLE shared.walled ENABLE ROW LEVEL SECURITY;
+                CREATE POLICY own ON shared.walled USING (owner = current_setting('app.user', true));
+                CREATE VIEW shared.mine AS SELECT * FROM shared.memos WHERE owner = current_setting('app.user', true);
+                CREATE FUNCTION shared.allowed(shared.memos) RETURNS boolean LANGUAGE sql STABLE AS $$$$ SELECT $1.owner = current_setting('app.user', true) $$$$;
+                GRANT USAGE ON SCHEMA shared TO pg_checkpoint;
+                GRANT SELECT ON ALL TABLES IN SCHEMA shared TO pg_checkpoint;
+            """)?
+        }
+        provide { sql.pg.Pooled(app) } { sql.Db.exec_script("SET SESSION AUTHORIZATION pg_checkpoint")? }
+        let cases: Vec<(str, Vec<str>, bool)> = [
+            ("memos", ["id", "owner", "level"], true),
+            ("memos", [], true),
+            // Its text depends on the time zone of the session.
+            ("memos", ["id", "at"], false),
+            // `t.allowed` is no column, so PostgreSQL calls the function.
+            ("memos", ["id", "allowed"], false),
+            ("walled", ["id"], false),
+            ("mine", ["id"], false),
+        ]
+        for (table, columns, alike) in cases {
+            for found in [true, false] {
+                let statement = "SELECT t.id FROM shared.$table AS t WHERE $found"
+                provide { sql.pg.Pooled(app) } {
+                    let (same, rows) = read_guarded(guarded("\"shared\".\"$table\"", columns, statement), [])?
+                    assert same == alike
+                    assert rows.columns == ["id"]
+                    assert rows.items.len() == if found && table == "memos" { 1 } else { 0 }
+                }
+            }
+        }
+        provide { std.tasks.PoolTasks, sql.pg.Pooled(app), Unrestricted, graft.Topics.Memory(graft.TopicLimits {}), RowReads.Shared(RowReadLimits {}) } {
+            for (id, found) in [(1i64, true), (2, false)] {
+                let notice = std.json.decode<std.json.Value>("{\"action\":\"UPDATED\",\"key\":{\"id\":$id},\"delivery\":\"d\"}")?
+                let change = read_change<SharedMemo>(notice)?
+                assert change.is_some() == found
+                if change is .Some(event) { assert std.json.encode(event).contains(r#""owner":"a""#) }
+            }
+        }
+        // This login could also take a role that may not read the table.
+        provide { sql.pg.Pooled(admin) } {
+            let (same, rows) = read_guarded(guarded("\"shared\".\"memos\"", ["id"], "SELECT t.id FROM shared.memos AS t"), [])?
+            assert !same && rows.items.len() == 1
+        }
+    }
+}
+
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(schema: "verify", table: "lookalikes")
+priv struct LookalikeRow {
+    @graft.Object(id: true) @PgModel(key: true, type: "bigint") pub id: i64,
+    @PgModel(column: "a_varchar", type: "text") pub aVarchar: Option<str>,
+    @PgModel(column: "a_char", type: "text") pub aChar: Option<str>,
+    @PgModel(column: "a_citext", type: "text") pub aCitext: Option<str>,
+    @PgModel(column: "a_domain", type: "text") pub aDomain: Option<str>,
+    @PgModel(column: "an_enum", type: "text") pub anEnum: Option<str>,
+    @PgModel(column: "a_name", type: "uuid") pub aName: Option<str>,
+    @PgModel(column: "an_int", type: "bigint") pub anInt: Option<i64>,
+    @PgModel(column: "a_flag", type: "boolean") pub aFlag: Option<bool>,
+}
+
+@derive(PgGraph)
+priv struct LookalikeGraph {
+    pub lookalikes: LookalikeRow,
+}
+
+test "live generated schema check reports a wrong declared type" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("GRAPHED_WRITE_URL") ?? ""
+        assert problems_of<FactGraph>(url)? == ""
+        assert problems_of<LookalikeGraph>(url)? == """
+            error: LookalikeRow.aChar: verify.lookalikes.a_char has type character(9), but `type: "text"` needs exactly that type
+            error: LookalikeRow.aCitext: verify.lookalikes.a_citext has type citext, but `type: "text"` needs exactly that type
+            error: LookalikeRow.aDomain: verify.lookalikes.a_domain has type verify.word, but `type: "text"` needs exactly that type
+            error: LookalikeRow.aFlag: verify.lookalikes.a_flag has type integer, but `type: "boolean"` needs exactly that type
+            error: LookalikeRow.aName: verify.lookalikes.a_name has type name, but `type: "uuid"` needs exactly that type
+            error: LookalikeRow.aVarchar: verify.lookalikes.a_varchar has type character varying(9), but `type: "text"` needs exactly that type
+            error: LookalikeRow.anEnum: verify.lookalikes.an_enum has type note_level, but `type: "text"` needs exactly that type
+            error: LookalikeRow.anInt: verify.lookalikes.an_int has type integer, but `type: "bigint"` needs exactly that type
+            warning: LookalikeRow.aFlag: verify.lookalikes.a_flag has type integer, and only 0 and 1 can be read as bool
+            """
     }
 }

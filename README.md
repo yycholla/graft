@@ -95,7 +95,9 @@ blood run gdev.main -- verify
 
 ### Live checks
 
-These need Docker. [tools/compose.yml](tools/compose.yml) starts an empty PostgreSQL on loopback port 15434 and keeps its data in memory. Each check creates and drops its own database. They disable TLS because they connect over loopback.
+With Altar and the Blood dependencies cached, run `altar gate HEAD --base HEAD` to run verification and all four PostgreSQL checks. [altar.json](altar.json) requests a separate disposable database server for each check. The scripts accept `--local` for a disposable server on loopback at `PGPORT` with administrator access as `postgres`. Local builds without libxml omit the XML sample in the schema checks.
+
+For the Docker path used in CI, [tools/compose.yml](tools/compose.yml) starts an empty PostgreSQL on loopback port 15434 and keeps its data in memory. Each check creates and drops its own database. They disable TLS because they connect over loopback.
 
 ```sh
 docker compose -f tools/compose.yml up -d --wait

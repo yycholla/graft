@@ -15,30 +15,35 @@ test "ratchet rejects replacements even with an unchanged count" {
     assert missing_tests("one\ntwo\n", ["two", "three", "one"]).is_empty()
 }
 
-@derive(std.Json)
-priv struct Observation { stop: str, detail: str, stderr: str, rerun: str }
-
-@derive(std.Json)
-priv struct Choice { name: str, refusal: str, observation: Option<Observation> }
-
-@derive(std.Json)
-priv struct TestReport { choices: Vec<Choice> }
-
-/// Keep the original failure visible even when a later run would pass.
-priv fn show_failures(text: str) needs { std.sys.Stdio } {
-    let .Ok(report) = try std.json.decode<TestReport>(text) else {
-        std.sys.Stdio.eprintln(text)
-        return
-    }
-    for choice in report.choices {
-        if !choice.refusal.is_empty() { std.sys.Stdio.eprintln("${choice.name}: ${choice.refusal}") }
-        if choice.observation is .Some(o) && o.stop != "Complete" {
-            std.sys.Stdio.eprintln("${choice.name}: ${o.stop}")
-            for line in [o.detail.clone(), o.stderr.clone(), o.rerun.clone()] {
-                if !line.is_empty() { std.sys.Stdio.eprintln(line.trim()) }
-            }
+// The name and the reason of every test that did not pass, from the report of
+// `blood test --json`.
+priv fn failures(report: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Ok(.List { items }) = try report.get("choices") else { return out }
+    for i in 0..items.len() {
+        let choice = items.get(i)
+        let name = text_of(choice, "name")
+        let refusal = text_of(choice, "refusal")
+        if refusal != "" {
+            out.push("$name: $refusal")
+            continue
         }
+        let .Ok(seen) = try choice.get("observation") else { continue }
+        let stop = text_of(seen, "stop")
+        if stop != "Complete" { out.push("$name: $stop ${text_of(seen, "detail")}") }
     }
+    out
+}
+
+priv fn text_of(value: std.json.Value, key: str) -> str {
+    let .Ok(.Str { value: text }) = try value.get(key) else { return "" }
+    text.clone()
+}
+
+test "failures name each test that did not pass" {
+    let report = std.json.decode<std.json.Value>(r#"{"choices":[{"name":"a","refusal":"","observation":{"stop":"Complete","detail":""}},{"name":"b","refusal":"","observation":{"stop":"Timeout","detail":"after 1000 ms"}},{"name":"c","refusal":"no type","observation":null}]}"#)?
+    assert failures(report) == ["b: Timeout after 1000 ms", "c: no type"]
+    assert failures(.Null).is_empty()
 }
 
 /// Protect identities, not just the total. Updating may only add passing tests.
@@ -48,8 +53,9 @@ priv fn ratchet(update: bool) -> bool needs { std.sys.Process, std.sys.Stdio, st
     cmd.stderr = .Inherit
     let output = std.sys.Process.run_status(cmd)?
     if (output.status != .Code { code: 0 }) {
-        show_failures(output.stdout)
-        std.sys.Stdio.eprintln("Workspace tests failed. Run blood test --engine native for diagnostics.")
+        let report = (try std.json.decode<std.json.Value>(output.stdout)).ok() ?? .Null
+        let found = failures(report)
+        std.sys.Stdio.eprintln("Workspace tests failed. Run blood test --engine native for diagnostics.\n${std.text.join(found, "\n")}")
         return false
     }
     let .Ok(report) = try std.json.decode<std.json.Value>(output.stdout) else { return false }

@@ -1,0 +1,86 @@
+// Sends spans to an OpenTelemetry collector over OTLP/HTTP.
+namespace graft.otel
+
+/// Spans in one message.
+priv const BATCH: u64 = 512
+// How often a batch that failed is sent again before it is dropped.
+priv const ATTEMPTS: u64 = 5
+// The stop of a server waits at most this long for its last spans.
+priv const LAST_MS: u64 = 2000
+
+@derive(Copy)
+pub struct ExportConfig {
+    pub every_ms: u64 = 1000,
+}
+
+pub enum ExportEvent {
+    /// The collector took the first batch, or took one again after `Lost`.
+    Reached,
+    /// Reported once. `export` keeps trying.
+    Lost { reason: otel.Error },
+}
+
+/// Send finished spans until `stop` is set, and then once more. Run it on a
+/// thread of its own. No request ever waits for it.
+///
+/// `target` can come from `otel.OtlpHttpConfig.from_env` and `resource` from
+/// `otel.resource_from_env`. The retries in `target` are ignored: a failed batch
+/// waits for the next round instead, so that `stop` is never delayed by them.
+pub fn export(
+    stop: std.sync.WaitFlag, target: otel.OtlpHttpConfig, resource: otel.Resource, config: ExportConfig, report: |ExportEvent| -> (),
+) needs { Traces, http.Client, std.sys.Clock } {
+    let settings = target.clone()
+    settings.max_retries = 0
+    let exporter = otel.OtlpHttpExporter.new(settings)
+    let batch: Vec<otel.SpanData> = []
+    let failed: u64 = 0
+    let known: Option<bool> = .None
+    loop {
+        let last = stop.wait_timeout(std.u64.saturating_mul(std.num.max<u64>(config.every_ms, 1), 1_000_000))
+        if last { exporter.config.timeout_ms = std.num.min<u64>(exporter.config.timeout_ms, LAST_MS) }
+        // Spans that arrive during this round wait for the next one.
+        let rounds = Traces.stats().queued / BATCH + 1
+        for _ in 0..rounds {
+            if batch.is_empty() { batch = Traces.take(BATCH) }
+            if batch.is_empty() { break }
+            let count = batch.len()
+            let answer: Result<otel.ExportResponse, otel.Error> = try exporter.export_spans(resource, batch)
+            match answer {
+                .Ok(response) => {
+                    Traces.sent(count, rejected(response))
+                    batch = []
+                    failed = 0
+                    if known != .Some(true) { report(.Reached) }
+                    known = .Some(true)
+                },
+                .Err(reason) => {
+                    failed += 1
+                    if failed == ATTEMPTS || !worth_retrying(reason) {
+                        Traces.lost(count)
+                        batch = []
+                        failed = 0
+                    }
+                    if known != .Some(false) { report(.Lost { reason: reason.clone() }) }
+                    known = .Some(false)
+                    break
+                },
+            }
+        }
+        if last {
+            if !batch.is_empty() { Traces.lost(batch.len()) }
+            return
+        }
+    }
+}
+
+priv fn rejected(response: otel.ExportResponse) -> u64 {
+    let .Some(part) = response.partial_success else { return 0 }
+    if part.rejected_spans > 0 { part.rejected_spans.to_u64() } else { 0 }
+}
+
+priv fn worth_retrying(reason: otel.Error) -> bool {
+    match reason {
+        .Http { retryable, .. } => retryable,
+        _ => false,
+    }
+}

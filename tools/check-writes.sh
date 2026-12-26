@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run generated writes, filters, orders and pages against a scratch database in
+# Run generated writes, filters, orders, pages and shared stores against a scratch database in
 # the disposable PostgreSQL from tools/compose.yml. The arguments are another
 # compose file and part of the names of the tests to run.
 set -euo pipefail
@@ -134,12 +134,14 @@ CREATE TABLE verify.samples AS SELECT true AS a_bool, 1::smallint AS an_int2, 1 
     '1'::json AS a_json, '1'::jsonb AS a_jsonb, ARRAY[1] AS an_array, int4range(1, 2) AS a_range, ROW(1, 'x')::verify.pair AS a_pair,
     '::1'::inet AS an_inet, 1::verify.tiny AS a_domain, '(1,2)'::point AS a_point, '<a/>'::xml AS an_xml;
 SQL
+pg -d "$db" < "$root/pkg/graft_shared/schema.sql"
 mkdir "$work/site"
 cp -r "$root"/{workspace.blood,package.lock,pkg,apps,examples} "$work"
 cp -r "$root/site/engine" "$work/site"
 cp "$root/tools/writes.blood.in" "$work/pkg/graphed/live_tests.blood"
 cp "$root/tools/queries.blood.in" "$work/pkg/graphed/live_query_tests.blood"
 cp "$root/tools/schema.blood.in" "$work/pkg/graphed/live_schema_tests.blood"
+cp "$root/tools/shared.blood.in" "$work/pkg/graft_shared/live_tests.blood"
 cd "$work"
 GRAPHED_WRITE_URL="postgres://postgres:postgres@127.0.0.1:15434/$db?sslmode=disable" \
-    blood test -k "${2:-live generated}" --engine native --show-output
+    blood test -k "${2:-live}" --engine native --show-output

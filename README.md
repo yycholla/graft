@@ -13,8 +13,10 @@ Graft is a GraphQL library for Blood 0.0.22. It implements queries, mutations an
 | [pkg/graft](pkg/graft/) | Schema registry, derives, parsing, input coercion, access checks and batched execution |
 | [pkg/graphed](pkg/graphed/) | SQL adapters, PostgreSQL graph generation and two-model example |
 | [pkg/graphed_pg](pkg/graphed_pg/) | PostgreSQL `LISTEN` connection that feeds subscriptions |
-| [pkg/graft_http](pkg/graft_http/) | GraphQL over HTTP endpoint for Blood's `http` server |
+| [pkg/graft_http](pkg/graft_http/) | GraphQL over HTTP and WebSockets for Blood's `http` server |
 | [pkg/graft_observe](pkg/graft_observe/) | Slow log and Prometheus metrics |
+| [pkg/graft_otel](pkg/graft_otel/) | OpenTelemetry traces |
+| [pkg/graft_shared](pkg/graft_shared/) | Limits, stored queries and metrics that several servers share through PostgreSQL |
 | [pkg/graft_explorer](pkg/graft_explorer/) | The explorer's logic, with its [HTTP client](pkg/graft_explorer_remote/) and [window](pkg/graft_explorer_window/) in packages of their own |
 | [apps/explorer](apps/explorer/README.md) | A desktop window for browsing a schema, building requests and running them |
 | [examples/server](examples/server/main.blood) | A runnable authenticated HTTP server |
@@ -74,8 +76,8 @@ Versions before 1.0 can change the API at any time. **Blood 0.0.22's PostgreSQL 
 Graft implements the required parts of the [September 2025 GraphQL specification](https://spec.graphql.org/September2025/) for language, type system, introspection, validation, execution and responses. [CONFORMANCE.md](CONFORMANCE.md) lists each area, how it was checked, and every known deviation.
 
 - Schemas are built in Blood code. Graft prints SDL but does not read it.
-- Subscriptions run over HTTP as Server-Sent Events. There is no WebSocket transport.
-- The HTTP endpoint has no request batching, and no schema browser in the web browser. The [explorer](apps/explorer/README.md) is a separate desktop program.
+- Subscriptions run as Server-Sent Events or over WebSockets. The server has no TLS for WebSockets, so they need a reverse proxy.
+- The HTTP endpoint has no schema browser in the web browser. The [explorer](apps/explorer/README.md) is a separate desktop program.
 
 Graft was inspired by [Seaography](https://github.com/SeaQL/seaography).
 
@@ -100,14 +102,16 @@ docker compose -f tools/compose.yml up -d --wait
 tools/check-writes.sh
 python3 tools/check-server.py
 python3 tools/check-live.py
+python3 tools/check-shared.py
 docker compose -f tools/compose.yml down
 ```
 
 | Check | Covers |
 |---|---|
-| [check-writes.sh](tools/check-writes.sh) | Generated reads, writes, aggregates and `pg_check`, compared with plain SQL and with what PostgreSQL accepts |
+| [check-writes.sh](tools/check-writes.sh) | Generated reads, writes, aggregates, `pg_check` and the shared store, compared with plain SQL and with what PostgreSQL accepts |
 | [check-server.py](tools/check-server.py) | The notes server: cross-tenant access, limits, persisted queries, metrics, rollback, overload, dropped connections and shutdown |
 | [check-live.py](tools/check-live.py) | Live updates with two server processes: policies per subscriber, forged notifications, revoked sessions, and lost and silent connections |
+| [check-shared.py](tools/check-shared.py) | Two notes servers that share limits, stored queries and metrics. Also batches, WebSockets and traces. |
 | [check-streams.py](tools/check-streams.py) | Subscriptions of the example server, with thousands of clients that leave at awkward moments. Needs no Docker. |
 
 ## License

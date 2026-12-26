@@ -252,7 +252,7 @@ def observed(binary, folder):
     """Metrics and the slow log show where time goes, and nothing about the data."""
     path = Path(folder) / "log"
     with open(path, "w") as log:
-        server = start(binary, stderr=log, SLOW_MS="0", METRICS_TOKEN="watcher")
+        server = start(binary, stderr=log, SLOW_MS="0", METRICS_TOKEN="watcher", SERVER_NAME="one")
         try:
             secret = 'query Find{notes(filter:{title:{eq:"Secret title"}}){totalCount}}'
             check("a query to observe", send(secret)[0], 200)
@@ -262,9 +262,9 @@ def observed(binary, folder):
             check("metrics need their own token", metrics("ada-token")[0], 401)
             code, text = metrics("watcher")
             lines = text.splitlines()
-            for line in ('graft_operations_total{kind="query",operation="",outcome="complete"} 1',
-                         'graft_sql_duration_seconds_count{type="Query",field="notes",kind="query"} 1',
-                         'graft_http_responses_total{status="401"} 2', "graft_streams_open 1"):
+            for line in ('graft_operations_total{server="one",kind="query",operation="",outcome="complete"} 1',
+                         'graft_sql_duration_seconds_count{server="one",type="Query",field="notes",kind="query"} 1',
+                         'graft_http_responses_total{server="one",status="401"} 2', 'graft_streams_open{server="one"} 1'):
                 check("metric " + line.split("{")[0].split()[0], line if line in lines else text, line)
             stream.close()
         finally:
@@ -448,6 +448,7 @@ with tempfile.TemporaryDirectory() as folder:
     try:
         psql(f"CREATE ROLE {ROLE} LOGIN PASSWORD 'local-check'")
         psql(f"CREATE DATABASE {DB}")
+        psql((ROOT / "pkg/graft_shared/schema.sql").read_text(), DB)
         psql((ROOT / "examples/notes/schema.sql").read_text().replace("notes_app", ROLE), DB)
         people = [(ADA, 1, "Ada", "MEMBER"), (LIN, 1, "Lin", "MEMBER"), (EVE, 2, "Eve", "MEMBER"),
                   (ROOT_ID, 1, "Zoe", "ADMIN")]

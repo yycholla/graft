@@ -1,6 +1,6 @@
 # Stream subscriptions over HTTP
 
-[`graft.http.serve_streams`](../../pkg/graft_http/serve.blood) runs subscriptions beside queries and mutations. It sends events as Server-Sent Events. There is no WebSocket transport.
+[`graft.http.serve_streams`](../../pkg/graft_http/serve.blood) runs subscriptions beside queries and mutations. It sends events as Server-Sent Events. For clients that need WebSockets, [add those](use-websockets.md) afterwards.
 
 You need a schema [with a subscription](add-subscriptions.md), and a server [with worker threads](serve-over-http.md#use-several-threads).
 

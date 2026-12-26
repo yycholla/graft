@@ -7,8 +7,11 @@ Package {
         Dep { name: "graphed.pg", caps: [.Clock, .Fs, .Net, .Random] },
         Dep { name: "graft.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         Dep { name: "graft.observe" },
+        Dep { name: "graft.otel", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "graft.shared", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] },
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] },
         Dep { name: "sql", source: .Blood, caps: [.Clock] },
         Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] },
         Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }

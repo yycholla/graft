@@ -135,22 +135,27 @@ priv fn read_call(req: http.Request) -> Result<Call, Refusal> {
 }
 
 priv fn read_parameters(req: http.Request) -> Result<Call, Refusal> {
-    let media = match list_header(req, "Accept") {
-        .None => GRAPHQL,
-        .Some(accept) => {
-            let best = negotiate(accept)
-            if best == "" && accepts_events(accept) { best = EVENTS }
-            if best == "" {
-                return .Err(Refusal { status: 406, message: "Accept $GRAPHQL, $JSON or $EVENTS", media: JSON })
-            }
-            best
-        },
+    let media = match accepted(req) {
+        .Ok(value) => value,
+        .Err(refusal) => return .Err(refusal.clone()),
     }
     match req.method() {
         .Get | .Head => read_get(req, media),
-        .Post => read_post(req, media),
+        .Post => match read_body(req) {
+            .Ok(body) => parameters(body, media, true),
+            .Err(refusal) => .Err(refusal.clone()),
+        },
         _ => .Err(Refusal { status: 405, message: "Use GET or POST" }),
     }
+}
+
+// The media type of the answer.
+priv fn accepted(req: http.Request) -> Result<str, Refusal> {
+    let .Some(accept) = list_header(req, "Accept") else { return .Ok(GRAPHQL) }
+    let best = negotiate(accept)
+    if best == "" && accepts_events(accept) { best = EVENTS }
+    if best == "" { return .Err(Refusal { status: 406, message: "Accept $GRAPHQL, $JSON or $EVENTS", media: JSON }) }
+    .Ok(best)
 }
 
 // A header may span several lines, which together form one list.
@@ -194,7 +199,7 @@ priv fn read_get(req: http.Request, media: str) -> Result<Call, Refusal> {
     parameters(fields.finish(), media, false)
 }
 
-priv fn read_post(req: http.Request, media: str) -> Result<Call, Refusal> {
+priv fn read_body(req: http.Request) -> Result<std.json.Value, Refusal> {
     // Browsers send JSON across origins only after a preflight, which keeps
     // cross-site forms from reaching a cookie-authenticated endpoint.
     if !json_content(list_header(req, "Content-Type") ?? "") {
@@ -207,11 +212,8 @@ priv fn read_post(req: http.Request, media: str) -> Result<Call, Refusal> {
         }
     }
     let bytes = req.body_bytes()
-    if (try std.text.from_utf8_slice(bytes)).is_err() { return bad_request("Request body is not UTF-8") }
-    match decode(bytes, "Request body") {
-        .Ok(body) => parameters(body, media, true),
-        .Err(refusal) => .Err(refusal.clone()),
-    }
+    if (try std.text.from_utf8_slice(bytes)).is_err() { return .Err(Refusal { status: 400, message: "Request body is not UTF-8" }) }
+    decode(bytes, "Request body")
 }
 
 // Unknown members and `extensions` may nest deeper than `variables`.

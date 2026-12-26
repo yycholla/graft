@@ -138,9 +138,16 @@ graft.http.Status Codes SHOULD: oversized requests are 413, 414 and 431
 graft.http.Status Codes SHOULD: parameters of the wrong shape are 422
 graft.http.Status Codes SHOULD: variables that cannot be coerced are 422
 graft.http.Validation SHOULD: an invalid document is 422 with every error
+graft.http.a WebSocket carries queries, mutations and several subscriptions
+graft.http.a WebSocket opens only for a known protocol and origin
+graft.http.a batch runs each operation by itself and answers in order
+graft.http.a batch that cannot be read runs nothing
 graft.http.a burst is followed by the average rate
+graft.http.a client can subscribe again as soon as its stream completes
+graft.http.a client that breaks the WebSocket protocol is told why
 graft.http.a client that reads late holds up nobody and misses nothing
 graft.http.a client that wants plain JSON or events gets the miss in that form
+graft.http.a full server refuses WebSockets until a client leaves
 graft.http.a manifest reports every problem
 graft.http.a place is freed when the client left before its stream was collected
 graft.http.a refusal is a GraphQL error and the place is free after the answer
@@ -152,6 +159,7 @@ graft.http.a subscription that fails to start is reported as refused
 graft.http.a user over the limit cannot make the server check and store documents
 graft.http.a wrong hash or a damaged extension is refused and stores nothing
 graft.http.access denial maps to 403 without resolver calls
+graft.http.an answer that is not a GraphQL response becomes one
 graft.http.an endpoint without the feature says so and still runs texts
 graft.http.any code of an application's own quota gives valid JSON
 graft.http.atomic endpoint rolls back and hides commit failures
@@ -173,6 +181,7 @@ graft.http.request errors use the recommended status codes before any resolver
 graft.http.requests that no worker accepted are reported with the others
 graft.http.running requests and streams count separately for each user
 graft.http.slow requests leave the server responsive and overload is refused
+graft.http.stopping the server closes WebSockets so that clients return
 graft.http.stopping the server ends open subscriptions without completing them
 graft.http.strict mode runs only listed documents
 graft.http.subscriptions and queries run by hash over sockets
@@ -221,6 +230,11 @@ graft.one conflict is reported once, in document order
 graft.only id, scalar and expose expose a field
 graft.only the slowest batches are kept, slowest first
 graft.operation kind follows the chosen operation
+graft.otel.a request, its operation, batches and statements form one trace
+graft.otel.callers and the ratio decide what is recorded
+graft.otel.errors that a client can cause do not mark a trace as failed
+graft.otel.export drops a batch that the collector refuses and spans that do not fit
+graft.otel.export sends everything, survives an outage and flushes at the end
 graft.parse input values
 graft.prepare variables
 graft.prepared execution isolates loader edits and rechecks the active policy
@@ -234,6 +248,9 @@ graft.request scoped resolver
 graft.resolvers choose the code of an error with their error type
 graft.resolvers learn two levels of what the response reads
 graft.serial mutation continues after nullable errors and stops on root null
+graft.shared.a query from another process is kept, and only if it matches its hash
+graft.shared.a user must be inside the limits of the process and of all processes
+graft.shared.one page shows every metric of every server once
 graft.spec 2.1 ignored tokens include BOM between tokens
 graft.spec 2.1 names are case sensitive and may contain digits after the first character
 graft.spec 2.10 numeric tokens reject malformed numbers and allow adjacent negative values

@@ -26,6 +26,19 @@ The statements of one request see different snapshots if other clients write in 
 - Nulls come last in ascending and first in descending order, as in PostgreSQL.
 - Filters on a relationship apply to every parent.
 
+### Time ranges
+
+PostgreSQL reads each value with the column's own type, inside a subquery. It cannot see such a value when it plans, so for `lt`, `lte`, `gt` and `gte` it assumes that a third of the rows match. For a short time window it may then read far too many rows. Declare the type to avoid that:
+
+```blood
+@graft.Object(scalar: "DateTime") @PgModel(column: "created_at", format: "utc", type: "timestamptz", filter: true) pub createdAt: str,
+```
+
+- The column must be exactly `timestamptz`. A precision such as `timestamptz(0)` rounds values and a domain can refuse them, so the declaration could change which rows match. [`pg_check`](../how-to/check-the-database-at-startup.md) reports an error for them.
+- Grouping the last day of 100,000 notes by author read 12 pages instead of 14,651. A window of a year read the same pages as before.
+- Keep the statistics fresh, as autovacuum does by default. After 50,000 rows newer than the last `ANALYZE`, PostgreSQL took a wide window for a short one, and a page in title order took 22 ms instead of 3 ms.
+- A malformed time is always an error. Without the declaration, PostgreSQL may not notice it if no row gets that far.
+
 ### Filters on related rows
 
 - Conditions see only rows that a read would return, so `SqlAccess.rows` and soft deletes of the related model apply. A hidden row counts as missing.

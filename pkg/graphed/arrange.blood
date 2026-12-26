@@ -420,6 +420,11 @@ priv fn compare(relation: str, c: PgColumn, op: str, value: std.json.Value) -> s
         }
     }
     let right = operand(relation, c.column, value)
+    // PostgreSQL cannot estimate a range from a subquery, and assumes a third of
+    // the rows. A bound value of the same type matches the same rows.
+    if c.type == "timestamptz" && op != "eq" && op != "ne" && value is .Str { value: time } {
+        right = sql"$time::timestamptz"
+    }
     match op {
         "eq" => sql"$column = $right",
         "ne" => sql"$column IS DISTINCT FROM $right",

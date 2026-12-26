@@ -419,3 +419,28 @@ test "an unsigned field cannot hold negative values" {
     let small = PgShape { name: "x", kind: "u16" }
     assert decode_problem(small, live("x", "integer", INT4, true)) == .Some((.Warning, "has type integer, and larger values do not fit into u16"))
 }
+
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(schema: "app", table: "crates")
+priv struct TimedRow {
+    @graft.Object(id: true) @PgModel(key: true) pub id: i64,
+    @graft.Object(expose: true) @PgModel(column: "gone_at", format: "utc", type: "timestamptz", filter: true) pub goneAt: Option<str>,
+}
+
+@derive(PgGraph)
+priv struct TimedGraph {
+    pub times: TimedRow,
+}
+
+test "a declared type must be the exact type of the column" {
+    let columns = crate_columns()
+    assert problems<TimedGraph>(live_table(), columns, crate_indexes(), [])?.is_empty()
+    // A precision rounds the value, and a domain can refuse it.
+    for shown in ["timestamp(0) with time zone", "app.past"] {
+        columns[3].shown = shown.clone()
+        assert problems<TimedGraph>(live_table(), columns, crate_indexes(), [])? == ["error: TimedRow.goneAt: app.crates.gone_at has type $shown, but `type: \"timestamptz\"` needs exactly that type"]
+    }
+    columns[3] = live("gone_at", "timestamp without time zone", TIMESTAMP, false)
+    let zoneless = problems<TimedGraph>(live_table(), columns, crate_indexes(), [])?
+    assert zoneless.len() == 2 && zoneless[1].contains("needs exactly that type")
+}

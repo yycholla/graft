@@ -7,6 +7,9 @@ pub struct PgAttrs {
     pub deleted: str = "",
     pub column: str = "",
     pub format: str = "",
+    /// The exact type of the column, without a domain or precision. Only
+    /// `timestamptz`, which lets PostgreSQL plan for the values of a filter.
+    pub type: str = "",
     pub joined: bool = false,
     pub key: bool = false,
     pub create: bool = false,
@@ -167,12 +170,15 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
         keys.push(std.meta.str_lit(mut b, pg_key_type(s, ty)))
         let column = f.name.clone()
         let format = ""
+        let exact = ""
         let alias = "t"
         for a in f.attrs {
             if a.key == "column" && a.value is .Str { value } {
                 column = value.clone()
             } else if a.key == "format" && a.value is .Str { value } {
                 format = value.clone()
+            } else if a.key == "type" && a.value is .Str { value } {
+                exact = value.clone()
             } else if a.key == "joined" && a.value is .Bool { value } {
                 if value { alias = "j" }
             } else if a.key == "key" && a.value is .Bool { value } {
@@ -200,7 +206,7 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
                     return .Refuse { field: f.name.clone(), reason: "expected assign: create, update or both" }
                 }
             } else {
-                return .Refuse { field: f.name.clone(), reason: "expected column, joined, format, key, create, update, optional, assign, filter, sort, aggregate, group or periods" }
+                return .Refuse { field: f.name.clone(), reason: "expected column, joined, format, type, key, create, update, optional, assign, filter, sort, aggregate, group or periods" }
             }
         }
         if !pg_ident(column) || !pg_ident(f.name) {
@@ -216,6 +222,9 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
         }
         if filter && (f.name == "and" || f.name == "or" || f.name == "not") {
             return .Refuse { field: f.name.clone(), reason: "and, or and not combine filters" }
+        }
+        if exact != "" && (exact != "timestamptz" || alias == "j" || pg_input_scalar(s, ty) != "String") {
+            return .Refuse { field: f.name.clone(), reason: "expected type: timestamptz, on a str column of the model's own table" }
         }
         if (aggregate || group) && (alias == "j" || format == "upper") {
             return .Refuse { field: f.name.clone(), reason: "a joined or upper column cannot be aggregated or grouped" }
@@ -264,7 +273,7 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
             name: $(f.name), column: $column, scalar: $scalar, required: $required,
             key: $is_key, create: $create, update: $update, optional: $optional,
             assign_create: $assign_create, assign_update: $assign_update,
-            filter: $filter, sort: $sort, aggregate: $aggregate, group: $group, format: $format, periods: $periods,
+            filter: $filter, sort: $sort, aggregate: $aggregate, group: $group, format: $format, periods: $periods, type: $exact,
         } })
         let shape = pg_shape_type(s, ty)
         let bridged = alias == "j"

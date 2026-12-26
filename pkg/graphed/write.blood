@@ -22,6 +22,8 @@ pub struct PgColumn {
     /// Lengths of time that aggregates can group by, such as `day,month`. The
     /// column is a `date` if its format is `text`, and else a `timestamptz`.
     pub periods: str = "",
+    /// The exact type of the column, or empty if the model does not say.
+    pub type: str = "",
 }
 
 @derive(Copy, Eq)

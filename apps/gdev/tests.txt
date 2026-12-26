@@ -431,9 +431,11 @@ graphed.a change that the subscriber may not see gives no event
 graphed.a column names each period once
 graphed.a denied model has nothing to count
 graphed.a failed read or a lost connection interrupts the stream
+graphed.a far offset skips rows by key
 graphed.a foreign table can be read but not merged into
 graphed.a generated graph publishes enum documentation
 graphed.a hard delete gives no event because no policy can be checked
+graphed.a key that is not unique falls back to the plain statement
 graphed.a matching database gives no problems in four bound statements
 graphed.a missing table is reported once and hides nothing else
 graphed.a not-null domain matters only to a create without a default
@@ -507,6 +509,7 @@ graphed.merge selections and reject invalid documents
 graphed.missing or null assigned values cancel the write without naming the column
 graphed.missing privileges name the columns
 graphed.models without soft deletion or updatable columns
+graphed.near offsets, orders without the whole key and application SQL keep the plain statement
 graphed.nested payload completion reads pending SQL and can abort the operation
 graphed.no parent rows skip the child lookup
 graphed.numbers that JSON cannot hold are field errors

@@ -536,3 +536,101 @@ test "live generated aggregates hide refused columns and report NaN" {
         }
     }
 }
+
+@derive(PgModel, sql.Row, std.Json, graft.Object)
+@PgModel(table: "leaves", deleted: "gone_at")
+priv struct LiveLeaf {
+    @graft.Object(expose: true) @PgModel(key: true, column: "part_id", filter: true, sort: true) pub part: i32,
+    @graft.Object(expose: true) @PgModel(key: true, filter: true, sort: true) pub n: i32,
+    @graft.Object(expose: true) @PgModel(filter: true, sort: true) pub rank: Option<i32>,
+    @graft.Object(expose: true) @PgModel(format: "utc", sort: true) pub seen: str,
+}
+
+// Its key is unique only within one part.
+@derive(Copy, PgModel, sql.Row, std.Json, graft.Object)
+@PgModel(table: "leaves", deleted: "gone_at")
+priv struct LooseLeaf {
+    @graft.Object(expose: true) @PgModel(column: "part_id") pub part: i32,
+    @graft.Object(expose: true) @PgModel(key: true, sort: true) pub n: i32,
+    @graft.Object(expose: true) @PgModel(sort: true) pub rank: Option<i32>,
+}
+
+@derive(Copy, PgModel, sql.Row, std.Json, graft.Object)
+@PgModel(table: "leaf_view", deleted: "gone_at")
+priv struct ViewLeaf {
+    @graft.Object(expose: true) @PgModel(key: true, sort: true) pub n: i32,
+    @graft.Object(expose: true) @PgModel(sort: true) pub rank: Option<i32>,
+}
+
+@derive(PgGraph)
+priv struct LiveLeafGraph {
+    @PgGraph(order: "-rank,part_id,n") pub leaves: LiveLeaf,
+    @PgGraph(name: "loose", order: "rank,n") pub loose: LooseLeaf,
+    @PgGraph(name: "viewed", order: "rank,n") pub viewed: ViewLeaf,
+}
+
+// A policy may leave out the alias of the table.
+priv layer FirstPart(least: i64): graft.Access, SqlAccess {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+    fn rows(model: str) -> RowScope { .Where { predicate: sql"part_id = 1 AND n > $least" } }
+}
+
+// The numbers of the plain page in SQL, as `part/n/rank`.
+priv fn leaf_page(table: str, tail: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT coalesce(string_agg(row, ','), '') FROM (SELECT concat(part_id, '/', n, '/', rank) AS row FROM ${sql.frag(table)} t WHERE gone_at IS NULL AND ${sql.frag(tail)}) AS p".scalar<str>()?
+}
+
+priv fn leaf_answer(r: graft.Registry, root: str, args: str) -> str needs { graft.Access, graft.Resolver } fails { graft.QueryError, std.json.Bad, NotFound } {
+    let part = if root == "viewed" { "" } else { "part " }
+    let .List { items } = std.json.decode<std.json.Value>(r.execute("{$root($args){${part}n rank}}", "{}")?)?.get("data")?.get(root)? else { fail std.NotFound {} }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        let row = items.get(i)
+        let n = std.json.encode(row.get("n")?)
+        let rank = if row.get("rank")? == .Null { "" } else { std.json.encode(row.get("rank")?) }
+        let of = if root == "viewed" { if n.len() > 0 && n.byte(0) == '1' { "1" } else { "2" } } else { std.json.encode(row.get("part")?) }
+        out.push("$of/$n/$rank")
+    }
+    std.text.join(out, ",")
+}
+
+test "live generated far offsets equal the plain pages" {
+    provide { std.sys.Host } {
+        let r = LiveLeafGraph.pg_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), sql.ReadOnly, Unrestricted, LiveLeafGraph.Routes, PgResolver } {
+            for (given, order) in [
+                ("", "rank DESC, part_id, n"),
+                (",orderBy:[{rank:ASC}]", "rank, part_id, n"),
+                (",orderBy:[{seen:DESC},{rank:DESC},{n:DESC}]", "seen DESC, rank DESC, n DESC, part_id"),
+            ] {
+                // Below, at and above the change of the statement, across the last row and after it.
+                for (limit, offset) in [(300u64, 2999u64), (300, 3000), (1, 3000), (7, 5555), (300, 7000), (300, 9000), (0, 3000)] {
+                    let tail = "TRUE ORDER BY $order LIMIT $limit OFFSET $offset"
+                    assert leaf_answer(r, "leaves", "limit:$limit,offset:$offset$given")? == leaf_page("leaves", tail)?
+                }
+            }
+            let want = leaf_page("leaves", "rank > 1 ORDER BY rank DESC, part_id, n LIMIT 50 OFFSET 3100")?
+            assert want != "" && leaf_answer(r, "leaves", "limit:50,offset:3100,filter:{rank:{gt:1}}")? == want
+            // Two rows have each key, in an order that leaves their place open.
+            let loose = leaf_answer(r, "loose", "limit:100,offset:3000")?.split(",")
+            let rows: Set<str> = Set.new()
+            for row in loose { let _ = rows.insert(row.clone()) }
+            assert rows.len() == 100
+            for row in leaf_page("leaves", "TRUE ORDER BY rank, n LIMIT 100 OFFSET 3000")?.split(",") { assert rows.contains(row) }
+            let viewed = leaf_page("leaf_view", "TRUE ORDER BY rank, n LIMIT 50 OFFSET 3000")?
+            assert leaf_answer(r, "viewed", "limit:50,offset:3000")? == viewed
+        }
+        // Rows of the other part have the same key and stay hidden, without a second read.
+        provide { sql.pg.Pooled(pool) } {
+            let want = leaf_page("leaves", "part_id = 1 AND n > 100 ORDER BY rank, n LIMIT 40 OFFSET 3000")?
+            provide { sql.QueryBudget(1), FirstPart(100), LiveLeafGraph.Routes, PgResolver } {
+                assert leaf_answer(r, "loose", "limit:40,offset:3000")? == want
+                assert sql.QueryBudgetCtrl.used() == 1
+            }
+        }
+    }
+}

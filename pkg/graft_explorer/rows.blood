@@ -22,11 +22,11 @@ priv const MAX_ROWS: u64 = 600
 pub fn rows(b: Book, s: Desk) -> Vec<Row> {
     let out: Vec<Row> = []
     // The variables may be long, and what they give is already read.
-    let d = Draft { query: s.query.text.clone(), variables: "", caret: s.query.caret }
+    let d = Draft { query: s.query.text.body.clone(), variables: "", caret: s.query.caret }
     let o = outline(d.query)
     let block = d.block(o, s.keyword)
     let root = b.root_type(s.keyword) ?? ""
-    under(b, s, d.query, s.given, o, block, root, "", 0, mut out)
+    under(b, s, d.query, s.variables.text.members, o, block, root, "", 0, mut out)
     out
 }
 

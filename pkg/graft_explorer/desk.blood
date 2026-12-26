@@ -82,9 +82,8 @@ pub struct Desk {
     pub lower: Box = .Variables,
     pub reply_tab: ReplyTab = .Json,
     pub query: Pane = Pane.new(""),
-    pub variables: Pane = Pane.new(""),
-    // `members_of` the variables, read once for the builder's many frames.
-    priv given: Option<(Vec<str>, Vec<std.json.Value>)> = members_of(""),
+    // Its text keeps its members, for the builder's many frames.
+    priv variables: Pane = Pane { text: graft.explorer.text.Text.object("") },
     pub headers: Pane = Pane.new(""),
     pub reply: Pane = Pane.read_only(""),
     pub sdl: Pane = Pane.read_only(""),
@@ -154,7 +153,7 @@ pub fn Desk.waiting(s: Desk) -> bool { s.pending is .Some(_) || s.asking is .Som
 /// Lines of `Name: value`. Lines that start with `#` do not count.
 pub fn Desk.header_list(s: Desk) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
-    for l in s.headers.text.split("\n") {
+    for l in s.headers.text.body.split("\n") {
         let line = l.trim().clone()
         if line.is_empty() || line.starts_with("#") { continue }
         let at = line.find(":") catch { NotFound {} => continue }
@@ -163,11 +162,11 @@ pub fn Desk.header_list(s: Desk) -> Vec<(str, str)> {
     out
 }
 
-pub fn Desk.draft(s: Desk) -> Draft { Draft { query: s.query.text.clone(), variables: s.variables.text.clone(), caret: s.query.caret } }
+pub fn Desk.draft(s: Desk) -> Draft { Draft { query: s.query.text.body.clone(), variables: s.variables.text.body.clone(), caret: s.query.caret } }
 
 priv fn Desk.remember(mut s: Desk) { s.keep(s.now()) }
 
-priv fn Desk.now(s: Desk) -> Snapshot { Snapshot { query: s.query.text.clone(), caret: s.query.caret, variables: s.variables.text.clone() } }
+priv fn Desk.now(s: Desk) -> Snapshot { Snapshot { query: s.query.text.body.clone(), caret: s.query.caret, variables: s.variables.text.body.clone() } }
 
 priv fn Desk.keep(mut s: Desk, move old: Snapshot) {
     s.undo.push(old)
@@ -179,22 +178,17 @@ priv fn Desk.keep(mut s: Desk, move old: Snapshot) {
 priv fn Desk.recall(mut s: Desk, to: Snapshot) {
     s.query.show(to.query)
     s.query.place(to.caret, false)
-    s.give(to.variables)
+    s.variables.show(to.variables)
     s.typing = false
     s.look()
 }
 
-priv fn Desk.give(mut s: Desk, variables: str) {
-    if s.variables.text != variables { s.given = members_of(variables) }
-    s.variables.show(variables)
-}
-
 // Takes a builder edit into the panes.
 priv fn Desk.adopt(mut s: Desk, d: Draft) {
-    if d.query != s.query.text || d.variables != s.variables.text { s.remember() }
+    if d.query != s.query.text.body || d.variables != s.variables.text.body { s.remember() }
     s.query.show(d.query)
     s.query.place(d.caret, false)
-    s.give(d.variables)
+    s.variables.show(d.variables)
     s.note = d.note.clone()
     s.look()
 }
@@ -203,13 +197,13 @@ priv fn Desk.adopt(mut s: Desk, d: Draft) {
 priv fn Desk.look(mut s: Desk) {
     let .Some(book) = s.book else { return }
     s.check(book, s.operation().1)
-    s.sight = sight(book, s.query.text, s.query.caret)
+    s.sight = sight(book, s.query.text.body, s.query.caret)
     if s.sight.offers.is_empty() { s.offering = false }
     s.offer = 0
 }
 
 priv fn Desk.check(mut s: Desk, book: Book, operation: Option<str>) {
-    s.problems = problems_with(book, s.draft(), operation, s.given is .Some(_))
+    s.problems = problems_with(book, s.draft(), operation, s.variables.text.members is .Some(_))
     s.checked = operation.clone()
 }
 
@@ -217,11 +211,11 @@ priv fn Desk.look_here(mut s: Desk) {
     let .Some(book) = s.book else { return }
     let operation = s.operation().1
     if operation != s.checked { s.check(book, operation) }
-    s.sight = sight(book, s.query.text, s.query.caret)
+    s.sight = sight(book, s.query.text.body, s.query.caret)
     s.offering = false
     s.offer = 0
     // The builder shows the operation that the caret is in.
-    if s.sight.keyword != "fragment" && s.sight.keyword != s.keyword && !s.query.text.is_empty() { s.turn(s.sight.keyword.clone()) }
+    if s.sight.keyword != "fragment" && s.sight.keyword != s.keyword && !s.query.text.body.is_empty() { s.turn(s.sight.keyword.clone()) }
 }
 
 priv fn Desk.turn(mut s: Desk, keyword: str) {
@@ -232,7 +226,7 @@ priv fn Desk.turn(mut s: Desk, keyword: str) {
 
 /// The operation at the caret: its keyword, and its name if the document needs one.
 pub fn Desk.operation(s: Desk) -> (str, Option<str>) {
-    let o = outline(s.query.text)
+    let o = outline(s.query.text.body)
     let real = o.blocks.filter { b => b.keyword != "fragment" }
     if real.is_empty() { return ("query", .None) }
     let at = real[0].clone()
@@ -241,23 +235,23 @@ pub fn Desk.operation(s: Desk) -> (str, Option<str>) {
 }
 
 priv fn Desk.run(mut s: Desk) {
-    if s.query.text.trim().is_empty() { s.note = "Tick a field or write a query first"; return }
+    if s.query.text.body.trim().is_empty() { s.note = "Tick a field or write a query first"; return }
     let (word, operation) = s.operation()
     let keyword = word.clone()
     if keyword == "subscription" { s.note = "A subscription needs a stream, which the explorer cannot open yet"; return }
-    let .Some(_) = members_of(s.variables.text) else { s.note = "Variables must be a JSON object"; s.lower = .Variables; return }
+    let .Some(_) = s.variables.text.members else { s.note = "Variables must be a JSON object"; s.lower = .Variables; return }
     let id = s.next
     s.next += 1
     s.pending = .Some(id)
     s.note = ""
     s.mode = .Workbench
-    let variables = if s.variables.text.trim().is_empty() { "{}" } else { s.variables.text.clone() }
-    let o = outline(s.query.text)
+    let variables = if s.variables.text.body.trim().is_empty() { "{}" } else { s.variables.text.body.clone() }
+    let o = outline(s.query.text.body)
     let title = operation.clone() ?? ""
     if title.is_empty() { for b in o.blocks { if b.keyword == keyword && title.is_empty() { title = b.name.clone() } } }
     if title.is_empty() { for p in o.picks { if p.parent is .None && title.is_empty() { title = p.name.clone() } } }
-    s.sent = .Some(Past { title: title.clone(), keyword: keyword.clone(), query: s.query.text.clone(), variables: s.variables.text.clone(), status: 0, micros: 0, failed: false })
-    s.outbox.push(.Send { call: Call { id, query: s.query.text.clone(), variables, operation: operation.clone(), headers: s.header_list() } })
+    s.sent = .Some(Past { title: title.clone(), keyword: keyword.clone(), query: s.query.text.body.clone(), variables: s.variables.text.body.clone(), status: 0, micros: 0, failed: false })
+    s.outbox.push(.Send { call: Call { id, query: s.query.text.body.clone(), variables, operation: operation.clone(), headers: s.header_list() } })
 }
 
 priv fn error_messages(v: std.json.Value) -> Vec<str> {
@@ -276,6 +270,17 @@ priv fn error_messages(v: std.json.Value) -> Vec<str> {
     out
 }
 
+// The last `data` of an answer, as `get_view` finds it, but without a copy.
+priv fn data_of(move v: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = move v else { return .Null }
+    let i = keys.len()
+    while i > 0 {
+        i -= 1
+        if keys[i] == "data" { return std.mem.replace(mut values[i], .Null) }
+    }
+    .Null
+}
+
 // Why a schema question failed, in terms of what to do about it.
 priv fn refusal_text(a: Answer) -> str {
     if !a.problem.is_empty() { return a.problem.clone() }
@@ -290,7 +295,7 @@ priv fn refusal_text(a: Answer) -> str {
     "The answer is not a GraphQL schema. Check the address."
 }
 
-priv fn Desk.ready(mut s: Desk, a: Answer) {
+priv fn Desk.ready(mut s: Desk, move a: Answer) {
     if s.asking == .Some(a.id) {
         s.asking = .None
         if (try graft.Schema.from_introspection(a.body)) is .Ok(schema) {
@@ -316,9 +321,9 @@ priv fn Desk.ready(mut s: Desk, a: Answer) {
     s.data = .Null
     if (try std.json.decode<std.json.Value>(a.body)) is .Ok(v) {
         s.errors = error_messages(v)
-        if v.get_view("data") is .Some(d) { s.data = d.to_owned() }
+        s.data = data_of(move v)
         s.reply = Pane { height: s.reply.height, columns: s.reply.columns, ..Pane.read_only(std.json.format_pretty(a.body) catch { std.json.Bad { .. } => a.body.clone() }) }
-    } else { s.reply = Pane { height: s.reply.height, columns: s.reply.columns, ..Pane.read_only(a.body) } }
+    } else { s.reply = Pane { height: s.reply.height, columns: s.reply.columns, ..Pane.read_only(a.body.clone()) } }
     if s.sent is .Some(p) {
         let done = p.clone()
         done.status = a.status
@@ -331,7 +336,7 @@ priv fn Desk.ready(mut s: Desk, a: Answer) {
         s.past = past
         s.sent = .None
     }
-    s.answer = .Some(a.clone())
+    s.answer = .Some(move a)
 }
 
 pub fn Desk.pane(s: Desk, at: Box) -> view Pane {
@@ -355,14 +360,13 @@ priv fn Desk.change(mut s: Desk, at: Box, f: |mut Pane| -> ()) {
 // Lets a key or the pointer change a pane, with everything that follows from it.
 priv fn Desk.edit(mut s: Desk, at: Box, typed: bool, f: |mut Pane| -> ()) {
     if s.pane(at).read_only { s.change(at, f); s.typing = false; return }
-    let old = s.pane(at).text.clone()
+    let old = s.pane(at).text.body.clone()
     let caret = s.query.caret
     s.change(at, f)
-    let changed = s.pane(at).text != old
-    if changed && at is .Variables { s.given = members_of(s.variables.text) }
+    let changed = s.pane(at).text.body != old
     if changed && (at is .Query | .Variables) {
         if !(s.typing && typed) {
-            s.keep(if at is .Query { Snapshot { query: old, caret, variables: s.variables.text.clone() } } else { Snapshot { query: s.query.text.clone(), caret, variables: old } })
+            s.keep(if at is .Query { Snapshot { query: old, caret, variables: s.variables.text.body.clone() } } else { Snapshot { query: s.query.text.body.clone(), caret, variables: old } })
         }
         s.typing = typed
     } else if !changed { s.typing = false }
@@ -381,7 +385,7 @@ priv fn Desk.accept(mut s: Desk, at: u64) {
 
 pub fn Desk.update(mut s: Desk, move act: Act) {
     match act {
-        .Ready { answer } => s.ready(answer),
+        .Ready { answer } => s.ready(move answer),
         .Run => s.run(),
         .Reload => s.ask(false),
         .Undo => if (try s.undo.pop()) is .Ok(last) {
@@ -392,7 +396,7 @@ pub fn Desk.update(mut s: Desk, move act: Act) {
             s.undo.push(s.now())
             s.recall(last)
         },
-        .CopyReply => s.outbox.push(.Copy { text: s.reply.text.clone() }),
+        .CopyReply => s.outbox.push(.Copy { text: s.reply.text.body.clone() }),
         .Press { pane, stroke, extend } => {
             if pane is .Query && s.offering {
                 let n = s.sight.offers.len()
@@ -414,7 +418,7 @@ pub fn Desk.update(mut s: Desk, move act: Act) {
                 let last: u8 = if text.is_empty() { 0 } else { text.byte(text.len() - 1) }
                 s.offering = (word_byte(last) || last == '$') && !s.sight.offers.is_empty()
                 // Nothing to offer once the word is complete.
-                if s.sight.offers.len() == 1 && s.sight.offers[0].text == s.query.text[s.sight.word.at..s.sight.word.end] { s.offering = false }
+                if s.sight.offers.len() == 1 && s.sight.offers[0].text == s.query.text.body[s.sight.word.at..s.sight.word.end] { s.offering = false }
             }
         },
         .Place { pane, at, extend, clicks } => {
@@ -464,7 +468,7 @@ pub fn Desk.update(mut s: Desk, move act: Act) {
                 let next = d.set_value(b, a.ty, variable, text)
                 if !s.typing { s.remember() }
                 s.typing = true
-                s.give(next.variables)
+                s.variables.show(next.variables)
                 s.note = next.note.clone()
                 s.look()
             } }

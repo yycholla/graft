@@ -77,8 +77,8 @@ priv fn code_pane(mut v: ui.View<Msg>, s: Stage, which: graft.explorer.Box, key:
             let y = TOP + row.to_f32() * line - p.top
             let pen = Pen { at: start, left, cell }
             if chosen.at < chosen.end && chosen.at <= end && chosen.end > start {
-                let a = columns(p.text, start, std.num.max(start, chosen.at))
-                let b = columns(p.text, start, std.num.min(end, chosen.end)) + (if chosen.end > end { 1 } else { 0 })
+                let a = columns(p.text.str(), start, std.num.max(start, chosen.at))
+                let b = columns(p.text.str(), start, std.num.min(end, chosen.end)) + (if chosen.end > end { 1 } else { 0 })
                 let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: left + a.to_f32() * cell, y, w: (b - a).to_f32() * cell, h: line }, fill: if focused { ui.Color.srgb(96, 20, 36, 1.0) } else { grey(44) } })
             }
             // Whether a name here would be a type, because of the token before it.
@@ -88,22 +88,22 @@ priv fn code_pane(mut v: ui.View<Msg>, s: Stage, which: graft.explorer.Box, key:
             let bare = start
             loop {
                 let .Some(t) = p.token(bare, end) else {
-                    commas(mut v, p.text, mut pen, bare, end, w, y, f)
+                    commas(mut v, p.text.str(), mut pen, bare, end, w, y, f)
                     typed = .Some(after)
                     break
                 }
                 // Block strings cross lines, so a token may start on an earlier one.
                 let from = std.num.max(t.at, start)
                 let to = std.num.min(t.end, end)
-                commas(mut v, p.text, mut pen, bare, from, w, y, f)
-                let color = token_color(t.kind, p.text[t.at..t.end], tongue, after)
+                commas(mut v, p.text.str(), mut pen, bare, from, w, y, f)
+                let color = token_color(t.kind, p.text.str()[t.at..t.end], tongue, after)
                 // A name before a colon is a key in JSON.
-                if tongue is .Json && t.kind is .Text && t.end < p.text.len() && p.text.byte(t.end) == ':' { color = grey(214) }
-                let x = pen.move_to(p.text, from)
+                if tongue is .Json && t.kind is .Text && t.end < p.text.str().len() && p.text.str().byte(t.end) == ':' { color = grey(214) }
+                let x = pen.move_to(p.text.str(), from)
                 if x >= w { break }
                 let room = std.num.max(4000.0, w)
-                if x + room > AWAY { let _ = v.paint_text(p.text[from..to], ui.PaintText { at: ui.Rect { x, y, w: room, h: line }, color, font: f }) }
-                after = t.kind is .Mark && (p.text.byte(t.at) == ':' || p.text.byte(t.at) == '[')
+                if x + room > AWAY { let _ = v.paint_text(p.text.str()[from..to], ui.PaintText { at: ui.Rect { x, y, w: room, h: line }, color, font: f }) }
+                after = t.kind is .Mark && (p.text.str().byte(t.at) == ':' || p.text.str().byte(t.at) == '[')
                 bare = to
             }
         }
@@ -111,7 +111,7 @@ priv fn code_pane(mut v: ui.View<Msg>, s: Stage, which: graft.explorer.Box, key:
             for problem in s.desk.problems {
                 let .Some(span) = problem.span else { continue }
                 let (r, c) = p.spot(span.at)
-                let n = std.num.max(1, columns(p.text, span.at, std.num.max(span.at, std.num.min(span.end, p.text.len()))))
+                let n = std.num.max(1, columns(p.text.str(), span.at, std.num.max(span.at, std.num.min(span.end, p.text.str().len()))))
                 let y = TOP + r.to_f32() * line - p.top + line - 3.0
                 // A dotted line, like the printed screen.
                 for i in 0..std.num.min(200, (n.to_f32() * cell / 4.0).to_u64()) {
@@ -130,7 +130,7 @@ priv fn code_pane(mut v: ui.View<Msg>, s: Stage, which: graft.explorer.Box, key:
                 let _ = v.paint_text(n, ui.PaintText { at: ui.Rect { x: 32.0 - n.len().to_f32() * 6.6, y: TOP + r.to_f32() * line - p.top, w: 60.0, h: line }, color: if bad { blood() } else { grey(if focused && r == caret_row { 150 } else { 84 }) }, font: font(11.0) })
             }
         }
-        if p.text.is_empty() && !hint.is_empty() {
+        if p.text.str().is_empty() && !hint.is_empty() {
             let _ = v.paint_text(hint, ui.PaintText { at: ui.Rect { x: gutter, y: TOP, w: 4000.0, h: line }, color: grey(112), font: f })
         }
         // A thumb for texts that are taller than the pane.
@@ -151,7 +151,7 @@ priv fn columns(s: str, from: u64, to: u64) -> u64 {
 priv fn point(p: graft.explorer.Pane, x: f32, y: f32, cell: f32, gutter: f32) -> u64 {
     let row = std.num.max(0.0, (y - TOP + p.top) / graft.explorer.LINE).to_u64()
     let column = std.num.max(0.0, (x - gutter) / cell + p.left + 0.5).to_u64()
-    if row >= p.rows() { return p.text.len() }
+    if row >= p.rows() { return p.text.str().len() }
     p.offset(row, column)
 }
 

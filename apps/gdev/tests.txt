@@ -58,6 +58,9 @@ graft.explorer.a server that refuses says what to do, and an older one is asked 
 graft.explorer.a set beyond the deepest level is skipped whole
 graft.explorer.a ticked argument becomes a variable, and names never clash
 graft.explorer.a type's fields grow in order and red follows the query
+graft.explorer.after any acts the panes are as if they were made from their texts
+graft.explorer.after any edits a pane is as if it were made from its text
+graft.explorer.an answer gives the tree the same data as its last data member
 graft.explorer.an operation of another kind goes at the end
 graft.explorer.an unfinished list is cut without what follows it
 graft.explorer.any order of tokens has an outline

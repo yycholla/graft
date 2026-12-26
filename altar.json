@@ -2,9 +2,9 @@
   "checks": [
     { "name": "gdev verify", "run": "blood run gdev.main -- verify", "minutes": 20 },
     { "name": "live writes", "run": "tools/check-writes.sh --local", "services": ["postgres"], "minutes": 20 },
-    { "name": "live server", "run": "python3 tools/check-server.py --local", "services": ["postgres"], "minutes": 20 },
-    { "name": "live updates", "run": "python3 tools/check-live.py --local", "services": ["postgres"], "minutes": 20 },
-    { "name": "shared stores", "run": "python3 tools/check-shared.py --local", "services": ["postgres"], "minutes": 20 }
+    { "name": "live server", "run": "STREAM_CAPACITY=32 python3 tools/check-server.py --local", "services": ["postgres"], "minutes": 20 },
+    { "name": "live updates", "run": "STREAM_CAPACITY=32 python3 tools/check-live.py --local", "services": ["postgres"], "minutes": 20 },
+    { "name": "shared stores", "run": "STREAM_CAPACITY=32 python3 tools/check-shared.py --local", "services": ["postgres"], "minutes": 20 }
   ],
   "guard": ["apps/gdev", "tools"]
 }

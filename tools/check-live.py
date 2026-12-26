@@ -167,13 +167,14 @@ def scenarios(a, b, proxy, servers):
     check("the revoked session cannot return", Stream(b, "lin-token").status == 401)
 
     # Many subscribers of one change, next to ordinary requests.
-    crowd = [Stream(a, "ada-token") for _ in range(62)]
-    check("64 streams open and the next client gets 503", {s.status for s in crowd} == {200} and Stream(a, "ada-token").status == 503)
+    capacity = int(os.environ.get("STREAM_CAPACITY", "64"))
+    crowd = [Stream(a, "ada-token") for _ in range(capacity - 2)]
+    check(f"{capacity} streams open and the next client gets 503", {s.status for s in crowd} == {200} and Stream(a, "ada-token").status == 503)
     before = cpu(servers[0])
     time.sleep(3)
     used = (cpu(servers[0]) - before) / 3
     check("idle streams and the listener cost little", used < 0.1, f"{used:.1%} of one core")
-    with ThreadPoolExecutor(65) as pool:
+    with ThreadPoolExecutor(capacity + 1) as pool:
         def last(s):
             return s.change()[2], time.monotonic()
         paced = []
@@ -187,7 +188,7 @@ def scenarios(a, b, proxy, servers):
             paced += [at - began for _, at in seen]
             time.sleep(0.07)
         paced.sort()
-        check("one change reaches 62 subscribers soon", paced[-1] < 1,
+        check(f"one change reaches {len(crowd)} subscribers soon", paced[-1] < 1,
               f"median {paced[len(paced) // 2] * 1000:.0f} ms, worst {paced[-1] * 1000:.0f} ms")
 
         def read(s):

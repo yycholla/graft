@@ -19,7 +19,12 @@ cleanup() {
 }
 work=$(mktemp -d "${TMPDIR:-/tmp}/graphed-writes.XXXXXX")
 trap cleanup EXIT
-pg -c "CREATE DATABASE $db"
+if [[ "$compose" == --local ]]; then
+    # The Altar cluster starts with locale C. Use Unicode case folding for ILIKE.
+    pg -c "CREATE DATABASE $db TEMPLATE template0 LOCALE_PROVIDER builtin BUILTIN_LOCALE 'C.UTF-8'"
+else
+    pg -c "CREATE DATABASE $db"
+fi
 pg -d "$db" <<'SQL'
 CREATE TYPE note_level AS ENUM ('LOW', 'HIGH');
 CREATE TABLE notes (

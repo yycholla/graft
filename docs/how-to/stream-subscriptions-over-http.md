@@ -9,10 +9,12 @@ You need a schema [with a subscription](add-subscriptions.md), and a server [wit
 Offer each request to `start`, and implement `graft.http.StreamHandler` beside `http.WorkerHandler`:
 
 ```blood
+priv const REGISTRY: Option<graft.Registry> = (try Board.schema()).ok()
+
 layer Api(token: str): http.WorkerHandler, graft.http.StreamHandler needs { Store, graft.Topics, graft.http.Streams } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         let .Some(user) = sign_in(req, token) else { return .Reply(unauthorized()) }
-        let .Ok(registry) = try Board.schema() else { return .Reply(http.Response.status(500)) }
+        let .Some(registry) = REGISTRY else { return .Reply(http.Response.status(500)) }
         if graft.http.start(registry, meta, req) is .Some(outcome) { return outcome }
         provide { graft.Unrestricted, Board.Session(user), Board.Routes } {
             .Reply(graft.http.respond(registry, req))
@@ -24,13 +26,15 @@ layer Api(token: str): http.WorkerHandler, graft.http.StreamHandler needs { Stor
             graft.http.Streams.refuse(out, move unauthorized())
             return
         }
-        let .Ok(registry) = try Board.schema() else { return }
+        let .Some(registry) = REGISTRY else { return }
         provide { graft.Unrestricted, Board.Session(user), Board.Routes, Board.Streams } {
             graft.http.stream(registry, req, out)
         }
     }
 }
 ```
+
+The compiler [builds the schema](serve-over-http.md#build-the-schema-once). Refuse to start if `REGISTRY` is `.None`.
 
 ## 2. Provide the layers
 

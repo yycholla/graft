@@ -9,12 +9,12 @@ A client can send the SHA-256 of a document instead of its text. Choose a mode:
 
 ## 1. Look up the hash
 
-[`graft.http.expand`](../../pkg/graft_http/persisted.blood) returns an ordinary request for `start` and `respond`. Call it after signing in, and use only the request that it returns:
+[`graft.http.expand`](../../pkg/graft_http/persisted.blood) returns an ordinary request for `start` and `respond`. Call it after signing in, and use only the request that it returns. `REGISTRY` is the schema [as a constant](serve-over-http.md#build-the-schema-once):
 
 ```blood
 fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
     let .Some(user) = sign_in(req, token) else { return .Reply(unauthorized()) }
-    let .Ok(registry) = try Board.schema() else { return .Reply(http.Response.status(500)) }
+    let .Some(registry) = REGISTRY else { return .Reply(http.Response.status(500)) }
     let ready = match graft.http.expand(registry, req, user) {
         .Ok(value) => value,
         .Err(refusal) => return .Reply(refusal),

@@ -194,3 +194,16 @@ test "a stream id that leaves no room for the field is refused" {
         assert graft.Topics.publish("", .Null) == std.u64.MAX
     }
 }
+
+test "invalid watch coordinates leave the only subscriber slot available" {
+    provide { sql.Recorder(.Postgres), TenantSeven(true), graft.Topics.Memory(graft.TopicLimits { subscribers: 1 }) } {
+        assert open_watch<MemoRow>(0, 0) is .Err(_)
+        assert open_watch<MemoRow>(2, 2) is .Err(_)
+        let .Ok(stream) = open_watch<MemoRow>(1, 2) else { assert false; return }
+        close_watch(stream, 0)
+        assert next_change<MemoRow>(stream, 0, "memoChanged") is .Interrupted
+        assert graft.Topics.publish("MemoRow:7", .Null) == 1
+        close_watch(stream, 2)
+        assert graft.Topics.publish("MemoRow:7", .Null) == 0
+    }
+}

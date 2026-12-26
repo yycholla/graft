@@ -35,6 +35,7 @@ priv fn change_type(route: PgRoute) -> Option<graft.ObjectType> {
 
 /// Start a stream for generated field `index` of `total`.
 pub fn open_watch<T: graft.Object>(index: u64, total: u64) -> Result<u64, graft.Fault> needs { SqlWatch, graft.Topics } {
+    if index >= total { return .Err(graft.fault(graft.INTERNAL, "Invalid subscription field index")) }
     let .Some(topic) = SqlWatch.topic(graft.Object.description<T>().name) else { return .Err(graft.fault(graft.FORBIDDEN, "Forbidden")) }
     let .Some(id) = graft.Topics.listen(topic) else { return .Err(graft.fault(graft.UNAVAILABLE, "Too many subscribers")) }
     // An application's own Topics may use the whole range of ids.
@@ -45,7 +46,9 @@ pub fn open_watch<T: graft.Object>(index: u64, total: u64) -> Result<u64, graft.
     .Ok(id * total + index)
 }
 
-pub fn close_watch(stream: u64, total: u64) needs { graft.Topics } { graft.Topics.close(stream / total) }
+pub fn close_watch(stream: u64, total: u64) needs { graft.Topics } {
+    if total > 0 { graft.Topics.close(stream / total) }
+}
 
 pub fn unknown_watch(field: str) -> Result<u64, graft.Fault> { .Err(graft.fault(graft.INTERNAL, "Unknown subscription field")) }
 
@@ -64,6 +67,7 @@ pub fn next_change<T: PgModel + sql.Row + std.Json + graft.Object>(stream: u64, 
 pub fn next_shared_change<T: PgModel + sql.Row + std.Json + graft.Object>(stream: u64, total: u64, field: str) -> graft.SourceEvent
     needs { graft.Topics, graft.Access, sql.Db, SqlAccess, RowReads }
 {
+    if total == 0 { return .Interrupted }
     match graft.Topics.next(stream / total) {
         .Value { value } => match (try read_change<T>(value)) {
             .Ok(.Some(change)) => {

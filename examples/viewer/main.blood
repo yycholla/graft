@@ -14,11 +14,22 @@ priv struct Viewer {
 
 @derive(graft.Query)
 priv service Directory {
+    @graft.subscription
+    fn count() -> graft.Stream<i32>
     fn viewer() -> str
     fn person(input: Lookup) -> Option<Viewer>
 }
 
-priv layer Directory.Session(name: str): Directory {
+priv layer Directory.Session(name: str): Directory, graft.EventFeed {
+    let counter: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn count() -> graft.Stream<i32> { graft.Stream { id: 1 } }
+    fn next(stream: u64) -> graft.SourceEvent {
+        let n = counter.fetch_add(1, .Relaxed)
+        if n >= 10 { return .Done }
+        .Value { value: graft.event("count", n.to_i32()) }
+    }
+    fn close(stream: u64) { let _ = counter.store(0, .Relaxed) }
+
     fn viewer() -> str { name.clone() }
     fn person(input: Lookup) -> Option<Viewer> {
         .Some(Viewer { id: input.id, name: name.clone(), internal_note: "private" })
@@ -54,6 +65,103 @@ test "typed viewer derives field arguments and resolves exposed properties" {
 }
 
 test "typed ID binding rejects opaque keys on numeric resolvers with an alias path" {
+    let variables = Op_Lookup_Variables { f_id: "opaque" }
+    let request = std.json.decode<std.json.Value>(variables.request())?
+    let registry = Directory.schema()?
+    let .Str { value: source } = request.get("query")? else {
+        assert false
+        return
+    }
+    let fragmented = registry.generate(r#"query Parts($show:Boolean!){p:person(id:1){...Fields} p:person(id:1){name @include(if:$show)}} fragment Fields on Viewer {key:id}"#)?
+    assert fragmented.declarations.contains("pub f_key: str")
+    assert fragmented.declarations.contains("pub f_name: Option<str>")
+    let generated = registry.generate(source)?
+    assert generated.declarations.contains("pub f_person: Option<Op_Lookup_Selection1>")
+    assert std.json.decode<std.json.Value>(generated.manifest)?.get("Lookup")? == graft.string_value(source)
+    assert (try registry.generate("query Bad { missing }")) is .Err(.UnknownField { .. })
+    assert (try registry.generate(r#"query Bad($id:Boolean!){person(id:$id){name}}"#)).is_err()
+    provide { graft.Unrestricted, Directory.Session("Ada"), Directory.Routes } {
+        let raw = registry.execute(source, std.json.encode(request.get("variables")?))?
+        let reply = variables.send { _body => .Ok(raw.clone()) }
+        let .Ok(partial) = reply else {
+            assert false
+            return
+        }
+        assert partial.data is .Some(data) && data.f_person.is_none() && partial.errors.len() == 1
+    }
     let result = response(r#"{viewer p:person(id:"opaque"){name}}"#)?
     assert result == r#"{"data":{"viewer":"Ada","p":null},"errors":[{"message":"Invalid resolver arguments","locations":[{"line":1,"column":9}],"path":["p"],"extensions":{"code":"BAD_USER_INPUT"}}]}"#
+}
+
+@derive(std.Json)
+pub struct Command {
+    pub action: str,
+    pub query: str = "",
+    pub variables: str = "{}",
+    pub role: str = "member",
+}
+
+priv layer Development(role: str): graft.Access, graft.EventSink needs { std.sys.Stdio } {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool {
+        role == "member" || (role == "guest" && field != "person")
+    }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+    fn send(response: str) -> bool {
+        std.sys.Stdio.write_out("$response\n") catch { _ => {
+            std.sys.Stdio.eprintln("Subscription cancelled")
+            return false
+        } }
+        true
+    }
+}
+
+/// Adapter for the local development CLI. The application owns the layers.
+pub fn run_command(c: Command) -> str needs { std.sys.Stdio } fails { graft.QueryError } {
+    let r = Directory.schema() catch { _ => fail graft.QueryError.InvalidSchema }
+    provide { Development(c.role), Directory.Session("Ada"), Directory.Routes, Directory.Streams } {
+        match c.action {
+            "schema" => r.sdl(),
+            "contract" => std.json.encode(r.contract()),
+            "lookup" => {
+                let variables = Op_Lookup_Variables { f_id: c.query.clone() }
+                let result = variables.send { payload =>
+                    match try local_request(r, payload) {
+                        .Ok(body) => .Ok(body.clone()),
+                        .Err(_) => .Err("Invalid request"),
+                    }
+                }
+                let .Ok(reply) = result else { fail graft.QueryError.Syntax }
+                std.json.encode(reply)
+            },
+            "example" => Op_Lookup_Variables.request(Op_Lookup_Variables { f_id: "1" }),
+            "check" => {
+                r.validate(c.query)?
+                "ok"
+            },
+            "generate" => {
+                let op = r.generate(c.query)?
+                "{\"declarations\":${std.json.encode(op.declarations)},\"manifest\":${op.manifest}}"
+            },
+            "explain" => std.json.encode(r.explain(c.query, .None, c.variables)?),
+            "execute" => {
+                let report = r.observe(c.query, .None, c.variables)?
+                "{\"response\":${report.response},\"batches\":${std.json.encode(report.batches)},\"statements\":0}"
+            },
+            "subscribe" => {
+                match try r.run_subscription(c.query, .None, c.variables) {
+                    .Err(problem) => fail problem.error.clone(),
+                    .Ok(.Err(error)) => fail graft.QueryError.SubscriptionFailed { fault: error.clone() },
+                    .Ok(.Ok(_)) => "",
+                }
+            },
+            _ => fail graft.QueryError.Syntax,
+        }
+    }
+}
+
+priv fn local_request(r: graft.Registry, payload: str) -> str needs { graft.Access, graft.Resolver } fails { graft.QueryError } {
+    let request = std.json.decode<std.json.Value>(payload) ?? .Null
+    let .Str { value: source } = request.get("query") ?? .Null else { fail .Syntax }
+    r.execute(source, std.json.encode(request.get("variables") ?? .Null))?
 }

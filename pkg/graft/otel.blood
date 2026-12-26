@@ -1,0 +1,72 @@
+namespace graft.otel
+
+/// The host supplies UTC nanoseconds, nonzero 16-digit hexadecimal span IDs,
+/// and a bounded exporter. Export failures must not fail the operation.
+pub service Exporter {
+    fn now_ns() -> u64
+    fn span_id() -> str
+    fn emit(span: Span)
+}
+
+/// An OTLP/JSON span. Resource and instrumentation scope belong to the exporter.
+@derive(std.Json)
+pub struct Span {
+    pub traceId: str,
+    pub spanId: str,
+    @std.Json(omit_empty: true) pub parentSpanId: str,
+    pub name: str,
+    pub kind: i32,
+    pub startTimeUnixNano: str,
+    pub endTimeUnixNano: str = "",
+    pub attributes: Vec<Attribute>,
+    pub status: Status = Status { code: 0 },
+}
+
+@derive(std.Json)
+pub struct Status { pub code: i32 }
+
+@derive(std.Json)
+pub struct Attribute { pub key: str, pub value: Count }
+
+@derive(std.Json)
+pub struct Count { pub intValue: str }
+
+/// Scope to a single synchronous execution. Pass the validated incoming
+/// trace ID and parent span ID, or a fresh trace ID and an empty parent.
+/// A span over the limit still balances its matching end.
+pub layer Request(trace_id: str, parent: str, limit: u64): graft.Tracer needs { Exporter } {
+    let stack: std.sync.Mutex<Vec<Option<Span>>> = std.sync.Mutex.new<Vec<Option<Span>>>([])
+    let started: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn begin(category: str, name: str, size: u64) {
+        if started.fetch_add(1, .Relaxed) >= limit {
+            stack.with { mut spans => spans.push(.None) }
+            return
+        }
+        let id = Exporter.span_id()
+        let start = Exporter.now_ns()
+        let kind: i32 = if category == "db" { 3 } else { 1 }
+        stack.with { mut spans =>
+            let previous = parent.clone()
+            if !spans.is_empty() && spans[spans.len() - 1] is .Some(outer) {
+                previous = outer.spanId.clone()
+            }
+            spans.push(.Some(Span {
+                traceId: trace_id.clone(), spanId: id.clone(), parentSpanId: previous,
+                name: "$category $name", kind, startTimeUnixNano: "$start",
+                attributes: [Attribute { key: "graft.size", value: Count { intValue: "$size" } }],
+            }))
+        }
+    }
+
+    fn end(failed: bool) {
+        let end = Exporter.now_ns()
+        let item = stack.with { mut spans => spans.pop() ?? .None }
+        if item is .Some(span) {
+            let out = span.clone()
+            out.endTimeUnixNano = "$end"
+            if failed { out.status.code = 2 }
+            Exporter.emit(out)
+        }
+    }
+}

@@ -35,7 +35,7 @@ pub struct InputAttrs {
     graft.id_value, graft.int_value, graft.optional_value, graft.json_value,
     graft.QueryOutput, graft.model_output, graft.project_output,
     graft.documented_field, graft.documented_object,
-    graft.float_value, graft.optional_float, graft.enum_field,
+    graft.float_value, graft.optional_float, graft.enum_field, graft.scalar_property, graft.scalar_text,
 ])
 pub trait Object {
     fn description() -> ObjectType
@@ -324,9 +324,13 @@ priv fn shape_plan(s: std.meta.Schema, shape: Shape) -> std.meta.DerivePlan fail
             .Str if !id => if custom == "" { "String" } else { custom.clone() },
             .Scalar { kind: .I64 } if id => "ID",
             .Str if id && shape is .Arguments => "ID",
+            .Named { .. } if custom != "" => custom.clone(),
             .Named { def, .. } if !id && custom == "" => {
                 let named = std.meta.def_info(s, def)
                 nested = input && named.shape is .Struct { linear: false, .. }
+                if input && named.shape is .Enum { variants, .. } {
+                    for v in variants { if !v.fields.is_empty() { nested = true } }
+                }
                 unit_enum = !nested
                 if unit_enum {
                     let .Enum { linear: false, variants } = named.shape else {
@@ -364,7 +368,7 @@ priv fn shape_plan(s: std.meta.Schema, shape: Shape) -> std.meta.DerivePlan fail
                 value = quote { $patch_reader::<$inner>($row, $name)? }
             }
             let binding = std.meta.FieldInit { name: name.clone(), value }
-            if has_default { defaulted.push(binding) } else { bindings.push(binding) }
+            if has_default && patch.is_none() { defaulted.push(binding) } else { bindings.push(binding) }
             let spec: std.meta.Expr = quote { $(s.uses[0])($name, $scalar, $required, []) }
             if unit_enum { spec = quote { $(std.meta.declared_use(s, "graft.enum_input")?)::<$ty>($spec) } }
             if nested { spec = quote { $(std.meta.declared_use(s, "graft.nested_input")?)::<$ty>($name, $required) } }
@@ -381,6 +385,7 @@ priv fn shape_plan(s: std.meta.Schema, shape: Shape) -> std.meta.DerivePlan fail
         if noted { spec = quote { $(s.uses[17])($spec, $(notes.description), $(notes.deprecated)) } }
         specs.push(spec)
         let direct = match s.types[ty.id] {
+            .Named { .. } if custom != "" => 22u64,
             .Str => 8u64,
             .Bool => 9u64,
             .Scalar { kind: .I64 } if id => 10u64,
@@ -396,7 +401,7 @@ priv fn shape_plan(s: std.meta.Schema, shape: Shape) -> std.meta.DerivePlan fail
             quote { $(s.uses[12])($row.$(f.name), $pointer) }
         }
         properties.push(quote { $(s.uses[6]) { name: $name, value: $value } })
-        let converter = if !id { s.uses[2] } else if required { s.uses[3] } else { s.uses[4] }
+        let converter = if direct == 22 { s.uses[23] } else if !id { s.uses[2] } else if required { s.uses[3] } else { s.uses[4] }
         values.push(quote { $converter($row.$(f.name)) })
     }
     if shape is .Arguments {

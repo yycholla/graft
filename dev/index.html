@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Graft Explorer</title>
+<style>
+*{box-sizing:border-box}
+body{background:#eff3ed;color:#17382d;margin:5vw;font:16px system-ui}
+h1{font-weight:550;letter-spacing:-.04em}
+header,nav{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header{justify-content:space-between}
+main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,350px),1fr));gap:1.2rem}
+section{background:white;border:1px solid #cfdbcf;border-radius:14px;padding:20px;min-width:0}
+button,select{cursor:pointer;font:inherit;background:#edf3ec;border:none;border-radius:7px;padding:8px 14px;color:inherit}
+button:disabled{opacity:.45;cursor:default}
+#play,button[aria-pressed=true]{color:white;background:#14634a}
+#stop{color:#96391c}
+textarea,pre{width:100%;font:15px/1.65 monospace;white-space:pre-wrap;overflow-wrap:anywhere;color:#153f35}
+textarea{display:block;resize:vertical;margin:12px 0;border:1px solid #dae3dc;padding:14px;border-radius:8px}
+pre{max-height:60vh;overflow:auto}
+output{display:block;padding-top:15px;font-size:14px}
+</style>
+<header><h1>Graft Explorer</h1><label>Local role <select id="role"><option>member</option><option>guest</option></select></label></header>
+<main>
+<section>
+<nav><button id="example">Lookup</button><button id="live">Subscription</button><button id="schema">Schema</button></nav>
+<textarea id="query" aria-label="Operation" rows="9">subscription Count {
+  count
+}</textarea>
+<label>Variables<textarea id="vars" rows="3">{}</textarea></label>
+<nav><button id="play">▶ Play</button><button id="stop" disabled>■ Stop</button><label><input type="checkbox" id="retry"> Reconnect</label></nav>
+<output id="status">Ready</output>
+</section>
+<section><nav><button id="response" aria-pressed="true">Response</button><button id="explain" aria-pressed="false">Explain</button></nav>
+<pre id="result">Play an operation to inspect the response.</pre></section>
+</main>
+<script src="explorer.js" type="module"></script>
+</html>

@@ -1,0 +1,41 @@
+namespace graft
+
+/// Bind a request-local provider to the application's current trace context.
+/// Nested spans are synchronous. No documents, variables or row data are sent.
+pub service Tracer {
+    fn begin(category: str, name: str, size: u64)
+    fn end(failed: bool)
+}
+
+/// Install over the application's Resolver, inside the request's Tracer scope.
+pub layer Traced: Resolver needs { Resolver, Tracer } {
+    fn resolve_type(abstract_name: str, row: std.json.Value) -> Option<str> {
+        Resolver.resolve_type(abstract_name, row)
+    }
+
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, Fault>> {
+        Tracer.begin("graphql.batch", "$owner.$field", parents.len())
+        let results = Resolver.batch(owner, field, args, parents, selected)
+        let failed = results.len() != parents.len()
+        for item in results { if item.is_err() { failed = true } }
+        Tracer.end(failed)
+        results
+    }
+    ..
+}
+
+pub fn Registry.execute_traced(r: Registry, source: str, operation: Option<str>, variables: str) -> str needs { Resolver, Tracer, Access } fails { QueryError } {
+    Tracer.begin("graphql.operation", "execute", 1)
+    provide { Traced } {
+        match try r.execute_operation(source, operation, variables) {
+            .Ok(response) => {
+                Tracer.end(false)
+                response.clone()
+            },
+            .Err(problem) => {
+                Tracer.end(true)
+                fail problem.clone()
+            },
+        }
+    }
+}

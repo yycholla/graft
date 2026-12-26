@@ -1,0 +1,1 @@
+query Lookup($id: ID!) { person(id:$id){name} }

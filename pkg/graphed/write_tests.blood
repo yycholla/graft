@@ -75,19 +75,110 @@ test "unlisted write inputs fail before SQL" {
     }
 }
 
+priv service SqlSpans {
+    fn total() -> u64
+}
+
+priv layer CountStatements: graft.Tracer, SqlSpans {
+    let statements: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn begin(category: str, name: str, size: u64) {
+        if category == "db" { let _ = statements.fetch_add(size, .Relaxed) }
+    }
+    fn end(failed: bool) { assert !failed }
+    fn total() -> u64 { statements.load(.Relaxed) }
+}
+
 test "create binds one payload and omits defaulted columns" {
     let r = note_schema()?
-    provide { Unrestricted, UnrestrictedWrites, sql.Recorder(.Postgres), NoteGraph.Routes, PgResolver } {
+    provide { Unrestricted, UnrestrictedWrites, sql.Recorder(.Postgres), CountStatements, TracedDb, NoteGraph.Routes, PgResolver } {
         sql.RecorderCtrl.push_rows(note_result("O'Brien"))
         let q = r#"mutation Add($t:String!){made:createNote(input:{title:$t,tenantId:1,body:null}){title}}"#
         assert r.execute(q, r#"{"t":"O'Brien"}"#)? == r#"{"data":{"made":{"title":"O'Brien"}}}"#
+        assert SqlSpans.total() == 1
         let (text, params) = last_write()
         assert text.starts_with(r#"INSERT INTO "public"."notes" AS t ("title", "body_text", "tenant_id") SELECT t."title", t."body_text", t."tenant_id" FROM jsonb_populate_record(ROW((NULL::"public"."notes").*)::"public"."notes", $1::jsonb) AS t"#)
         assert params == [.Text(r#"{"title":"O'Brien","body_text":null,"tenant_id":1}"#)]
     }
 }
 
+@derive(graft.InputType, sql.Patch)
+priv struct NoteEdit {
+    @graft.InputType(expose: true) pub title: std.FieldPatch<str>,
+    @graft.InputType(expose: true) @sql.Patch(column: "body_text", not_null: false)
+    pub body: std.FieldPatch<str>,
+}
+
+@derive(graft.Arguments)
+priv struct EditArgs {
+    pub input: NoteEdit,
+}
+
+// The policy owns the tenant and row key. Neither is a patch member.
+priv layer EditNotes(tenant: i64): graft.Resolver needs { sql.Db } {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, graft.Fault>> {
+        if owner != "Mutation" || field != "edit" { return [.Err(graft.fault(graft.APPLICATION_ERROR, "Unknown route"))] }
+        let .Ok(edit) = try EditArgs.bind(args) else { return [.Err(graft.fault(graft.APPLICATION_ERROR, "Invalid edit"))] }
+        let .Ok(count) = try apply_edit(edit.input, tenant) else { return [.Err(graft.fault(graft.APPLICATION_ERROR, "Invalid update"))] }
+        [.Ok(graft.bool_value(count == 1))]
+    }
+}
+
+priv fn apply_edit(edit: NoteEdit, tenant: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let update = sql.Update.new("notes")?
+    NoteEdit.apply(edit, mut update)?
+    if update.is_empty() { fail .Usage }
+    update.where_eq("id", .Text("n1"))?
+    update.where_eq("tenant_id", .Int(tenant))?
+    update.exec()?
+}
+
+priv layer DeniedEdit: graft.Access {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { field != "edit" }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+}
+
 test "update keeps omitted columns and rejects null for required ones" {
+    let edit = graft.describe_field("edit", "Boolean", true).with_args<EditArgs>()
+    let schema = graft.Registry.build(graft.Schema {
+        mutation: .Some("Mutation"), inputs: [NoteEdit.input_type()],
+        objects: [
+            graft.ObjectType { name: "Query", fields: [graft.describe_field("ready", "Boolean", true)] },
+            graft.ObjectType { name: "Mutation", fields: [edit] },
+        ],
+    })?
+    let change = r#"mutation {edit(input:{body:null})}"#
+    provide { sql.Recorder(.Postgres), CountStatements, TracedDb, EditNotes(7) } {
+        provide { DeniedEdit } {
+            assert (try schema.execute(change, "{}")) is .Err(.Forbidden)
+        }
+        provide { Unrestricted } {
+            assert (try schema.execute("mutation {edit(input:{tenantId:2})}", "{}")).is_err()
+            assert schema.execute("mutation {edit(input:{})}", "{}")?.contains("Invalid update")
+            assert sql.RecorderCtrl.call_count() == 0
+            sql.RecorderCtrl.push_exec(1)
+            assert schema.execute(change, "{}")? == r#"{"data":{"edit":true}}"#
+            assert SqlSpans.total() == 1
+        }
+    }
+    provide { Unrestricted } {
+        let doc = r#"mutation Edit($p:NoteEdit!){edit(input:$p)}"#
+        let plan = schema.plan(doc, r#"{"p":{"title":"O'Brien","body":null}}"#)?
+        let args = EditArgs.bind(plan[1].args)?
+        let update = sql.Update.new("notes")?
+        NoteEdit.apply(args.input, mut update)?
+        update.where_eq("id", .Text("n1"))?
+        let (statement, params) = update.build(.Postgres)?
+        assert statement.contains(r#""body_text" = NULL"#) && !statement.contains("O'Brien")
+        assert params == [.Text("O'Brien"), .Text("n1")]
+        let sparse = schema.plan(doc, r#"{"p":{"title":"B"}}"#)?
+        assert EditArgs.bind(sparse[1].args)?.input.body == .Unchanged
+        assert (try schema.plan(doc, r#"{"p":{"locked":true}}"#)).is_err()
+        let clear = schema.plan(doc, r#"{"p":{"title":null}}"#)?
+        let invalid = sql.Update.new("notes")?
+        assert (try NoteEdit.apply(EditArgs.bind(clear[1].args)?.input, mut invalid)) is .Err(.Constraint)
+    }
+
     let r = note_schema()?
     provide { Unrestricted, UnrestrictedWrites, sql.Recorder(.Postgres), NoteGraph.Routes, PgResolver } {
         assert r.execute(r#"mutation {updateNote(id:"n1",input:{title:null}){id}}"#, "{}")? == r#"{"data":{"updateNote":null},"errors":[{"message":"title cannot be null","locations":[{"line":1,"column":11}],"path":["updateNote"],"extensions":{"code":"BAD_USER_INPUT"}}]}"#

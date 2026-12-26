@@ -1,0 +1,50 @@
+namespace graft
+
+priv fn record_inputs(mut entries: Map<str, str>, prefix: str, inputs: Vec<Input>) {
+    for input in inputs {
+        let ty = input.ty.sdl()
+        if input.fallback.is_some() { ty.push(" = default") }
+        entries.insert("input $prefix.${input.name}", ty)
+    }
+}
+
+/// Stable schema coordinates for offline compatibility checks. Descriptions,
+/// deprecations and declaration order are deliberately excluded.
+pub fn Registry.contract(r: Registry) -> Map<str, str> {
+    let entries: Map<str, str> = Map.new()
+    entries.insert("root query", r.query_root.clone())
+    if r.mutation_root is .Some(name) { entries.insert("root mutation", name.clone()) }
+    if r.subscription_root is .Some(name) { entries.insert("root subscription", name.clone()) }
+    for name in r.objects.keys_view() {
+        if name.starts_with("__") { continue }
+        let .Some(obj) = r.objects.get_view(name) else { continue }
+        let kind = if r.unions.contains(name) { "union" } else if r.possible_types.contains(name) { "interface" } else { "object" }
+        entries.insert("type $name", kind)
+        if r.possible_types.get_cloned(name) is .Some(members) {
+            for member in members { entries.insert("member $name.$member", "") }
+        }
+        for f in obj.fields {
+            if f.name.starts_with("__") { continue }
+            entries.insert("field $name.${f.name}", f.ty.sdl())
+            record_inputs(mut entries, "$name.${f.name}", f.args)
+        }
+    }
+    for name in r.inputs.keys_view() {
+        let .Some(obj) = r.inputs.get_view(name) else { continue }
+        entries.insert("type $name", if obj.one_of { "oneOf" } else { "input" })
+        record_inputs(mut entries, name, obj.fields)
+    }
+    for name in r.enums.keys_view() {
+        if name.starts_with("__") { continue }
+        let .Some(e) = r.enums.get_view(name) else { continue }
+        entries.insert("type $name", "enum")
+        for v in e.values { entries.insert("value $name.$v", "") }
+    }
+    for name in r.custom { entries.insert("type $name", "scalar") }
+    for d in r.directives {
+        entries.insert("directive @${d.name}", if d.repeatable { "repeatable" } else { "single" })
+        for loc in d.locations { entries.insert("location @${d.name}.$loc", "") }
+        record_inputs(mut entries, "@${d.name}", d.args)
+    }
+    entries
+}

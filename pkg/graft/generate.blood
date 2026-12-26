@@ -1,0 +1,161 @@
+namespace graft
+
+/// Namespace-free declarations and a JSON operation-name to document map.
+pub struct GeneratedOperation {
+    pub declarations: str,
+    pub manifest: str,
+}
+
+priv struct Generator {
+    priv prefix: str,
+    priv code: str = "",
+    priv types: Set<str> = Set.new(),
+    priv pending: Set<str> = Set.new(),
+    priv serial: u64 = 0,
+    priv remaining: u64,
+}
+
+priv fn wrapped_type(t: TypeRef, base: str) -> str {
+    let name = if t.required { base.clone() } else { "Option<$base>" }
+    for required in t.lists {
+        name = "Vec<$name>"
+        if !required { name = "Option<$name>" }
+    }
+    name
+}
+
+priv fn client_member(key: str, ty: str, optional: bool) -> str {
+    let attr = if optional { ", omit_empty: true" } else { "" }
+    let spec = if optional { "Option<$ty> = .None" } else { ty.clone() }
+    "    @std.Json(rename: \"$key\"$attr) pub f_$key: $spec,\n"
+}
+
+priv fn client_leaf(r: Registry, mut g: Generator, t: TypeRef) -> str fails { QueryError } {
+    let base = match t.name {
+        "String" | "ID" => "str",
+        "Int" => "i32",
+        "Boolean" => "bool",
+        "Float" => "f64",
+        _ => "",
+    }
+    if base != "" { return wrapped_type(t, base) }
+    let name = "${g.prefix}Type_${t.name}"
+    if g.pending.contains(name) { fail .InvalidInput { name: t.name.clone() } }
+    if g.types.insert(name.clone()) {
+        if r.enums.get_view(t.name) is .Some(e) {
+            g.code.push("@derive(std.Json)\npub enum $name {\n")
+            for v in e.values { g.code.push("    @std.Json(rename: \"$v\") V_$v,\n") }
+            g.code.push("}\n\n")
+        } else if r.inputs.get_view(t.name) is .Some(input) {
+            let _ = g.pending.insert(name.clone())
+            let fields = ""
+            for f in input.fields {
+                let ty = client_leaf(r, mut g, f.ty)?
+                fields.push(client_member(f.name, ty, !f.ty.non_null() || f.fallback.is_some()))
+            }
+            let _ = g.pending.remove(name)
+            g.code.push("@derive(std.Json)\npub struct $name {\n$fields}\n\n")
+        } else { return wrapped_type(t, "std.json.Value") }
+    }
+    wrapped_type(t, name)
+}
+
+priv struct ClientSet {
+    priv owner: str,
+    priv body: u64,
+    priv conditional: bool = false,
+}
+
+priv struct ClientField {
+    priv key: str,
+    priv ty: TypeRef,
+    priv conditional: bool,
+    priv children: Vec<ClientSet> = [],
+}
+
+priv fn client_shape(r: Registry, doc: Document, mut g: Generator, name: str, move sets: Vec<ClientSet>, depth: u64) fails { QueryError } {
+    if depth > r.limits.depth { fail .Limit }
+    let fields: Vec<ClientField> = []
+    let index: Map<str, u64> = Map.new()
+    let i: u64 = 0
+    while i < sets.len() {
+        let part = sets[i].clone()
+        i += 1
+        for id in doc.bodies[part.body] {
+            if g.remaining == 0 { fail .Limit }
+            g.remaining -= 1
+            let node = doc.nodes[id]
+            let conditional = part.conditional || !node.directives.is_empty()
+            match node.kind {
+                .Spread { name: spread } => {
+                    for f in doc.fragments {
+                        if f.name == spread {
+                            sets.push(ClientSet { owner: f.target.clone(), body: f.body, conditional: conditional || f.target != part.owner })
+                            break
+                        }
+                    }
+                },
+                .Inline { target } => {
+                    let owner = if target == "" { part.owner.clone() } else { target.clone() }
+                    sets.push(ClientSet { conditional: conditional || owner != part.owner, owner, body: node.body })
+                },
+                .Field { key, name: field, .. } => {
+                    let .Some(ty) = r.field(part.owner, field) else { fail .UnknownField { name: field.clone() } }
+                    let slot = index.lookup(key) ?? fields.len()
+                    if slot == fields.len() {
+                        index.insert(key.clone(), slot)
+                        fields.push(ClientField { key: key.clone(), ty: ty.clone(), conditional })
+                    }
+                    if !conditional { fields[slot].conditional = false }
+                    if node.body != 0 {
+                        fields[slot].children.push(ClientSet { owner: ty.name.clone(), body: node.body, conditional })
+                    }
+                },
+            }
+        }
+    }
+    let members = ""
+    for f in fields {
+        let ty = ""
+        if f.children.is_empty() { ty = client_leaf(r, mut g, f.ty)? } else {
+            g.serial += 1
+            let child = "${g.prefix}Selection${g.serial}"
+            client_shape(r, doc, mut g, child, f.children.clone(), depth + 1)?
+            ty = wrapped_type(f.ty, child)
+        }
+        members.push(client_member(f.key, ty, f.conditional))
+    }
+    g.code.push("@derive(std.Json)\npub struct $name {\n$members}\n\n")
+}
+
+/// Generate one named operation without running resolvers or reading files.
+pub fn Registry.generate(r: Registry, source: str) -> GeneratedOperation fails { QueryError } {
+    let doc = match parse_document(source, r.limits) {
+        .Ok(parsed) => parsed.clone(),
+        .Err(problem) => fail problem.error.clone(),
+    }
+    for problem in validate_document(r, doc) { fail problem.error.clone() }
+    if doc.operations.len() != 1 || doc.operations[0].name == "" { fail .OperationNameRequired }
+    let op = doc.operations[0]
+    let root = operation_root(r, op.kind)?
+    let p = "Op_${op.name}_"
+    let g = Generator { prefix: p.clone(), remaining: r.limits.fields }
+    let vars = ""
+    for v in op.defs {
+        let ty = client_leaf(r, mut g, v.ty)?
+        vars.push(client_member(v.name, ty, !v.ty.non_null() || v.fallback.is_some()))
+    }
+    client_shape(r, doc, mut g, "${p}Data", [ClientSet { owner: root, body: op.body }], 1)?
+    let manifest = std.json.object()
+    manifest.push(op.name, string_value(source))
+    // Keep the raw string terminator out of arbitrary GraphQL comments.
+    let literal = std.json.encode(source).replace("#", r"\u0023")
+    g.code.push("@derive(std.Json)\npub struct ${p}Variables {\n$vars}\n\n")
+    g.code.push("@derive(std.Json)\npub struct ${p}Response {\n    pub data: Option<${p}Data> = .None,\n    pub errors: Vec<std.json.Value> = [],\n}\n\n")
+    g.code.push("pub fn ${p}Variables.request(v: ${p}Variables) -> str {\n    let query = r#\"${literal}\"#\n    \"{\\\"operationName\\\":\\\"${op.name}\\\",\\\"query\\\":$$query,\\\"variables\\\":$${std.json.encode(v)}}\"\n}\n")
+    g.code.push("\npub fn ${p}Variables.send(v: ${p}Variables, transport: str -> Result<str, str>) -> Result<${p}Response, str> {\n")
+    g.code.push("    match transport(v.request()) {\n        .Err(message) => .Err(message.clone()),\n")
+    g.code.push("        .Ok(body) => match try std.json.decode<${p}Response>(body) {\n")
+    g.code.push("            .Ok(reply) => .Ok(reply.clone()),\n            .Err(_) => .Err(\"Invalid GraphQL response\"),\n        },\n    }\n}\n")
+    GeneratedOperation { declarations: g.code, manifest: std.json.encode(manifest.finish()) }
+}

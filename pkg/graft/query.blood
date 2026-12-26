@@ -17,14 +17,31 @@ pub trait mutation {}
 /// its id as `Stream<T>` or `Result<Stream<T>, E>`.
 pub trait subscription {}
 
-@deriver(graft.derive_query, attrs: graft.QueryAttrs, outputs: ["fn {T}.schema", "fn {T}.schema_with", "fn {T}.schema_parts", "layer {T}.Routes", "layer {T}.Streams"], uses: [
+@deriver(graft.derive_query, attrs: graft.QueryAttrs, outputs: ["fn {T}.graph_module", "fn {T}.schema", "fn {T}.schema_with", "fn {T}.schema_parts", "layer {T}.Overlay", "layer {T}.Routes", "layer {T}.Streams"], uses: [
     graft.Registry, graft.Resolver, graft.properties, graft.build_query, graft.query_route,
     graft.query_result, graft.query_args, graft.query_bind, graft.batch_error, graft.field, std.Option,
     graft.query_parents, graft.query_results, graft.QueryOptions, graft.build_query_with, graft.mutation, graft.mutation_route,
     graft.subscription, graft.subscription_route, graft.EventSource, graft.EventFeed, graft.open_stream, graft.stream_error,
-    graft.Schema, graft.query_schema, graft.described_route, graft.deprecated_route, graft.fault,
+    graft.Schema, graft.query_schema, graft.described_route, graft.deprecated_route, graft.fault, graft.GraphModule,
 ])
 pub trait Query {}
+
+/// Unresolved routes allow a batch field to belong to a model from another service.
+pub struct GraphModule {
+    pub root: str,
+    pub routes: Vec<QueryRoute>,
+}
+
+pub fn compose(modules: Vec<GraphModule>, move options: QueryOptions) -> Registry fails { SchemaError } {
+    if modules.is_empty() { fail .MissingQuery }
+    let root = modules[0].root
+    let routes: Vec<QueryRoute> = []
+    for part in modules {
+        if part.root != root { fail .InvalidRoute { owner: part.root.clone(), field: "" } }
+        for route in part.routes { routes.push(route.clone()) }
+    }
+    build_query_with(root, routes, move options)?
+}
 
 pub struct QueryRoute {
     pub write: bool = false,
@@ -69,6 +86,10 @@ pub fn query_bind<A: Arguments>(args: std.json.Value) -> Option<A> {
 /// Root fields do not depend on their parent, so every parent gets the same result.
 pub fn query_result<T: QueryOutput>(parents: Vec<std.json.Value>, value: T) -> Vec<Result<std.json.Value, Fault>> {
     Vec.filled<Result<std.json.Value, Fault>>(parents.len(), T.output(value))
+}
+
+pub fn public_failure<E: PublicError>(parents: Vec<std.json.Value>, error: E) -> Vec<Result<std.json.Value, Fault>> {
+    batch_error(parents, public_fault(error))
 }
 
 pub fn batch_error<E: Failure>(parents: Vec<std.json.Value>, error: E) -> Vec<Result<std.json.Value, Fault>> {
@@ -128,16 +149,36 @@ pub fn query_schema(root: str, routes: Vec<QueryRoute>) -> Schema fails { Schema
         index.insert(owner.clone(), types.len())
         types.push(ObjectType { name: owner.clone(), fields: [] })
     }
+    let unions: Vec<UnionType> = []
+    let outputs: Vec<OutputType> = []
     for route in routes {
-        let .Some(model) = route.output.model else { continue }
+        if route.output.members.is_empty() {
+            outputs.push(route.output.clone())
+            continue
+        }
+        let name = route.output.ty.name
+        if origins.lookup(name) is .Some(origin) {
+            if origin != route.output.origin { fail .DuplicateType { name: name.clone() } }
+            continue
+        }
+        origins.insert(name.clone(), route.output.origin.clone())
+        let members: Vec<str> = []
+        for member in route.output.members {
+            members.push(member.ty.name.clone())
+            outputs.push(member.clone())
+        }
+        unions.push(UnionType { name: name.clone(), members })
+    }
+    for output in outputs {
+        let .Some(model) = output.model else { continue }
         if index.contains(model.name) {
-            if origins.lookup(model.name) != .Some(route.output.origin.clone()) {
+            if origins.lookup(model.name) != .Some(output.origin.clone()) {
                 fail .DuplicateType { name: model.name.clone() }
             }
             continue
         }
         index.insert(model.name.clone(), types.len())
-        origins.insert(model.name.clone(), route.output.origin.clone())
+        origins.insert(model.name.clone(), output.origin.clone())
         types.push(model.clone())
     }
     for route in routes {
@@ -147,7 +188,7 @@ pub fn query_schema(root: str, routes: Vec<QueryRoute>) -> Schema fails { Schema
         let .Some(i) = index.lookup(route.owner) else { fail invalid }
         types[i].fields.push(route.field.clone())
     }
-    Schema { query: root.clone(), mutation, subscription, objects: types }
+    Schema { query: root.clone(), mutation, subscription, objects: types, unions }
 }
 
 @budget(max_steps: 1000000)
@@ -185,6 +226,14 @@ priv fn query_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let parents = std.meta.param(mut b, 3)
     let routes: Vec<std.meta.Expr> = []
     let body: std.meta.Expr = quote { $(s.uses[2])($field, $parents) }
+    let selected = std.meta.param(mut b, 4)
+    let fallback = std.meta.trait_call_typed(mut b, s.uses[1], "batch", [], [
+        std.meta.CallArg { convention: .Read, value: owner },
+        std.meta.CallArg { convention: .Read, value: field },
+        std.meta.CallArg { convention: .Read, value: args },
+        std.meta.CallArg { convention: .Read, value: parents },
+        std.meta.CallArg { convention: .Read, value: selected },
+    ])
     let open: std.meta.Expr = quote { $(s.uses[22])($(s.uses[27])("INTERNAL_SERVER_ERROR", "Unknown subscription field")) }
     for op in ops {
         let sig = op.sig
@@ -214,8 +263,8 @@ priv fn query_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         }
         let nested = !write && !stream && source != root
         let first = if nested { 1u64 } else { 0u64 }
-        if !sig.fails.is_empty() && (nested || stream || sig.fails.len() != 1) {
-            return .Refuse { field: sig.name.clone(), reason: "only root queries and mutations support a single fails type implementing Failure; use Result for per-parent failures" }
+        if !sig.fails.is_empty() && (stream || sig.fails.len() != 1) {
+            return .Refuse { field: sig.name.clone(), reason: "only non-stream routes support a single fails type implementing Failure; use Result for per-parent failures" }
         }
         if sig.params.len() < first || sig.params.len() > first + 1 {
             return .Refuse { field: sig.name.clone(), reason: "use optional Arguments after any parent batch and return Result<T, E> with an E: Failure, such as str, for public errors" }
@@ -263,17 +312,15 @@ priv fn query_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
             open = quote { if $owner == $name { $opened } else { $open } }
             continue
         }
-        let result: std.meta.Expr = quote { $(s.uses[5])($parents, $call) }
-        if !sig.fails.is_empty() {
-            result = quote { try { $(s.uses[5])($parents, $call?) } catch { error => $(s.uses[8])($parents, error) } }
-        }
+        let answer = if sig.fails.is_empty() { call } else { quote { $call? } }
+        let result: std.meta.Expr = quote { $(s.uses[5])($parents, $answer) }
         if nested {
             let .Some(key) = std.meta.instance_item(s, sig.params[0].ty, "std.Vec") else {
                 return .Refuse { field: sig.name.clone(), reason: "object fields take Vec<ParentKey> first" }
             }
             let bound: std.meta.Expr = quote { $(s.uses[11])::<$key>($parents) }
             let bad: std.meta.Expr = quote { $(s.uses[8])($parents, $(s.uses[27])("INTERNAL_SERVER_ERROR", "Invalid resolver parent")) }
-            let batch: std.meta.Expr = quote { $(s.uses[12])($keys, $call) }
+            let batch: std.meta.Expr = quote { $(s.uses[12])($keys, $answer) }
             result = bind_match(mut b, s.uses[10], bound, "keys", batch, bad)
         }
         if sig.params.len() > first {
@@ -282,8 +329,14 @@ priv fn query_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
             let bad: std.meta.Expr = quote { $(s.uses[8])($parents, $(s.uses[27])("BAD_USER_INPUT", "Invalid resolver arguments")) }
             result = bind_match(mut b, s.uses[10], bound, "input", result, bad)
         }
+        if !sig.fails.is_empty() {
+            result = quote { try { $result } catch { error => $(s.uses[8])($parents, error) } }
+        }
+        fallback = quote { if $owner == $source && $field == $name { $result } else { $fallback } }
         body = quote { if $owner == $source && $field == $name { $result } else { $body } }
     }
+    let component: std.meta.Expr = quote { $(s.uses[28]) { root: $root, routes: [..$routes] } }
+    let component_ty = std.meta.named_ty(mut b, s.uses[28])
     let schema: std.meta.Expr = quote { $(s.uses[3])($root, [..$routes])? }
     let options = std.meta.param(mut b, 0)
     let configured: std.meta.Expr = quote { $(s.uses[14])($root, [..$routes], move $options)? }
@@ -297,10 +350,20 @@ priv fn query_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let close = std.meta.trait_call_typed(mut b, s.uses[20], "close", [], [std.meta.CallArg { convention: .Read, value: owner }])
     let reg = std.meta.named_ty(mut b, s.uses[0])
     let api = std.meta.named_ty(mut b, s.target)
+    let resolver = std.meta.named_ty(mut b, s.uses[1])
+    let forward = std.meta.trait_call_typed(mut b, s.uses[1], "resolve_type", [], [
+        std.meta.CallArg { convention: .Read, value: owner },
+        std.meta.CallArg { convention: .Read, value: field },
+    ])
     std.meta.items(b, [
+        .Fn { name: "${info.name}.graph_module", params: [], return_type: component_ty, needs: [], overflow: .Default, body: component },
         .Fn { name: "${info.name}.schema", params: [], return_type: reg, needs: [], overflow: .Default, body: schema },
         .Fn { name: "${info.name}.schema_with", params: [option_param], return_type: reg, needs: [], overflow: .Default, body: configured },
         .Fn { name: "${info.name}.schema_parts", params: [], return_type: parts_ty, needs: [], overflow: .Default, body: parts },
+        .Layer { name: "${info.name}.Overlay", params: [], needs: [api, resolver], target: .Some(s.uses[1]), ops: [
+            std.meta.ImplFn { name: "batch", overflow: .Default, body: fallback },
+            std.meta.ImplFn { name: "resolve_type", overflow: .Default, body: forward },
+        ] },
         .Layer { name: "${info.name}.Routes", params: [], needs: [api], target: .Some(s.uses[1]), ops: [
             std.meta.ImplFn { name: "batch", overflow: .Default, body },
         ] },

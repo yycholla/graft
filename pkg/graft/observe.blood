@@ -37,7 +37,7 @@ pub struct ErrorCount {
 
 /// One call of `Resolver.batch`. All times are in nanoseconds of `Observer.now`.
 /// The fields below this one are not part of its duration.
-@derive(Eq)
+@derive(Eq, std.Json)
 pub struct BatchReport {
     /// Names from the schema, never aliases.
     pub owner: str,
@@ -319,4 +319,41 @@ priv fn keep_slowest(mut all: Vec<BatchReport>, report: BatchReport) {
         i -= 1
     }
     all.truncate(SLOWEST)
+}
+
+@derive(std.Json)
+pub struct Explanation {
+    pub fields: Vec<str>,
+    /// One unit per planned selection, before list fan-out.
+    pub cost: u64,
+    pub denied: Option<str>,
+}
+
+/// Development only. Discloses the first refused schema coordinate. Never
+/// executes a resolver, even for a mutation.
+pub fn Registry.explain(r: Registry, source: str, operation: Option<str>, variables: str) -> Explanation needs { Access } fails { QueryError } {
+    let plan = resolve_plan(r, source, operation, variables, false)?
+    let fields: Vec<str> = []
+    for i in 1..plan.fields.len() {
+        let f = plan.fields[i]
+        fields.push("${f.owner}.${f.name}")
+    }
+    Explanation { cost: fields.len(), fields, denied: refusal_field(plan.fields) }
+}
+
+pub struct ObservedResponse {
+    pub response: str,
+    pub batches: Vec<BatchReport>,
+}
+
+/// Executes once, keeping resolver batch sizes separate from the response.
+pub fn Registry.observe(r: Registry, source: str, operation: Option<str>, variables: str) -> ObservedResponse needs { Access, Resolver } fails { QueryError } {
+    let plan = begin_request(r, source, operation, variables)?
+    let work = start_work(r, plan)
+    work.observe = true
+    let response = end_operation(try {
+        authorize(plan.fields)?
+        complete_operation(r, plan, std.json.object().finish(), mut work)?
+    })?
+    ObservedResponse { response, batches: work.batches }
 }

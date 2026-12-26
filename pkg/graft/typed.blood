@@ -101,6 +101,16 @@ pub fn read_json_argument<T: std.Json>(args: std.json.Value, name: str) -> T fai
     item
 }
 
+/// Read a patch from the containing object before missing and null collapse.
+pub fn read_patch<T: ArgumentValue>(args: std.json.Value, name: str) -> std.FieldPatch<T> fails { QueryError } {
+    patch_argument<T>(args, name)?
+}
+
+/// Numeric custom scalars use their JSON decoder after scalar coercion.
+pub fn read_json_patch<T: std.Json>(args: std.json.Value, name: str) -> std.FieldPatch<T> fails { QueryError } {
+    patch_json_argument<T>(args, name)?
+}
+
 pub fn Field.with_args<A: Arguments>(field: Field) -> Field {
     let result = field.clone()
     for arg in A.arguments() { result.args.push(arg.clone()) }

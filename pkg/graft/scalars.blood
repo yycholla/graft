@@ -1,0 +1,71 @@
+namespace graft
+
+impl ArgumentValue for std.Uuid {
+    fn read(value: std.json.Value) -> Option<std.Uuid> { try std.Uuid.parse(enum_name(value)) }
+}
+
+impl ArgumentValue for std.time.Timestamp {
+    fn read(value: std.json.Value) -> Option<std.time.Timestamp> { try std.time.parse_rfc3339(enum_name(value)) }
+}
+
+impl QueryOutput for std.Uuid {
+    fn output_type() -> OutputType { scalar_output("UUID") }
+    fn output(value: std.Uuid) -> Result<std.json.Value, Fault> { .Ok(string_value(value.text())) }
+}
+
+impl QueryOutput for std.time.Timestamp {
+    fn output_type() -> OutputType { scalar_output("Timestamp") }
+    fn output(value: std.time.Timestamp) -> Result<std.json.Value, Fault> { .Ok(string_value(std.time.format_rfc3339(value))) }
+}
+
+priv fn uuid_value(value: std.json.Value) -> Option<std.json.Value> from {} {
+    let .Some(id) = std.Uuid.read(value) else { return .None }
+    .Some(string_value(id.text()))
+}
+
+priv fn timestamp_value(value: std.json.Value) -> Option<std.json.Value> from {} {
+    let .Some(t) = std.time.Timestamp.read(value) else { return .None }
+    .Some(string_value(std.time.format_rfc3339(t)))
+}
+
+pub fn ScalarCodec.uuid() -> ScalarCodec {
+    ScalarCodec { name: "UUID", parse: uuid_value, serialize: uuid_value }
+}
+
+pub fn ScalarCodec.timestamp() -> ScalarCodec {
+    ScalarCodec { name: "Timestamp", parse: timestamp_value, serialize: timestamp_value }
+}
+
+// Plain decimal strings preserve scale and precision, including trailing zeros.
+priv fn decimal_value(value: std.json.Value) -> Option<std.json.Value> from {} {
+    let text = enum_name(value)
+    let point = false
+    let digits = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if i == 0 && c == '-' { continue }
+        if c == '.' && digits && !point {
+            point = true
+            digits = false
+        } else if std.text.is_ascii_digit(c) { digits = true } else { return .None }
+    }
+    if digits { .Some(value.clone()) } else { .None }
+}
+
+pub fn ScalarCodec.decimal() -> ScalarCodec {
+    ScalarCodec { name: "Decimal", parse: decimal_value, serialize: decimal_value }
+}
+
+pub fn scalar_property<T: QueryOutput>(value: T) -> std.json.Value {
+    match T.output(value) {
+        .Ok(item) => item.clone(),
+        .Err(message) => failed(message),
+    }
+}
+
+pub fn scalar_text<T: QueryOutput>(value: T) -> str {
+    match T.output(value) {
+        .Ok(item) => std.json.encode(item),
+        .Err(_) => "null",
+    }
+}

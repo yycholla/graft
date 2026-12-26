@@ -9,7 +9,96 @@ priv layer Greetings: Greeting {
     fn hello() -> str { "Hi" }
 }
 
+@derive(Union)
+priv enum Hit { Label { value: Label }, Profile { value: Profile } }
+
+@derive(OneOf)
+priv enum Choice { Name { value: str }, Index { value: i32 } }
+
+@derive(Arguments)
+priv struct Choices { pub by: Choice }
+
+@derive(Failure)
+priv enum CatalogError { Missing { private_id: str } }
+
+impl PublicError for CatalogError {
+    fn public_message(error: CatalogError) -> str { "Unavailable" }
+}
+
+@derive(Query)
+priv service CatalogService {
+    fn search() -> Vec<Hit>
+    fn lookup() -> Option<str> fails { CatalogError }
+}
+
+priv layer CatalogMemory: CatalogService {
+    fn search() -> Vec<Hit> { [Hit.Label(Label { name: "A", secret: "token" })] }
+    fn lookup() -> Option<str> fails { CatalogError } { fail .Missing { private_id: "secret" } }
+}
+
+priv service SpanCount {
+    fn count() -> u64
+}
+
+priv layer TestTrace: Tracer, SpanCount {
+    let spans: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn begin(category: str, name: str, size: u64) { let _ = spans.fetch_add(1, .Relaxed) }
+    fn end(failed: bool) { let _ = spans.fetch_add(1, .Relaxed) }
+    fn count() -> u64 { spans.load(.Relaxed) }
+}
+
+priv layer TestExporter: graft.otel.Exporter, SpanCount {
+    let emitted: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let ids: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1)
+    fn count() -> u64 { emitted.load(.Relaxed) }
+    fn now_ns() -> u64 { 100 }
+    fn span_id() -> str { "000000000000000${ids.fetch_add(1, .Relaxed)}" }
+    fn emit(span: graft.otel.Span) {
+        let i = emitted.fetch_add(1, .Relaxed)
+        assert span.traceId == "1234567890abcdef1234567890abcdef"
+        if i == 0 {
+            assert span.parentSpanId == "0000000000000001"
+            assert span.name == "graphql.batch Query.hello"
+        } else { assert span.parentSpanId == "1122334455667788" }
+        assert !std.json.encode(span).contains("Hi")
+    }
+}
+
+priv layer Calendar: Seasons {
+    fn current() -> Season { .SPRING }
+    fn past() -> Option<Vec<Option<Season>>> { .None }
+}
+
 test "derived query routes" {
+    assert Choice.input_type().one_of && Choices.arguments()[0].ty.sdl() == "Choice!"
+    let choice = Choices.bind(std.json.decode<std.json.Value>(r#"{"by":{"Index":3}}"#)?)?
+    assert choice.by is .Index(3)
+    assert Choice.read(std.json.decode<std.json.Value>(r#"{"Index":3,"Name":"A"}"#)?).is_none()
+    let hit = Hit.Label(Label { name: "ok", secret: "private" })
+    assert Hit.output(hit) is .Ok(row) && row.get("__typename")? == string_value("Label") && !has_member(row, "secret")
+    let parts = query_schema("Query", [query_route<Hit>("Query", "search", [])])?
+    assert parts.unions[0].members == ["Label", "Profile"]
+
+    provide { CatalogMemory, CatalogService.Routes, Unrestricted } {
+        let catalog = CatalogService.schema_with(QueryOptions { codecs: [ScalarCodec.uuid()] })?
+        let reply = catalog.execute("{search {__typename ... on Label {name}} lookup}", "{}")?
+        assert reply.contains(r#"{"__typename":"Label","name":"A"}"#)
+        assert reply.contains("Unavailable") && !reply.contains("secret")
+    }
+    let graph = compose([Greeting.graph_module(), Seasons.graph_module()], QueryOptions {})?
+    provide { Greetings, Greeting.Routes, Calendar, Seasons.Overlay, Unrestricted, TestTrace } {
+        let result = graph.execute_traced("{hello current}", .None, "{}")?
+        assert result == r#"{"data":{"hello":"Hi","current":"SPRING"}}"#
+        assert SpanCount.count() == 6
+        assert (try graph.execute_traced("{bad}", .None, "{}")).is_err()
+        assert SpanCount.count() == 8
+    }
+    provide { Greetings, Greeting.Routes, Calendar, Seasons.Overlay, Unrestricted, TestExporter,
+        graft.otel.Request("1234567890abcdef1234567890abcdef", "1122334455667788", 2) } {
+        let _ = graph.execute_traced("{hello current}", .None, "{}")?
+        assert SpanCount.count() == 2
+    }
+    assert (try compose([Greeting.graph_module(), Greeting.graph_module()], QueryOptions {})) is .Err(.DuplicateField { .. })
     let r = Greeting.schema()?
     provide { Unrestricted, Greetings, Greeting.Routes } {
         assert r.execute("{hello}", "{}")? == r#"{"data":{"hello":"Hi"}}"#
@@ -130,6 +219,26 @@ priv layer NeverGreeting: Greeting {
 }
 
 test "generated resolver respects field authorization and directive exclusion" {
+    provide { CatalogMemory, CatalogService.Routes, Unrestricted } {
+        let catalog = CatalogService.schema_with(QueryOptions { codecs: [ScalarCodec.uuid()] })?
+        let reply = catalog.execute("{search {__typename ... on Label {name}} lookup}", "{}")?
+        assert reply.contains(r#"{"__typename":"Label","name":"A"}"#)
+        assert reply.contains("Unavailable") && !reply.contains("secret")
+    }
+    let graph = compose([Greeting.graph_module(), Seasons.graph_module()], QueryOptions {})?
+    provide { Greetings, Greeting.Routes, Calendar, Seasons.Overlay, Unrestricted, TestTrace } {
+        let result = graph.execute_traced("{hello current}", .None, "{}")?
+        assert result == r#"{"data":{"hello":"Hi","current":"SPRING"}}"#
+        assert SpanCount.count() == 6
+        assert (try graph.execute_traced("{bad}", .None, "{}")).is_err()
+        assert SpanCount.count() == 8
+    }
+    provide { Greetings, Greeting.Routes, Calendar, Seasons.Overlay, Unrestricted, TestExporter,
+        graft.otel.Request("1234567890abcdef1234567890abcdef", "1122334455667788", 2) } {
+        let _ = graph.execute_traced("{hello current}", .None, "{}")?
+        assert SpanCount.count() == 2
+    }
+    assert (try compose([Greeting.graph_module(), Greeting.graph_module()], QueryOptions {})) is .Err(.DuplicateField { .. })
     let r = Greeting.schema()?
     provide { DirectoryAccess("Ada"), NeverGreeting, Greeting.Routes } {
         assert (try r.execute("{alias:hello}", "{}")) is .Err(.Forbidden)

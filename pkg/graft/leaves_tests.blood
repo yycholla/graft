@@ -3,7 +3,30 @@ namespace graft
 @derive(Copy, Enum, std.Json)
 pub enum Season { SPRING, SUMMER }
 
+@derive(Copy, Arguments, Object)
+priv struct Appointment {
+    @Object(scalar: "UUID") @Arguments(scalar: "UUID") pub id: std.Uuid,
+    @Object(scalar: "Timestamp") @Arguments(scalar: "Timestamp") pub at: std.time.Timestamp,
+}
+
+priv fn test_codec(codec: ScalarCodec, value: std.json.Value, output: bool) -> Option<std.json.Value> {
+    run_codec(Scalar {
+        convert: .Custom { parse: codec.parse, serialize: codec.serialize },
+        specified_by_url: codec.specified_by_url.clone(), description: codec.description.clone(),
+    }, value, output)
+}
+
 test "derived enum and string codec" {
+    let args = Appointment.bind(std.json.decode<std.json.Value>(r#"{"id":"00000000-0000-0000-0000-000000000000","at":"2025-01-01T00:00:00Z"}"#)?)?
+    assert args.id == std.Uuid.nil()
+    assert Appointment.project(args).get("id")? == string_value(args.id.text())
+    assert Appointment.scalar_json(args)[1] == r#""2025-01-01T00:00:00Z""#
+    assert test_codec(ScalarCodec.uuid(), string_value("bad"), false).is_none()
+    assert test_codec(ScalarCodec.timestamp(), string_value("bad"), false).is_none()
+    let money = string_value("9007199254740993.0100")
+    assert test_codec(ScalarCodec.decimal(), money, true) == .Some(money)
+    assert test_codec(ScalarCodec.decimal(), int_value(1), false).is_none()
+
     assert Season.enum_type().values == ["SPRING", "SUMMER"]
     assert std.json.encode(Season.SPRING) == r#""SPRING""#
     let codec = ScalarCodec.string("Day")

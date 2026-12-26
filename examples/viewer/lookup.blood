@@ -1,0 +1,37 @@
+namespace viewer
+
+@derive(std.Json)
+pub struct Op_Lookup_Selection1 {
+    @std.Json(rename: "name") pub f_name: str,
+}
+
+@derive(std.Json)
+pub struct Op_Lookup_Data {
+    @std.Json(rename: "person") pub f_person: Option<Op_Lookup_Selection1>,
+}
+
+@derive(std.Json)
+pub struct Op_Lookup_Variables {
+    @std.Json(rename: "id") pub f_id: str,
+}
+
+@derive(std.Json)
+pub struct Op_Lookup_Response {
+    pub data: Option<Op_Lookup_Data> = .None,
+    pub errors: Vec<std.json.Value> = [],
+}
+
+pub fn Op_Lookup_Variables.request(v: Op_Lookup_Variables) -> str {
+    let query = r#""query Lookup($id: ID!) { person(id:$id){name} }\n""#
+    "{\"operationName\":\"Lookup\",\"query\":$query,\"variables\":${std.json.encode(v)}}"
+}
+
+pub fn Op_Lookup_Variables.send(v: Op_Lookup_Variables, transport: str -> Result<str, str>) -> Result<Op_Lookup_Response, str> {
+    match transport(v.request()) {
+        .Err(message) => .Err(message.clone()),
+        .Ok(body) => match try std.json.decode<Op_Lookup_Response>(body) {
+            .Ok(reply) => .Ok(reply.clone()),
+            .Err(_) => .Err("Invalid GraphQL response"),
+        },
+    }
+}

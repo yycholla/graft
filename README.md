@@ -69,6 +69,10 @@ The [documentation](docs/README.md) has how-to guides for single tasks, and deep
 | See everything together | [Run the notes server](docs/how-to/run-the-notes-server.md) |
 | Understand the engine | [How a request runs](docs/deep-dives/how-a-request-runs.md) |
 
+## Development tools
+
+Run `./graft dev` for the local subscription Explorer or `./graft lookup 7` for the typed example client. The [development guide](dev/README.md) covers offline operation generation, schema comparison, module composition, patch mutations, policy checks and tracing. The driver defaults to the [viewer service](examples/viewer/main.blood). Python 3 runs the CLI and local HTTP server. GraphQL parsing, validation and execution run in Blood.
+
 ## Status
 
 Versions before 1.0 can change the API at any time. **Blood 0.0.22's PostgreSQL authentication and TLS stack is pre-alpha and unaudited. Do not use it in production.**

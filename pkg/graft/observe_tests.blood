@@ -95,6 +95,12 @@ test "introspection runs no resolver and a wrong batch size counts for every par
         assert Reports.text() == "start\nquery [] complete batches=0 statements=0\n"
         let _ = r.execute("{ lost }", "{}")?
         assert Reports.text() == "start\nQuery.lost parents=1 errors=1 took=1\nquery [] partial batches=1 statements=0 INTERNAL_SERVER_ERROR=1\n"
+
+        // Development observation also reports the operation and the failed batch once.
+        let report = r.observe("query Preview { alias: lost }", .None, "{}")?
+        assert report.response.contains(INTERNAL)
+        assert report.batches.len() == 1 && report.batches[0].field == "lost"
+        assert Reports.text() == "start\nQuery.lost parents=1 errors=1 took=1\nquery [Preview] partial batches=1 statements=0 INTERNAL_SERVER_ERROR=1\n"
     }
 }
 

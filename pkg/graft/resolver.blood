@@ -94,6 +94,8 @@ priv struct Step {
 }
 
 priv struct Work {
+    priv observe: bool = false,
+    priv batches: Vec<BatchReport> = [],
     priv atomic: bool = false,
     priv strict_access: bool = false,
     // Only mutation operations run their root fields one after another.
@@ -422,6 +424,7 @@ priv fn may_read(owner: str, name: str, parent: std.json.Value, mut work: Work) 
 
 priv fn run_batch(r: Registry, owner: str, name: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>, mut work: Work) -> Vec<Result<std.json.Value, Fault>> needs { Resolver } {
     if owner.starts_with("__") || name.starts_with("__") { return meta_batch(r, owner, name, args, parents, mut work) }
+    if work.observe { work.batches.push(BatchReport { owner: owner.clone(), field: name.clone(), parents: parents.len() }) }
     Resolver.batch(owner, name, args, parents, selected)
 }
 

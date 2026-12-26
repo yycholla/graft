@@ -1,0 +1,43 @@
+namespace graphed
+
+/// Install outside transaction middleware, before constructing resolver
+/// layers, so database calls share the request's active resolver span.
+pub layer TracedDb: sql.Db needs { sql.Db, graft.Tracer } {
+    fn dialect() -> sql.Dialect { sql.Db.dialect() }
+
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        graft.Tracer.begin("db", "statement", 1)
+        match try sql.Db.run(tx, kind, s, params, stmt_id) {
+            .Ok(out) => {
+                graft.Tracer.end(false)
+                out.clone()
+            },
+            .Err(problem) => {
+                graft.Tracer.end(true)
+                fail problem
+            },
+        }
+    }
+
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        graft.Tracer.begin("db", "batch", ops.len())
+        match try sql.Db.run_batch(tx, ops) {
+            .Ok(out) => {
+                graft.Tracer.end(false)
+                out.clone()
+            },
+            .Err(problem) => {
+                graft.Tracer.end(true)
+                fail problem
+            },
+        }
+    }
+
+    fn exec_script(s: str) fails { sql.Error } { sql.Db.exec_script(s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { sql.Db.begin(mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { sql.Db.commit(tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { sql.Db.rollback(tx_id)? }
+    fn run_savepoint(tx_id: u64, op: sql.SavepointOp, seq: u64) fails { sql.Error } {
+        sql.Db.run_savepoint(tx_id, op, seq)?
+    }
+}

@@ -16,15 +16,20 @@ pub layer Unrestricted: Access {
 }
 
 priv fn authorize(fields: Vec<Selection>) needs { Access } fails { QueryError } {
+    if refusal_field(fields).is_some() { fail .Forbidden }
+}
+
+priv fn refusal_field(fields: Vec<Selection>) -> Option<str> needs { Access } {
     for i in 1..fields.len() {
         let f = fields[i]
-        if f.args != .Null && !Access.select_field(f.owner, f.name, f.args) { fail .Forbidden }
+        if f.args != .Null && !Access.select_field(f.owner, f.name, f.args) { return .Some("${f.owner}.${f.name}") }
         for concrete in f.on_types {
             if concrete == f.owner { continue }
             let args = arguments_of(f, concrete)
-            if args != .Null && !Access.select_field(concrete, f.name, args) { fail .Forbidden }
+            if args != .Null && !Access.select_field(concrete, f.name, args) { return .Some("$concrete.${f.name}") }
         }
     }
+    .None
 }
 
 /// Validate, coerce and authorize selections for a custom executor.

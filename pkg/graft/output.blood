@@ -12,6 +12,7 @@ pub struct OutputType {
     pub variants: Vec<str> = [],
     /// The enum behind `variants`, with its documentation.
     pub enum_type: Option<EnumType> = .None,
+    pub members: Vec<OutputType> = [],
     pub origin: str = "",
 }
 
@@ -84,6 +85,26 @@ impl<T: QueryOutput> QueryOutput for Vec<T> {
         }
         .Ok(.List { items })
     }
+}
+
+/// Only this mapping crosses the resolver boundary into a client response.
+pub trait PublicError {
+    fn public_message(error: Self) -> str
+}
+
+impl PublicError for str {
+    fn public_message(error: str) -> str { error.clone() }
+}
+
+pub fn public_fault<E: PublicError>(error: E) -> Fault {
+    fault(APPLICATION_ERROR, E.public_message(error))
+}
+
+pub fn derive_failure(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let b = std.meta.builder(s)
+    let error = std.meta.param(mut b, 0)
+    let body: std.meta.Expr = quote { $(s.uses[0])($error) }
+    std.meta.emit(b, [std.meta.ImplFn { name: "fault", overflow: .Default, body }])
 }
 
 impl<T: QueryOutput, E: Failure> QueryOutput for Result<T, E> {

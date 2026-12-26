@@ -42,6 +42,11 @@ test "field policy partitions batches and compacts list paths per request" {
     provide { DirectoryAccess("Ada"), DirectoryData } {
         assert r.execute(q, "{}")? == r#"{"data":{"team":[{"name":"Ada","info":"A"},{"name":"Lin","info":null}]},"errors":[{"message":"Forbidden","locations":[{"line":1,"column":22}],"path":["team",1,"info"],"extensions":{"code":"FORBIDDEN"}}]}"#
         assert (try r.execute("{ people { name leak:salary } }", "{}")).is_err()
+        let report = r.explain("{ people { leak:salary } }", .None, "{}")?
+        assert report.denied == .Some("Person.salary") && report.cost == 2
+        let observed = r.observe(q, .None, "{}")?
+        assert observed.batches.len() == 3 && observed.batches[2].parents == 1
+        assert observed.response == r.execute(q, "{}")?
         let operations = "query Names { people { name } } query Pay { people { salary } }"
         assert r.execute_operation(operations, .Some("Names"), "{}")? == r#"{"data":{"people":[{"name":"Ada"},{"name":"Lin"}]}}"#
         assert (try r.execute_operation(operations, .Some("Pay"), "{}")) is .Err(.Forbidden)

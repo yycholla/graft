@@ -1,0 +1,103 @@
+namespace graft
+
+@deriver(graft.derive_union, outputs: ["impl graft.QueryOutput for {T}"], uses: [
+    graft.QueryOutput, graft.union_output, graft.tagged_row, graft.model_output,
+])
+pub trait Union {}
+
+pub fn tagged_row<T: Object>(row: T) -> Result<std.json.Value, Fault> {
+    let .Object { keys, values } = T.project(row) else { return .Err(internal("Invalid union member")) }
+    let out = std.json.object()
+    out.push("__typename", string_value(T.description().name))
+    for i in 0..keys.len() { out.push(keys.get(i), values.get(i)) }
+    .Ok(out.finish())
+}
+
+pub fn union_output(name: str, origin: str, move members: Vec<OutputType>) -> OutputType {
+    OutputType { ty: TypeRef { name: name.clone(), required: true }, origin: origin.clone(), members }
+}
+
+pub fn derive_union(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let info = std.meta.def_info(s, s.target)
+    let .Enum { linear: false, variants } = info.shape else { return .Refuse { field: "", reason: "expected an enum" } }
+    let b = std.meta.builder(s)
+    let members: Vec<std.meta.Expr> = []
+    let arms: Vec<std.meta.MatchArm> = []
+    for v in variants {
+        if v.private || v.fields.len() != 1 { return .Refuse { field: v.name.clone(), reason: "expected one object" } }
+        let ty = v.fields[0].ty
+        let .Named { def, .. } = s.types[ty.id] else { return .Refuse { field: v.name.clone(), reason: "expected an object" } }
+        let path = std.meta.def_info(s, def).path
+        members.push(quote { $(s.uses[3])::<$ty>($path) })
+        let pat = std.meta.bind_pat(mut b, "row")
+        let pattern = std.meta.push_pat(mut b, .Variant { ty: s.target, variant: v.name.clone(), fields: [std.meta.PatField { name: v.fields[0].name.clone(), pat }] })
+        let row = std.meta.local(mut b, "row")
+        let body: std.meta.Expr = quote { $(s.uses[2])($row) }
+        arms.push(std.meta.arm(mut b, pattern, body))
+    }
+    let value = std.meta.param(mut b, 0)
+    let output = std.meta.push_expr(mut b, .Match { scrutinee: value, arms })
+    let spec: std.meta.Expr = quote { $(s.uses[1])($(info.name), $(info.path), [..$members]) }
+    let model = std.meta.named_ty(mut b, s.target)
+    std.meta.items(b, [.Impl { trait_def: s.uses[0], self_type: model, fns: [
+        std.meta.ImplFn { name: "output_type", overflow: .Default, body: spec },
+        std.meta.ImplFn { name: "output", overflow: .Default, body: output },
+    ] }])
+}
+
+@deriver(graft.derive_one_of, outputs: ["impl graft.InputType for {T}", "impl graft.ArgumentValue for {T}"], uses: [
+    graft.InputType, graft.ArgumentValue, graft.describe_input_field, graft.describe_input, graft.documented_input_type,
+    graft.one_of_key, graft.one_of_value, std.Option, graft.nested_input,
+])
+pub trait OneOf {}
+
+pub fn one_of_key(row: std.json.Value) -> str {
+    if row is .Object { keys, values } && keys.len() == 1 && values.get(0) != .Null { return keys.get(0).clone() }
+    ""
+}
+
+pub fn one_of_value<T: ArgumentValue>(row: std.json.Value, name: str) -> Option<T> {
+    T.read(row.get(name) ?? .Null)
+}
+
+pub fn derive_one_of(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let info = std.meta.def_info(s, s.target)
+    let .Enum { linear: false, variants } = info.shape else { return .Refuse { field: "", reason: "expected an enum" } }
+    let b = std.meta.builder(s)
+    let specs: Vec<std.meta.Expr> = []
+    let arms: Vec<std.meta.MatchArm> = []
+    let value = std.meta.param(mut b, 0)
+    let option = s.uses[7]
+    let none = std.meta.enum_unit(mut b, option, "None")
+    for v in variants {
+        if v.private || v.fields.len() != 1 { return .Refuse { field: v.name.clone(), reason: "expected one payload" } }
+        let ty = v.fields[0].ty
+        let scalar = match s.types[ty.id] {
+            .Str => "String",
+            .Bool => "Boolean",
+            .Scalar { kind: .I32 } => "Int",
+            .Scalar { kind: .F64 } => "Float",
+            .Named { .. } => "",
+            _ => return .Refuse { field: v.name.clone(), reason: "expected a scalar or input object" },
+        }
+        if scalar == "" { specs.push(quote { $(s.uses[8])::<$ty>($(v.name), false) }) }
+        else { specs.push(quote { $(s.uses[2])($(v.name), $scalar, false) }) }
+        let item = std.meta.local(mut b, "item")
+        let init = std.meta.push_expr(mut b, .EnumInit { ty: s.target, type_args: [], variant: v.name.clone(), fields: [std.meta.FieldInit { name: v.fields[0].name.clone(), value: item }] })
+        let success: std.meta.Expr = quote { $option.Some($init) }
+        let bound: std.meta.Expr = quote { $(s.uses[6])::<$ty>($value, $(v.name)) }
+        let result = bind_match(mut b, option, bound, "item", success, none)
+        let pat = std.meta.str_pat(mut b, v.name)
+        arms.push(std.meta.arm(mut b, pat, result))
+    }
+    let other = std.meta.wild_pat(mut b)
+    arms.push(std.meta.arm(mut b, other, none))
+    let key: std.meta.Expr = quote { $(s.uses[5])($value) }
+    let read = std.meta.push_expr(mut b, .Match { scrutinee: key, arms })
+    let spec: std.meta.Expr = quote { $(s.uses[4])($(s.uses[3])($(info.name), [..$specs]), "", true) }
+    let model = std.meta.named_ty(mut b, s.target)
+    std.meta.items(b, [
+        .Impl { trait_def: s.uses[0], self_type: model, fns: [std.meta.ImplFn { name: "input_type", overflow: .Default, body: spec }] },
+        .Impl { trait_def: s.uses[1], self_type: model, fns: [std.meta.ImplFn { name: "read", overflow: .Default, body: read }] },
+    ])
+}

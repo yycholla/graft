@@ -1,0 +1,29 @@
+namespace viewer.dev
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let bytes = std.sys.Stdio.read_all_bytes(2097152) catch { _ => {
+        std.sys.Stdio.eprintln("Invalid development request or I/O error")
+        return 1
+    } }
+    let source = bytes.to_str() catch { _ => {
+        std.sys.Stdio.eprintln("Invalid development request or I/O error")
+        return 1
+    } }
+    let command = std.json.decode<viewer.Command>(source) catch { _ => {
+        std.sys.Stdio.eprintln("Invalid development request or I/O error")
+        return 1
+    } }
+    match try viewer.run_command(command) {
+        .Ok(result) => {
+            std.sys.Stdio.write_out(result) catch { _ => {
+        std.sys.Stdio.eprintln("Invalid development request or I/O error")
+        return 1
+    } }
+            0
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e.message())
+            1
+        },
+    }
+}

@@ -19,7 +19,22 @@ priv struct ListArgs {
     pub items: Option<Vec<Option<i32>>>,
 }
 
+@derive(Arguments, InputType)
+priv struct ListPatch {
+    @InputType(expose: true) pub items: std.FieldPatch<Vec<Option<i32>>>,
+    @InputType(expose: true) pub active: std.FieldPatch<bool> = .Set(true),
+}
+
 test "typed arguments preserve list and element nullability" {
+    assert ListPatch.arguments()[0].ty.sdl() == "[Int]"
+    assert ListPatch.input_type().fields[0].ty.sdl() == "[Int]"
+    let values = std.json.decode<std.json.Value>(r#"{"items":[3,null]}"#)?
+    let patch = ListPatch.bind(values)?
+    assert patch.items == .Set([.Some(3), .None]) && patch.active == .Unchanged
+    let clear = std.json.decode<std.json.Value>(r#"{"active":false,"items":null}"#)?
+    assert ListPatch.read(clear) is .Some(p) && p.items == .Clear && p.active == .Set(false)
+    assert (try ListPatch.bind(std.json.decode<std.json.Value>(r#"{"items":[true]}"#)?)) is .Err(.InvalidInput { name: "items" })
+
     assert ListArgs.arguments()[0].ty.sdl() == "[Int]"
     let args = ListArgs.bind(std.json.decode<std.json.Value>(r#"{"items":[3,null]}"#)?)?
     assert args.items == .Some([.Some(3), .None])

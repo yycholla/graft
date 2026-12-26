@@ -53,6 +53,8 @@ pub fn fault(code: str, message: str) -> Fault { Fault { code: code.clone(), mes
 
 /// An error type that resolvers can return. Implement it for an enum to keep
 /// the errors of a service typed until they reach the response.
+/// Derive this trait for a PublicError to use APPLICATION_ERROR.
+@deriver(graft.derive_failure, uses: [graft.public_fault])
 pub trait Failure {
     fn fault(error: Self) -> Fault
 }

@@ -277,7 +277,7 @@ priv fn valid_join(spec: PgGraphAttrs) -> bool {
     path.len() == 2 && pg_ident(path[0]) && pg_ident(path[1]) && pg_ident(spec.via) && pg_ident(spec.target)
 }
 
-priv fn graph_root(route: PgRoute, routes: Vec<PgRoute>, mut types: Vec<graft.ObjectType>, mut inputs: Vec<graft.InputObject>) -> graft.Field {
+priv fn graph_root(route: PgRoute, routes: Vec<PgRoute>, mut types: Vec<graft.ObjectType>, mut walk: FilterWalk, mut inputs: Vec<graft.InputObject>) -> graft.Field {
     let spec = route.spec
     let items = graft.TypeRef { name: route.model.name.clone(), required: true }.list(true)
     let ty = if spec.page != "" { page_type(route, mut types) } else { items }
@@ -289,7 +289,7 @@ priv fn graph_root(route: PgRoute, routes: Vec<PgRoute>, mut types: Vec<graft.Ob
         ] })
         field.args.push(graft.Input { name: "filter", ty: graft.TypeRef { name } })
     }
-    arrange_args(route, routes, mut field, mut inputs)
+    arrange_args(route, routes, mut field, mut walk, mut inputs)
     field
 }
 
@@ -304,6 +304,7 @@ pub fn register_graph_with_root(query: str, routes: Vec<PgRoute>) -> graft.Regis
 pub fn register_graph_with_leaves(query: str, routes: Vec<PgRoute>, move codecs: Vec<graft.ScalarCodec>, enums: Vec<graft.EnumType>) -> graft.Registry fails { graft.SchemaError } {
     let types: Vec<graft.ObjectType> = []
     let inputs: Vec<graft.InputObject> = []
+    let walk = filter_walk(routes)
     let strings: Vec<str> = []
     let inferred: Set<str> = Set.new()
     let root = graft.ObjectType { name: query.clone(), fields: [] }
@@ -320,7 +321,7 @@ pub fn register_graph_with_leaves(query: str, routes: Vec<PgRoute>, move codecs:
         }
         if spec.write != "" {
             if spec.owner != spec.mutation || (writes.name != "" && writes.name != spec.mutation) { fail .InvalidMutationRoot }
-            let field: Option<graft.Field> = if write_action(spec.write) is .Some(action) { write_field(route, action, mut inputs) } else { broad_field(route, routes, mut types, mut inputs) }
+            let field: Option<graft.Field> = if write_action(spec.write) is .Some(action) { write_field(route, action, mut inputs) } else { broad_field(route, routes, mut types, mut walk, mut inputs) }
             let .Some(field) = field else {
                 fail .InvalidRoute { owner: spec.owner.clone(), field: spec.name.clone() }
             }
@@ -339,8 +340,8 @@ pub fn register_graph_with_leaves(query: str, routes: Vec<PgRoute>, move codecs:
             }
             if !known { types.push(move change) }
         } else if spec.aggregate && spec.owner == spec.query {
-            root.fields.push(aggregate_field(route, routes, mut types, mut inputs))
-        } else if spec.owner == spec.query { root.fields.push(graph_root(route, routes, mut types, mut inputs)) }
+            root.fields.push(aggregate_field(route, routes, mut types, mut walk, mut inputs))
+        } else if spec.owner == spec.query { root.fields.push(graph_root(route, routes, mut types, mut walk, mut inputs)) }
         let model = route.model
         if models.lookup(model.name) is .Some(prev) {
             if routes[prev].model_path != route.model_path {
@@ -383,7 +384,7 @@ pub fn register_graph_with_leaves(query: str, routes: Vec<PgRoute>, move codecs:
             let spec = route.spec
             if spec.owner != name || spec.write != "" || spec.watch { continue }
             if spec.aggregate {
-                obj.fields.push(aggregate_field(route, routes, mut types, mut inputs))
+                obj.fields.push(aggregate_field(route, routes, mut types, mut walk, mut inputs))
                 continue
             }
             let ty = graft.TypeRef { name: route.model.name.clone(), required: spec.many || spec.required }
@@ -392,7 +393,7 @@ pub fn register_graph_with_leaves(query: str, routes: Vec<PgRoute>, move codecs:
             if spec.many {
                 if spec.page != "" { edge.ty = page_type(route, mut types) }
                 edge.args = page_args(spec.cursors)
-                arrange_args(route, routes, mut edge, mut inputs)
+                arrange_args(route, routes, mut edge, mut walk, mut inputs)
             }
             obj.fields.push(move edge)
         }

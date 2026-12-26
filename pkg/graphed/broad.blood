@@ -76,7 +76,7 @@ priv fn batch_type(model: str, mut types: Vec<graft.ObjectType>) -> graft.TypeRe
     graft.TypeRef { name }
 }
 
-priv fn broad_field(route: PgRoute, routes: Vec<PgRoute>, mut types: Vec<graft.ObjectType>, mut inputs: Vec<graft.InputObject>) -> Option<graft.Field> {
+priv fn broad_field(route: PgRoute, routes: Vec<PgRoute>, mut types: Vec<graft.ObjectType>, mut walk: FilterWalk, mut inputs: Vec<graft.InputObject>) -> Option<graft.Field> {
     let .Some(kind) = broad_write(route.spec.write) else { return .None }
     let model = route.model.name
     let args: Vec<graft.Input> = []
@@ -90,8 +90,7 @@ priv fn broad_field(route: PgRoute, routes: Vec<PgRoute>, mut types: Vec<graft.O
         args.push(graft.Input { name: "input", ty: input })
     } else {
         if !filterable(route.model, route.columns, routes) { return .None }
-        let seen: Set<str> = Set.new()
-        let filter = filter_input(route.model, route.columns, routes, mut seen, mut inputs)
+        let filter = filter_type(route, routes, mut walk, mut inputs)
         filter.required = true
         args.push(graft.Input { name: "filter", ty: filter })
         if kind == .UpdateMany {

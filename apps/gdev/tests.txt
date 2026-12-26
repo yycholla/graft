@@ -490,6 +490,7 @@ graphed.empty periods come from a bounded series
 graphed.empty postgres relation and negative pagination never query
 graphed.filters bind every value and combine with the policy
 graphed.filters that match every row or need hidden columns never reach SQL
+graphed.filters that share a name are refused
 graphed.generated graph binds enum and scalar serializers without SQL format expressions
 graphed.generated graph rejects unregistered numeric custom scalars before SQL
 graphed.generated layer batches both directions and preserves nulls
@@ -531,12 +532,14 @@ graphed.refused relationship pages read no rows
 graphed.registration checks aggregate keys and names
 graphed.registration checks conflict targets and filters
 graphed.registration checks where filters lead
+graphed.registration cost grows with the models and not with their square
 graphed.related rows are filtered with their own policy and soft delete
 graphed.relationship filters describe one and many
 graphed.relationship pages share the root's page type
 graphed.scope cannot be widened by an OR filter or empty policy
 graphed.service batches SQL and never emits hidden join keys
 graphed.shared root batches preserve public policy rows and enforce child field denial
+graphed.sharing the described models keeps every input and their order
 graphed.single object requires exactly one row
 graphed.skipped root and relationship fragments avoid database work
 graphed.statements are reported with their field, rows, transaction and failure

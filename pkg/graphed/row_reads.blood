@@ -329,8 +329,8 @@ priv fn shared_columns<T: PgModel>(scope: RowScope) -> Option<(Vec<str>, Vec<str
 // login reads the same rows. PostgreSQL decides that for the same snapshot:
 // - An ordinary table without row-level security. A view can read the session.
 // - Each name is a column, as `t.name` could also call a function. Its type
-//   prints alike under all settings, unlike a timestamp.
-// - Every role that this login can take may read the table.
+//   prints alike under all settings. extra_float_digits changes float output.
+// - Every role that this login can take may access the schema and table.
 // The second column tells no row from a row of nulls.
 // AT TIME ZONE 'UTC' yields a session-independent timestamp only for timestamptz.
 priv fn guarded(relation: str, columns: Vec<str>, statement: str, utc: Vec<str> = []) -> str {
@@ -341,12 +341,13 @@ priv fn guarded(relation: str, columns: Vec<str>, statement: str, utc: Vec<str> 
         AND NOT EXISTS (SELECT FROM unnest('{$names}'::text[]) AS w (name) WHERE NOT EXISTS (
             SELECT FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type y ON y.oid = a.atttypid
             WHERE a.attrelid = c.oid AND a.attnum > 0 AND a.attname = w.name AND (y.typtype = 'e' OR a.atttypid = ANY (
-                '{bool,int2,int4,int8,float4,float8,numeric,text,varchar,uuid,json,jsonb}'::pg_catalog.regtype[]))))
+                '{bool,int2,int4,int8,numeric,text,varchar,uuid,json,jsonb}'::pg_catalog.regtype[]))))
         AND NOT EXISTS (SELECT FROM unnest('{$times}'::text[]) AS w (name) WHERE NOT EXISTS (
             SELECT FROM pg_catalog.pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
                 AND a.attname = w.name AND a.atttypid = 'pg_catalog.timestamptz'::pg_catalog.regtype))
         AND NOT EXISTS (SELECT FROM pg_catalog.pg_roles o WHERE pg_catalog.pg_has_role(session_user, o.oid, 'MEMBER')
-            AND NOT pg_catalog.has_table_privilege(o.oid, c.oid, 'SELECT')) AS alike
+            AND (NOT pg_catalog.has_schema_privilege(o.oid, c.relnamespace, 'USAGE')
+                OR NOT pg_catalog.has_table_privilege(o.oid, c.oid, 'SELECT'))) AS alike
         FROM pg_catalog.pg_class c WHERE c.oid = '$relation'::pg_catalog.regclass) AS g
     LEFT JOIN (SELECT TRUE AS found, q.* FROM ($statement) AS q) AS r ON TRUE
     """

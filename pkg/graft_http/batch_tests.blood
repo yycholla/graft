@@ -1,0 +1,86 @@
+namespace graft.http
+
+@derive(graft.Arguments)
+priv struct Sale { pub name: str }
+
+@derive(graft.Query)
+priv service Till {
+    fn hello(input: Sale) -> str
+    @graft.mutation
+    fn add(input: Sale) -> Option<str>
+}
+
+priv layer Till.Open: Till {
+    fn hello(input: Sale) -> str { "hi ${input.name}" }
+    fn add(input: Sale) -> Option<str> { .Some(input.name.clone()) }
+}
+
+priv layer Till.Closed: Till {
+    fn hello(input: Sale) -> str { assert false; "" }
+    fn add(input: Sale) -> Option<str> { assert false; .None }
+}
+
+priv fn sell(r: graft.Registry, req: http.Request) -> http.Response needs { graft.Access, Till, UserQuota, Documents } {
+    match expand(r, req, "ada") {
+        .Ok(ready) => limited("ada") { provide { Till.Routes } { respond(r, ready) } },
+        .Err(refusal) => refusal.clone(),
+    }
+}
+
+priv layer Batching(r: graft.Registry): http.App needs { graft.Access, Till, UserQuota, Documents } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { routes(mut b, "/graphql", 0, 1)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        batch(req, BatchConfig { operations: 3 }, { single => sell(r, single) }) ?? sell(r, req)
+    }
+}
+
+test "a batch runs each operation by itself and answers in order" {
+    provide {
+        graft.Unrestricted, Till.Open, std.sys.Clock.Test, std.sys.Random.Fixed, Documents.Memory(DocumentConfig {}, TrustedDocuments.none()),
+        UserQuota.Memory(UserLimits { running: 1, per_minute: 60, burst: 5 }), Batching(Till.schema()?),
+    } {
+        let add = r#"{"query":"mutation($n:String!){add(name:$n)}","variables":{"n":"é"},"operationName":null}"#
+        let mixed = post(" \r\n[$add,{\"query\":\"{\"},$HI_ADA]")
+        assert mixed.status == 200
+        assert mixed.content_type == "application/graphql-response+json; charset=utf-8"
+        assert text(mixed).starts_with(r#"[{"data":{"add":"é"}},{"errors":[{"message":"#)
+        assert text(mixed).ends_with(r#",{"data":{"hello":"hi Ada"}}]"#)
+        // Only two of the burst are left, so the last operation is refused, not the whole batch.
+        let tight = post("[$HI_ADA,$HI_ADA,$HI_ADA]")
+        assert tight.status == 200
+        assert text(tight).starts_with(r#"[{"data":{"hello":"hi Ada"}},{"data":{"hello":"hi Ada"}},{"errors":[{"message":"Too many requests""#)
+        let none = post("[$HI_ADA,$HI_ADA]")
+        assert none.status == 429
+        assert none.header("Retry-After") == .Some("1")
+        assert text(none).starts_with(r#"[{"errors""#) && text(none).contains(r#"},{"errors""#)
+    }
+}
+
+priv const HI_ADA: str = r#"{"query":"{hello(name:\"Ada\")}"}"#
+
+test "a batch that cannot be read runs nothing" {
+    provide {
+        graft.Unrestricted, Till.Closed, std.sys.Clock.Test, std.sys.Random.Fixed, Documents.Memory(DocumentConfig {}, TrustedDocuments.none()),
+        UserQuota.Memory(UserLimits {}), Batching(Till.schema()?),
+    } {
+        let refused: Vec<(str, u16, str)> = [
+            ("[]", 422, "The batch is empty"), ("[$HI_ADA,$HI_ADA,$HI_ADA,$HI_ADA]", 422, "At most 3 operations"), ("[$HI_ADA", 400, "not valid JSON"),
+        ]
+        for (body, status, message) in refused {
+            let r = post(body)
+            assert r.status == status
+            assert text(r).contains(message) && text(r).starts_with("{\"errors\"")
+        }
+        let events = http.call(.Post, "/graphql", "${TYPE}Accept: text/event-stream\r\n", "[$HI_ADA]")
+        assert events.status == 406
+        assert http.call(.Post, "/graphql", "Content-Type: text/plain\r\n", "[$HI_ADA]").status == 415
+        // Members that are not operations are answered one by one.
+        assert text(post("[[],1]")).contains("Expected a single request object")
+    }
+}
+
+test "an answer that is not a GraphQL response becomes one" {
+    assert element(http.Response.text(200, r#"{"data":null}"#)) == r#"{"data":null}"#
+    assert element(http.Response.error_json(401, "unauthorized", "Sign in")) == r#"{"errors":[{"message":"Refused with HTTP status 401","extensions":{"code":"UNAUTHENTICATED"}}]}"#
+    assert element(http.Response.status(500)).contains("INTERNAL_SERVER_ERROR")
+}

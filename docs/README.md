@@ -35,9 +35,13 @@ New to Graft? Follow [Get started](how-to/get-started.md), then read [How a requ
 |---|---|
 | [Serve GraphQL over HTTP](how-to/serve-over-http.md) | Answer requests on one thread or on many |
 | [Stream subscriptions over HTTP](how-to/stream-subscriptions-over-http.md) | Send events to browsers and other clients |
+| [Use WebSockets](how-to/use-websockets.md) | Serve `graphql-ws` clients |
+| [Accept batches of operations](how-to/batch-requests.md) | Answer several operations in one request |
 | [Limit each user](how-to/limit-each-user.md) | Keep one caller from taking the whole server |
+| [Share limits between servers](how-to/share-limits-between-servers.md) | Let several processes count together |
 | [Use persisted queries](how-to/use-persisted-queries.md) | Accept hashes, or allow only known queries |
 | [Find slow operations](how-to/find-slow-operations.md) | Log slow requests and export metrics |
+| [Export traces](how-to/export-traces.md) | Send spans to an OpenTelemetry collector |
 
 ### Use a database
 

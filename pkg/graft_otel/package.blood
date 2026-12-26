@@ -1,0 +1,10 @@
+Package {
+    name: "graft.otel"
+    version: "0.0.1"
+    deps: [
+        Dep { name: "graft" },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    test_deps: [Dep { name: "graft.observe" }]
+}

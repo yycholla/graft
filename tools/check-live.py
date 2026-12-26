@@ -248,6 +248,7 @@ with tempfile.TemporaryDirectory() as folder:
     try:
         psql(f"CREATE ROLE {ROLE} LOGIN PASSWORD 'local-check'")
         psql(f"CREATE DATABASE {DB}")
+        psql((ROOT / "pkg/graft_shared/schema.sql").read_text(), DB)
         psql((ROOT / "examples/notes/schema.sql").read_text().replace("notes_app", ROLE), DB)
         seed = "".join(f"INSERT INTO members VALUES ('{i}', {t}, '{n}', '{n}@example.com', '{r}');" for i, t, n, r in
                        ((ADA, 1, "Ada", "MEMBER"), (LIN, 1, "Lin", "MEMBER"), (EVE, 2, "Eve", "MEMBER"), (ZOE, 1, "Zoe", "ADMIN")))

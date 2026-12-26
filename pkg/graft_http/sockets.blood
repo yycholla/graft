@@ -1,0 +1,512 @@
+// GraphQL over WebSockets: any number of operations on one connection.
+//
+// Each operation becomes an ordinary POST for `http.WorkerHandler`, and a
+// subscription one for `StreamHandler`, so authentication, limits, stored queries and
+// reports work as they do over HTTP. One thread moves the bytes of all sockets.
+namespace graft.http
+
+pub struct SocketConfig {
+    /// Most sockets open at once. Any more get 503 with Retry-After.
+    pub connections: u64 = 256,
+    /// Most operations at once on each.
+    pub operations: u64 = 32,
+    /// Threads that run queries and mutations, and open subscriptions. Each
+    /// calls `http.WorkerHandler`, beside the workers of ordinary requests.
+    pub threads: u64 = 4,
+    /// Operations that may wait for a thread. Any more get an error.
+    pub waiting: u64 = 64,
+    /// Largest message of a client.
+    pub message_bytes: u64 = 1_048_576,
+    /// How long a client may take to send `connection_init`.
+    pub init_ms: u64 = 10000,
+    /// Ask a silent client for a sign of life after this long, and leave it
+    /// after twice as long.
+    pub ping_ms: u64 = 15000,
+    /// Browser origins that may connect, such as `https://app.example.com`,
+    /// beside the server's own. Browsers let any page open a WebSocket and send
+    /// this site's cookies with it.
+    pub origins: Vec<str> = [],
+}
+
+/// Connects the event loop, the thread that serves the sockets and the threads
+/// that run operations. Applications provide `Sockets.Threads` and leave the
+/// calls to this package.
+pub shareable service Sockets {
+    /// How many threads must call `take`.
+    fn count() -> u64
+    /// Answer a request to open a socket. Call from `http.Exchange.handle`.
+    fn greet(req: http.Request) -> http.Outcome
+    /// Call from `http.Exchange.on_upgrade`.
+    fn adopt(flight: http.FlightId, move detached: http.DetachedConn)
+    /// Wait for the next operation. `.None` ends the thread.
+    fn take() -> Option<SocketCall>
+    fn answer(call: SocketCall, move answer: SocketAnswer)
+    /// Serve the sockets until `stop`. Runs on its own thread.
+    fn run(handle: http.ServerHandle, move poller: std.sys.Poller)
+    /// Call `wake` when `run` has something to do. Runs on its own thread.
+    fn watch(waker: std.sys.Waker)
+    /// Close every socket, once the operations that are running have ended.
+    fn stop()
+}
+
+/// Refuses sockets.
+pub layer Sockets.None: Sockets needs { std.sys.Poll } {
+    fn count() -> u64 { 0 }
+    fn greet(req: http.Request) -> http.Outcome { .Reply(http.Response.status(404)) }
+    fn adopt(flight: http.FlightId, move detached: http.DetachedConn) {
+        // Cannot happen, because `greet` opens none.
+        let _ = detached.into_raw()
+    }
+    fn take() -> Option<SocketCall> { .None }
+    fn answer(call: SocketCall, move answer: SocketAnswer) {}
+    fn run(handle: http.ServerHandle, move poller: std.sys.Poller) { std.sys.Poll.close(mut poller) ?? () }
+    fn watch(waker: std.sys.Waker) {}
+    fn stop() {}
+}
+
+// A request that was accepted, until its connection arrives.
+priv struct Guest {
+    priv req: http.Request,
+    priv since: u64,
+}
+
+priv struct Arrival {
+    priv id: u64,
+    priv fd: i32,
+    priv early: std.bytes.Bytes,
+    priv req: http.Request,
+}
+
+priv struct Settled {
+    priv link: u64,
+    priv meta: http.RequestMeta,
+    priv answer: SocketAnswer,
+}
+
+// What the threads pass to each other.
+priv struct Hall {
+    priv next: u64 = 0,
+    priv guests: Map<u64, Guest> = Map.new(),
+    priv arrivals: Vec<Arrival> = [],
+    // Open sockets that the serving thread holds.
+    priv links: u64 = 0,
+    priv calls: std.VecDeque<SocketCall> = std.VecDeque.new<SocketCall>(),
+    // Operations that a thread has taken and not answered.
+    priv busy: u64 = 0,
+    priv settled: Vec<Settled> = [],
+    priv stopped: bool = false,
+}
+
+priv struct Ropes {
+    // One permit for each waiting call, and one for each thread at the end.
+    priv work: std.sync.Semaphore,
+    // Something for the serving thread. A permit only means "look again".
+    priv bell: std.sync.Semaphore,
+}
+
+// How long an accepted connection may take to arrive.
+priv const ARRIVAL_MS: u64 = 10000
+// How long to wait for the client to close after a close frame.
+priv const FAREWELL_MS: u64 = 1000
+priv const POST_ROUTE: u32 = 1
+
+priv fn hall() -> std.sync.Mutex<Hall> { std.sync.Mutex.new(Hall {}) }
+priv fn ropes() -> Ropes { Ropes { work: std.sync.Semaphore.new(0), bell: std.sync.Semaphore.new(0) } }
+
+/// Holds up to `config.connections` sockets. `serve_sockets` runs the threads.
+/// Provide it after `Streams`.
+pub layer Sockets.Threads(config: SocketConfig): Sockets needs { Streams, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let state: std.sync.Mutex<Hall> = hall()
+    let rope: Ropes = ropes()
+
+    fn count() -> u64 { config.threads }
+
+    fn greet(req: http.Request) -> http.Outcome {
+        let accept = match handshake(req, config.origins) {
+            .Ok(value) => value,
+            .Err(refusal) => return .Reply(refuse(refusal)),
+        }
+        let now = now_ms()
+        let id = state.with { mut s => receive_guest(mut s, config, req, now) }
+        if id == 0 {
+            return .Reply(refuse(Refusal { status: 503, message: "Too many open connections", code: graft.UNAVAILABLE, header: .Some(("Retry-After", "5")) }))
+        }
+        let headers = http.ClientHeaders.new()
+        headers.set("Upgrade", "websocket") ?? ()
+        headers.set("Connection", "Upgrade") ?? ()
+        headers.set("Sec-WebSocket-Accept", accept) ?? ()
+        headers.set("Sec-WebSocket-Protocol", SUBPROTOCOL) ?? ()
+        .Upgrade { head: http.ResponseHead { status: 101, headers }, flight: http.FlightId.new(id) }
+    }
+
+    fn adopt(flight: http.FlightId, move detached: http.DetachedConn) {
+        let (_, fd, early) = detached.into_raw()
+        let known = state.with { mut s => {
+            if s.guests.remove(flight.raw()) is .Some(guest) && !s.stopped {
+                s.arrivals.push(Arrival { id: flight.raw(), fd, early: move early, req: guest.req.clone() })
+                true
+            } else {
+                false
+            }
+        } }
+        if known { rope.bell.release(1) } else { hang_up(fd) }
+    }
+
+    fn take() -> Option<SocketCall> {
+        loop {
+            rope.work.acquire(1)
+            let (call, stopped) = state.with { mut s => {
+                let call: Option<SocketCall> = if s.stopped { .None } else { s.calls.pop_front() }
+                if call.is_some() { s.busy += 1 }
+                (call, s.stopped)
+            } }
+            if call.is_some() || stopped { return call }
+        }
+    }
+
+    fn answer(call: SocketCall, move answer: SocketAnswer) {
+        state.with { mut s => {
+            s.busy -= 1
+            s.settled.push(Settled { link: call.link, meta: call.meta, answer: move answer })
+        } }
+        rope.bell.release(1)
+    }
+
+    fn run(handle: http.ServerHandle, move poller: std.sys.Poller) { serve_links(state, rope, config, handle, mut poller) }
+
+    fn watch(waker: std.sys.Waker) {
+        loop {
+            let rung = rope.bell.acquire_timeout(1, std.time.nanos(LOOK_MS * 1000000))
+            while rope.bell.try_acquire_one() {}
+            if rung { waker.wake() }
+            if state.with({ s => s.stopped }) { return }
+        }
+    }
+
+    fn stop() {
+        state.with { mut s => {
+            s.stopped = true
+            s.calls.clear()
+        } }
+        rope.work.release(config.threads)
+        rope.bell.release(1)
+    }
+}
+
+// The value of `Sec-WebSocket-Accept`.
+priv fn handshake(req: http.Request, origins: Vec<str>) -> Result<str, Refusal> {
+    if !req.head.upgrade || !lists(req, "Upgrade", "websocket") {
+        return .Err(Refusal { status: 426, message: "Open a WebSocket here", header: .Some(("Upgrade", "websocket")) })
+    }
+    if list_header(req, "Sec-WebSocket-Version") != .Some("13") {
+        return .Err(Refusal { status: 400, message: "Use WebSocket version 13", header: .Some(("Sec-WebSocket-Version", "13")) })
+    }
+    if !lists(req, "Sec-WebSocket-Protocol", SUBPROTOCOL) { return .Err(Refusal { status: 400, message: "Use the subprotocol $SUBPROTOCOL" }) }
+    if !welcome(req, origins) { return .Err(Refusal { status: 403, message: "This origin may not connect", code: graft.FORBIDDEN }) }
+    let accept = http.websocket_accept_key(list_header(req, "Sec-WebSocket-Key") ?? "")
+    if accept == "" { return .Err(Refusal { status: 400, message: "Invalid Sec-WebSocket-Key" }) }
+    .Ok(accept)
+}
+
+priv fn lists(req: http.Request, header: str, wanted: str) -> bool {
+    for entry in (list_header(req, header) ?? "").split(",") { if std.text.ascii_lower_str(entry.trim()) == wanted { return true } }
+    false
+}
+
+// Only browsers send an origin, and pages cannot change it.
+priv fn welcome(req: http.Request, origins: Vec<str>) -> bool {
+    let .Some(sent) = list_header(req, "Origin") else { return true }
+    let origin = std.text.ascii_lower_str(sent)
+    for one in origins { if std.text.ascii_lower_str(one) == origin { return true } }
+    let at = origin.find("://") ?? return false
+    origin[at + 3..origin.len()] == std.text.ascii_lower_str(list_header(req, "Host") ?? "")
+}
+
+// Returns zero when there is no room.
+priv fn receive_guest(mut s: Hall, config: SocketConfig, req: http.Request, now: u64) -> u64 {
+    // A client can leave before its connection arrives, and nothing reports that.
+    s.guests.retain { _id, guest => now - std.num.min<u64>(now, guest.since) < ARRIVAL_MS }
+    if s.stopped || s.links + s.arrivals.len() + s.guests.len() >= config.connections { return 0 }
+    s.next += 1
+    s.guests.insert(s.next, Guest { req: copy_request(req), since: now })
+    s.next
+}
+
+priv fn hang_up(fd: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(move std.os.from_raw(fd)) }
+
+// A link and its connection.
+priv struct Wire {
+    priv link: Link,
+    priv fd: i32,
+    // What the poller was last asked for.
+    priv reading: bool = true,
+    priv writing: bool = false,
+    // The connection is gone.
+    priv broken: bool = false,
+    // Set once the close frame was sent.
+    priv leaving_at: u64 = 0,
+}
+
+priv const BELL: u64 = 0
+
+priv fn watched(reading: bool, writing: bool) -> std.sys.Interest {
+    let interest = std.sys.Interest.empty()
+    if reading { interest = interest.with(.Readable) }
+    if writing { interest = interest.with(.Writable) }
+    interest
+}
+
+priv fn serve_links(state: std.sync.Mutex<Hall>, rope: Ropes, config: SocketConfig, handle: http.ServerHandle, mut poller: std.sys.Poller)
+    needs { Streams, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let wires: Vec<Wire> = []
+    let errands = Errands { next: 0 }
+    let events: Vec<std.sys.PollEvent> = []
+    let calls_ended_at: u64 = 0
+    loop {
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(LOOK_MS * 1000000)) ?? 0
+        let now = now_ms()
+        let (arrivals, settled, busy, stopped) = state.with { mut s =>
+            (std.mem.replace<Vec<Arrival>>(mut s.arrivals, []), std.mem.replace<Vec<Settled>>(mut s.settled, []), s.busy, s.stopped)
+        }
+        for guest in arrivals {
+            let wire = Wire { fd: guest.fd, link: Link { id: guest.id, opened: guest.req.clone(), input: guest.early.clone(), since: now, heard_at: now } }
+            wire.broken = (try std.sys.Poll.register(mut poller, guest.fd, std.sys.Token { raw: guest.id }, watched(true, false))).is_err()
+            read_frames(mut wire.link, mut errands, config)
+            wires.push(move wire)
+        }
+        for one in settled {
+            let found = false
+            for wire in mut wires {
+                if wire.link.id == one.link {
+                    settle(mut wire.link, mut errands, one.meta, one.answer)
+                    found = true
+                }
+            }
+            if !found { errands.dropped.push(one.meta) }
+        }
+        for event in events {
+            for wire in mut wires {
+                if wire.link.id != event.token.raw { continue }
+                if event.readable && wire.reading { read_wire(mut wire, mut errands, config, now) }
+                if (event.error || event.hangup) && !wire.reading { wire.broken = true }
+            }
+        }
+        // After `stop` nothing more is added to the settled operations once none is busy.
+        if stopped && busy == 0 && calls_ended_at == 0 { calls_ended_at = now }
+        let ending = handle.is_stopping() || stopped
+        for wire in mut wires {
+            if ending && (calls_ended_at > 0 || !waits(wire.link)) && !wire.link.ending { end_link(mut wire.link, mut errands, http.WS_CLOSE_GOING_AWAY, "Server is stopping") }
+            pump(mut wire, mut errands)
+            keep_alive(mut wire, mut errands, config, now)
+            write_wire(mut wire, now)
+        }
+        submit(state, rope, config, mut errands, mut wires)
+        for meta in errands.dropped { Streams.closed(meta) }
+        errands.dropped.clear()
+        let i: u64 = 0
+        while i < wires.len() {
+            if wires[i].broken {
+                std.sys.Poll.deregister(mut poller, wires[i].fd) ?? ()
+                drop_wire(wires[i])
+                let _ = wires.swap_remove(i) catch { std.NotFound { .. } => break }
+                continue
+            }
+            let reading = unsent(wires[i].link) < HIGH_WATER
+            let writing = unsent(wires[i].link) > 0
+            if reading != wires[i].reading || writing != wires[i].writing {
+                wires[i].reading = reading
+                wires[i].writing = writing
+                let token = std.sys.Token { raw: wires[i].link.id }
+                if (try std.sys.Poll.modify(mut poller, wires[i].fd, token, watched(reading, writing))).is_err() { wires[i].broken = true }
+            }
+            i += 1
+        }
+        state.with { mut s => { s.links = wires.len() } }
+        if calls_ended_at > 0 && (wires.is_empty() || now - calls_ended_at >= FAREWELL_MS) { break }
+    }
+    for wire in wires { drop_wire(wire) }
+    for late in state.with({ mut s => std.mem.replace<Vec<Arrival>>(mut s.arrivals, []) }) { hang_up(late.fd) }
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+// Whether an operation has not begun to answer yet.
+priv fn waits(l: Link) -> bool {
+    for one in l.running { if one.flight is .None { return true } }
+    false
+}
+
+priv fn unsent(l: Link) -> u64 { l.output.len() - l.sent }
+
+priv fn drop_wire(wire: Wire) needs { Streams, std.sys.Net } {
+    for one in wire.link.running { if one.flight.is_some() { Streams.closed(one.meta) } }
+    hang_up(wire.fd)
+}
+
+// Hands new operations to the threads.
+priv fn submit(state: std.sync.Mutex<Hall>, rope: Ropes, config: SocketConfig, mut e: Errands, mut wires: Vec<Wire>) {
+    if e.calls.is_empty() { return }
+    let calls = std.mem.replace<Vec<SocketCall>>(mut e.calls, [])
+    for call in calls {
+        let taken = state.with { mut s => {
+            let room = !s.stopped && s.calls.len() < config.waiting
+            if room { s.calls.push_back(call.clone()) }
+            room
+        } }
+        if taken {
+            rope.work.release(1)
+            continue
+        }
+        for wire in mut wires {
+            if wire.link.id != call.link { continue }
+            let i = position(wire.link, call.meta) ?? continue
+            let name = wire.link.running[i].name.clone()
+            forget(mut wire.link, i)
+            refuse_call(mut wire.link, name, "Too many operations are waiting", graft.UNAVAILABLE)
+        }
+    }
+}
+
+// Reads at most this much from one socket before the others get a turn.
+priv const TURN_BYTES: u64 = 262144
+
+priv fn read_wire(mut wire: Wire, mut e: Errands, config: SocketConfig, now: u64) needs { std.sys.Net } {
+    let fd = std.os.from_raw(wire.fd)
+    let total: u64 = 0
+    while total < TURN_BYTES {
+        match try std.sys.Net.recv_upto(fd, mut wire.link.input, 65536) {
+            .Ok(n) => {
+                if n == 0 {
+                    wire.broken = true
+                    break
+                }
+                total += n
+                wire.link.heard_at = now
+            },
+            .Err(error) => {
+                wire.broken = error.kind != .WouldBlock
+                break
+            },
+        }
+        // Whatever comes after a close frame does not matter.
+        if wire.link.ending { wire.link.input.clear() }
+    }
+    let _ = std.os.into_raw(move fd)
+    read_frames(mut wire.link, mut e, config)
+}
+
+// Moves what the streams have produced into the output, as long as the client reads it.
+priv fn pump(mut wire: Wire, mut e: Errands) needs { Streams } {
+    let metas: Vec<(http.RequestMeta, http.FlightId)> = []
+    for one in wire.link.running { if one.flight is .Some(flight) { metas.push((one.meta, flight)) } }
+    let chunk = std.bytes.Bytes.new()
+    for (meta, flight) in metas {
+        while !wire.link.ending && unsent(wire.link) < HIGH_WATER {
+            chunk.clear()
+            let step = Streams.pull(meta, flight, mut chunk)
+            let over = step == .Done || step == .Abort
+            relay(mut wire.link, mut e, meta, chunk, over)
+            if step != .More { break }
+        }
+    }
+}
+
+priv fn keep_alive(mut wire: Wire, mut e: Errands, config: SocketConfig, now: u64) {
+    if wire.link.ending { return }
+    if !wire.link.ready && now - wire.link.since >= config.init_ms {
+        end_link(mut wire.link, mut e, TOO_SLOW, "Connection initialisation timeout")
+        return
+    }
+    if config.ping_ms == 0 { return }
+    // A client that is not read from cannot give a sign of life.
+    if !wire.reading { wire.link.heard_at = now }
+    let silent = now - wire.link.heard_at
+    if silent >= 2 * config.ping_ms {
+        wire.broken = true
+    } else if silent >= config.ping_ms && wire.link.pinged_at <= wire.link.heard_at {
+        wire.link.pinged_at = now
+        frame_out(mut wire.link, http.WS_OPCODE_PING, "")
+    }
+}
+
+priv fn write_wire(mut wire: Wire, now: u64) needs { std.sys.Net } {
+    if wire.broken { return }
+    let fd = std.os.from_raw(wire.fd)
+    while unsent(wire.link) > 0 {
+        match try std.sys.Net.send_vectored2(fd, wire.link.output.view_of()[wire.link.sent..wire.link.output.len()], "") {
+            .Ok(n) => { wire.link.sent += n },
+            .Err(error) => {
+                wire.broken = error.kind != .WouldBlock
+                break
+            },
+        }
+    }
+    if unsent(wire.link) == 0 {
+        // Drops the memory of one large message.
+        wire.link.output = std.bytes.Bytes.new()
+        wire.link.sent = 0
+        if wire.link.ending {
+            // Closing at once could destroy the close frame on its way, so let the client close.
+            if wire.leaving_at == 0 {
+                wire.leaving_at = now
+                std.sys.Net.shutdown_write(fd) ?? ()
+            } else if now - wire.leaving_at >= FAREWELL_MS {
+                wire.broken = true
+            }
+        }
+    } else if wire.link.sent >= HIGH_WATER {
+        wire.link.output.consume(wire.link.sent)
+        wire.link.sent = 0
+    }
+    let _ = std.os.into_raw(move fd)
+}
+
+// Returns after `Sockets.stop`.
+priv fn run_calls(count: u64) needs { Sockets, http.WorkerHandler, std.tasks.Tasks } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..count {
+            let task = fork { run_socket_calls() }
+            tasks.push_linear(move task)
+        }
+        for task in move tasks { std.tasks.Task.join_ok(move task) }
+    }
+}
+
+priv fn run_socket_calls() needs { Sockets, http.WorkerHandler } {
+    loop {
+        let .Some(call) = Sockets.take() else { return }
+        let outcome = http.WorkerHandler.handle(call.meta, mut call.req, .Buffered)
+        // It holds the client's credentials.
+        call.req.rx.zeroize()
+        let answer: SocketAnswer = match move outcome {
+            .Reply(response) => .Reply { response },
+            .Pull { flight, .. } => .Stream { flight },
+            _ => .Failed,
+        }
+        Sockets.answer(call, move answer)
+    }
+}
+
+priv const SOCKET_ROUTE: u32 = 0x4000_0000
+
+/// Accepts WebSockets at `path`, which must differ from the path for POST. Provide it after
+/// `StreamEndpoint`. Clients use the subprotocol `graphql-transport-ws`.
+///
+/// The server cannot do this over TLS itself. Put a proxy in front that does.
+pub layer SocketEndpoint(path: str): http.Exchange needs { http.Exchange, Sockets } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.Exchange.routes(mut b)?
+        b.add(.Get, path, SOCKET_ROUTE)?
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if req.route_id() != SOCKET_ROUTE { return http.Exchange.handle(meta, mut req, body) }
+        Sockets.greet(req)
+    }
+    fn on_upgrade(meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        if meta.route_id != SOCKET_ROUTE { return http.Exchange.on_upgrade(meta, flight, move detached) }
+        Sockets.adopt(flight, move detached)
+        .None
+    }
+    ..
+}

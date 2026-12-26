@@ -35,7 +35,28 @@ Subscribing first means that a change between the two steps arrives as an event.
 - PostgreSQL keeps nothing for a listener that is away. When the connection is lost, all streams end without `complete`. **Clients must read the current state again after they reconnect.** Subscribe first and then query, so that nothing falls in between.
 - Only [soft deletes](../how-to/write-to-postgresql.md) are reported. After a hard delete no row is left to check the policy against. A row that leaves the subscriber's scope gives no event either.
 - The listener looks for notifications every 50 ms. It also notices a connection that fails silently, within about 30 seconds. Adjust `poll_ms` and `beat_ms` in `ListenConfig`.
-- Each event costs every subscriber at least one query. PostgreSQL also commits transactions that notify one at a time, which can limit a very busy table.
+- Each event costs every subscriber at least one query, unless they [share the read](#sharing-the-read-of-a-row). PostgreSQL also commits transactions that notify one at a time, which can limit a very busy table.
+
+## Sharing the read of a row
+
+[`graphed.RowReads.Shared`](../../pkg/graphed/row_reads.blood) runs one statement for all subscribers that wait for the same notification. It is off unless you [turn it on](../how-to/send-live-updates.md#6-share-reads-between-subscribers-optional), because equal SQL does not always show equal rows.
+
+**It is safe when all of these are true:**
+
+- All subscribers use the same database, role and session settings, for example one connection pool.
+- No row-level security policy, view or function behind the statement depends on `current_user`, `SET ROLE` or `current_setting`, unless the value is the same for all subscribers.
+- `SqlAccess.rows` binds everything that differs between subscribers as a parameter. It does not call a function that can answer differently for two subscribers.
+
+How it works:
+
+- Subscribers share a read only if the notification, the complete SQL text and every parameter are equal. A policy such as `author_id = $me` shares nothing and costs what it did before.
+- A subscriber joins only a read that has not started, and no result is kept for later. So the row is never older than the notification, just as without sharing. The first subscriber usually reads alone, and those that arrive during its read share the next one.
+- `Access.visible` and `Access.read_field` still run for each subscriber, on its own copy of the row.
+- Only the read of the changed row is shared. Each subscriber still loads the relations below it.
+- If a shared read fails, the subscriber that ran it is interrupted. The others read for themselves. They also do that after `wait_ms`, 2 seconds by default.
+- `reads: 64` limits how many reads are open at once. Each one holds its statement, its parameters and one row until the last waiting subscriber has it. Subscribers beyond the limit read for themselves.
+- A shared read counts once, for the subscriber that runs it. The others spend nothing of their `sql.QueryBudget`, and `graphed.ObservedDb` reports one statement.
+- `Topics.publish` replaces the `delivery` key of each payload with a random id. Whoever writes the payload cannot choose it. Do not use that key yourself.
 
 ## Over HTTP
 

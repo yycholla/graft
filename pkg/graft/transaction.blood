@@ -28,9 +28,9 @@ priv fn atomic_plan(r: Registry, plan: Plan) -> str needs { Access, Resolver, Tr
             if f.parent == 0 && f.name != "" && !f.name.starts_with("__") { writes = true }
         }
     }
+    if !writes { return execute_authorized(r, plan, false)? }
     let work = start_work(r, plan)
-    work.atomic = writes
-    if !writes { return complete_operation(r, plan, std.json.object().finish(), mut work)? }
+    work.atomic = true
     if !Transaction.start() { fail .TransactionFailed }
     let result = try complete_operation(r, plan, std.json.object().finish(), mut work)
     if result.is_err() || !work.errors.is_empty() {

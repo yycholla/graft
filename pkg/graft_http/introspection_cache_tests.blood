@@ -1,0 +1,48 @@
+// Here because this needs real threads, which the core package cannot ask for.
+namespace graft.http
+
+priv const TYPES: str = "{ __schema { types { name description fields { name description type { name kind ofType { name } } } } } }"
+
+priv fn catalog() -> graft.Registry fails { graft.SchemaError } {
+    let book = graft.documented_object(graft.describe_object("Book", [graft.describe_field("title", "String", true), graft.describe_field("price", "Int", false)]), "A work.")
+    graft.Registry.build(graft.Schema { objects: [graft.describe_object("Query", [graft.describe_field("book", "Book", false)]), book] })?
+}
+
+priv layer NoRows: graft.Resolver {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, graft.Fault>> { [] }
+}
+
+// A guest may not learn what the price field is.
+priv layer Reader(guest: bool): graft.Access {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool {
+        !guest || owner != "__Field" || (parent.get("name") ?? .Null) != .Str { value: "price" }
+    }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+}
+
+// Runs one user's requests and counts the responses that are not `expected`.
+priv fn count_wrong(guest: bool, expected: str) -> u64 needs { graft.IntrospectionCache } {
+    let .Ok(r) = try catalog() else { return 1 }
+    let wrong: u64 = 0
+    provide { NoRows, Reader(guest), graft.CachedIntrospection } {
+        for i in 0..50 {
+            // Another query pushes the response out now and then.
+            if i % 7 == 6 { let _ = r.execute("{ __schema { types { name } } }", "{}") ?? "" }
+            if (r.execute(TYPES, "{}") ?? "") != expected { wrong += 1 }
+        }
+    }
+    wrong
+}
+
+test "users at the same time never see each other's introspection" {
+    let r = catalog()?
+    let all = provide { NoRows, Reader(false) } { r.execute(TYPES, "{}")? }
+    let less = provide { NoRows, Reader(true) } { r.execute(TYPES, "{}")? }
+    assert all.contains("price") && !less.contains("price") && less.contains("FORBIDDEN")
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, graft.IntrospectionCache.Memory(graft.IntrospectionCacheConfig { entries: 1 }) } {
+        let users: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 7]
+        let wrong = std.tasks.par_map(users, { user => count_wrong(user % 2 == 1, if user % 2 == 1 { less } else { all }) })
+        assert wrong == [0, 0, 0, 0, 0, 0, 0, 0]
+    }
+}

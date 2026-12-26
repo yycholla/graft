@@ -110,7 +110,7 @@ priv fn no_database() -> http.Response {
 
 // Sign in, look up a persisted query and run the request inside the member's limits.
 priv fn answer(registry: graft.Registry, meta: http.RequestMeta, req: http.Request) -> http.Outcome
-    needs { sql.Db, graft.Observation, graft.http.Streams, graft.http.UserQuota, graft.http.Documents }
+    needs { sql.Db, graft.Observation, graft.IntrospectionCache, graft.http.Streams, graft.http.UserQuota, graft.http.Documents }
 {
     let .Some(token) = req.bearer() else { return .Reply(unauthorized()) }
     let .Ok(session) = try sign_in(token) else { return .Reply(no_database()) }
@@ -122,7 +122,7 @@ priv fn answer(registry: graft.Registry, meta: http.RequestMeta, req: http.Reque
     if graft.http.start(registry, meta, ready) is .Some(outcome) { return outcome }
     let response = graft.http.limited(me.id) {
         graft.http.remember(registry, ready, me.id)
-        provide { MemberPolicy(me), sql.QueryBudget(STATEMENTS), graphed.SqlTransaction, NotesGraph.Routes, graphed.PgResolver, graft.ObservedResolver } {
+        provide { MemberPolicy(me), sql.QueryBudget(STATEMENTS), graphed.SqlTransaction, NotesGraph.Routes, graphed.PgResolver, graft.CachedIntrospection, graft.ObservedResolver } {
             graft.http.respond_atomic(registry, ready)
         }
     }
@@ -130,13 +130,14 @@ priv fn answer(registry: graft.Registry, meta: http.RequestMeta, req: http.Reque
 }
 
 /// Handles one request on a worker thread. Requests share only the connection
-/// pool. A registry holds codec functions, which cannot cross threads in Blood,
-/// so each request builds its own. That takes about 80 microseconds here.
+/// pool and kept introspection responses. A registry holds codec functions, which
+/// cannot cross threads in Blood, so each request builds its own. That takes
+/// about 80 microseconds here.
 ///
 /// Subscriptions use `events`, so that a change with many subscribers cannot
 /// take the connections of requests.
 layer Worker(pool: sql.pg.Pool, events: sql.pg.Pool): http.WorkerHandler, graft.http.StreamHandler
-    needs { graft.Observer, graft.Topics, graft.http.Streams, graft.http.UserQuota, graft.http.Documents, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { graft.Observer, graft.IntrospectionCache, graft.Topics, graft.http.Streams, graft.http.UserQuota, graft.http.Documents, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
 {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         let .Ok(registry) = try schema() else { return .Reply(http.Response.status(500)) }
@@ -314,6 +315,7 @@ pub fn main() -> u8 {
         defer events.close()
         provide {
             std.tasks.PoolTasks, graft.Topics.Memory(graft.TopicLimits { waiting: 1000 }),
+            graft.IntrospectionCache.Memory(graft.IntrospectionCacheConfig {}),
             std.Log.Null, log.Stderr(log.Stderr.Config { format: .Json }),
             graft.observe.Timer, graft.observe.Metrics.Memory(graft.observe.MetricsConfig {}),
             graft.observe.SlowLog(graft.observe.SlowLogConfig { threshold_ms: slow }),

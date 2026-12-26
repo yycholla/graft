@@ -113,3 +113,104 @@ test "registration checks where filters lead" {
     assert sdl.contains("writers(limit: Int, offset: Int, filter: WriterRowFilter): [WriterRow!]!")
     assert sdl.contains("book: BookRowFilter")
 }
+
+// A route whose model is called `name`. The other models share its description.
+priv fn linked_route(name: str, spec: PgGraphAttrs) -> PgRoute {
+    let route = pg_route<BookRow>(spec)
+    route.model.name = name.clone()
+    route.model_path = "tests.$name"
+    route
+}
+
+priv fn linked(from: str, to: str, name: str, many: bool) -> PgRoute {
+    linked_route(to, PgGraphAttrs { owner: from.clone(), name: name.clone(), parent: "id", kind: "integer", many, filterable: true })
+}
+
+// Models that each have a list and link to the next one.
+priv fn ring(count: u64) -> Vec<PgRoute> {
+    let routes: Vec<PgRoute> = []
+    for i in 0..count {
+        routes.push(linked_route("M$i", PgGraphAttrs { name: "list$i" }))
+        routes.push(linked("M$i", "M${(i + 1) % count}", "next", false))
+    }
+    routes
+}
+
+priv fn registered(routes: Vec<PgRoute>) -> graft.Registry fails { graft.SchemaError } {
+    register_graph_with_leaves("Query", routes, [graft.ScalarCodec.string("DateTime")], [graft.EnumType { name: "Level", values: ["LOW", "HIGH"] }])?
+}
+
+// The inputs that every field with a filter needs, in order.
+priv fn described(routes: Vec<PgRoute>, shared: bool) -> Vec<str> {
+    let walk = FilterWalk { shared, seen: Set.new() }
+    let inputs: Vec<graft.InputObject> = []
+    for route in routes {
+        let field = graft.describe_field("list", "Int", true)
+        arrange_args(route, routes, mut field, mut walk, mut inputs)
+    }
+    let out: Vec<str> = []
+    for input in inputs { out.push("${input.name} ${input_shape(input)}") }
+    out
+}
+
+test "sharing the described models keeps every input and their order" {
+    for routes in [BookGraph.pg_routes(), TaskGraph.pg_routes(), SaleGraph.pg_routes(), OnlyEdges.pg_routes(), ring(1), ring(7)] {
+        assert filter_walk(routes).shared
+        assert described(routes, true) == described(routes, false)
+    }
+    // Random links between five models.
+    let state: u64 = 1
+    for _round in 0..60 {
+        let routes: Vec<PgRoute> = []
+        for i in 0..14 {
+            state = (state * 48271) % 2147483647
+            let (from, to) = (state / 7 % 5, state / 41 % 5)
+            if state % 3 == 0 {
+                routes.push(linked_route("M$to", PgGraphAttrs { name: "f$i" }))
+            } else { routes.push(linked("M$from", "M$to", "f$i", state / 211 % 2 == 0)) }
+        }
+        assert described(routes, true) == described(routes, false)
+    }
+}
+
+test "registration cost grows with the models and not with their square" {
+    let (few, many) = (ring(10), ring(40))
+    let start = std.perf.heap_allocs()
+    assert (try registered(few)).is_ok()
+    let once = std.perf.heap_allocs() - start
+    assert (try registered(many)).is_ok()
+    assert std.perf.heap_allocs() - start - once < once * 6
+}
+
+test "filters that share a name are refused" {
+    // The operators of a text column are called StringFilter too.
+    let text = ring(3)
+    text.push(linked_route("String", PgGraphAttrs { name: "texts" }))
+    assert (try registered(text)) is .Err(.DuplicateType { name: "String" })
+
+    // M1List has its own filter, and M1ListFilter also looks into a list of M1.
+    let lists = ring(3)
+    lists.push(linked_route("M1List", PgGraphAttrs { name: "lists" }))
+    assert (try registered(lists)).is_ok()
+    lists.push(linked("M2", "M1", "many", true))
+    assert (try registered(lists)) is .Err(.DuplicateType { name: "M1ListFilter" })
+
+    // Only traits written by hand can give one model two sets of columns.
+    let columns = ring(3)
+    let other = linked_route("M1", PgGraphAttrs { name: "others" })
+    other.columns[1].filter = false
+    columns.push(move other)
+    assert (try registered(columns)) is .Err(.DuplicateType { name: "M1Filter" })
+
+    let typed = ring(3)
+    let field = linked_route("M1", PgGraphAttrs { name: "others" })
+    field.model.fields[1].ty = graft.TypeRef { name: "Int" }
+    typed.push(move field)
+    assert (try registered(typed)) is .Err(.DuplicateType { name: "M1Filter" })
+
+    let models = ring(3)
+    let twin = linked_route("M1", PgGraphAttrs { name: "others" })
+    twin.model_path = "elsewhere.M1"
+    models.push(move twin)
+    assert (try registered(models)) is .Err(.DuplicateType { name: "M1" })
+}

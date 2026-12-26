@@ -128,7 +128,7 @@ priv fn direction(name: str) -> graft.Input {
 }
 
 // Describes a field with `aggregate: true` and the types it needs.
-priv fn aggregate_field(route: PgRoute, routes: Vec<PgRoute>, mut types: Vec<graft.ObjectType>, mut inputs: Vec<graft.InputObject>) -> graft.Field {
+priv fn aggregate_field(route: PgRoute, routes: Vec<PgRoute>, mut types: Vec<graft.ObjectType>, mut walk: FilterWalk, mut inputs: Vec<graft.InputObject>) -> graft.Field {
     let model = route.model.name
     let row = "${model}Aggregate"
     let result = graft.ObjectType { name: row.clone(), fields: [graft.describe_field("count", "Int", true)] }
@@ -162,7 +162,7 @@ priv fn aggregate_field(route: PgRoute, routes: Vec<PgRoute>, mut types: Vec<gra
     }
     add_same(mut types, move result)
     let field = graft.Field { name: route.spec.name.clone(), ty: graft.TypeRef { name: row.clone(), required: true }.list(true) }
-    filter_arg(route, routes, mut field, mut inputs)
+    filter_arg(route, routes, mut field, mut walk, mut inputs)
     if names.is_empty() { return field }
     field.args.push(graft.Input { name: "groupBy", ty: graft.TypeRef { name: "${model}GroupColumn", required: true }.list(false), variants: names })
     add_input(mut inputs, graft.InputObject { name: "${row}Order", one_of: true, fields: orders })

@@ -162,18 +162,54 @@ priv fn operators(column: graft.Input) -> graft.InputObject {
     graft.InputObject { name: "${ty.name}Filter", fields }
 }
 
-priv fn filter_arg(route: PgRoute, routes: Vec<PgRoute>, mut field: graft.Field, mut inputs: Vec<graft.InputObject>) {
+// The models whose filters one registration has already described.
+priv struct FilterWalk {
+    // Whether all routes of a model describe the same filters.
+    priv shared: bool,
+    priv seen: Set<str>,
+}
+
+priv fn filter_walk(routes: Vec<PgRoute>) -> FilterWalk {
+    let first: Map<str, u64> = Map.new()
+    let shared = true
+    for i in 0..routes.len() {
+        let name = routes[i].model.name
+        if first.lookup(name) is .Some(at) {
+            if !same_filters(routes[at], routes[i]) { shared = false }
+        } else { first.insert(name.clone(), i) }
+    }
+    FilterWalk { shared, seen: Set.new() }
+}
+
+// Whether two routes of one model describe the same filters. A derived model always does.
+priv fn same_filters(a: PgRoute, b: PgRoute) -> bool {
+    if a.columns.len() != b.columns.len() || a.model.fields.len() != b.model.fields.len() { return false }
+    for i in 0..a.columns.len() {
+        if a.columns[i].name != b.columns[i].name || a.columns[i].filter != b.columns[i].filter || a.columns[i].scalar != b.columns[i].scalar { return false }
+    }
+    for i in 0..a.model.fields.len() {
+        if a.model.fields[i].name != b.model.fields[i].name || a.model.fields[i].ty.name != b.model.fields[i].ty.name { return false }
+    }
+    true
+}
+
+priv fn filter_type(route: PgRoute, routes: Vec<PgRoute>, mut walk: FilterWalk, mut inputs: Vec<graft.InputObject>) -> graft.TypeRef {
+    // Descriptions that differ must all reach the registry, which refuses them.
+    if !walk.shared { walk.seen = Set.new() }
+    filter_input(route.model, route.columns, routes, mut walk.seen, mut inputs)
+}
+
+priv fn filter_arg(route: PgRoute, routes: Vec<PgRoute>, mut field: graft.Field, mut walk: FilterWalk, mut inputs: Vec<graft.InputObject>) {
     if route.spec.filter == "" && filterable(route.model, route.columns, routes) {
-        let seen: Set<str> = Set.new()
-        let ty = filter_input(route.model, route.columns, routes, mut seen, mut inputs)
+        let ty = filter_type(route, routes, mut walk, mut inputs)
         field.args.push(graft.Input { name: "filter", ty })
     }
 }
 
 // Adds `filter` and `orderBy` to a field that returns many rows.
-priv fn arrange_args(route: PgRoute, routes: Vec<PgRoute>, mut field: graft.Field, mut inputs: Vec<graft.InputObject>) {
+priv fn arrange_args(route: PgRoute, routes: Vec<PgRoute>, mut field: graft.Field, mut walk: FilterWalk, mut inputs: Vec<graft.InputObject>) {
     let model = route.model.name
-    filter_arg(route, routes, mut field, mut inputs)
+    filter_arg(route, routes, mut field, mut walk, mut inputs)
     let sorts: Vec<graft.Input> = []
     for c in route.columns {
         if c.sort {

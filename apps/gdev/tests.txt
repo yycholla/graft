@@ -7,10 +7,12 @@ graft.a custom scalar literal is not weighed past the values limit
 graft.a deeply nested default survives the trip
 graft.a depth above the maximum is lowered wherever limits enter
 graft.a document that repeats shared fragments validates in bounded time
+graft.a kept response is the same text
 graft.a planned execution is reported and errors of dropped branches are not counted
 graft.a read-only request cannot reach the mutation root through other types
 graft.a read-only subscription cannot reach the mutation root
 graft.a refusal stays small, whatever the client wrote
+graft.a refused response is never kept for someone else
 graft.a response that is not introspection says what is missing
 graft.a root field answers every parent of a batch
 graft.a schema survives the trip through introspection
@@ -48,6 +50,7 @@ graft.each event of a subscription is one operation
 graft.equal arguments of implementing types are bound once
 graft.every batch and operation is reported once with schema names
 graft.every document has its own key for tables of names
+graft.every policy is asked the same questions with and without a kept response
 graft.explorer.Down remembers its column over a short line
 graft.explorer.a built-in scalar stays a scalar when a schema redefines it
 graft.explorer.a changing tree starts at the old shape and ends at the new one
@@ -213,6 +216,7 @@ graft.http.topics deliver in order to their own subscribers and never reuse a st
 graft.http.topics end a subscriber that falls behind after its waiting events
 graft.http.topics wake a waiting subscriber on another thread
 graft.http.topics without places refuse every subscriber
+graft.http.users at the same time never see each other's introspection
 graft.http.workers share one store
 graft.inferred enums keep their documentation
 graft.input object defaults and required cycles
@@ -241,10 +245,12 @@ graft.observe.metrics render every report as Prometheus text
 graft.observe.names and codes that clients can influence never add more than a fixed number of series
 graft.observe.nothing is lost when several threads record at once
 graft.observe.the slow log prints one line for each slow operation with its slowest fields
+graft.observers see requests that a kept response answers
 graft.omission and explicit null have different semantics
 graft.one conflict is reported once, in document order
 graft.only id, scalar and expose expose a field
 graft.only the slowest batches are kept, slowest first
+graft.only whole and correct lists of types are kept
 graft.operation kind follows the chosen operation
 graft.otel.a request, its operation, batches and statements form one trace
 graft.otel.callers and the ratio decide what is recorded
@@ -264,6 +270,7 @@ graft.reject invalid schemas before queries
 graft.request scoped resolver
 graft.resolvers choose the code of an error with their error type
 graft.resolvers learn two levels of what the response reads
+graft.schemas that differ in anything do not share a response
 graft.select_field is skipped for types whose arguments failed
 graft.select_field sees each concrete type once, in order, with its own arguments
 graft.serial mutation continues after nullable errors and stops on root null
@@ -443,9 +450,11 @@ graft.spec 7.1 the byte budget bounds the number of errors
 graft.spec 7.1.3 a refusal never has an empty errors list
 graft.spec 7.2 a scalar cannot write text that is not a JSON number
 graft.statements belong to the field whose resolver ran them
+graft.strict and atomic execution use kept responses too
 graft.strict execution refuses denied reads, and writes before they run
 graft.surrogate checks tolerate malformed JSON
 graft.text scalars share the names of all types and follow the codecs
+graft.the cache stays within its limits
 graft.the cost of an argument does not grow with the groups that read it
 graft.the fields limit counts only the executed operation
 graft.the largest limits hold
@@ -465,6 +474,7 @@ graft.validated operations reselect and rebind directives for every request
 graft.validated sources are bounded and changing limits forgets validation
 graft.validation reports independent errors together up to a cap
 graft.variable types preserve nullability at each list level
+graft.variables, operation names and limits lead to their own response
 graft.wake-ups do not pile up
 graphed.SQL scope filters before pagination and applies to child batches
 graphed.a bulk create assigns keys for each row and other values once

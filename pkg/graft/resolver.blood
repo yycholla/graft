@@ -27,6 +27,13 @@ pub service Resolver {
     fn operation_errors(codes: Vec<str>) from {} {}
     /// `refusal` is the code of a request error, or empty. Every start has a finish.
     fn operation_finished(refusal: str) from {} {}
+
+    /// The engine asks these about operations that only introspect.
+    /// `CachedIntrospection` answers them, and other layers need none of these.
+    /// The most memory a kept response may take. 0 turns the other two off.
+    fn introspection_room() -> u64 from {} { 0 }
+    fn find_introspection(key: [u8; 32]) -> Option<std.sync.Shared<KeptAnswer>> from {} { .None }
+    fn keep_introspection(move answer: KeptAnswer) from {} {}
 }
 
 /// Explicit fallback for ordinary JSON-backed fields on trusted records.
@@ -113,6 +120,10 @@ priv struct Work {
     // By selection and concrete type. Equal numbers mean the same field with
     // equal arguments. The empty name stands for every type that is not listed.
     priv calls: Vec<Map<str, u64>> = [],
+    // `Access.read_field` already said yes this many times, and then no once.
+    priv answered: Option<u64> = .None,
+    // Set while the questions to `Access` are written down for `KeptAnswer`.
+    priv asked: Option<Asked> = .None,
 }
 
 priv fn index_selections(mut work: Work, fields: Vec<Selection>) {
@@ -363,7 +374,7 @@ priv fn fetch_batch(r: Registry, owner: str, name: str, args: std.json.Value, pa
     let positions: Vec<Option<u64>> = []
     let count: u64 = 0
     for parent in parents {
-        if args != .Null && Access.read_field(owner, name, parent) {
+        if args != .Null && may_read(owner, name, parent, mut work) {
             positions.push(.Some(count))
             count += 1
         } else {
@@ -395,6 +406,18 @@ priv fn fetch_batch(r: Registry, owner: str, name: str, args: std.json.Value, pa
         }
     }
     results
+}
+
+// Uses up the answers that `Access` gave before, so that it is asked only once.
+priv fn may_read(owner: str, name: str, parent: std.json.Value, mut work: Work) -> bool needs { Access } {
+    let .Some(yes) = work.answered else {
+        if Access.read_field(owner, name, parent) { return true }
+        // A response with a refusal is not kept.
+        work.asked = .None
+        return false
+    }
+    work.answered = if yes == 0 { .None } else { .Some(yes - 1) }
+    yes > 0
 }
 
 priv fn run_batch(r: Registry, owner: str, name: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>, mut work: Work) -> Vec<Result<std.json.Value, Fault>> needs { Resolver } {
@@ -657,6 +680,8 @@ priv fn run_fields(r: Registry, fields: Vec<Selection>, sets: Vec<FieldSet>, own
         if !writes && total > work.room / 4 { held.clear() } else { work.room -= total }
     }
     let columns: Vec<Column> = []
+    // Where `parents` are in `work.asked`.
+    let seat: Option<u64> = .None
     // The object is null already, so its other nulls need no errors.
     let void = false
     for s in 0..sets.len() {
@@ -686,6 +711,7 @@ priv fn run_fields(r: Registry, fields: Vec<Selection>, sets: Vec<FieldSet>, own
                 let selected: Vec<str> = []
                 if !introspects(owner, f.name) && sharing.get_view(calls[s]) is .Some(shared) { selected = selected_below(fields, sets, shared.view_of(), work) }
                 stored = fetch_batch(r, owner, f.name, arguments_of(f, owner), parents, selected, mut work)?
+                seat = note_check(mut work, owner, f.name, parents, seat)
             }
             // Keep results only as long as a later alias needs them.
             uses.insert(calls[s], left - 1)
@@ -921,6 +947,12 @@ pub fn Execution.execute_strict(e: Execution) -> str needs { Resolver, Access } 
 
 priv fn execute_plan(r: Registry, plan: Plan, strict_access: bool) -> str needs { Resolver, Access } fails { QueryError } {
     authorize(plan.fields)?
+    execute_authorized(r, plan, strict_access)?
+}
+
+priv fn execute_authorized(r: Registry, plan: Plan, strict_access: bool) -> str needs { Resolver, Access } fails { QueryError } {
+    let room = if only_introspects(plan) { Resolver.introspection_room() } else { 0 }
+    if room > 0 { return execute_introspection(r, plan, strict_access, room)? }
     let work = start_work(r, plan)
     work.strict_access = strict_access
     complete_operation(r, plan, std.json.object().finish(), mut work)?

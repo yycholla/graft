@@ -115,7 +115,7 @@ priv fn no_database() -> http.Response {
 
 // Sign in, and then answer one operation or a batch of them.
 priv fn answer(registry: graft.Registry, meta: http.RequestMeta, req: http.Request) -> http.Outcome
-    needs { sql.Db, graft.Observation, graft.http.Streams, graft.http.UserQuota, graft.http.Documents }
+    needs { sql.Db, graft.Observation, graft.IntrospectionCache, graft.http.Streams, graft.http.UserQuota, graft.http.Documents }
 {
     let .Some(token) = req.bearer() else { return .Reply(unauthorized()) }
     let .Ok(session) = try sign_in(token) else { return .Reply(no_database()) }
@@ -136,23 +136,23 @@ priv fn answer(registry: graft.Registry, meta: http.RequestMeta, req: http.Reque
 
 // Run one operation inside the member's limits.
 priv fn execute(registry: graft.Registry, me: Viewer, ready: http.Request) -> http.Response
-    needs { sql.Db, graft.Observation, graft.http.UserQuota, graft.http.Documents }
+    needs { sql.Db, graft.Observation, graft.IntrospectionCache, graft.http.UserQuota, graft.http.Documents }
 {
     graft.http.limited(me.id) {
         graft.http.remember(registry, ready, me.id)
-        provide { MemberPolicy(me), sql.QueryBudget(STATEMENTS), graphed.SqlTransaction, NotesGraph.Routes, graphed.PgResolver, graft.ObservedResolver } {
+        provide { MemberPolicy(me), sql.QueryBudget(STATEMENTS), graphed.SqlTransaction, NotesGraph.Routes, graphed.PgResolver, graft.CachedIntrospection, graft.ObservedResolver } {
             graft.http.respond_atomic(registry, ready)
         }
     }
 }
 
-/// Handles one request on a worker thread. Requests share only the schema and
+/// Handles one request on a worker thread. Requests share the schema, introspection cache and
 /// the connection pool.
 ///
 /// Subscriptions use `events`, so that a change with many subscribers cannot
 /// take the connections of requests.
 layer Worker(pool: sql.pg.Pool, events: sql.pg.Pool): http.WorkerHandler, graft.http.StreamHandler
-    needs { graft.Observer, graft.otel.Traces, graft.Topics, graphed.RowReads, graft.http.Streams, graft.http.UserQuota, graft.http.Documents, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { graft.Observer, graft.IntrospectionCache, graft.otel.Traces, graft.Topics, graphed.RowReads, graft.http.Streams, graft.http.UserQuota, graft.http.Documents, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
 {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         let .Some(registry) = REGISTRY else { return .Reply(http.Response.status(500)) }
@@ -374,6 +374,7 @@ pub fn main() -> u8 {
             // Safe because all subscribers use the pool `events`, and the tenant in
             // `MemberPolicy.rows` is a parameter. The database has no row-level security.
             graphed.RowReads.Shared(graphed.RowReadLimits {}),
+            graft.IntrospectionCache.Memory(graft.IntrospectionCacheConfig {}),
             std.Log.Null, log.Stderr(log.Stderr.Config { format: .Json }),
             graft.observe.Timer, graft.observe.Metrics.Memory(graft.observe.MetricsConfig {}),
             graft.observe.SlowLog(graft.observe.SlowLogConfig { threshold_ms: slow }),

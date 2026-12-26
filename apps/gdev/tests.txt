@@ -429,6 +429,7 @@ graphed.a bulk create is one ordered statement with one payload
 graphed.a change is read again under the subscriber's policy
 graphed.a change that the subscriber may not see gives no event
 graphed.a column names each period once
+graphed.a cursor becomes ranges that an index holds in one piece
 graphed.a denied model has nothing to count
 graphed.a failed read or a lost connection interrupts the stream
 graphed.a foreign table can be read but not merged into
@@ -440,6 +441,7 @@ graphed.a not-null domain matters only to a create without a default
 graphed.a number that JSON cannot hold is a field error and not null
 graphed.a page accepts every cursor that it hands out
 graphed.a plain relationship list hands out a bounded number of rows
+graphed.a policy with many values gets one range
 graphed.a policy without a topic refuses the subscription
 graphed.a refused column fails only where a query selects it
 graphed.a related row without a parent is an error
@@ -488,6 +490,7 @@ graphed.derived schema and values exclude storage fields
 graphed.different pages cannot share a type name and cursors need a key
 graphed.empty periods come from a bounded series
 graphed.empty postgres relation and negative pagination never query
+graphed.every range of a page has the policy, the filter and the deleted state
 graphed.filters bind every value and combine with the policy
 graphed.filters that match every row or need hidden columns never reach SQL
 graphed.generated graph binds enum and scalar serializers without SQL format expressions

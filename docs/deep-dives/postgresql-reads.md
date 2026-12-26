@@ -69,6 +69,15 @@ A relationship returns at most 100,000 rows for all parents together, with or wi
 
 A cursor page starts at a value in an index, while `offset` makes PostgreSQL read and discard every row before the page.
 
+### Offsets
+
+From an offset of 3,000 rows and 10 page sizes on, a generated root list first picks the keys of its page, and then reads only those rows by key. Skipped rows cost less, but the time still grows with the offset.
+
+- This needs an order that contains every `key: true` column. An `orderBy` always does. Otherwise end the `order` of the graph with the key.
+- The key needs a unique index, or one that starts with the columns of `rows`. Without an index, PostgreSQL may scan the whole table for the page.
+- If a key finds several rows, the page is read again with the plain statement.
+- Relationships and `pg_page` calls always use the plain statement.
+
 ## Indexes
 
 | For | Create an index on |

@@ -87,6 +87,12 @@ CREATE TABLE book_links (from_id bigint NOT NULL, to_id bigint NOT NULL, PRIMARY
 INSERT INTO book_links SELECT a, b FROM generate_series(1, 6) a, generate_series(1, 45) b WHERE b % a = 0 AND b > a;
 UPDATE books SET title = '100%_"a\b'' ÄÖ' WHERE book_id = 9;
 
+-- Enough rows for the far offsets of tools/queries.blood.in. Both parts have the same numbers.
+CREATE TABLE leaves (part_id integer, n integer, rank integer, seen timestamptz, gone_at timestamptz, PRIMARY KEY (part_id, n));
+INSERT INTO leaves SELECT p, n, NULLIF(n % 5, 0), timestamptz '2026-01-01' + (n % 3) * interval '1 day', CASE WHEN n % 9 = 0 THEN now() END
+FROM generate_series(1, 2) p, generate_series(1, 4000) n;
+CREATE VIEW leaf_view AS SELECT part_id * 10000 + n AS n, part_id, rank, seen, gone_at FROM leaves;
+
 -- For tools/schema.blood.in. The first tables fit their models.
 CREATE SCHEMA verify;
 CREATE DOMAIN verify.code AS text NOT NULL;

@@ -463,7 +463,7 @@ pub fn load_route<T: PgModel + sql.Row + std.Json + graft.Object, G: PgGraph>(sp
         predicate = sql"$predicate AND (${arrangement.filter})"
         if spec.cursors { return [cursor_page<T>(target, spec, args, predicate, arrangement.terms)?] }
         if read_slice(target, spec, args, arrangement.terms) is .Err(error) { return [.Err(error.clone())] }
-        return [.Ok(pg_page<T>(args, predicate, order, spec.page != "")?)]
+        return [.Ok(root_page<T>(args, predicate, order, spec.page != "", total_keys(target.columns, arrangement.terms))?)]
     }
     predicate = sql"$predicate AND (${arrangement.filter})"
     if spec.many && (spec.page != "" || (args.get("limit") ?? .Null) != .Null || (args.get("offset") ?? .Null) != .Null) {

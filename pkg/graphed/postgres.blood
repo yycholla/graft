@@ -347,12 +347,24 @@ priv fn pg_rows<T: PgModel + std.Json + graft.Object>(rows: Vec<T>) -> std.json.
 
 /// Root list or connection. A separate count also works for offsets beyond the last row.
 pub fn pg_page<T: PgModel + sql.Row + std.Json + graft.Object>(args: std.json.Value, predicate: sql.Query, ordering: sql.Query, connection: bool) -> std.json.Value needs { sql.Db, SqlAccess } fails { sql.Error } {
+    root_page<T>(args, predicate, ordering, connection, [])?
+}
+
+// `keys` are the key columns if `ordering` contains all of them, and otherwise
+// empty. The ordering of an application can be any SQL, so it has none.
+priv fn root_page<T: PgModel + sql.Row + std.Json + graft.Object>(args: std.json.Value, predicate: sql.Query, ordering: sql.Query, connection: bool, keys: Vec<str>) -> std.json.Value needs { sql.Db, SqlAccess } fails { sql.Error } {
     let .Ok(requested) = try page_number(args, "limit", 100) else { fail .Usage }
     let .Ok(offset) = try page_number(args, "offset", 0) else { fail .Usage }
     let limit = std.num.min(requested, 1000)
-    let scoped = scoped_where(predicate, SqlAccess.rows(graft.Object.description<T>().name))?
-    let rows = pg_select<T>(sql"$scoped $ordering LIMIT $limit OFFSET $offset").query_as<T>()?
-    let items = pg_rows(rows)?
+    let scope = SqlAccess.rows(graft.Object.description<T>().name)
+    let scoped = scoped_where(predicate, scope)?
+    let tail = sql"$scoped $ordering LIMIT $limit OFFSET $offset"
+    let far = !keys.is_empty() && offset >= FAR_OFFSET && offset / FAR_PAGES >= limit
+    let keyed: Option<std.json.Value> = if far { keyed_rows<T>(keys, scope, tail, limit)? } else { .None }
+    let items = match keyed {
+        .Some(found) => found.clone(),
+        .None => pg_rows(pg_select<T>(tail).query_as<T>()?)?,
+    }
     if !connection { return items }
     let table = sql.frag(PgModel.pg_table<T>())
     let count = sql"SELECT count(*) FROM $table $scoped".scalar<i64>()?
@@ -360,6 +372,60 @@ pub fn pg_page<T: PgModel + sql.Row + std.Json + graft.Object>(args: std.json.Va
     result.push("items", items)
     result.push("totalCount", pg_json(count)?)
     result.finish()
+}
+
+// Looking up each row of the page by key costs more than a short offset saves.
+priv const FAR_OFFSET: u64 = 3000
+priv const FAR_PAGES: u64 = 10
+
+// The key columns of an order that contains all of them, which makes it total.
+// Otherwise two statements could order equal rows differently, and pages could
+// repeat or skip them.
+priv fn total_keys(columns: Vec<PgColumn>, terms: Vec<OrderTerm>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for c in columns {
+        if !c.key { continue }
+        let ordered = false
+        for term in terms {
+            if term.column == c.column { ordered = true }
+        }
+        if !ordered { return [] }
+        keys.push(c.column.clone())
+    }
+    keys
+}
+
+// Skips rows by key alone, so that only the rows of the page are projected.
+// None if the database does not keep the keys unique, because a key would then
+// find rows that are not on the page. The scope is repeated for an index that
+// starts with its columns. `#` keeps the names apart from those of the table.
+priv fn keyed_rows<T: PgModel + sql.Row + std.Json + graft.Object>(keys: Vec<str>, scope: RowScope, tail: sql.Query, limit: u64) -> Option<std.json.Value> needs { sql.Db } fails { sql.Error } {
+    let columns: Vec<str> = []
+    let matches: Vec<str> = []
+    for i in 0..keys.len() {
+        columns.push("t.\"${keys[i]}\" AS \"#$i\"")
+        matches.push("t.\"${keys[i]}\" = k.\"#$i\"")
+    }
+    let table = sql.frag(PgModel.pg_table<T>())
+    let page = sql"SELECT ${sql.frag(std.text.join(columns, ", "))} FROM $table $tail"
+    let on = sql.frag(std.text.join(matches, " AND "))
+    if scope is .Where { predicate } { on = sql"$on AND ($predicate)" }
+    let place = sql.frag("k.\"#place\"")
+    let projection = sql.frag("${PgModel.pg_projection<T>()}, k.\"#place\"::text AS \"$CURSOR\"")
+    let numbered = sql"SELECT k.*, row_number() OVER () AS ${sql.frag("\"#place\"")} FROM ($page) AS k"
+    let most = limit + 1
+    let found = match (try sql"SELECT $projection FROM ($numbered) AS k LEFT JOIN $table ON $on ORDER BY $place LIMIT $most".query_as<Placed<T>>()) {
+        .Ok(rows) => rows,
+        // A key without a row gives nulls. The plain statement tells whether that is an error.
+        .Err(.Decode) => return .None,
+        .Err(error) => fail error,
+    }
+    let items = std.buf.new<std.json.Value>()
+    for i in 0..found.len() {
+        if found[i].place != "${i + 1}" { return .None }
+        items.push(pg_row(found[i].row)?)
+    }
+    .Some(.List { items })
 }
 
 @derive(Copy)

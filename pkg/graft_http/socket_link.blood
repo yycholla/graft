@@ -305,6 +305,9 @@ priv fn settle(mut l: Link, mut e: Errands, meta: http.RequestMeta, answer: Sock
     }
     let name = l.running[i].name.clone()
     forget(mut l, i)
+    // A bare 503 during shutdown leaves the operation for the next connection.
+    // An explicit GraphQL refusal still belongs to the client.
+    if stopping && response.status == 503 && !(response.body is .Text(text) && is_response(text)) { return }
     let body = element(response)
     let value = std.json.Value.parse(body) ?? .Null
     if has_member(value, "data") {
@@ -312,10 +315,6 @@ priv fn settle(mut l: Link, mut e: Errands, meta: http.RequestMeta, answer: Sock
         completed(mut l, name)
         return
     }
-    // Nothing ran, perhaps only because the server is stopping. Clients never repeat an
-    // operation that got an error, but they do repeat it after the connection closes.
-    if stopping { return }
-    // This message also completes the operation.
     tell_about(mut l, "error", name, std.json.encode(value.get("errors") ?? .Null))
 }
 

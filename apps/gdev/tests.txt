@@ -73,7 +73,9 @@ graft.explorer.brackets pair, close over themselves and wrap a selection
 graft.explorer.broken variables are kept and reported
 graft.explorer.each operation keeps the variables that it still uses
 graft.explorer.edits leave the rest of a handwritten query alone
+graft.explorer.equal answers grow equal trees
 graft.explorer.every single tick gives a query that the schema accepts
+graft.explorer.everything that is drawn or labelled counts as a change
 graft.explorer.headers are read line by line, and comments are left out
 graft.explorer.ink reaches the bottom left of a tall tree
 graft.explorer.keys edit as people expect
@@ -83,6 +85,7 @@ graft.explorer.no key sequence leaves the caret inside a character
 graft.explorer.nothing is written into a comment
 graft.explorer.offers follow the type at the caret, also in unfinished text
 graft.explorer.one tick fills in a bounded number of members
+graft.explorer.only an edit that shows on the tree changes its arrangement
 graft.explorer.only near names are repairs
 graft.explorer.operations never share a variable by accident
 graft.explorer.pasted lines may end in any way

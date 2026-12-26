@@ -6,7 +6,7 @@ pub enum Season { SPRING, SUMMER }
 test "derived enum and string codec" {
     assert Season.enum_type().values == ["SPRING", "SUMMER"]
     assert std.json.encode(Season.SPRING) == r#""SPRING""#
-    let codec = ScalarCodec.string("Day")
+    let codec = scalar(ScalarCodec.string("Day"))
     assert run_codec(codec, .Str { value: "x" }, true) == .Some(.Str { value: "x" })
 }
 
@@ -41,4 +41,70 @@ test "derived input and output enums register once and reject conflicting defini
     assert r.sdl().contains("enum Season {\n  SPRING\n  SUMMER\n}")
     let mismatch = describe_enum("Season", ["WINTER"])
     assert (try Registry.with_leaves("Query", [q], [], [mismatch], [])) is .Err(.DuplicateType { .. })
+}
+
+priv fn days(move scalars: Vec<ScalarCodec>) -> Registry fails { SchemaError } {
+    let day = Field { name: "day", ty: TypeRef { name: "Day" }, args: [Input { name: "after", ty: TypeRef { name: "Day" } }] }
+    Registry.build(Schema { objects: [ObjectType { name: "Query", fields: [day] }], scalars: move scalars })?
+}
+
+priv fn plain_days() -> Registry fails { SchemaError } {
+    days([ScalarCodec { description: .Some("A date"), specified_by_url: .Some("https://example.org/day"), ..ScalarCodec.string("Day") }])?
+}
+
+priv const DAYS: Option<Registry> = (try plain_days()).ok()
+priv const NO_DAYS: Option<Registry> = (try days([])).ok()
+
+priv layer Echo(answer: std.json.Value): Resolver {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, Fault>> {
+        [.Ok(args.get("after") ?? answer.clone())]
+    }
+}
+
+// The answer when the resolver returns the argument, or `answer` without one.
+priv fn echoed(r: Registry, query: str, answer: std.json.Value) -> str {
+    provide { Unrestricted, Echo(answer) } {
+        r.execute(query, "{}") catch { e => "refused: ${e.message()}" }
+    }
+}
+
+test "a schema with string codecs is the same as a constant" {
+    let .Some(fixed) = DAYS else {
+        assert false
+        return
+    }
+    let built = plain_days()?
+    assert fixed.sdl() == built.sdl()
+    assert echoed(fixed, "{day}", .Str { value: "x" }) == r#"{"data":{"day":"x"}}"#
+    assert echoed(fixed, r#"{day(after:"y")}"#, .Null) == r#"{"data":{"day":"y"}}"#
+    let marker = std.json.object()
+    marker.push(TEXT, .Null)
+    for bad in [std.json.Value.Bool { value: true }, .List { items: std.buf.new<std.json.Value>() }, marker.finish()] {
+        assert echoed(fixed, "{day}", bad).contains("Invalid result for Day")
+        assert echoed(fixed, "{day}", bad) == echoed(built, "{day}", bad)
+    }
+    assert echoed(fixed, "{day(after:7)}", .Null) == "refused: Invalid input Day"
+    assert echoed(built, "{day(after:7)}", .Null) == "refused: Invalid input Day"
+    let whole = "{__schema{types{name description specifiedByURL}}}"
+    assert echoed(fixed, whole, .Null).contains("https://example.org/day")
+    assert echoed(fixed, whole, .Null) == echoed(built, whole, .Null)
+}
+
+test "an invalid schema is an absent constant" {
+    assert NO_DAYS.is_none()
+    assert (try days([])) is .Err(.UnknownType { .. })
+}
+
+priv fn short(v: std.json.Value) -> Option<std.json.Value> from {} {
+    if v is .Str { value } && value.len() < 3 { return .Some(v.clone()) }
+    .None
+}
+
+test "a codec keeps its own function in one direction" {
+    let reads = days([ScalarCodec { parse: short, ..ScalarCodec.string("Day") }])?
+    assert echoed(reads, r#"{day(after:"long")}"#, .Null) == "refused: Invalid input Day"
+    assert echoed(reads, "{day}", .Str { value: "long" }) == r#"{"data":{"day":"long"}}"#
+    let writes = days([ScalarCodec { serialize: short, ..ScalarCodec.string("Day") }])?
+    assert echoed(writes, r#"{day(after:"ok")}"#, .Null) == r#"{"data":{"day":"ok"}}"#
+    assert echoed(writes, r#"{day(after:"long")}"#, .Null).contains("Invalid result for Day")
 }

@@ -1,6 +1,7 @@
 gdev.ratchet rejects replacements even with an unchanged count
 graft.a client schema reports the server's own problems
 graft.a code cannot break out of the response
+graft.a codec keeps its own function in one direction
 graft.a custom scalar literal is not weighed past the values limit
 graft.a deeply nested default survives the trip
 graft.a depth above the maximum is lowered wherever limits enter
@@ -12,6 +13,7 @@ graft.a refusal stays small, whatever the client wrote
 graft.a response that is not introspection says what is missing
 graft.a root field answers every parent of a batch
 graft.a schema survives the trip through introspection
+graft.a schema with string codecs is the same as a constant
 graft.a shared fragment reports its error once
 graft.a subscriber may have a number of bytes waiting
 graft.a subscriber that is always behind keeps its order in bounded memory
@@ -21,6 +23,7 @@ graft.a waiting source keeps the subscription open
 graft.abstract fields check concrete policies and compact mixed list error paths
 graft.access policy can reject schema discovery through aliases and fragments
 graft.an event over the limit is delivered when nothing else waits
+graft.an invalid schema is an absent constant
 graft.argument records keep their defaults only when the client omits them
 graft.coercion rejects malformed and incompatible inputs
 graft.comments are published only with docs: true
@@ -433,6 +436,7 @@ graphed.a denied model has nothing to count
 graphed.a failed read or a lost connection interrupts the stream
 graphed.a foreign table can be read but not merged into
 graphed.a generated graph publishes enum documentation
+graphed.a generated graph with its own string scalars can be a constant
 graphed.a hard delete gives no event because no policy can be checked
 graphed.a matching database gives no problems in four bound statements
 graphed.a missing table is reported once and hides nothing else
@@ -559,6 +563,7 @@ notes.one request cannot run an unbounded number of statements
 notes.only administrators can search for an email address
 notes.session tokens are hashed before they reach SQL
 notes.subscribers follow only the notes of their own tenant
+notes.the server has its schema and limits before it starts
 orchard.a depth with no height grows nothing
 orchard.a filter sees only the notes that its reader may read
 orchard.a list of trees asks for each related field once

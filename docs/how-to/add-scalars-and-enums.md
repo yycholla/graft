@@ -43,7 +43,7 @@ let registry = Directory.schema_with(graft.QueryOptions { codecs: [code] })?
 
 For a [generated PostgreSQL graph](generate-a-postgresql-api.md), use `TicketGraph.pg_schema_with([code], [Priority.enum_type()])?`. Such graphs require a codec for non-string custom scalars. A string-backed mapping defaults to a string codec, so register its enum explicitly if you store enum names in a `str` column.
 
-If a scalar needs no checks beyond being text, register `ScalarCodec.string`.
+If a scalar needs no checks beyond being text, register `ScalarCodec.string`. Unlike a codec with your own functions, it lets a server [build the schema once](serve-over-http.md#build-the-schema-once).
 
 ## Use them in a query
 

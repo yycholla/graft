@@ -100,6 +100,10 @@ priv fn schema() -> graft.Registry fails { graft.SchemaError } {
     NotesGraph.pg_schema()?.with_limits(limits)
 }
 
+/// Built by the compiler and shared by all requests, so it holds nothing about
+/// one of them. `main` refuses to start when it is `.None`.
+priv const REGISTRY: Option<graft.Registry> = (try schema()).ok()
+
 priv fn unauthorized() -> http.Response {
     http.Response.error_json(401, "unauthorized", "Send a valid bearer token").with_header("WWW-Authenticate", "Bearer")
 }
@@ -129,9 +133,8 @@ priv fn answer(registry: graft.Registry, meta: http.RequestMeta, req: http.Reque
     .Reply(response)
 }
 
-/// Handles one request on a worker thread. Requests share only the connection
-/// pool. A registry holds codec functions, which cannot cross threads in Blood,
-/// so each request builds its own. That takes about 80 microseconds here.
+/// Handles one request on a worker thread. Requests share only the schema and
+/// the connection pool.
 ///
 /// Subscriptions use `events`, so that a change with many subscribers cannot
 /// take the connections of requests.
@@ -139,13 +142,13 @@ layer Worker(pool: sql.pg.Pool, events: sql.pg.Pool): http.WorkerHandler, graft.
     needs { graft.Observer, graft.Topics, graft.http.Streams, graft.http.UserQuota, graft.http.Documents, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
 {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
-        let .Ok(registry) = try schema() else { return .Reply(http.Response.status(500)) }
+        let .Some(registry) = REGISTRY else { return .Reply(http.Response.status(500)) }
         provide { sql.pg.Pooled(pool), graft.Observation.Request, graphed.ObservedDb } { answer(registry, meta, req) }
     }
 
     // Runs on the thread of one subscription.
     fn stream(meta: http.RequestMeta, req: http.Request, out: graft.http.EventStream) {
-        let .Ok(registry) = try schema() else { return }
+        let .Some(registry) = REGISTRY else { return }
         provide { sql.pg.Pooled(events), graft.Observation.Request, graphed.ObservedDb } { watch(registry, req, out) }
     }
 }
@@ -281,7 +284,7 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("USER_RUNNING, USER_STREAMS and USER_PER_MINUTE must be numbers")
             return 2
         }
-        let .Ok(registry) = try schema() else {
+        let .Some(registry) = REGISTRY else {
             std.sys.Stdio.eprintln("Invalid GraphQL schema")
             return 1
         }

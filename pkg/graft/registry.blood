@@ -112,7 +112,7 @@ pub struct Registry {
     priv objects: Map<str, ObjectType>,
     priv inputs: Map<str, InputObject>,
     priv custom: Vec<str>,
-    priv codecs: Map<str, ScalarCodec>,
+    priv codecs: Map<str, Scalar>,
     priv enums: Map<str, EnumType>,
     priv query_root: str,
     priv mutation_root: Option<str>,
@@ -270,12 +270,12 @@ pub fn Registry.build(move schema: Schema) -> Registry fails { SchemaError } {
     }
     let names: Map<str, TypeClass> = Map.new()
     let custom: Vec<str> = []
-    let codecs: Map<str, ScalarCodec> = Map.new()
+    let codecs: Map<str, Scalar> = Map.new()
     for codec in move scalars {
         let name = codec.name
         claim(mut names, name, .Leaf)?
         custom.push(name.clone())
-        codecs.insert(name.clone(), move codec)
+        codecs.insert(name.clone(), scalar(codec))
     }
     let leaves = EnumSet {}
     for def in enum_types {

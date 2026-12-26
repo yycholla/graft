@@ -587,6 +587,7 @@ graphed.graph rejects invalid wiring before database access
 graphed.groups have a total order and a limited number
 graphed.hidden fields fail before SQL and scalar queries skip posts
 graphed.introspection alone reads no SQL and mixed roots retain order and concrete types
+graphed.invalid watch coordinates leave the only subscriber slot available
 graphed.link
 graphed.loaded SQL rows use Graft leaf completion and aliased error paths
 graphed.loaded rows keep nulls and report each missing value in order

@@ -1,19 +1,30 @@
 #!/usr/bin/env bash
 # Run generated writes, filters, orders, pages and shared stores against a scratch database in
-# the disposable PostgreSQL from tools/compose.yml. The arguments are another
+# a disposable PostgreSQL instance. The arguments are --local or another
 # compose file and part of the names of the tests to run.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 compose="${1:-$root/tools/compose.yml}"
 db="graphed_writes_$$"
-work=$(mktemp -d "${TMPDIR:-/tmp}/graphed-writes.XXXXXX")
-pg() { docker compose -f "$compose" exec -T pg psql -XqU postgres -v ON_ERROR_STOP=1 "$@"; }
+port=15434
+if [[ "$compose" == --local ]]; then
+    port=${PGPORT:?Set PGPORT for the disposable PostgreSQL instance}
+    pg() { psql -v local=true -h 127.0.0.1 -p "$port" -XqU postgres -v ON_ERROR_STOP=1 "$@"; }
+else
+    pg() { docker compose -f "$compose" exec -T pg psql -XqU postgres -v ON_ERROR_STOP=1 "$@"; }
+fi
 cleanup() {
     pg -c "DROP DATABASE IF EXISTS $db WITH (FORCE)" || true
     rm -rf "$work"
 }
+work=$(mktemp -d "${TMPDIR:-/tmp}/graphed-writes.XXXXXX")
 trap cleanup EXIT
-pg -c "CREATE DATABASE $db"
+if [[ "$compose" == --local ]]; then
+    # The Altar cluster starts with locale C. Use Unicode case folding for ILIKE.
+    pg -c "CREATE DATABASE $db TEMPLATE template0 LOCALE_PROVIDER builtin BUILTIN_LOCALE 'C.UTF-8'"
+else
+    pg -c "CREATE DATABASE $db"
+fi
 pg -d "$db" <<'SQL'
 CREATE TYPE note_level AS ENUM ('LOW', 'HIGH');
 CREATE TABLE notes (
@@ -132,7 +143,18 @@ CREATE TABLE verify.samples AS SELECT true AS a_bool, 1::smallint AS an_int2, 1 
     'x'::char(3) AS a_bpchar, 'x'::name AS a_name, '\x01'::bytea AS a_bytea, gen_random_uuid() AS a_uuid, 'LOW'::note_level AS an_enum,
     now() AS a_timestamptz, now()::timestamp AS a_timestamp, current_date AS a_date, '1:00'::time AS a_time, '1 day'::interval AS an_interval,
     '1'::json AS a_json, '1'::jsonb AS a_jsonb, ARRAY[1] AS an_array, int4range(1, 2) AS a_range, ROW(1, 'x')::verify.pair AS a_pair,
-    '::1'::inet AS an_inet, 1::verify.tiny AS a_domain, '(1,2)'::point AS a_point, '<a/>'::xml AS an_xml;
+    '::1'::inet AS an_inet, 1::verify.tiny AS a_domain, '(1,2)'::point AS a_point;
+-- Minimal PostgreSQL builds can lack libxml. Keep the Compose CI fixture strict.
+\if :{?local}
+DO $$
+BEGIN
+    ALTER TABLE verify.samples ADD COLUMN an_xml xml DEFAULT '<a/>'::xml;
+EXCEPTION WHEN feature_not_supported THEN
+    RAISE NOTICE 'PostgreSQL lacks libxml. Omitting the XML sample.';
+END $$;
+\else
+ALTER TABLE verify.samples ADD COLUMN an_xml xml DEFAULT '<a/>'::xml;
+\endif
 SQL
 pg -d "$db" < "$root/pkg/graft_shared/schema.sql"
 mkdir "$work/site"
@@ -143,5 +165,5 @@ cp "$root/tools/queries.blood.in" "$work/pkg/graphed/live_query_tests.blood"
 cp "$root/tools/schema.blood.in" "$work/pkg/graphed/live_schema_tests.blood"
 cp "$root/tools/shared.blood.in" "$work/pkg/graft_shared/live_tests.blood"
 cd "$work"
-GRAPHED_WRITE_URL="postgres://postgres:postgres@127.0.0.1:15434/$db?sslmode=disable" \
+GRAPHED_WRITE_URL="postgres://postgres:postgres@127.0.0.1:$port/$db?sslmode=disable" \
     blood test -k "${2:-live}" --engine native --show-output

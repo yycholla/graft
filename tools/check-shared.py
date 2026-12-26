@@ -1,9 +1,9 @@
-"""Check what several notes servers share, in the disposable PostgreSQL from tools/compose.yml.
+"""Check what several notes servers share, in a disposable PostgreSQL instance.
 
 Two servers apply the limits of each user together, know each other's stored
 queries and show each other's metrics. Also drives batches, WebSockets and
 traces. Creates and drops its own database and role.
-Usage: check-shared.py [COMPOSE [SERVER_BINARY]]
+Usage: check-shared.py [COMPOSE|--local [SERVER_BINARY]]
 """
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -22,20 +22,14 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from graphql_socket import GraphqlSocket
+from check_postgres import PGPORT, psql
 
 ROOT = Path(__file__).resolve().parents[1]
-COMPOSE = sys.argv[1] if len(sys.argv) > 1 else str(ROOT / "tools/compose.yml")
 DB = f"notes_shared_{os.getpid()}"
 ROLE = f"notes_shared_app_{os.getpid()}"
 ADA, LIN, EVE, ZOE = (f"00000000-0000-0000-0000-00000000000{n}" for n in (1, 2, 3, 4))
 NAMES = '{"query":"{members{name}}"}'
 WATCH = '{"query":"subscription{noteChanged{action row{title}}}"}'
-
-
-def psql(sql, db="postgres"):
-    return subprocess.run(
-        ["docker", "compose", "-f", COMPOSE, "exec", "-T", "pg", "psql", "-XqAt", "-U", "postgres",
-         "-v", "ON_ERROR_STOP=1", "-d", db], input=sql, text=True, check=True, stdout=subprocess.PIPE).stdout.strip()
 
 
 def check(name, ok, detail=""):
@@ -44,8 +38,8 @@ def check(name, ok, detail=""):
     print("ok", name, detail, flush=True)
 
 
-def wait_for(name, probe):
-    limit = time.monotonic() + 15
+def wait_for(name, probe, timeout=15):
+    limit = time.monotonic() + timeout
     while not probe():
         if time.monotonic() > limit:
             raise SystemExit(f"FAIL timed out waiting for {name}")
@@ -133,9 +127,9 @@ def queries(a, b):
 def metrics(a, b):
     def page(port):
         return fetch(port, "/metrics", token="watcher")[2].splitlines()
-    # Each server publishes its own page regularly and shows its own numbers at once.
+    # Allow two 10-second heartbeats. One server may read just before its peer publishes.
     wait_for("the metrics of both servers", lambda: all(
-        any(line.startswith(f'graft_operations_total{{server="{name}"') for line in page(port)) for port in (a, b) for name in "ab"))
+        any(line.startswith(f'graft_operations_total{{server="{name}"') for line in page(port)) for port in (a, b) for name in "ab"), timeout=25)
     lines = page(a)
     check("metrics of both servers on one page", len([x for x in lines if x.startswith("# TYPE graft_operations_total ")]) == 1)
     text = "\n".join(lines)
@@ -144,7 +138,8 @@ def metrics(a, b):
 
 def batches(a):
     add = "mutation($t:String!){createNote(input:{title:$t}){title}}"
-    status, answers = post(a, [{"query": add, "variables": {"t": t}} for t in ("One", "One", "Two")] + [{"query": "{"}], "zoe-token")
+    # Keep delayed batch notifications out of Zoe’s subsequent WebSocket subscription.
+    status, answers = post(a, [{"query": add, "variables": {"t": t}} for t in ("One", "One", "Two")] + [{"query": "{"}], "eve-token")
     check("a batch answers in order", (status, [bool(x.get("data")) for x in answers]) == (200, [True, False, True, False]), answers)
     check("each operation has its own transaction", psql("SELECT string_agg(title, ',' ORDER BY title) FROM notes", DB) == "One,Two")
     check("a batch needs a session", post(a, [{"query": "{members{name}}"}], "wrong")[0] == 401)
@@ -228,7 +223,7 @@ with tempfile.TemporaryDirectory() as folder:
             logs.append(Path(folder) / name)
             env = dict(os.environ, PORT=str(ports[-1]), SERVER_NAME=name, METRICS_TOKEN="watcher", USER_PER_MINUTE="60",
                        OTEL_EXPORTER_OTLP_ENDPOINT=f"http://127.0.0.1:{collector.server_port}", OTEL_EXPORTER_OTLP_PROTOCOL="http/json",
-                       DATABASE_URL=f"postgres://{ROLE}:local-check@127.0.0.1:15434/{DB}?sslmode=disable")
+                       DATABASE_URL=f"postgres://{ROLE}:local-check@127.0.0.1:{PGPORT}/{DB}?sslmode=disable")
             with open(logs[-1], "w") as log:
                 servers.append(subprocess.Popen([binary], env=env, stderr=log))
         wait_for("both servers", lambda: all(p.read_text().count("Sharing limits") and p.read_text().count("Listening for note") for p in logs))

@@ -224,7 +224,10 @@ pub layer Streams.Threads(config: StreamConfig): Streams needs { std.sys.Clock }
 
     fn start(meta: http.RequestMeta, req: http.Request) -> http.Outcome {
         let conn = meta.conn_id.raw()
-        let id = state.with { mut s => admit(mut s, conn, meta, req) }
+        let (id, stopping) = state.with { mut s => (admit(mut s, conn, meta, req), s.stopping) }
+        // Socket calls use the high generation bit (call_id). During shutdown
+        // their connection will close, even if no stream seat was ever taken.
+        if stopping && (meta.conn_id.gen & 0x8000_0000) != 0 { return .Abort }
         if id == 0 { return .Reply(unavailable()) }
         let i = id % places(config)
         signal.work[i].release(1)

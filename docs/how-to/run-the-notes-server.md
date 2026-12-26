@@ -60,6 +60,7 @@ curl -NG http://127.0.0.1:8080/graphql -H "Authorization: Bearer $token" -H 'Acc
 | `DATABASE_URL` | Required | PostgreSQL connection |
 | `PORT` | 8080 | Port on loopback |
 | `USER_RUNNING` | 4 | Requests of one member at once |
+| `STREAM_CAPACITY` | 64 | Total concurrent subscription slots on this server (1–64) |
 | `USER_STREAMS` | 8 | Subscriptions of one member |
 | `USER_PER_MINUTE` | 600 | Requests of one member per minute |
 | `SLOW_MS` | 500 | Operations at least this slow are [logged](find-slow-operations.md) |

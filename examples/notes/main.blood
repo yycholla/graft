@@ -332,6 +332,11 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("SLOW_MS must be a number")
             return 2
         }
+        let capacity = setting("STREAM_CAPACITY", 64) ?? 0
+        if capacity == 0 || capacity > 64 {
+            std.sys.Stdio.eprintln("STREAM_CAPACITY must be between 1 and 64")
+            return 2
+        }
         let page = std.sys.Env.var("METRICS_TOKEN")
         if page == .Some("") {
             std.sys.Stdio.eprintln("METRICS_TOKEN must not be empty")
@@ -365,7 +370,7 @@ pub fn main() -> u8 {
             graft.observe.Timer, graft.observe.Metrics.Memory(graft.observe.MetricsConfig {}),
             graft.observe.SlowLog(graft.observe.SlowLogConfig { threshold_ms: slow }),
             graft.otel.Traces.Memory(graft.otel.TraceConfig { on: traced, ratio: traces.ratio }),
-            graft.http.Streams.Threads(graft.http.StreamConfig {}), graft.http.ObservedStreams,
+            graft.http.Streams.Threads(graft.http.StreamConfig { streams: capacity }), graft.http.ObservedStreams,
             graft.http.Sockets.Threads(graft.http.SocketConfig { threads: SOCKET_THREADS }),
             graft.http.UserQuota.Memory(limits), graft.http.Documents.Memory(graft.http.DocumentConfig { strict: listed.is_some() }, trusted),
             graft.shared.Store.Postgres(shared, graft.shared.Config { server: std.sys.Env.var("SERVER_NAME") ?? "" }),

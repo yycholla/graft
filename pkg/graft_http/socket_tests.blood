@@ -351,3 +351,26 @@ test "a full server refuses WebSockets until a client leaves" {
 test "stopping the server closes WebSockets so that clients return" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Signals.Test } { assert open_club(.Stay)? == "ok" }
 }
+
+test "shutdown closes interrupted WebSocket operations without an error frame" {
+    provide { std.sys.Clock.Live, Streams.Threads(StreamConfig { streams: 1 }) } {
+        Streams.stop()
+        assert Streams.start(http.RequestMeta { conn_id: call_id(1) }, request()) is .Abort
+        assert Streams.start(http.RequestMeta {}, request()) is .Reply(r) && r.status == 503
+    }
+    for (stopping, detached) in [(false, true), (false, false), (true, true), (true, false)] {
+        let meta = http.RequestMeta { request_id: 1 }
+        let link = Link { id: 1, opened: request(), since: 0, heard_at: 0, running: [Running { name: "x", meta }] }
+        let e = Errands { next: 1 }
+        let answer = if detached { SocketAnswer.Failed } else { SocketAnswer.Reply { response: unavailable() } }
+        settle(mut link, mut e, meta, answer, stopping)
+        assert link.running.is_empty()
+        if stopping && detached {
+            assert link.output.len() == 0 && e.dropped.len() == 1 && !waits(link)
+        } else {
+            assert e.dropped.is_empty()
+            let expected = if detached { "HTTP status 500" } else { "Too many open subscriptions" }
+            assert std.bytes.find(link.output.view_of(), 0, link.output.len(), expected) < link.output.len()
+        }
+    }
+}

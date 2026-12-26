@@ -279,7 +279,7 @@ priv fn serve_links(state: std.sync.Mutex<Hall>, rope: Ropes, config: SocketConf
             let found = false
             for wire in mut wires {
                 if wire.link.id == one.link {
-                    settle(mut wire.link, mut errands, one.meta, one.answer)
+                    settle(mut wire.link, mut errands, one.meta, one.answer, stopped || handle.is_stopping())
                     found = true
                 }
             }

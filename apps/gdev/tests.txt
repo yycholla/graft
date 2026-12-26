@@ -619,6 +619,7 @@ graphed.the policy decides about the graph's own filter
 graphed.the utc format keeps an infinite timestamp as text
 graphed.totalCount repeats a relationship filter
 graphed.totalCount repeats the graph's own filter
+graphed.trigram columns search with escaped patterns
 graphed.types that convert themselves are left alone
 graphed.unlisted write inputs fail before SQL
 graphed.update and delete stay inside the read scope

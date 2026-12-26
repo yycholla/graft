@@ -428,6 +428,12 @@ priv fn related_sql(t: Target, edges: Vec<PgEdge>, at: u64, filter: std.json.Val
     sql"EXISTS (SELECT 1 FROM (SELECT $column AS key FROM ${sql.frag(target.table)} $join $scoped) AS r WHERE r.key = $source)"
 }
 
+// Matches text that contains `text` as written.
+priv fn like_pattern(text: str) -> str {
+    let escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    "%$escaped%"
+}
+
 priv fn compare(relation: str, c: PgColumn, op: str, value: std.json.Value) -> sql.Query fails { BadArguments } {
     let column = sql"t.${sql.ident(c.column)}"
     if value == .Null { fail .Refused { fault: bad_input("$op cannot be null. Use isNull") } }
@@ -448,6 +454,14 @@ priv fn compare(relation: str, c: PgColumn, op: str, value: std.json.Value) -> s
     }
     if text_operators().contains(op) {
         let .Str { value: text } = value else { fail .Refused { fault: bad_input("$op needs text") } }
+        // strpos matches the same rows, but no index can serve it. Without a trigram
+        // index LIKE can be much slower: PostgreSQL expects few matches and then reads
+        // the whole table instead of stopping early.
+        if c.trigram && op != "startsWith" && std.text.char_count(text) >= 3 {
+            let pattern = like_pattern(text)
+            if op == "contains" { return sql"$column::text LIKE $pattern::text" }
+            return sql"lower($column::text) LIKE lower($pattern::text)"
+        }
         // Exact matches need no pattern syntax, so nothing has to be escaped.
         return match op {
             "contains" => sql"strpos($column::text, $text::text) > 0",

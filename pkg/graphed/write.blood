@@ -15,6 +15,8 @@ pub struct PgColumn {
     pub assign_update: bool = false,
     pub filter: bool = false,
     pub sort: bool = false,
+    /// The database has trigram indexes for `contains` and `containsInsensitive`.
+    pub trigram: bool = false,
     pub aggregate: bool = false,
     pub group: bool = false,
     /// The output format of PgAttrs.

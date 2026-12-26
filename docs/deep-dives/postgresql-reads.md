@@ -87,6 +87,7 @@ From an offset of 3,000 rows and 10 page sizes on, a generated root list first p
 | A root with cursors | The columns of `rows` that are equal for all results, then the order, then the key: `(tenant_id, created_at DESC, id)` |
 | A page within a relationship | The related key, then the order, then the key: `(author_id, created_at DESC, id)` |
 | A plain relationship, or a filter that follows it | The related key |
+| `contains` and `containsInsensitive` with `trigram: true` | [The equal columns of `rows`, then the text](../how-to/filter-sort-and-page.md#create-the-indexes), as GIN |
 
 [`pg_check`](../how-to/check-the-database-at-startup.md) warns if no index starts with a relationship key.
 
@@ -98,6 +99,25 @@ These times were measured on one computer. Compare them with each other, not wit
 | Five notes for each of 100 members with 3,000 notes | 1.5 ms | 213 ms for the full lists |
 | Notes of a named author, among 300,000 | 0.6 ms | |
 | Members without notes, among 1,000 | 2.8 ms | |
+
+### Trigram indexes
+
+`trigram: true` changes the SQL of `contains` and `containsInsensitive` from `strpos` to `LIKE`, which matches the same rows and can use a trigram index. Searches for fewer than three characters keep `strpos`, because the index cannot help them.
+
+| One page of a list with an index for its order | `strpos` | `trigram` |
+|---|---|---|
+| A rare word, among 1,200,000 notes of a tenant | 550 ms | 4 ms |
+| The same, `containsInsensitive` | 1,263 ms | 11 ms |
+| A word in every second note | 3 ms | 3 ms |
+| 20 characters from one title, among 1,200,000 notes | 570 ms | 15 ms |
+| 20 characters from one title, among 1,000 notes | 4 ms | 25 ms |
+
+- It is not the default, because PostgreSQL expects a `LIKE` to match few rows. Without the index it may read the whole table where `strpos` stops at a full page.
+- Text that one row in 200 contains was also slower for the largest tenant: 29 instead of 3 ms.
+- PostgreSQL ignores the statistics of a partial index on `lower(title)`. Without `CREATE STATISTICS`, a common word took 189 instead of 0.4 ms.
+- Each index took 183 MB for 1,400,000 notes of 353 MB, and about 45 s to build. Both added 0.1 ms and 1.6 KB of write-ahead log to an insert. PostgreSQL collects new entries and merges them every 4 MB, and the insert that triggers this took over a second.
+
+### What stays slow
 
 - **`totalCount` visits every matching row**, whatever the page size. It took 340 ms for the 300,000 notes above. It runs only if it is selected.
 - Inside `or`, a relationship cannot narrow the rows to read. Counting such notes took 146 ms.

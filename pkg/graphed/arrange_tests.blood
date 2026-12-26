@@ -35,6 +35,19 @@ pub struct BookGraph {
     @PgGraph(owner: "BookRow", parent: "nextId", kind: "integer", filterable: true) pub next: BookRow,
 }
 
+// The same books, with a trigram index on the title.
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(table: "books", deleted: "deleted_at")
+pub struct IndexedRow {
+    @graft.Object(id: true) @PgModel(key: true, column: "book_id") pub id: i64,
+    @graft.Object(expose: true) @PgModel(filter: true, trigram: true) pub title: str,
+}
+
+@derive(PgGraph)
+pub struct IndexedGraph {
+    @PgGraph(name: "shelf", order: "book_id") pub allBooks: IndexedRow,
+}
+
 // The owner of a book is private.
 priv layer Reader: graft.Access, SqlAccess {
     fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
@@ -96,6 +109,35 @@ test "filters bind every value and combine with the policy" {
         assert text.contains(r#"strpos(t."title"::text, "#)
         assert text.contains(r#") IS NOT TRUE)"#)
         assert text.contains(r#"t."added" IS NULL"#) && text.contains(") AND (t.shelf < 3)")
+    }
+}
+
+test "trigram columns search with escaped patterns" {
+    let r = IndexedGraph.pg_schema()?
+    provide { sql.Recorder(.Postgres), Reader, IndexedGraph.Routes, PgResolver } {
+        for (op, value, pattern) in [
+            ("contains", "plan", "%plan%"),
+            ("containsInsensitive", "PLän", "%PLän%"),
+            ("contains", "100%_\\a'", "%100\\%\\_\\\\a'%"),
+            ("contains", "%%%", "%\\%\\%\\%%"),
+            ("containsInsensitive", "ab\\", "%ab\\\\%"),
+        ] {
+            let _ = r.execute("query($$t:String){shelf(filter:{title:{$op:$$t}}){id}}", "{\"t\":${std.json.encode(value)}}")?
+            let (text, params) = last_statement()
+            assert params[0] == .Text(pattern.clone())
+            let want = if op == "contains" { "t.\"title\"::text LIKE $$1::text" } else { "lower(t.\"title\"::text) LIKE lower($$1::text)" }
+            assert text.contains(want) && !text.contains("strpos") && !text.contains(value)
+        }
+        // An index cannot find fewer than three characters.
+        for value in ["", "%", "äö"] {
+            let _ = r.execute("query($$t:String){shelf(filter:{title:{contains:$$t}}){id}}", "{\"t\":${std.json.encode(value)}}")?
+            let (text, params) = last_statement()
+            assert text.contains("strpos(t.\"title\"::text, $$1::text) > 0") && params[0] == .Text(value.clone())
+        }
+        let _ = r.execute(r#"{shelf(filter:{title:{startsWith:"plan"}}){id}}"#, "{}")?
+        assert last_statement().0.contains("starts_with(")
+        let refused = r.execute("query($$t:String){shelf(filter:{title:{contains:$$t}}){id}}", r#"{"t":null}"#)?
+        assert refused.contains("contains cannot be null. Use isNull")
     }
 }
 

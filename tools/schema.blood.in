@@ -553,6 +553,11 @@ test "live shared reads refuse what a session can change" {
                 CREATE SCHEMA shared;
                 CREATE TABLE shared.memos (id bigint PRIMARY KEY, owner text, level note_level, at timestamptz DEFAULT now());
                 INSERT INTO shared.memos VALUES (1, 'a', 'LOW');
+                CREATE TABLE shared.measures (single real, dbl double precision);
+                INSERT INTO shared.measures VALUES (pi(), pi());
+                CREATE TABLE shared.restricted (id bigint);
+                INSERT INTO shared.restricted VALUES (1);
+                GRANT SELECT ON shared.restricted TO PUBLIC;
                 CREATE TABLE shared.local_times (id bigint, owner text, at timestamp);
                 CREATE TABLE shared.no_time (id bigint, owner text);
                 CREATE TABLE shared.walled (LIKE shared.memos);
@@ -568,6 +573,15 @@ test "live shared reads refuse what a session can change" {
         let .Some((names, utc)) = shared_columns<SharedMemo>(.All) else { fail std.NotFound {} }
         assert utc == ["at"]
         provide { sql.pg.Pooled(app) } {
+            // Both casts depend on extra_float_digits, including the cast inside upper.
+            for column in ["single", "dbl"] {
+                for format in ["text", "upper"] {
+                    let .Some(expr) = pg_format("t.$column", format) else { fail std.NotFound {} }
+                    let stmt = "SELECT $expr AS value FROM shared.measures AS t"
+                    let (same, rows) = read_guarded(guarded("\"shared\".\"measures\"", [column.clone()], stmt), [])?
+                    assert !same && rows.items.len() == 1
+                }
+            }
             for (table, safe) in [("memos", true), ("local_times", false), ("no_time", false)] {
                 let statement = "SELECT t.id FROM shared.$table AS t"
                 let (same, _) = read_guarded(guarded("\"shared\".\"$table\"", names, statement, utc), [])?
@@ -605,6 +619,9 @@ test "live shared reads refuse what a session can change" {
         }
         // This login could also take a role that may not read the table.
         provide { sql.pg.Pooled(admin) } {
+            // PUBLIC has SELECT on restricted, but some roles lack schema USAGE.
+            let (accessible, result) = read_guarded(guarded("\"shared\".\"restricted\"", ["id"], "SELECT t.id FROM shared.restricted AS t"), [])?
+            assert !accessible && result.items.len() == 1
             let (same, rows) = read_guarded(guarded("\"shared\".\"memos\"", ["id"], "SELECT t.id FROM shared.memos AS t"), [])?
             assert !same && rows.items.len() == 1
         }

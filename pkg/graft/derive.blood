@@ -133,6 +133,7 @@ pub fn nested_input<T: InputType>(name: str, required: bool) -> Input {
     graft.derived_input, graft.list_argument, graft.describe_input,
     graft.documented_input_type, graft.documented_input, graft.nested_input,
     graft.enum_input, graft.read_argument, graft.read_json_argument,
+    graft.patch_argument, graft.patch_json_argument,
     graft.ArgumentValue, graft.has_member, std.Option,
 ])
 pub trait InputType {
@@ -296,10 +297,17 @@ priv fn shape_plan(s: std.meta.Schema, shape: Shape) -> std.meta.DerivePlan fail
             return .Refuse { field: f.name.clone(), reason: "reserved field or conflicting scalar mapping" }
         }
         let ty = f.ty
+        let patch = wrapped(s, ty, "std.FieldPatch")
+        if patch is .Some(inner) {
+            if !input || one_of || wrapped(s, inner, "std.Option").is_some() {
+                return .Refuse { field: name, reason: "FieldPatch requires a non-optional value on an ordinary input or argument" }
+            }
+            ty = inner
+        }
         let wrappers: Vec<bool> = []
         let required = true
         loop {
-            required = true
+            required = patch.is_none() || !wrappers.is_empty()
             if wrapped(s, ty, "std.Option") is .Some(inner) {
                 required = false
                 ty = inner
@@ -351,6 +359,10 @@ priv fn shape_plan(s: std.meta.Schema, shape: Shape) -> std.meta.DerivePlan fail
             let direct = custom == "" || !(s.types[ty.id] is .Scalar { .. })
             let reader = std.meta.declared_use(s, if direct { "graft.read_argument" } else { "graft.read_json_argument" })?
             let value: std.meta.Expr = quote { $reader::<$(f.ty)>($row, $name)? }
+            if patch is .Some(inner) {
+                let patch_reader = std.meta.declared_use(s, if direct { "graft.patch_argument" } else { "graft.patch_json_argument" })?
+                value = quote { $patch_reader::<$inner>($row, $name)? }
+            }
             let binding = std.meta.FieldInit { name: name.clone(), value }
             if has_default { defaulted.push(binding) } else { bindings.push(binding) }
             let spec: std.meta.Expr = quote { $(s.uses[0])($name, $scalar, $required, []) }

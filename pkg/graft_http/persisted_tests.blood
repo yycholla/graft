@@ -235,7 +235,8 @@ test "strict mode runs only listed documents" {
     let hash = document_hash(HASHED)
     let trusted = load_documents(r, "{\"$hash\":${std.json.encode(HASHED)}}")?
     assert trusted.count() == 1
-    provide { graft.Unrestricted, Kiosk.Fixed, std.sys.Random.Fixed, Documents.Memory(DocumentConfig { strict: true }, trusted), Persisted(r) } {
+    let ready = trusted.install(move r)?
+    provide { graft.Unrestricted, Kiosk.Fixed, std.sys.Random.Fixed, Documents.Memory(DocumentConfig { strict: true }, trusted), Persisted(ready) } {
         let vars = r#","variables":{"n":"a"}"#
         let hello = r#"{"data":{"hello":"hi a"}}"#
         assert text(post(by_hash(hash, vars))) == hello

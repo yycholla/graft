@@ -72,6 +72,14 @@ Then provide `graft.http.Documents.Memory(graft.http.DocumentConfig { strict: tr
 
 `jq '.operations | map({(.id): .body}) | add'` converts the manifest of Apollo's `generate-persisted-query-manifest`.
 
+## Reuse validated documents
+
+After loading the manifest, call `let ready = trusted.install(move registry)?` at startup and serve requests with `ready`. This optional step checks the documents against the serving schema and returns `graft.QueryError` on failure. Continue to provide the documents layer for hash lookup and strict mode.
+
+The registry retains parsed documents keyed by exact text. The default limits are 128 sources and 262,144 combined source bytes. Parsed trees use additional memory. Pass `entries` and `bytes` after the registry to change these limits. Installation replaces the set as a whole. Calling `Registry.with_limits` clears it. Client registrations never grow this set.
+
+Operation selection, variables, directives, access checks and resolver results remain request-specific. Outside HTTP, use `graft.Registry.with_documents(move registry, [source])?` for the same behavior.
+
 ## Set the size of the store
 
 | `DocumentConfig` | Default | Limits |

@@ -21,7 +21,7 @@ priv fn authorize(fields: Vec<Selection>) needs { Access } fails { QueryError } 
         if f.args != .Null && !Access.select_field(f.owner, f.name, f.args) { fail .Forbidden }
         for concrete in f.on_types {
             if concrete == f.owner { continue }
-            let args = f.arguments_for(concrete)
+            let args = arguments_of(f, concrete)
             if args != .Null && !Access.select_field(concrete, f.name, args) { fail .Forbidden }
         }
     }

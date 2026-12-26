@@ -1,0 +1,29 @@
+namespace graft.explorer.remote
+
+test "a token only travels encrypted or within this machine" {
+    let call = graft.explorer.Call { id: 1, query: "{a}" }
+    for (url, safe) in [
+        ("https://api.example.com/graphql", true),
+        ("http://127.0.0.1:8080/graphql", true),
+        ("http://localhost:8080/graphql", true),
+        ("http://[::1]:8080/graphql", true),
+        ("http://api.example.com/graphql", false),
+        ("http://127.example.com/graphql", false),
+        ("http://127.0.0.1.example.com/graphql", false),
+        ("http://localhost.example.com/graphql", false),
+        ("http://localhost@example.com/graphql", false),
+        ("http://10.0.0.2/graphql", false),
+    ] {
+        assert token_risk(Server { url: url.clone(), token: "secret" }, call).is_empty() == safe
+        assert token_risk(Server { url: url.clone(), token: "" }, call).is_empty()
+        let own = graft.explorer.Call { id: 1, query: "{a}", headers: [("authorization", "Bearer x")] }
+        assert token_risk(Server { url: url.clone(), token: "" }, own).is_empty() == safe
+    }
+}
+
+test "the request body is what GraphQL over HTTP asks for" {
+    let call = graft.explorer.Call { id: 1, query: "{ a(b: \"c\") }", variables: "{\"x\":1}", operation: .Some("Q") }
+    assert payload(call) == r#"{"query":"{ a(b: \"c\") }","variables":{"x":1},"operationName":"Q"}"#
+    let r = request(Server { url: "http://127.0.0.1/", token: "t" }, call)?
+    assert r.headers.get("authorization") == .Some("Bearer t")
+}

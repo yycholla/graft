@@ -73,29 +73,40 @@ priv struct RootValue {
 
 // Keep relationships separate from the public projection passed to policies.
 priv layer LoadedRows(roots: Vec<RootValue>, model: str, edge: str): graft.Resolver {
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, graft.Fault>> {
         if owner == "Query" {
             for root in roots {
                 if root.args == args { return [.Ok(root.value.clone())] }
             }
-            return [.Err("Missing root batch")]
+            return [.Err(graft.fault(graft.INTERNAL, "Missing root batch"))]
         }
         if owner != model { return graft.properties(field, parents) }
         if field == edge { return graft.properties("children", parents) }
-        let rows: Vec<std.json.Value> = []
-        for parent in parents { rows.push(parent.get("row") ?? .Null) }
-        graft.properties(field, rows)
+        // Borrow each row. This runs once per selected field, so a copy would cost rows times fields.
+        let out: Vec<Result<std.json.Value, graft.Fault>> = []
+        for parent in parents {
+            if parent.get_view("row") is .Some(row) {
+                if (try row.get(field)) is .Ok(value) {
+                    out.push(.Ok(value))
+                    continue
+                }
+            }
+            out.push(.Err(graft.fault(graft.INTERNAL, "Missing field")))
+        }
+        out
     }
 }
 
 priv layer LoadedAccess(model: str): graft.Access needs { graft.Access } {
     fn visible(owner: str, row: std.json.Value) -> bool {
-        if owner == model { return graft.Access.visible(owner, row.get("row") ?? .Null) }
-        graft.Access.visible(owner, row)
+        if owner != model { return graft.Access.visible(owner, row) }
+        if row.get_view("row") is .Some(own) { return graft.Access.visible(owner, own) }
+        graft.Access.visible(owner, .Null)
     }
     fn read_field(owner: str, field: str, parent: std.json.Value) -> bool {
-        if owner == model { return graft.Access.read_field(owner, field, parent.get("row") ?? .Null) }
-        graft.Access.read_field(owner, field, parent)
+        if owner != model { return graft.Access.read_field(owner, field, parent) }
+        if parent.get_view("row") is .Some(own) { return graft.Access.read_field(owner, field, own) }
+        graft.Access.read_field(owner, field, .Null)
     }
     ..
 }
@@ -166,6 +177,8 @@ priv fn load_roots<P: graft.Object + Link + sql.Table + sql.Row, C: graft.Object
     if Link.single<P>() && visible != 1 { fail .Cardinality { field: Link.edge_name<P>() } }
     let groups = load_children_for<C>(ids)?
     let roots: Vec<RootValue> = []
+    // Each request copies its rows.
+    let copied: u64 = 0
     for request in requests {
         let rows: Vec<std.json.Value> = []
         for parent in parents {
@@ -178,8 +191,11 @@ priv fn load_roots<P: graft.Object + Link + sql.Table + sql.Row, C: graft.Object
                 } else {
                     window_value(Link.edge_name<C>(), Link.single<C>(), [], request.children)?
                 }
+                if children is .List { items } { copied += items.len() }
                 row.push("children", children)
             }
+            copied += 1
+            if copied > ROWS_MOST { fail .Limit }
             rows.push(row.finish())
         }
         let value = window_value(Link.edge_name<P>(), Link.single<P>(), rows, Window {})?

@@ -1,0 +1,88 @@
+// The command line that every explorer program shares.
+namespace graft.explorer.window
+
+pub const OPTIONS: str = """
+--picture FILE   Draw the window into a PNG file instead of opening it.
+--size WxH       The size of the window or picture in points.
+--do STEP        Do something once the schema is in. Steps run in order:
+                 pick=PATH, argument=PATH:NAME, set=PATH:NAME=VALUE, query=TEXT,
+                 type=TEXT, keyword=mutation, overview, climb=PATH, docs=TOPIC,
+                 sdl, history, headers, tree, open=PATH, search=TEXT, run.
+"""
+
+priv fn split_at(text: str, mark: str) -> (str, str) {
+    let at = text.find(mark) catch { NotFound {} => return (text.clone(), "") }
+    (text[0..at].clone(), text[at + mark.len()..text.len()].clone())
+}
+
+priv fn step(text: str) -> Option<graft.explorer.Act> {
+    let (word, rest) = split_at(text, "=")
+    let (path, tail) = split_at(rest, ":")
+    .Some(match word {
+        "pick" => .ToggleField { path: rest },
+        "argument" => .ToggleArgument { path, name: tail },
+        "set" => {
+            let (name, value) = split_at(tail, "=")
+            .SetValue { path, name, text: value }
+        },
+        "query" => .Pasted { pane: .Query, text: rest },
+        "type" => .Type { pane: .Query, text: rest },
+        "keyword" => .Root { keyword: rest },
+        "overview" => .Show { mode: .Overview },
+        "climb" => .Climb { path: rest },
+        "docs" => if rest.is_empty() { .Left { tab: .Docs } } else { .Topic { name: rest } },
+        "sdl" => .Left { tab: .Sdl },
+        "history" => .Left { tab: .History },
+        "headers" => .Lower { pane: .Headers },
+        "tree" => .Reply { tab: .Tree },
+        "open" => .Expand { path: rest },
+        "search" => .Search { text: rest },
+        "run" => .Run,
+        _ => return .None,
+    })
+}
+
+/// Reads the options in `OPTIONS`, and returns the words that are not options.
+/// An error is a sentence for the person who typed it.
+pub fn options(args: Vec<str>) -> Result<(Options, Vec<str>), str> needs { std.sys.Env, std.sys.Fs } {
+    let out = Options { fonts: fonts() }
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let word = args[i].clone()
+        i += 1
+        if !word.starts_with("--") { rest.push(word); continue }
+        if word != "--picture" && word != "--size" && word != "--do" { return .Err("Unknown option $word") }
+        if i >= args.len() { return .Err("$word needs a value") }
+        let value = args[i].clone()
+        i += 1
+        match word {
+            "--picture" => { out.picture = .Some(value) },
+            "--size" => {
+                let (w, h) = split_at(value, "x")
+                let wide = std.num.parse_u64(w) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+                let high = std.num.parse_u64(h) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+                if wide < 640 || high < 400 || wide > 8000 || high > 8000 { return .Err("--size needs a value such as 1440x900") }
+                out.width = wide.to_f32()
+                out.height = high.to_f32()
+            },
+            _ => {
+                let .Some(found) = step(value) else { return .Err("--do does not know $value") }
+                out.script.push(found)
+            },
+        }
+    }
+    .Ok((out, rest))
+}
+
+/// The font folder that the build made, or `$GRAFT_EXPLORER_FONTS`.
+pub fn fonts() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("GRAFT_EXPLORER_FONTS") is .Some(path) { return path }
+    let maps = std.sys.Fs.read_text("/proc/self/maps") catch { std.sys.IoError { .. } | std.Malformed { .. } => return "" }
+    // The first mapping is the program itself.
+    let at = maps.find("/") catch { NotFound {} => return "" }
+    let end = maps.find_from("\n", at) catch { NotFound {} => maps.len() }
+    let folder = std.path.parent(maps[at..end]) catch { NotFound {} => return "" }
+    "$folder/graft-explorer-fonts"
+}
+

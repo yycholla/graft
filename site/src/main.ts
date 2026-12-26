@@ -1,7 +1,10 @@
-import {access, batching, chips, examples, mutation, type Example} from "./demos"
-import {Engine, type Json, type Viewer} from "./engine"
+import {access, batching, chips, examples, mutation, snoop, type Example} from "./demos"
+import {Engine, type Body, type Found, type Json, type Viewer} from "./engine"
 import {highlight, type Lang} from "./highlight"
-import {calls, orchard, problems, response} from "./parts"
+import {stamp} from "./limb"
+import {download, eachFont} from "./load"
+import {night} from "./night"
+import {calls, orchard, problems, response, snooping} from "./parts"
 import {fields, graft, prune} from "./query"
 import {Tree} from "./tree"
 
@@ -41,22 +44,31 @@ function hero(engine: Engine) {
       update()
     },
   })
-  const update = () => {
-    ink.innerHTML = highlight(box.value, "graphql") + "\n"
+  const fit = () => {
     box.style.height = "0"
     box.style.height = `${box.scrollHeight}px`
-    const {body} = engine.run(box.value)
+  }
+  const update = () => {
+    ink.innerHTML = highlight(box.value, "graphql") + "\n"
+    fit()
+    try { draw(engine.run(box.value).body) }
+    catch (error) {
+      console.error(error)
+      say("This answer is too large to draw.")
+    }
+  }
+  const draw = (body: Body) => {
     notes.innerHTML = problems(body)
     json.innerHTML = response(body)
     box.setAttribute("aria-invalid", String(!body.data))
-    // A refused request has no data, so only the stump is left.
-    tree.show(body.data ?? null)
-    say(body.data ? "Click a fruit to cut that field." : "Refused before any resolver ran. Fix the query to regrow the tree.")
     const all = fields(box.value), host = all.find(f => f.name === "trees")
     for (const chip of bar.querySelectorAll<HTMLButtonElement>("button")) {
       chip.disabled = !host
       chip.setAttribute("aria-pressed", String(!!host && all.some(f => f.path === `${host.path}.${chip.dataset.field}`)))
     }
+    // A refused request has no data, so only the stump is left.
+    tree.show(body.data ?? null)
+    say(body.data ? "Click a fruit to cut that field." : "Refused before any resolver ran. Fix the query to regrow the tree.")
   }
   const picker = tabs($("#examples"), name => { box.value = examples[name as Example]; update() })
   tabs($("#views"), name => { $("#tree").hidden = name !== "tree"; json.hidden = name !== "json" })
@@ -83,12 +95,15 @@ function hero(engine: Engine) {
   })
   box.disabled = false
   update()
+  // The tree follows the size of its box, so only the query needs another look.
+  eachFont(document.fonts, fit)
 }
 
 function batches(engine: Engine) {
   const range = $<HTMLInputElement>("#count")
   const show = () => {
     $("#count-value").textContent = range.value
+    range.parentElement!.style.setProperty("--at", String(range.valueAsNumber - 1))
     $("#calls").innerHTML = calls(engine.run(batching(Number(range.value))))
   }
   range.disabled = false
@@ -101,6 +116,16 @@ function policies(engine: Engine) {
   tabs($("#viewers"), who => { $("#orchard").innerHTML = orchard(all, engine.run(access, {viewer: who as Viewer})) })
 }
 
+function filters(engine: Engine) {
+  // The build ran each reader's SQL on PostgreSQL and left the rows here.
+  const found: Record<string, Found> = JSON.parse($("#found").textContent!)
+  tabs($("#readers"), who => {
+    const {table, sql} = snooping(engine.search(snoop, who as Viewer, found[who]))
+    $("#snoop").innerHTML = table
+    $("#snoop-sql").innerHTML = sql
+  })
+}
+
 function mutations(engine: Engine) {
   const old = Array.from({length: 7}, (_, i) => [i, [i]])
   const trees = [1, 3].map(id => ({id, tree: new Tree(engine, $(`#graft-${id}`), {labels: 0, reach: .36})}))
@@ -110,7 +135,7 @@ function mutations(engine: Engine) {
       const took = report.unions.some(u => u.tree === id)
       const scion: Json = took ? [1, 2, 3, 4, 5] : null
       tree.show([old.slice(0, 4), old.slice(4), scion] as Json, {red: path => path.startsWith("data.2")})
-      $(`#graft-${id} + figcaption b`).textContent = took ? "saved" : id === 3 ? "refused" : "rolled back"
+      $(`#graft-${id} + figcaption b`).outerHTML = stamp(took ? "saved" : id === 3 ? "refused" : "rolled back", !took)
     }
     $("#mutation-response").innerHTML = response(report.body)
   }
@@ -139,11 +164,9 @@ for (const code of document.querySelectorAll<HTMLElement>("code[data-lang]")) {
 }
 
 try {
-  const reply = await fetch(document.documentElement.dataset.engine!)
-  if (!reply.ok) throw new Error(`The engine answered ${reply.status}`)
-  const engine = await Engine.load(await reply.arrayBuffer())
-  await document.fonts.ready
-  for (const demo of [hero, batches, policies, mutations]) demo(engine)
+  const engine = await Engine.load(await download(document.documentElement.dataset.engine!))
+  night(engine, $<HTMLCanvasElement>("#night"), $<HTMLButtonElement>("#still"))
+  for (const demo of [hero, batches, policies, filters, mutations]) demo(engine)
   document.documentElement.dataset.live = ""
 } catch (error) {
   console.error(error)

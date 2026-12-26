@@ -113,6 +113,8 @@ priv fn note_for(id: i64) -> Option<str> {
         2 => .Some("Prune in July"),
         3 => .Some("Net before June"),
         4 => .Some("Silver leaf, do not cut"),
+        5 => .Some("Canker on a low branch"),
+        6 => .Some("Canker again, cut it out"),
         _ => .None,
     }
 }

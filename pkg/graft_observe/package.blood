@@ -1,0 +1,9 @@
+Package {
+    name: "graft.observe"
+    version: "0.0.1"
+    deps: [
+        Dep { name: "graft" },
+        Dep { name: "metrics", source: .Blood }
+    ]
+    test_deps: [Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }]
+}

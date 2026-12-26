@@ -1,0 +1,16 @@
+namespace orchard
+
+priv const CANKER: str = r#"{ trees(filter: { notes: { some: { text: { contains: "Canker" } } } }) { variety } }"#
+
+test "a filter sees only the notes that its reader may read" {
+    let ada = search(CANKER, "Ada", r#"[{"id":1,"variety":"Bramley"}]"#)
+    assert ada.contains(r#""data":{"trees":[{"variety":"Bramley"}]}"#)
+    assert ada.contains("t.author = ") && ada.contains(r#""Ada""#)
+    let head = search(CANKER, "head gardener", "[]")
+    assert head.contains("EXISTS") && !head.contains("t.author")
+}
+
+test "a visitor may not filter by notes, and no SQL runs" {
+    let out = search(CANKER, "visitor", "[]")
+    assert out.contains(r#""code":"FORBIDDEN""#) && out.contains(r#""sql":[]"#)
+}

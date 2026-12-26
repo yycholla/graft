@@ -1,0 +1,303 @@
+// Lets several server processes act as one: the limits of a user hold across
+// all of them, a stored query is known to all of them, and any of them can show
+// the metrics of all.
+namespace graft.shared
+
+pub struct Config {
+    /// Names this process in the metrics. No other process may use the same
+    /// name. Empty picks a random one.
+    pub server: str = "",
+    /// How long the requests and subscriptions of a crashed process still count.
+    pub lease_ms: u64 = 30000,
+    /// After a failure use only this process's own memory for this long.
+    pub retry_ms: u64 = 1000,
+    /// Most stored queries that only one user has sent.
+    pub user_documents: u64 = 200,
+    pub documents: u64 = 10000,
+    /// Forget a stored query that no process has looked up for this long.
+    pub document_days: u64 = 30,
+}
+
+/// The metrics of one server process, in Prometheus format.
+pub struct Page {
+    pub server: str,
+    pub text: str,
+}
+
+/// What the processes share. Applications provide `Store.Postgres`, use it
+/// through `SharedQuota`, `SharedDocuments` and `all_metrics`, and run `maintain`.
+///
+/// When the database cannot be reached, `enter` admits, `find` finds nothing
+/// and `store` does nothing. The layers above then use only this process's memory.
+pub shareable service Store {
+    fn enter(user: str, usage: graft.http.Usage, limits: graft.http.UserLimits) -> Option<graft.http.Denial>
+    fn leave(user: str, usage: graft.http.Usage)
+    fn find(hash: str, user: str) -> Option<str>
+    fn store(hash: str, text: str, user: str)
+    /// How often to call `sync`, in milliseconds.
+    fn beat_ms() -> u64
+    /// Publish this process's metrics, collect those of the others, and renew
+    /// what it holds.
+    fn sync(metrics: str) -> Result<(), sql.Error>
+    /// The name of this process, and the other pages that the last `sync` found.
+    fn server() -> str
+    fn others() -> Vec<Page>
+}
+
+@derive(sql.Row)
+priv struct PageRow {
+    pub name: str,
+    pub metrics: str,
+}
+
+priv struct Held {
+    // The seats of each user and usage. Which of them a call gives up does not matter.
+    priv seats: std.SecureMap<str, Vec<str>>,
+    priv others: Vec<Page> = [],
+    priv next: u64 = 0,
+    priv quiet_until: u64 = 0,
+}
+
+priv fn random_bytes() -> [u8; 16] needs { std.sys.Random } {
+    let out: [u8; 16] = [0; 16]
+    if (try std.sys.Random.bytes(16)) is .Ok(drawn) { for i in 0..std.num.min<u64>(drawn.len(), 16) { out[i] = drawn[i] } }
+    out
+}
+
+priv fn held() -> std.sync.Mutex<Held> needs { std.sys.Random } {
+    std.sync.Mutex.new(Held { seats: std.SecureMap.with_key<str, Vec<str>>(std.crypto.SipKey.from_bytes(random_bytes())) })
+}
+
+// Two processes with one name would renew each other's seats.
+priv fn process_id() -> str needs { std.sys.Random, std.sys.Clock } {
+    let hex = std.bytes.Bytes.new()
+    for byte in random_bytes() { hex.push_hex(byte.to_u64(), 2, .Lower) }
+    "${hex.to_str() ?? ""}${std.sys.Clock.now()}"
+}
+
+priv fn server_name(config: Config, process: str) -> str { if config.server == "" { process[0..12].clone() } else { config.server.clone() } }
+
+// Zero would let every seat run out at once.
+priv fn lease_time(config: Config) -> i64 { std.num.clamp<u64>(config.lease_ms, 1000, 3_600_000).to_i64() }
+
+// A fixed length, and no byte that PostgreSQL refuses.
+priv fn caller(user: str) -> str {
+    if user == "" { return "" }
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(user)))
+}
+
+priv fn seat_key(user: str, usage: graft.http.Usage) -> str { if usage == .Stream { "s$user" } else { "r$user" } }
+
+/// Keeps everything in PostgreSQL. Create the tables with `schema.sql` of this
+/// package. Every call takes a connection from `pool` for one statement, so
+/// give the pool short timeouts.
+pub layer Store.Postgres(pool: sql.pg.Pool, config: Config): Store
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let state: std.sync.Mutex<Held> = held()
+    let process: str = process_id()
+    let name: str = server_name(config, process)
+    let lease: i64 = lease_time(config)
+
+    fn enter(user: str, usage: graft.http.Usage, limits: graft.http.UserLimits) -> Option<graft.http.Denial> {
+        if resting(state) { return .None }
+        let seat = state.with { mut s => {
+            s.next += 1
+            "$process-${s.next}"
+        } }
+        let most = if usage == .Stream { limits.streams } else { limits.running }
+        let answer: Result<i64, sql.Error> = provide { sql.pg.Pooled(pool) } {
+            try take_seat(seat, caller(user), usage == .Stream, lease, most, limits.per_minute, limits.burst)
+        }
+        let .Ok(wait) = answer else {
+            rest(state, config)
+            return .None
+        }
+        if wait == 0 {
+            state.with { mut s => {
+                let key = seat_key(user, usage)
+                let seats = s.seats.remove(key) ?? []
+                seats.push(seat.clone())
+                s.seats.insert(key, move seats)
+            } }
+            return .None
+        }
+        .Some(denied(usage, wait))
+    }
+
+    fn leave(user: str, usage: graft.http.Usage) {
+        let seat = state.with { mut s => {
+            let key = seat_key(user, usage)
+            let seats = s.seats.remove(key) ?? []
+            let last = (try seats.pop()).ok()
+            if !seats.is_empty() { s.seats.insert(key, move seats) }
+            last
+        } }
+        let .Some(id) = seat else { return }
+        // Without this the seat runs out by itself, because `sync` no longer renews it.
+        if resting(state) { return }
+        let freed: Result<(), sql.Error> = provide { sql.pg.Pooled(pool) } { try free_seat(id) }
+        if freed.is_err() { rest(state, config) }
+    }
+
+    fn find(hash: str, user: str) -> Option<str> {
+        if resting(state) { return .None }
+        let found: Result<Option<str>, sql.Error> = provide { sql.pg.Pooled(pool) } { try read_document(hash, caller(user)) }
+        let .Ok(text) = found else {
+            rest(state, config)
+            return .None
+        }
+        text
+    }
+
+    fn store(hash: str, text: str, user: str) {
+        if resting(state) { return }
+        let saved: Result<(), sql.Error> = provide { sql.pg.Pooled(pool) } { try write_document(hash, text, caller(user), config.user_documents) }
+        if saved.is_err() { rest(state, config) }
+    }
+
+    fn beat_ms() -> u64 { lease.to_u64() / 3 }
+
+    fn sync(metrics: str) -> Result<(), sql.Error> {
+        let mine: Vec<str> = []
+        state.with { mut s => s.seats.for_each { _key, seats => for id in seats { mine.push(id.clone()) } } }
+        let pages: Result<Vec<Page>, sql.Error> = provide { sql.pg.Pooled(pool) } { try exchange(name, metrics, mine, lease, config) }
+        match pages {
+            .Ok(found) => {
+                state.with { mut s => {
+                    s.others = found.clone()
+                    s.quiet_until = 0
+                } }
+                .Ok(())
+            },
+            .Err(error) => {
+                // Old numbers would look like a server that does nothing.
+                state.with { mut s => { s.others = [] } }
+                rest(state, config)
+                .Err(error)
+            },
+        }
+    }
+
+    fn server() -> str { name.clone() }
+    fn others() -> Vec<Page> { state.with { s => s.others.clone() } }
+}
+
+// While the database is away, requests must not all wait for it.
+priv fn resting(state: std.sync.Mutex<Held>) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    state.with { s => now < s.quiet_until }
+}
+
+priv fn rest(state: std.sync.Mutex<Held>, config: Config) needs { std.sys.Clock } {
+    let until = std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(config.retry_ms, 1_000_000))
+    state.with { mut s => { s.quiet_until = until } }
+}
+
+priv fn count(n: u64) -> i64 { std.num.min<u64>(n, 1_000_000_000).to_i64() }
+
+priv fn take_seat(seat: str, who: str, stream: bool, lease: i64, most: u64, per_minute: u64, burst: u64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let (seats, rate, ahead) = (count(most), count(per_minute), count(burst))
+    sql"SELECT graft.enter($seat, $who, $stream, $lease, $seats, $rate, $ahead)".scalar<i64>()?
+}
+
+priv fn free_seat(id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM graft.seats WHERE id = $id".exec()?
+}
+
+priv fn read_document(hash: str, who: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE graft.documents SET used_at = now(), owner = CASE WHEN owner = $who THEN owner ELSE '' END WHERE hash = $hash RETURNING body".scalar_opt<str>()?
+}
+
+priv fn write_document(hash: str, text: str, who: str, most: u64) needs { sql.Db } fails { sql.Error } {
+    let limit = count(most)
+    let _ = sql"SELECT graft.store_document($hash, $text, $who, $limit)".exec()?
+}
+
+priv fn exchange(name: str, metrics: str, seats: Vec<str>, lease: i64, config: Config) -> Vec<Page> needs { sql.Db } fails { sql.Error } {
+    let ids = std.text.join(seats, ",")
+    let _ = sql"UPDATE graft.seats SET until = now() + $lease * interval '1 millisecond' WHERE id = ANY (string_to_array($ids, ','))".exec()?
+    let _ = sql"INSERT INTO graft.servers VALUES ($name, $metrics, now()) ON CONFLICT (name) DO UPDATE SET metrics = excluded.metrics, seen_at = now()".exec()?
+    let (documents, days) = (count(config.documents), count(config.document_days))
+    let _ = sql"SELECT graft.tidy($documents, $days)".exec()?
+    let rows = sql"SELECT name, metrics FROM graft.servers WHERE name <> $name AND seen_at > now() - $lease * interval '1 millisecond' ORDER BY name".query_as<PageRow>()?
+    let pages: Vec<Page> = []
+    for row in rows { pages.push(Page { server: row.name.clone(), text: row.metrics.clone() }) }
+    pages
+}
+
+// The same words as `graft.http.UserQuota.Memory`.
+priv fn denied(usage: graft.http.Usage, wait: i64) -> graft.http.Denial {
+    let (message, retry_after_s): (str, u64) = if wait > 0 {
+        ("Too many requests", wait.to_u64())
+    } else if usage == .Stream {
+        ("Too many open subscriptions for one user", 5)
+    } else {
+        ("Too many requests at once", 1)
+    }
+    graft.http.Denial { fault: graft.fault(graft.RATE_LIMITED, message), retry_after_s }
+}
+
+/// Applies the limits of each user to all processes together. It asks the
+/// `graft.http.UserQuota` below it first, so a user who is over the limit in one
+/// process alone never reaches the database, and the limits of each process
+/// still hold while the database is away.
+pub layer SharedQuota(limits: graft.http.UserLimits): graft.http.UserQuota needs { graft.http.UserQuota, Store } {
+    fn enter(user: str, usage: graft.http.Usage) -> Option<graft.http.Denial> {
+        if graft.http.UserQuota.enter(user, usage) is .Some(denial) { return .Some(denial) }
+        let answer = Store.enter(user, usage, limits)
+        if answer.is_some() { graft.http.UserQuota.leave(user, usage) }
+        answer
+    }
+    fn leave(user: str, usage: graft.http.Usage) {
+        Store.leave(user, usage)
+        graft.http.UserQuota.leave(user, usage)
+    }
+}
+
+/// Shares the queries that clients store. The `graft.http.Documents` below it
+/// keeps those in use in memory and holds the trusted ones.
+pub layer SharedDocuments: graft.http.Documents needs { graft.http.Documents, Store } {
+    fn strict() -> bool { graft.http.Documents.strict() }
+    fn find(hash: str, user: str) -> Option<str> {
+        if graft.http.Documents.find(hash, user) is .Some(text) { return .Some(text) }
+        if graft.http.Documents.strict() { return .None }
+        let .Some(text) = Store.find(hash, user) else { return .None }
+        // Whoever can write to the database still cannot swap a query for another.
+        if graft.http.document_hash(text) != hash { return .None }
+        graft.http.Documents.store(hash, text, user)
+        .Some(text)
+    }
+    fn store(hash: str, text: str, user: str) {
+        if graft.http.Documents.strict() { return }
+        graft.http.Documents.store(hash, text, user)
+        Store.store(hash, text, user)
+    }
+}
+
+@derive(Copy)
+pub enum StoreEvent {
+    Reached,
+    /// Reported once. `maintain` keeps trying.
+    Lost { reason: sql.Error },
+}
+
+/// Keep the shared state current until `stop` is set. Run it on a thread of its
+/// own in every process. `metrics` returns this process's metrics in Prometheus
+/// format, or an empty text.
+pub fn maintain(stop: std.sync.WaitFlag, metrics: || -> str, report: |StoreEvent| -> ()) needs { Store } {
+    let known: Option<bool> = .None
+    while !stop.is_set() {
+        match Store.sync(metrics()) {
+            .Ok(_) => {
+                if known != .Some(true) { report(.Reached) }
+                known = .Some(true)
+            },
+            .Err(reason) => {
+                if known != .Some(false) { report(.Lost { reason }) }
+                known = .Some(false)
+            },
+        }
+        if stop.wait_timeout(Store.beat_ms() * 1_000_000) { return }
+    }
+}

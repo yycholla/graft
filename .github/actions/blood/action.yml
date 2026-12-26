@@ -1,0 +1,30 @@
+name: Set up Blood
+description: Install the toolchain that workspace.blood pins, and fetch the locked packages
+runs:
+  using: composite
+  steps:
+    - name: Install Blood
+      shell: bash
+      run: |
+        version=$(sed -n 's/^ *toolchain: "\(.*\)"$/\1/p' workspace.blood)
+        archive="blood-$version-linux-x86_64.tar.gz"
+        release="https://github.com/anomalyco/blood/releases/download/v$version"
+        cd "$(mktemp -d)"
+        curl -fsSL --retry 3 --remote-name-all "$release/$archive" "$release/SHA256SUMS.txt"
+        grep "  $archive\$" SHA256SUMS.txt | sha256sum -c -
+        mkdir -p "$HOME/.local/blood"
+        tar -xzf "$archive" -C "$HOME/.local/blood"
+        echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+        # The runner has wasm-ld only in LLVM's own folder.
+        dirname "$(readlink -f "$(command -v clang)")" >> "$GITHUB_PATH"
+
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cache/blood/pkgs
+          .blood/pkgs
+        key: blood-pkgs-${{ runner.os }}-${{ hashFiles('package.lock') }}
+
+    - name: Fetch packages
+      shell: bash
+      run: blood --version && blood pkg fetch

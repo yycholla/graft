@@ -1,0 +1,58 @@
+// Reports HTTP responses and subscriptions to `graft.Observer`.
+namespace graft.http
+
+/// Reports every response of a server that runs an `http.Exchange`, such as
+/// `WorkerEndpoint`. This includes requests refused before a worker saw them. A
+/// subscription counts once, when its headers are sent.
+///
+/// The duration runs from the request's headers to the response's headers, so it
+/// includes the wait for a worker. It is accurate to about a millisecond.
+pub layer ObservedExchange: http.Exchange needs { http.Exchange, graft.Observer, std.sys.Clock } {
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        http.Exchange.on_send(meta, mut head)
+        report_status(head.status, std.u64.saturating_sub(std.sys.Clock.now(), meta.start_ns))
+    }
+    ..
+}
+
+/// Like `ObservedExchange`, for an `http.App` that `http.serve` runs.
+pub layer ObservedApp: http.App needs { http.App, graft.Observer } {
+    fn handle(mut req: http.Request) -> http.Response {
+        let started = graft.Observer.now()
+        let response = http.App.handle(mut req)
+        report_status(response.status, std.u64.saturating_sub(graft.Observer.now(), started))
+        response
+    }
+    ..
+}
+
+priv fn report_status(status: u16, duration: u64) needs { graft.Observer } {
+    graft.Observer.request_finished(graft.RequestReport { status, duration })
+}
+
+/// Reports the subscriptions that `start` hands over: opened, closed, or
+/// refused with an HTTP status. Provide it after `Streams.Threads`.
+pub layer ObservedStreams: Streams needs { Streams, graft.Observer } {
+    // When each open stream started.
+    let since: std.sync.Mutex<Map<u64, u64>> = std.sync.Mutex.new<Map<u64, u64>>(Map.new())
+
+    fn start(meta: http.RequestMeta, req: http.Request) -> http.Outcome {
+        let outcome = Streams.start(meta, req)
+        if outcome is .Reply(response) { graft.Observer.stream_changed(.Refused { status: response.status }) }
+        outcome
+    }
+    fn open(out: EventStream) -> bool {
+        let now = graft.Observer.now()
+        if !Streams.open(out) { return false }
+        since.with { mut all => all.insert(out.id, now) }
+        graft.Observer.stream_changed(.Opened)
+        true
+    }
+    fn finish(out: EventStream) {
+        Streams.finish(out)
+        if since.with({ mut all => all.remove(out.id) }) is .Some(opened) {
+            graft.Observer.stream_changed(.Closed { duration: std.u64.saturating_sub(graft.Observer.now(), opened) })
+        }
+    }
+    ..
+}

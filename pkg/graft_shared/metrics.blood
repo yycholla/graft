@@ -1,0 +1,78 @@
+namespace graft.shared
+
+/// The metrics of all processes on one page in Prometheus format. `own` is this
+/// process's page, such as `graft.observe.Metrics.prometheus()`. Each sample gets
+/// a `server` label, because sums would fall whenever a process ends. The
+/// numbers of other processes are as old as the last `maintain` round.
+pub fn all_metrics(own: str) -> str needs { Store } {
+    let pages: Vec<Page> = [Page { server: Store.server(), text: own.clone() }]
+    for page in Store.others() { pages.push(page.clone()) }
+    combine(pages)
+}
+
+priv struct Family {
+    // The HELP and TYPE lines of the first page that has the metric.
+    priv about: Vec<str> = [],
+    priv samples: Vec<str> = [],
+}
+
+// The format wants all samples of a metric in one group.
+priv fn combine(pages: Vec<Page>) -> str {
+    let families: Map<str, u64> = Map.new()
+    let all: Vec<Family> = []
+    for page in pages {
+        let label = "server=\"${escape(page.server)}\""
+        let current: Option<u64> = .None
+        // Only the first page that names a metric describes it.
+        let describes = false
+        let last = ""
+        for line in page.text.split("\n") {
+            if line == "" { continue }
+            if described(line) is .Some(name) {
+                if name != last {
+                    last = name.clone()
+                    describes = !families.contains(name)
+                    if describes {
+                        families.insert(name.clone(), all.len())
+                        all.push(Family {})
+                    }
+                    current = families.lookup(name)
+                }
+                if describes && current is .Some(i) { all[i].about.push(line.clone()) }
+                continue
+            }
+            if line.starts_with("#") { continue }
+            if current is .Some(i) { all[i].samples.push(labelled(line, label)) }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    for family in all {
+        for line in family.about { out.push_str("$line\n") }
+        for line in family.samples { out.push_str("$line\n") }
+    }
+    out.to_str() ?? ""
+}
+
+// The metric that a HELP or TYPE line is about.
+priv fn described(line: str) -> Option<str> {
+    for start in ["# HELP ", "# TYPE "] {
+        if !line.starts_with(start) { continue }
+        let rest = line[start.len()..line.len()]
+        return .Some(rest[0..rest.find(" ") ?? rest.len()].clone())
+    }
+    .None
+}
+
+priv fn labelled(line: str, label: str) -> str {
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if c == '{' {
+            let comma = if i + 1 < line.len() && line.byte(i + 1) == '}' { "" } else { "," }
+            return "${line[0..i + 1]}$label$comma${line[i + 1..line.len()]}"
+        }
+        if c == ' ' { return "${line[0..i]}{$label}${line[i..line.len()]}" }
+    }
+    line.clone()
+}
+
+priv fn escape(text: str) -> str { text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") }

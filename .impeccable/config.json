@@ -1,0 +1,17 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "flat-type-hierarchy",
+        "value": "*",
+        "files": [
+          "site/index.html"
+        ],
+        "createdAt": "2026-12-26T04:16:42.599Z",
+        "reason": "Codex verified the linked site/src/style.css sets h1 to 120–340px and h2 to 20px over 15px body text (14px on mobile), exceeding 1.25×."
+      }
+    ]
+  }
+}

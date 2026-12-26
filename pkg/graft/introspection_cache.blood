@@ -1,0 +1,346 @@
+// Keeps finished introspection responses, so that they are built once.
+//
+// `Access.read_field` may answer differently for each user, so a response is kept
+// together with every question its policy was asked. Before it is used again, the
+// policy of the new request answers all of them. One refusal, and the request
+// runs as if nothing had been kept.
+namespace graft
+
+/// A response and the questions that `Access` must answer with yes before anyone
+/// may have it. Only the engine can make or open one.
+pub struct KeptAnswer {
+    // Covers the schema, its limits and the planned operation.
+    priv key: [u8; 32],
+    priv text: str,
+    priv asked: Asked,
+    priv bytes: u64,
+}
+
+// The calls of `Access.read_field` in their order.
+priv struct Asked {
+    priv checks: Vec<Check> = [],
+    // The objects that the checks are about. Fields of the same objects share them.
+    priv parents: Vec<Vec<std.json.Value>> = [],
+    // An estimate of the memory in use, which may not pass `most`.
+    priv bytes: u64 = 0,
+    priv most: u64,
+}
+
+priv struct Check {
+    priv owner: str,
+    priv field: str,
+    // An index into `Asked.parents`.
+    priv parents: u64,
+}
+
+@derive(Copy)
+pub struct IntrospectionCacheConfig {
+    /// Most responses kept.
+    pub entries: u64 = 16,
+    /// Most memory for them, estimated like `TopicLimits.waiting_bytes`. A schema
+    /// of 1,000 types with 10 fields each needs about 13 MB for a full query.
+    pub bytes: u64 = 33_554_432,
+}
+
+/// Holds responses for `CachedIntrospection`. All threads of a server share one.
+pub shareable service IntrospectionCache {
+    /// The most memory one response may take. 0 keeps none.
+    fn room() -> u64
+    fn find(key: [u8; 32]) -> Option<std.sync.Shared<KeptAnswer>>
+    fn store(move answer: KeptAnswer)
+}
+
+/// Answers repeated introspection from an `IntrospectionCache`. Provide it after
+/// the application's resolver layers. Every request is still validated, and its
+/// own `Access` is still asked about every field and object.
+pub layer CachedIntrospection: Resolver needs { Resolver, IntrospectionCache } {
+    fn introspection_room() -> u64 { IntrospectionCache.room() }
+    fn find_introspection(key: [u8; 32]) -> Option<std.sync.Shared<KeptAnswer>> { IntrospectionCache.find(key) }
+    fn keep_introspection(move answer: KeptAnswer) { IntrospectionCache.store(move answer) }
+    ..
+}
+
+priv linear struct KeptSlot {
+    priv answer: std.sync.Shared<KeptAnswer>,
+    priv key: [u8; 32],
+    priv bytes: u64,
+    priv used: u64,
+}
+
+priv linear struct KeptAnswers {
+    priv slots: Vec<KeptSlot>,
+    priv bytes: u64,
+    // Counts uses, to tell which response was not used for longest.
+    priv uses: u64,
+}
+
+priv fn free_slot(move slot: KeptSlot) {
+    let KeptSlot { answer, .. } = move slot
+    std.sync.Shared.release(move answer)
+}
+
+priv fn free_answers(move state: std.sync.Mutex<KeptAnswers>) {
+    let KeptAnswers { slots, .. } = std.sync.Mutex.into_inner(move state)
+    std.Vec.drain_with(move slots, { move slot => free_slot(move slot) })
+}
+
+/// Drops the response that was not used for longest when it runs out of room.
+pub layer IntrospectionCache.Memory(config: IntrospectionCacheConfig): IntrospectionCache {
+    let state: std.sync.Mutex<KeptAnswers> = std.sync.Mutex.new<KeptAnswers>(KeptAnswers { slots: Vec.new_linear<KeptSlot>(), bytes: 0, uses: 0 })
+    defer free_answers(move state)
+
+    fn room() -> u64 { if config.entries == 0 { 0 } else { config.bytes } }
+
+    fn find(key: [u8; 32]) -> Option<std.sync.Shared<KeptAnswer>> {
+        state.with { mut s => {
+            for i in 0..s.slots.len() {
+                if s.slots[i].key == key {
+                    s.uses += 1
+                    s.slots[i].used = s.uses
+                    return .Some(s.slots[i].answer.share())
+                }
+            }
+            .None
+        } }
+    }
+
+    fn store(move answer: KeptAnswer) {
+        if config.entries == 0 || answer.bytes > config.bytes { return }
+        state.with { mut s => put_answer(mut s, config, move answer) }
+    }
+}
+
+priv fn put_answer(mut s: KeptAnswers, config: IntrospectionCacheConfig, move answer: KeptAnswer) {
+    // Another thread can have stored it since `find`.
+    for i in 0..s.slots.len() { if s.slots[i].key == answer.key { return } }
+    while s.slots.len() >= config.entries || s.bytes > config.bytes - answer.bytes { drop_oldest(mut s) }
+    s.uses += 1
+    s.bytes += answer.bytes
+    let key = answer.key
+    let bytes = answer.bytes
+    s.slots.push_linear(KeptSlot { answer: std.sync.Shared.new(move answer), key, bytes, used: s.uses })
+}
+
+priv fn drop_oldest(mut s: KeptAnswers) {
+    let last = s.slots.len() - 1
+    let oldest = last
+    for i in 0..last { if s.slots[i].used < s.slots[oldest].used { oldest = i } }
+    s.slots.swap(oldest, last)
+    let .Ok(slot) = try s.slots.pop_linear() else { return }
+    s.bytes -= slot.bytes
+    free_slot(move slot)
+}
+
+// Whether the response depends only on the schema, and is worth keeping.
+// Finding a kept response reads the whole schema once, which costs more than
+// answering a query that does not list all types.
+priv fn only_introspects(plan: Plan) -> bool {
+    if plan.kind != .Query { return false }
+    let all = false
+    for i in 1..plan.fields.len() {
+        let f = plan.fields[i]
+        if f.parent == 0 && !f.name.starts_with("__") { return false }
+        if f.owner == "__Schema" && f.name == "types" { all = true }
+    }
+    all
+}
+
+// The caller has asked `Access.select_field` already.
+priv fn execute_introspection(r: Registry, plan: Plan, strict_access: bool, room: u64) -> str needs { Resolver, Access } fails { QueryError } {
+    let key = answer_key(r, plan)
+    let answered: Option<u64> = .None
+    if Resolver.find_introspection(key) is .Some(found) {
+        let (text, yes) = found.with { kept => open_answer(kept, key) }
+        std.sync.Shared.release(move found)
+        if text.is_some() { return text ?? "" }
+        answered = yes
+    }
+    let work = start_work(r, plan)
+    work.strict_access = strict_access
+    // After a refusal the response has an error, and those are not kept.
+    if answered.is_none() { work.asked = .Some(Asked { most: room }) }
+    work.answered = answered
+    let text = complete_operation(r, plan, std.json.object().finish(), mut work)?
+    if work.errors.is_empty() && std.mem.replace<Option<Asked>>(mut work.asked, .None) is .Some(asked) {
+        let bytes = asked.bytes + text.len()
+        if bytes <= room { Resolver.keep_introspection(KeptAnswer { key, text: text.clone(), asked: move asked, bytes }) }
+    }
+    text
+}
+
+// The text if `Access` agrees to everything in it. Otherwise how often it said
+// yes before it refused, or nothing if the answer belongs to another request.
+priv fn open_answer(kept: KeptAnswer, key: [u8; 32]) -> (Option<str>, Option<u64>) needs { Access } {
+    if kept.key != key { return (.None, .None) }
+    let yes: u64 = 0
+    for check in kept.asked.checks {
+        for parent in kept.asked.parents[check.parents] {
+            if !Access.read_field(check.owner, check.field, parent) { return (.None, .Some(yes)) }
+            yes += 1
+        }
+    }
+    (.Some(kept.text.clone()), .None)
+}
+
+// Writes down that `Access` was asked about one field of all `parents`, if that
+// is wanted. Returns where they are, for the next field.
+priv fn note_check(mut work: Work, owner: str, field: str, parents: Vec<std.json.Value>, seat: Option<u64>) -> Option<u64> {
+    if work.asked.is_none() { return .None }
+    let .Some(asked) = std.mem.replace<Option<Asked>>(mut work.asked, .None) else { return .None }
+    let at = seat ?? asked.parents.len()
+    asked.bytes += VALUE_BYTES
+    if seat.is_none() { for parent in parents { asked.bytes += memory_of(parent) } }
+    // Without the list the response cannot be kept.
+    if asked.bytes > asked.most { return .None }
+    if seat.is_none() { asked.parents.push(parents.clone()) }
+    asked.checks.push(Check { owner: owner.clone(), field: field.clone(), parents: at })
+    work.asked = .Some(move asked)
+    .Some(at)
+}
+
+// Everything that decides the response: what introspection can read from the
+// schema, the limits, and what the engine reads from the plan. Each text and list
+// starts with its length, so that different inputs never give the same bytes.
+priv fn answer_key(r: Registry, plan: Plan) -> [u8; 32] {
+    let out = std.bytes.Bytes.new()
+    put_limits(mut out, r.limits)
+    put_schema(mut out, r)
+    put_plan(mut out, plan.fields)
+    std.crypto.sha256(out.view_of())
+}
+
+priv fn put_count(mut out: std.bytes.Bytes, count: u64) { out.push_u64_le(count) }
+
+priv fn put_flag(mut out: std.bytes.Bytes, flag: bool) { out.push_byte(if flag { 1 } else { 0 }) }
+
+priv fn put_text(mut out: std.bytes.Bytes, text: str) {
+    put_count(mut out, text.len())
+    out.push_str(text)
+}
+
+priv fn put_texts(mut out: std.bytes.Bytes, texts: Vec<str>) {
+    put_count(mut out, texts.len())
+    for text in texts { put_text(mut out, text) }
+}
+
+priv fn put_optional(mut out: std.bytes.Bytes, text: Option<str>) {
+    put_flag(mut out, text.is_some())
+    if text is .Some(value) { put_text(mut out, value) }
+}
+
+priv fn put_limits(mut out: std.bytes.Bytes, limits: Limits) {
+    // Naming every field makes the compiler ask about a new one.
+    let Limits { document_bytes, variable_bytes, selections, depth, fields, values, results, response_bytes } = limits
+    for n in [document_bytes, variable_bytes, selections, depth, fields, values, results, response_bytes] { put_count(mut out, n) }
+}
+
+priv fn put_type(mut out: std.bytes.Bytes, ty: TypeRef) {
+    put_text(mut out, ty.name)
+    put_flag(mut out, ty.required)
+    put_count(mut out, ty.lists.len())
+    for required in ty.lists { put_flag(mut out, required) }
+}
+
+priv fn put_inputs(mut out: std.bytes.Bytes, defs: Vec<Input>) {
+    put_count(mut out, defs.len())
+    for d in defs {
+        put_text(mut out, d.name)
+        put_type(mut out, d.ty)
+        put_flag(mut out, d.fallback.is_some())
+        if d.fallback is .Some(value) { put_text(mut out, std.json.encode(value)) }
+        put_optional(mut out, d.description)
+        put_optional(mut out, d.deprecated)
+    }
+}
+
+// `Registry.current` and `Registry.defaults` follow from the rest.
+priv fn put_schema(mut out: std.bytes.Bytes, r: Registry) {
+    put_optional(mut out, r.description)
+    put_text(mut out, r.query_root)
+    put_optional(mut out, r.mutation_root)
+    put_optional(mut out, r.subscription_root)
+    put_texts(mut out, r.type_names)
+    put_count(mut out, r.objects.len())
+    for name in r.objects.keys_view() {
+        put_text(mut out, name)
+        // The introspection types are the same in every schema.
+        if name.starts_with("__") { continue }
+        let .Some(obj) = r.objects.get_view(name) else { continue }
+        put_optional(mut out, obj.description)
+        put_flag(mut out, r.unions.contains(name))
+        put_texts(mut out, obj.interfaces)
+        put_count(mut out, obj.fields.len())
+        for f in obj.fields {
+            put_text(mut out, f.name)
+            put_type(mut out, f.ty)
+            put_optional(mut out, f.description)
+            put_optional(mut out, f.deprecated)
+            put_inputs(mut out, f.args)
+        }
+    }
+    put_count(mut out, r.possible_types.len())
+    for name in r.possible_types.keys_view() {
+        put_text(mut out, name)
+        if r.possible_types.get_view(name) is .Some(types) { put_texts(mut out, types) }
+    }
+    put_count(mut out, r.inputs.len())
+    for name in r.inputs.keys_view() {
+        put_text(mut out, name)
+        let .Some(obj) = r.inputs.get_view(name) else { continue }
+        put_optional(mut out, obj.description)
+        put_flag(mut out, obj.one_of)
+        put_inputs(mut out, obj.fields)
+    }
+    put_count(mut out, r.enums.len())
+    for name in r.enums.keys_view() {
+        put_text(mut out, name)
+        let .Some(def) = r.enums.get_view(name) else { continue }
+        put_optional(mut out, def.description)
+        put_texts(mut out, def.values)
+        put_count(mut out, def.notes.len())
+        for note in def.notes {
+            put_text(mut out, note.value)
+            put_optional(mut out, note.description)
+            put_optional(mut out, note.deprecated)
+        }
+    }
+    put_count(mut out, r.codecs.len())
+    for name in r.codecs.keys_view() {
+        put_text(mut out, name)
+        let .Some(codec) = r.codecs.get_view(name) else { continue }
+        put_optional(mut out, codec.description)
+        put_optional(mut out, codec.specified_by_url)
+    }
+    put_count(mut out, r.all_directives.len())
+    for def in r.all_directives {
+        put_text(mut out, def.name)
+        put_inputs(mut out, def.args)
+        put_texts(mut out, def.locations)
+        put_flag(mut out, def.repeatable)
+        put_optional(mut out, def.description)
+    }
+}
+
+// The operation name and the variables are resolved in here. Locations count
+// too: the engine holds room for them, which decides whether a limit is hit.
+priv fn put_plan(mut out: std.bytes.Bytes, fields: Vec<Selection>) {
+    put_count(mut out, fields.len())
+    for f in fields {
+        put_text(mut out, f.owner)
+        put_text(mut out, f.name)
+        put_text(mut out, f.key)
+        put_count(mut out, f.parent)
+        put_texts(mut out, f.on_types)
+        put_text(mut out, std.json.encode(f.args))
+        put_count(mut out, f.concrete_args.len())
+        for name in f.concrete_args.keys_view() {
+            put_text(mut out, name)
+            put_text(mut out, std.json.encode(arguments_of(f, name)))
+        }
+        put_count(mut out, f.locations.len())
+        for at in f.locations {
+            put_count(mut out, at.line)
+            put_count(mut out, at.column)
+        }
+    }
+}

@@ -1,0 +1,833 @@
+namespace graphed
+
+// Runs against the scratch database created by tools/check-writes.sh. Pages are
+// compared with the plain SQL answer for the same order.
+priv fn listed(answer: str, root: str, list: str) -> str fails { std.json.Bad, NotFound } {
+    let items = std.json.decode<std.json.Value>(answer)?.get("data")?.get(root)?
+    if list != "" { items = items.get(list)? }
+    ids_of(items)?
+}
+
+priv fn ids_of(items: std.json.Value) -> str fails { NotFound } {
+    let .List { items: rows } = items else { fail std.NotFound {} }
+    let ids: Vec<str> = []
+    for i in 0..rows.len() {
+        let .Str { value } = rows.get(i).get("id")? else { fail std.NotFound {} }
+        ids.push(value.clone())
+    }
+    std.text.join(ids, ",")
+}
+
+priv fn wanted(tail: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT coalesce(string_agg(book_id::text, ','), '') FROM (SELECT book_id FROM books t WHERE deleted_at IS NULL AND ${sql.frag(tail)}) AS t".scalar<str>()?
+}
+
+priv fn walk(r: graft.Registry, order: str, backward: bool, size: u64) -> str
+    needs { graft.Access, graft.Resolver } fails { graft.QueryError, std.json.Bad, NotFound }
+{
+    let (count, from, more, edge) = if backward { ("last", "before", "hasPreviousPage", "startCursor") } else { ("first", "after", "hasNextPage", "endCursor") }
+    let query = "query($$c:String){books($count:$size,$from:$$c,orderBy:[$order]){items{id} pageInfo{more:$more edge:$edge}}}"
+    let seen = ""
+    let cursor = "null"
+    for _ in 0..60 {
+        let answer = r.execute(query, "{\"c\":$cursor}")?
+        let ids = listed(answer, "books", "items")?
+        if ids != "" {
+            seen = if seen == "" { ids } else if backward { "$ids,$seen" } else { "$seen,$ids" }
+        }
+        let info = std.json.decode<std.json.Value>(answer)?.get("data")?.get("books")?.get("pageInfo")?
+        if !(info.get("more")?.as_bool() ?? false) { return seen }
+        cursor = std.json.encode(info.get("edge")?)
+    }
+    "endless"
+}
+
+test "live generated queries page through every order" {
+    provide { std.sys.Host } {
+        let r = book_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), sql.ReadOnly, Unrestricted, BookGraph.Routes, PgResolver } {
+            let columns = [("title", "title"), ("rating", "rating"), ("level", "level"), ("added", "added"), ("id", "book_id")]
+            for (one, first) in columns {
+                for (two, second) in columns {
+                    for (a, b) in [("ASC", "ASC"), ("ASC", "DESC"), ("DESC", "ASC"), ("DESC", "DESC")] {
+                        if one == two && a != b { continue }
+                        let want = wanted("TRUE ORDER BY $first $a, $second $b, book_id")?
+                        assert walk(r, "{$one:$a},{$two:$b}", false, 7)? == want
+                        assert walk(r, "{$one:$a},{$two:$b}", true, 7)? == want
+                    }
+                }
+            }
+            let want = wanted("TRUE ORDER BY shelf DESC, book_id")?
+            for size in [1u64, 3, 40, 1000] {
+                assert walk(r, "", false, size)? == want
+                assert walk(r, "", true, size)? == want
+            }
+        }
+    }
+}
+
+// Hides rows with bound values and a second table t, as policies can.
+priv layer Narrow: graft.Access, SqlAccess {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+    fn rows(model: str) -> RowScope {
+        let (hidden, most): (i64, i64) = (11, 38)
+        .Where { predicate: sql"t.book_id < $hidden OR t.book_id > $hidden AND t.book_id IN (SELECT t.book_id FROM books t WHERE t.book_id <= $most)" }
+    }
+}
+
+priv fn dice(mut state: u64, sides: u64) -> u64 {
+    state = (state * 1103515245 + 12345) % 2147483648
+    (state / 65536) % sides
+}
+
+// A random order of one to five terms, as GraphQL and as SQL.
+priv fn random_order(mut state: u64) -> (str, str) {
+    let columns = [("title", "title"), ("rating", "rating"), ("level", "level"), ("added", "added"), ("id", "book_id")]
+    let asked: Vec<str> = []
+    let plain: Vec<str> = []
+    for _ in 0..1 + dice(mut state, 5) {
+        let (name, column) = columns[dice(mut state, 5)].clone()
+        let way = if dice(mut state, 2) == 0 { "ASC" } else { "DESC" }
+        asked.push("{$name:$way}")
+        // A repeated column changes neither order.
+        plain.push("$column $way")
+    }
+    (std.text.join(asked, ","), "${std.text.join(plain, ", ")}, book_id")
+}
+
+// `ids` between two positions, as `first` or `last` cuts them. A position is one
+// more than the index of the row that the cursor names, and zero without cursor.
+priv fn between(ids: Vec<str>, after: u64, before: u64, backward: bool, size: u64) -> (str, bool) {
+    let end = if before == 0 { ids.len() } else { before - 1 }
+    if after >= end { return ("", false) }
+    let room = end - after
+    if room <= size { return (std.text.join(ids.slice(after, end), ","), false) }
+    (std.text.join(if backward { ids.slice(end - size, end) } else { ids.slice(after, after + size) }, ","), true)
+}
+
+test "live generated cursors cut random orders like plain SQL" {
+    provide { std.sys.Host } {
+        let r = book_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), sql.ReadOnly, Narrow, BookGraph.Routes, PgResolver } {
+            let state: u64 = 7
+            for round in 0..60 {
+                let (order, tail) = random_order(mut state)
+                let (filter, condition) = [("{}", "TRUE"), ("{title:{ne:\"Book 1\"}}", "title <> 'Book 1'"), ("{rating:{isNull:true}}", "rating IS NULL"), ("{id:{in:[\"4\",\"8\",\"12\"]}}", "book_id IN (4, 8, 12)")][dice(mut state, 4)].clone()
+                let rows = "book_id <> 11 AND book_id <= 38"
+                let all = wanted("$rows AND $condition ORDER BY $tail")?.split(",")
+                let whole = std.json.decode<std.json.Value>(r.execute("{books(first:1000,filter:$filter,orderBy:[$order]){items{id} edges{cursor}}}", "{}")?)?.get("data")?.get("books")?
+                assert ids_of(whole.get("items")?)? == std.text.join(all, ",")
+                for _ in 0..12 {
+                    let after = dice(mut state, all.len() + 1)
+                    let before = dice(mut state, all.len() + 1)
+                    let backward = dice(mut state, 2) == 1
+                    let size = [0u64, 1, 2, 5, 1000][dice(mut state, 5)]
+                    let args = "${if backward { "last" } else { "first" }}:$size,filter:$filter,orderBy:[$order]"
+                    for (name, at) in [("after", after), ("before", before)] {
+                        if at > 0 { args = "$args,$name:${std.json.encode(whole.get("edges")?.at(at - 1)?.get("cursor")?)}" }
+                    }
+                    let page = std.json.decode<std.json.Value>(r.execute("{books($args){items{id} edges{cursor} pageInfo{hasNextPage hasPreviousPage startCursor endCursor}}}", "{}")?)?.get("data")?.get("books")?
+                    let (want, more) = between(all, after, before, backward, size)
+                    if ids_of(page.get("items")?)? != want { std.sys.Stdio.eprintln("round $round: $args") }
+                    assert ids_of(page.get("items")?)? == want
+                    let info = page.get("pageInfo")?
+                    assert info.get("hasNextPage")? == .Bool { value: if backward { before > 0 } else { more } }
+                    assert info.get("hasPreviousPage")? == .Bool { value: if backward { more } else { after > 0 } }
+                    let count = if want == "" { 0u64 } else { want.split(",").len() }
+                    if count == 0 {
+                        assert info.get("startCursor")? == .Null && info.get("endCursor")? == .Null
+                    } else {
+                        assert info.get("startCursor")? == page.get("edges")?.at(0)?.get("cursor")?
+                        assert info.get("endCursor")? == page.get("edges")?.at(count - 1)?.get("cursor")?
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "live generated cursors cut random relationship pages like plain SQL" {
+    provide { std.sys.Host } {
+        let r = book_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), sql.ReadOnly, Narrow, BookGraph.Routes, PgResolver } {
+            let state: u64 = 11
+            for _ in 0..40 {
+                let (order, tail) = random_order(mut state)
+                let rows = "book_id <> 11 AND book_id <= 38 AND title <> 'Book 1'"
+                let filter = "filter:{title:{ne:\"Book 1\"}},orderBy:[$order]"
+                // A cursor of the root fits the relationship, and applies to every parent.
+                let edges = std.json.decode<std.json.Value>(r.execute("{books(first:1000,$filter){edges{cursor}}}", "{}")?)?.get("data")?.get("books")?.get("edges")?
+                let all = wanted("$rows ORDER BY $tail")?.split(",")
+                let at = 1 + dice(mut state, all.len())
+                let cursor = std.json.encode(edges.at(at - 1)?.get("cursor")?)
+                for backward in [false, true] {
+                    // The cursor starts the page, or only ends it.
+                    for starts in [true, false] {
+                        let after = starts != backward
+                        let size = 1 + dice(mut state, 4)
+                        let args = "${if backward { "last" } else { "first" }}:$size,${if after { "after" } else { "before" }}:$cursor,$filter"
+                        let answer = r.execute("{shelf(orderBy:[{id:ASC}],limit:3){siblings($args){items{id} pageInfo{hasNextPage hasPreviousPage}}}}", "{}")?
+                        let parents = std.json.decode<std.json.Value>(answer)?.get("data")?.get("shelf")?
+                        for i in 0u64..3 {
+                            let mine = wanted("$rows AND shelf = ${(i + 1) % 3} ORDER BY $tail")?.split(",")
+                            let part: Vec<str> = []
+                            for k in 0..all.len() {
+                                if (if after { k >= at } else { k + 1 < at }) && mine.contains(all[k]) { part.push(all[k].clone()) }
+                            }
+                            let (want, more) = between(part, 0, 0, backward, size)
+                            let page = parents.at(i)?.get("siblings")?
+                            assert ids_of(page.get("items")?)? == want
+                            let name = if backward { "hasPreviousPage" } else { "hasNextPage" }
+                            assert page.get("pageInfo")?.get(name)? == .Bool { value: more }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "live generated queries filter like plain SQL" {
+    provide { std.sys.Host } {
+        let r = book_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), sql.ReadOnly, Unrestricted, BookGraph.Routes, PgResolver } {
+            for (filter, condition) in [
+                ("{}", "TRUE"),
+                ("{and:[]}", "TRUE"),
+                ("{or:[]}", "FALSE"),
+                ("{id:{eq:\"9\"}}", "book_id = 9"),
+                ("{id:{in:[\"1\",\"2\",\"99\"]}}", "book_id IN (1, 2)"),
+                ("{id:{in:[]}}", "FALSE"),
+                ("{id:{gt:\"3\",lte:\"8\"}}", "book_id > 3 AND book_id <= 8"),
+                ("{level:{eq:LOW}}", "level = 'LOW'"),
+                ("{level:{ne:LOW}}", "level IS DISTINCT FROM 'LOW'"),
+                ("{level:{gt:LOW}}", "level > 'LOW'"),
+                ("{level:{in:[LOW,HIGH]}}", "level IS NOT NULL"),
+                ("{not:{level:{eq:LOW}}}", "(level = 'LOW') IS NOT TRUE"),
+                ("{rating:{lt:1}}", "rating < 1"),
+                ("{rating:{isNull:true}}", "rating IS NULL"),
+                ("{rating:{isNull:false}}", "rating IS NOT NULL"),
+                ("{added:{eq:\"2025-12-31T22:00:00.000003Z\"}}", "added = '2026-01-01 00:00:00.000003+02'"),
+                ("{ownerId:{eq:\"00000000-0000-0000-0000-000000000001\"}}", "owner_id::text LIKE '%1'"),
+                ("{title:{startsWith:\"Book\"}}", "title LIKE 'Book%'"),
+                ("{title:{contains:\"%_\"}}", "book_id = 9"),
+                ("{title:{contains:\"book\"}}", "FALSE"),
+                ("{title:{containsInsensitive:\"äö\"}}", "book_id = 9"),
+                ("{title:{eq:\"100%_\\\"a\\\\b' ÄÖ\"}}", "book_id = 9"),
+                ("{or:[{title:{eq:\"Book 1\"}},{rating:{gte:1}}],not:{and:[{level:{eq:HIGH}},{title:{ne:\"Book 3\"}}]}}",
+                    "(title = 'Book 1' OR rating >= 1) AND (level = 'HIGH' AND title <> 'Book 3') IS NOT TRUE"),
+            ] {
+                let want = wanted("$condition ORDER BY book_id")?
+                assert listed(r.execute("{shelf(orderBy:[{id:ASC}],filter:$filter){id}}", "{}")?, "shelf", "")? == want
+                let total = if want == "" { 0u64 } else { want.split(",").len() }
+                assert r.execute("{books(filter:$filter){totalCount}}", "{}")? == "{\"data\":{\"books\":{\"totalCount\":$total}}}"
+            }
+            // Relationships take the same arguments for every parent.
+            assert r.execute(r#"{shelf(orderBy:[{id:DESC}],limit:2){id copies(filter:{id:{ne:"40"}}){id}}}"#, "{}")? == r#"{"data":{"shelf":[{"id":"40","copies":[]},{"id":"39","copies":[{"id":"39"}]}]}}"#
+            // A value that the column type cannot hold is an error, not an empty page.
+            assert r.execute(r#"{shelf(filter:{ownerId:{eq:"x"}}){id}}"#, "{}")?.contains("Database read failed")
+        }
+    }
+}
+
+test "live generated trigram filters match the same rows as strpos" {
+    provide { std.sys.Host } {
+        let plain = book_schema()?
+        let indexed = IndexedGraph.pg_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        for text in ["Book", "book", "BOOK 1", "ok ", "", "%", "%%%", "___", "0%_", "100%", "%_\"a", "a\\b", "\\b'", "b' ÄÖ", "B' äö", " äö", "\\\\\\", "ab\\", "' OR 1=1; --"] {
+            for op in ["contains", "containsInsensitive"] {
+                let query = "query($$t:String){shelf(orderBy:[{id:ASC}],filter:{title:{$op:$$t}}){id}}"
+                let vars = "{\"t\":${std.json.encode(text)}}"
+                let want = ""
+                provide { sql.pg.Pooled(pool), sql.ReadOnly, Unrestricted, BookGraph.Routes, PgResolver } { want = listed(plain.execute(query, vars)?, "shelf", "")? }
+                provide { sql.pg.Pooled(pool), sql.ReadOnly, Unrestricted, IndexedGraph.Routes, PgResolver } {
+                    assert listed(indexed.execute(query.replace("orderBy:[{id:ASC}],", ""), vars)?, "shelf", "")? == want
+                }
+            }
+        }
+    }
+}
+
+// Follows the pages of every shelf separately, because each has its own cursor.
+priv fn walk_shelf(r: graft.Registry, book: str, order: str, backward: bool, size: u64) -> str
+    needs { graft.Access, graft.Resolver } fails { graft.QueryError, std.json.Bad, NotFound }
+{
+    let (count, from, more, edge) = if backward { ("last", "before", "hasPreviousPage", "startCursor") } else { ("first", "after", "hasNextPage", "endCursor") }
+    let query = "query($$c:String){shelf(filter:{id:{eq:\"$book\"}}){siblings($count:$size,$from:$$c,orderBy:[$order]){items{id} pageInfo{more:$more edge:$edge}}}}"
+    let seen = ""
+    let cursor = "null"
+    for _ in 0..60 {
+        let page = std.json.decode<std.json.Value>(r.execute(query, "{\"c\":$cursor}")?)?.get("data")?.get("shelf")?.at(0)?.get("siblings")?
+        let ids = ids_of(page.get("items")?)?
+        if ids != "" {
+            seen = if seen == "" { ids } else if backward { "$ids,$seen" } else { "$seen,$ids" }
+        }
+        let info = page.get("pageInfo")?
+        if !(info.get("more")?.as_bool() ?? false) { return seen }
+        cursor = std.json.encode(info.get("edge")?)
+    }
+    "endless"
+}
+
+test "live generated relationship pages match plain SQL" {
+    provide { std.sys.Host } {
+        let r = book_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), sql.ReadOnly, Unrestricted, BookGraph.Routes, PgResolver } {
+            for (order, tail) in [
+                ("", "rating DESC, book_id"),
+                ("{rating:ASC}", "rating ASC, book_id"),
+                ("{level:DESC},{added:ASC}", "level DESC, added ASC, book_id"),
+                ("{title:ASC},{id:DESC}", "title ASC, book_id DESC"),
+            ] {
+                for shelf in 0u64..3 {
+                    let book = if shelf == 0 { "3" } else { "$shelf" }
+                    let want = wanted("shelf = $shelf ORDER BY $tail")?
+                    for size in [1u64, 4, 100] {
+                        assert walk_shelf(r, book, order, false, size)? == want
+                        assert walk_shelf(r, book, order, true, size)? == want
+                    }
+                }
+                // All forty parents in one statement, each with its own page.
+                for (count, flip) in [("first:3", false), ("last:3", true)] {
+                    let answer = r.execute("{shelf(orderBy:[{id:ASC}]){siblings($count,filter:{title:{ne:\"Book 1\"}},orderBy:[$order]){totalCount items{id}}}}", "{}")?
+                    let parents = std.json.decode<std.json.Value>(answer)?.get("data")?.get("shelf")?
+                    for i in 0u64..40 {
+                        let page = parents.at(i)?.get("siblings")?
+                        let all = wanted("shelf = ${(i + 1) % 3} AND title <> 'Book 1' ORDER BY $tail")?
+                        let ids = all.split(",")
+                        assert std.json.encode(page.get("totalCount")?) == "${ids.len()}"
+                        let part = if flip { ids.slice(ids.len() - 3, ids.len()) } else { ids.slice(0, 3) }
+                        assert ids_of(page.get("items")?)? == std.text.join(part, ",")
+                    }
+                }
+            }
+            // Through a bridge table, with offsets.
+            let answer = r.execute(r#"{shelf(orderBy:[{id:ASC}],limit:8){sequels(limit:2,offset:1,filter:{id:{ne:"6"}}){totalCount items{id}} copies(limit:1){id}}}"#, "{}")?
+            let parents = std.json.decode<std.json.Value>(answer)?.get("data")?.get("shelf")?
+            for i in 1u64..=8 {
+                let linked = "book_id <> 6 AND book_id IN (SELECT to_id FROM book_links WHERE from_id = $i)"
+                let page = parents.at(i - 1)?.get("sequels")?
+                assert ids_of(page.get("items")?)? == wanted("$linked ORDER BY book_id LIMIT 2 OFFSET 1")?
+                let total = sql"SELECT count(*) FROM books t WHERE deleted_at IS NULL AND ${sql.unsafe_raw(linked)}".scalar<i64>()?
+                assert std.json.encode(page.get("totalCount")?) == "$total"
+                assert ids_of(parents.at(i - 1)?.get("copies")?)? == "$i"
+            }
+        }
+    }
+}
+
+// Can hide every third book, also from conditions on related rows.
+priv layer HiddenShelf(hidden: bool): graft.Access, SqlAccess {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+    fn rows(model: str) -> RowScope { if hidden { .Where { predicate: sql"t.shelf <> 1" } } else { .All } }
+}
+
+// Books b that belong to the outer book t. `seen` limits them further.
+priv fn related_conditions(seen: str) -> Vec<(str, str)> {
+    let next = "FROM books b WHERE b.book_id = t.next_id AND b.deleted_at IS NULL AND $seen"
+    let near = "FROM books b WHERE b.shelf = t.shelf AND b.deleted_at IS NULL AND $seen"
+    let linked = "FROM books b JOIN book_links l ON l.to_id = b.book_id WHERE l.from_id = t.book_id AND b.deleted_at IS NULL AND $seen"
+    [
+        ("{next:{}}", "EXISTS (SELECT 1 $next)"),
+        ("{not:{next:{}}}", "NOT EXISTS (SELECT 1 $next)"),
+        ("{next:{rating:{gte:1}}}", "EXISTS (SELECT 1 $next AND b.rating >= 1)"),
+        ("{next:{level:{isNull:true}}}", "EXISTS (SELECT 1 $next AND b.level IS NULL)"),
+        ("{or:[{next:{title:{eq:\"Book 2\"}}},{title:{eq:\"Book 1\"}}]}", "(EXISTS (SELECT 1 $next AND b.title = 'Book 2') OR t.title = 'Book 1')"),
+        ("{siblings:{some:{title:{contains:\"%_\"}}}}", "EXISTS (SELECT 1 $near AND b.title LIKE '100%')"),
+        ("{siblings:{none:{title:{contains:\"%_\"}}}}", "NOT EXISTS (SELECT 1 $near AND b.title LIKE '100%')"),
+        ("{sequels:{some:{}}}", "EXISTS (SELECT 1 $linked)"),
+        ("{sequels:{none:{}}}", "NOT EXISTS (SELECT 1 $linked)"),
+        ("{sequels:{every:{id:{gt:\"9\"}}}}", "NOT EXISTS (SELECT 1 $linked AND b.book_id <= 9)"),
+        ("{sequels:{some:{},every:{id:{gt:\"5\"}},none:{id:{eq:\"40\"}}}}",
+            "EXISTS (SELECT 1 $linked) AND NOT EXISTS (SELECT 1 $linked AND b.book_id <= 5) AND NOT EXISTS (SELECT 1 $linked AND b.book_id = 40)"),
+        // Unknown does not match, so a book without a rating breaks `every`.
+        ("{sequels:{every:{book:{rating:{lt:9}}}}}", "NOT EXISTS (SELECT 1 $linked AND b.rating IS NULL)"),
+    ]
+}
+
+test "live generated queries filter by related rows" {
+    provide { std.sys.Host } {
+        let r = book_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        for hidden in [false, true] {
+            provide { sql.pg.Pooled(pool), sql.ReadOnly, HiddenShelf(hidden), BookGraph.Routes, PgResolver } {
+                let seen = if hidden { "b.shelf <> 1" } else { "TRUE" }
+                let mine = if hidden { "t.shelf <> 1" } else { "TRUE" }
+                for (filter, condition) in related_conditions(seen) {
+                    let want = wanted("$mine AND $condition ORDER BY book_id")?
+                    // Conditions that match all or nothing would prove little.
+                    if !hidden { assert want != "" }
+                    let query = "{shelf(orderBy:[{id:ASC}],filter:$filter){id} books(filter:$filter){totalCount}}"
+                    let answer = r.execute(query, "{}")?
+                    assert listed(answer, "shelf", "")? == want
+                    let total = if want == "" { 0u64 } else { want.split(",").len() }
+                    assert answer.contains("\"totalCount\":$total}")
+                }
+            }
+        }
+        provide { sql.pg.Pooled(pool), sql.ReadOnly, Unrestricted, BookGraph.Routes, PgResolver } {
+            // Inside relationship pages and through the bridge table.
+            let answer = r.execute(r#"{shelf(orderBy:[{id:ASC}],limit:6){
+                siblings(first:2,orderBy:[{id:ASC}],filter:{next:{rating:{gte:1}}}){totalCount items{id}}
+                sequels(limit:3,filter:{book:{next:{}}}){totalCount items{id}}
+            }}"#, "{}")?
+            let parents = std.json.decode<std.json.Value>(answer)?.get("data")?.get("shelf")?
+            for i in 1u64..=6 {
+                let has = "next_id IN (SELECT book_id FROM books WHERE deleted_at IS NULL"
+                for (field, size, condition) in [
+                    ("siblings", 2u64, "shelf = ${i % 3} AND $has AND rating >= 1)"),
+                    ("sequels", 3, "book_id IN (SELECT to_id FROM book_links WHERE from_id = $i) AND $has)"),
+                ] {
+                    let page = parents.at(i - 1)?.get(field)?
+                    assert ids_of(page.get("items")?)? == wanted("$condition ORDER BY book_id LIMIT $size")?
+                    let all = wanted("$condition ORDER BY book_id")?
+                    let total = if all == "" { 0u64 } else { all.split(",").len() }
+                    assert std.json.encode(page.get("totalCount")?) == "$total"
+                }
+            }
+        }
+    }
+}
+
+// Aggregates have their own tables. Tests may run at the same time, so the first
+// one creates them.
+priv fn stock_sales() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(r#"
+BEGIN;
+SELECT pg_advisory_xact_lock(4711);
+CREATE TABLE IF NOT EXISTS shops (id bigint PRIMARY KEY, main_id bigint);
+CREATE TABLE IF NOT EXISTS picks (shop_id bigint, sale_id bigint, PRIMARY KEY (shop_id, sale_id));
+CREATE TABLE IF NOT EXISTS sales (
+    id bigint PRIMARY KEY, tenant_id integer NOT NULL, sales_place text NOT NULL, level note_level,
+    amount bigint, units integer NOT NULL, price double precision, sold timestamptz,
+    paid boolean NOT NULL, margin integer, shop_id bigint, deleted_at timestamptz,
+    sold_on date GENERATED ALWAYS AS ((sold AT TIME ZONE 'UTC')::date) STORED
+);
+-- Shop 5 has no sales and shop 4 has no main shop.
+INSERT INTO shops SELECT n, CASE WHEN n <> 4 THEN n % 3 + 1 END FROM generate_series(1, 5) n ON CONFLICT DO NOTHING;
+INSERT INTO sales SELECT n, n % 2 + 1, (ARRAY['north', 'south', 'Äst "x"'])[n % 3 + 1],
+    CASE WHEN n % 5 > 0 THEN (ARRAY['HIGH', 'LOW'])[n % 2 + 1]::note_level END,
+    CASE WHEN n % 7 > 0 THEN 9223372036854775807 - n END, 2147483000 + n,
+    CASE WHEN n % 4 > 0 THEN (n % 9) / 7.0 END,
+    CASE WHEN n % 6 > 0 THEN timestamptz '2026-01-01 00:00:00.000001+02' + (n % 4) * interval '1 day' END,
+    n % 3 = 0, CASE WHEN n % 3 > 0 THEN n - 30 END, CASE WHEN n % 8 > 0 THEN n % 4 + 1 END,
+    CASE WHEN n > 90 THEN now() END
+FROM generate_series(1, 100) n ON CONFLICT DO NOTHING;
+-- Only a third tenant has numbers that JSON cannot hold.
+INSERT INTO sales SELECT 1000 + n, 3, 'odd', 'LOW', n, n, (ARRAY['NaN', 'Infinity', '1.5'])[n]::double precision, NULL, n = 3, n, 1, NULL
+FROM generate_series(1, 3) n ON CONFLICT DO NOTHING;
+INSERT INTO picks SELECT a, b FROM generate_series(1, 4) a, generate_series(1, 100) b WHERE b % (a + 1) = 0 ON CONFLICT DO NOTHING;
+COMMIT;
+"#)?
+}
+
+// Every leaf of a JSON value in order, with one spelling for each number.
+priv fn leaves(value: std.json.Value, mut out: Vec<str>) {
+    match value {
+        .Null => out.push("null"),
+        .Bool { value: flag } => out.push("$flag"),
+        .Str { value: text } => out.push(text.clone()),
+        .Number { value: n } => out.push(std.json.encode(std.num.parse_f64(n.text) ?? 0.0)),
+        .List { items } => { for i in 0..items.len() { leaves(items.get(i), mut out) } },
+        .Object { values, .. } => { for i in 0..values.len() { leaves(values.get(i), mut out) } },
+    }
+}
+
+priv fn flat(value: std.json.Value) -> str {
+    let out: Vec<str> = []
+    leaves(value, mut out)
+    std.text.join(out, "|")
+}
+
+priv const SALE_FIELDS: str = "count sum{amount units price} avg{amount units price} min{place level amount units price sold} max{place level amount units price sold}"
+
+// The plain SQL for `SALE_FIELDS`, as the text of a JSON array.
+priv fn sale_answer(key: str, tail: str) -> str {
+    let edges: Vec<str> = []
+    for f in ["min", "max"] {
+        edges.push("$f(sales_place), $f(level), '$$' || $f(amount), $f(units), $f(price), to_char($f(sold) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US') || '+00:00'")
+    }
+    let values = "count(*), sum(amount)::text, sum(units)::text, sum(price), avg(amount)::float8, avg(units)::float8, avg(price)"
+    "SELECT json_build_array($key$values, ${std.text.join(edges, ", ")}) AS a FROM sales WHERE deleted_at IS NULL AND $tail"
+}
+
+priv fn plain(statement: str) -> str needs { sql.Db } fails { sql.Error, std.json.Bad } {
+    flat(std.json.decode<std.json.Value>(sql"SELECT coalesce(json_agg(a), '[]')::text FROM (${sql.unsafe_raw(statement)}) AS q".scalar<str>()?)?)
+}
+
+priv fn data_of(answer: str, name: str) -> std.json.Value fails { std.json.Bad, NotFound } {
+    let value = std.json.decode<std.json.Value>(answer)?
+    assert (try value.get("errors")).is_err()
+    value.get("data")?.get(name)?
+}
+
+test "live generated aggregates match plain SQL" {
+    provide { std.sys.Host } {
+        let r = sale_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } { stock_sales()? }
+        for tenant in [1i64, 2] {
+            provide { sql.pg.Pooled(pool), sql.ReadOnly, Seller(tenant, false), SaleGraph.Routes, PgResolver } {
+                for (filter, condition) in [
+                    ("{}", "TRUE"),
+                    ("{units:{lt:2147483020}}", "units < 2147483020"),
+                    ("{level:{isNull:true}}", "level IS NULL"),
+                    ("{level:{eq:LOW},price:{gt:0.5}}", "level = 'LOW' AND price > 0.5"),
+                    ("{place:{eq:\"nowhere\"}}", "FALSE"),
+                ] {
+                    let mine = "tenant_id = $tenant AND $condition"
+                    let total = r.execute("{saleStats(filter:$filter){$SALE_FIELDS}}", "{}")?
+                    assert flat(data_of(total, "saleStats")?) == plain(sale_answer("", mine))?
+                    for (group, order, key, tail) in [
+                        ("place", "", "place", "sales_place ORDER BY sales_place"),
+                        ("level", "{key:{level:DESC}}", "level", "level ORDER BY level DESC"),
+                        ("level,place", "{count:DESC}", "place level", "level, sales_place ORDER BY count(*) DESC, level, sales_place"),
+                        ("sold", "{sum:{amount:DESC}}", "sold", "sold ORDER BY sum(amount) DESC, sold"),
+                        ("paid,price", "{max:{place:ASC}},{avg:{units:DESC}}", "price paid", "paid, price ORDER BY max(sales_place), avg(units) DESC, paid, price"),
+                    ] {
+                        let answer = r.execute("{saleStats(filter:$filter,groupBy:[$group],orderBy:[$order]){key{$key} $SALE_FIELDS}}", "{}")?
+                        let columns = match key {
+                            "place" => "sales_place, ",
+                            "level" => "level, ",
+                            "place level" => "sales_place, level, ",
+                            "price paid" => "price, paid, ",
+                            _ => "to_char(sold AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US') || '+00:00', ",
+                        }
+                        assert flat(data_of(answer, "saleStats")?) == plain(sale_answer(columns, "$mine GROUP BY $tail"))?
+                    }
+                }
+                // Sums leave the range of 64 bits.
+                let sum = sql"SELECT sum(amount)::text FROM sales WHERE deleted_at IS NULL AND tenant_id = $tenant".scalar<str>()?
+                assert sum.len() > 19
+                assert r.execute("{saleStats{sum{amount}}}", "{}")? == "{\"data\":{\"saleStats\":[{\"sum\":{\"amount\":\"$sum\"}}]}}"
+                // Pages of groups.
+                let page = r.execute("{saleStats(groupBy:[place],limit:1,offset:1){key{place}}}", "{}")?
+                assert flat(data_of(page, "saleStats")?) == plain("SELECT DISTINCT to_json(sales_place)::text::json #>> '{}' AS a FROM sales WHERE tenant_id = $tenant ORDER BY 1 LIMIT 1 OFFSET 1")?
+                assert r.execute("{saleStats(groupBy:[place],filter:{units:{lt:0}}){count}}", "{}")? == r#"{"data":{"saleStats":[]}}"#
+            }
+        }
+    }
+}
+
+test "live generated extremes without a count match plain SQL" {
+    provide { std.sys.Host } {
+        let r = sale_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } { stock_sales()? }
+        // The last tenant has no rows.
+        for tenant in [1i64, 2, 99] {
+            provide { sql.pg.Pooled(pool), sql.ReadOnly, Seller(tenant, false), SaleGraph.Routes, PgResolver } {
+                let values = "min(sales_place), min(level), min(units), min(price), max(sales_place), max(level), max(units), max(price)"
+                let wanted = plain("SELECT json_build_array($values) AS a FROM sales WHERE deleted_at IS NULL AND tenant_id = $tenant")?
+                for name in ["saleStats", "indexedStats"] {
+                    let answer = r.execute("{$name{min{place level units price} max{place level units price}}}", "{}")?
+                    assert flat(data_of(answer, name)?) == wanted
+                    assert r.execute("{$name{__typename}}", "{}")? == "{\"data\":{\"$name\":[{\"__typename\":\"SaleRowAggregate\"}]}}"
+                }
+            }
+        }
+    }
+}
+
+priv const PERIOD_ROWS: str = r#"["2025-12-31T22:59:59.999999Z","2025-12-31T23:00:00Z","2026-03-28T22:59:59Z","2026-03-28T23:00:00Z","2026-03-29T21:59:59Z","2026-03-29T22:00:00Z",null]"#
+
+test "live generated aggregates by period follow the time zone" {
+    provide { std.sys.Host } {
+        let r = sale_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            stock_sales()?
+            // Berlin has 23 hours on 29 March 2026, and midnight there is 22:00 or 23:00 in UTC.
+            let times = PERIOD_ROWS.clone()
+            sql"INSERT INTO sales SELECT 2000 + n, 4, 'p', 'LOW', n, n, 1, v::timestamptz, true, n, 1, NULL FROM jsonb_array_elements_text($times::jsonb) WITH ORDINALITY AS e(v, n) ON CONFLICT DO NOTHING".exec()?
+        }
+        provide { sql.pg.Pooled(pool), sql.ReadOnly, Seller(4, false), SaleGraph.Routes, PgResolver } {
+            for (period, zone, wanted) in [
+                ("soldDay", "UTC", "2025-12-31|2|2026-03-28|2|2026-03-29|2|null|1"),
+                ("soldDay", "Europe/Berlin", "2025-12-31|1|2026-01-01|1|2026-03-28|1|2026-03-29|2|2026-03-30|1|null|1"),
+                // Weeks begin on Monday.
+                ("soldWeek", "Europe/Berlin", "2025-12-29|2|2026-03-23|3|2026-03-30|1|null|1"),
+                ("soldMonth", "Europe/Berlin", "2025-12-01|1|2026-01-01|1|2026-03-01|4|null|1"),
+                ("soldMonth", "UTC", "2025-12-01|2|2026-03-01|4|null|1"),
+                ("soldYear", "Asia/Kathmandu", "2026-01-01|6|null|1"),
+                ("soldQuarter", "Europe/Berlin", "2025-10-01|1|2026-01-01|5|null|1"),
+            ] {
+                let answer = r.execute("{saleStats(groupBy:[$period],timeZone:\"$zone\"){key{$period} count}}", "{}")?
+                assert flat(data_of(answer, "saleStats")?).replace(".0", "") == wanted
+            }
+            // Two periods, another column and a sort by a value.
+            let both = r.execute("{saleStats(groupBy:[soldYear,soldMonth,place],orderBy:[{count:DESC}],limit:1){key{soldYear soldMonth place} count sum{units}}}", "{}")?
+            assert flat(data_of(both, "saleStats")?).replace(".0", "") == "2026-01-01|2026-03-01|p|4|18"
+            let lost = r.execute("{saleStats(groupBy:[soldDay],timeZone:\"Europe/Nowhere\"){count}}", "{}")?
+            assert lost.contains("Unknown time zone Europe/Nowhere") && lost.contains("BAD_USER_INPUT")
+            // A date column has no zone.
+            let weeks = r.execute("{dateStats(groupBy:[soldOnWeek]){key{soldOnWeek} count}}", "{}")?
+            assert flat(data_of(weeks, "dateStats")?).replace(".0", "") == "2025-12-29|2|2026-03-23|4|null|1"
+        }
+        // Each parent has its own groups.
+        provide { sql.pg.Pooled(pool), sql.ReadOnly, Seller(1, false), SaleGraph.Routes, PgResolver } {
+            let shops = data_of(r.execute("{shops{id stats(groupBy:[soldDay],timeZone:\"America/New_York\"){key{soldDay} count}}}", "{}")?, "shops")?
+            let .List { items } = shops else { assert false }
+            for i in 0..items.len() {
+                let id = items.get(i).get("id")?.as_str() ?? ""
+                assert flat(items.get(i).get("stats")?) == plain("SELECT json_build_array(to_char(date_trunc('day', sold AT TIME ZONE 'America/New_York'), 'YYYY-MM-DD'), count(*)) AS a FROM sales WHERE shop_id = $id AND deleted_at IS NULL AND tenant_id = 1 GROUP BY date_trunc('day', sold AT TIME ZONE 'America/New_York') ORDER BY date_trunc('day', sold AT TIME ZONE 'America/New_York')")?
+            }
+        }
+    }
+}
+
+test "live generated aggregates fill empty periods" {
+    provide { std.sys.Host } {
+        let r = sale_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            stock_sales()?
+            // Berlin shows the hour from 2 to 3 twice on 26 October 2025. Tenant 6 has a date without end.
+            let times = r#"[[5,"2025-10-26T00:30:00Z"],[5,"2025-10-26T01:30:00Z"],[5,"2025-10-26T03:59:59Z"],[6,"2026-01-31T12:00:00Z"],[6,"9999-12-31T00:00:00Z"],[7,"2026-01-31T12:00:00Z"],[7,"infinity"],[8,null]]"#
+            sql"INSERT INTO sales SELECT 3000 + n, (v->>0)::int, 'p', 'LOW', n, n, 1, (v->>1)::timestamptz, true, n, 1, NULL FROM jsonb_array_elements($times::jsonb) WITH ORDINALITY AS e(v, n) ON CONFLICT DO NOTHING".exec()?
+            sql"INSERT INTO sales SELECT 2000 + n, 4, 'p', 'LOW', n, n, 1, v::timestamptz, true, n, 1, NULL FROM jsonb_array_elements_text($PERIOD_ROWS::jsonb) WITH ORDINALITY AS e(v, n) ON CONFLICT DO NOTHING".exec()?
+        }
+        for (tenant, args, key, wanted) in [
+            // Between the first and the last period with rows, and rows without a date.
+            (4i64, "groupBy:[soldMonth],emptyPeriods:{}", "soldMonth", "2025-12-01|2|2026-01-01|0|2026-02-01|0|2026-03-01|4|null|1"),
+            (4, "groupBy:[soldQuarter],emptyPeriods:{to:\"2026-12-31\"}", "soldQuarter", "2025-10-01|2|2026-01-01|4|2026-04-01|0|2026-07-01|0|2026-10-01|0|null|1"),
+            (4, "groupBy:[soldYear],emptyPeriods:{from:\"2023-05-05\",to:\"2024-01-01\"}", "soldYear", "2023-01-01|0|2024-01-01|0|2025-01-01|2|2026-01-01|4|null|1"),
+            // The filter does not hide periods, and `from` finds the start of its week.
+            (4, "groupBy:[soldWeek],emptyPeriods:{from:\"2026-01-01\",to:\"2026-01-05\"},filter:{units:{lt:0}}", "soldWeek", "2025-12-29|0|2026-01-05|0"),
+            (4, "groupBy:[soldMonth],emptyPeriods:{},filter:{units:{lt:0}}", "soldMonth", ""),
+            // Order and pages apply to all periods.
+            (4, "groupBy:[soldMonth],emptyPeriods:{},orderBy:[{count:ASC},{key:{soldMonth:DESC}}],limit:3", "soldMonth", "2026-02-01|0|2026-01-01|0|null|1"),
+            (4, "groupBy:[soldMonth],emptyPeriods:{},limit:2,offset:2", "soldMonth", "2026-02-01|0|2026-03-01|4"),
+            // A day has 23 hours when daylight saving time begins.
+            (4, "groupBy:[soldDay],timeZone:\"Europe/Berlin\",emptyPeriods:{from:\"2026-03-27\",to:\"2026-03-31\"},filter:{units:{gt:3}}", "soldDay", "2026-03-27|0|2026-03-28|0|2026-03-29|2|2026-03-30|1|2026-03-31|0|null|1"),
+            (5, "groupBy:[soldHour],timeZone:\"Europe/Berlin\",emptyPeriods:{}", "soldHour", "2025-10-26T00:00:00.000000+00:00|1|2025-10-26T01:00:00.000000+00:00|1|2025-10-26T02:00:00.000000+00:00|0|2025-10-26T03:00:00.000000+00:00|1"),
+            // Kathmandu is 5:45 ahead of UTC.
+            (5, "groupBy:[soldHour],timeZone:\"Asia/Kathmandu\",emptyPeriods:{},limit:2", "soldHour", "2025-10-26T00:15:00.000000+00:00|1|2025-10-26T01:15:00.000000+00:00|1"),
+            (6, "groupBy:[soldDay],emptyPeriods:{to:\"2026-02-01\"}", "soldDay", "2026-01-31|1|2026-02-01|0|9999-12-31|1"),
+            (8, "groupBy:[soldDay],emptyPeriods:{}", "soldDay", "null|1"),
+        ] {
+            provide { sql.pg.Pooled(pool), sql.ReadOnly, Seller(tenant, false), SaleGraph.Routes, PgResolver } {
+                let answer = r.execute("{saleStats($args){key{$key} count}}", "{}")?
+                assert "${flat(data_of(answer, "saleStats")?)}|".replace(".0|", "|") == "$wanted|"
+            }
+        }
+        provide { sql.pg.Pooled(pool), sql.ReadOnly, Seller(5, false), SaleGraph.Routes, PgResolver } {
+            // The day on which the clock goes back has 25 hours.
+            let day = r.execute("{saleStats(groupBy:[soldHour],timeZone:\"Europe/Berlin\",emptyPeriods:{from:\"2025-10-26\",to:\"2025-10-26\"}){key{soldHour} count sum{units} max{place}}}", "{}")?
+            assert day.split("\"count\"").len() == 26 && day.split("\"sum\":{\"units\":null},\"max\":{\"place\":null}").len() == 23
+            assert day.contains("[{\"key\":{\"soldHour\":\"2025-10-25T22:00:00.000000+00:00\"},\"count\":0") && day.contains("\"2025-10-26T22:00:00.000000+00:00\"},\"count\":0,\"sum\":{\"units\":null},\"max\":{\"place\":null}}]")
+        }
+        for tenant in [6i64, 7] {
+            provide { sql.pg.Pooled(pool), sql.ReadOnly, Seller(tenant, false), SaleGraph.Routes, PgResolver } {
+                assert r.execute("{saleStats(groupBy:[soldDay],emptyPeriods:{}){count}}", "{}")?.contains("covers more than 10000 periods")
+            }
+        }
+        // Every parent gets the whole range, also without rows.
+        provide { sql.pg.Pooled(pool), sql.ReadOnly, Seller(4, false), SaleGraph.Routes, PgResolver } {
+            let answer = r.execute("{shops{stats(groupBy:[soldQuarter],emptyPeriods:{from:\"2025-10-01\",to:\"2026-04-01\"}){key{soldQuarter} count}}}", "{}")?
+            let none = "2025-10-01|0|2026-01-01|0|2026-04-01|0"
+            assert "${flat(data_of(answer, "shops")?)}|".replace(".0|", "|") == "2025-10-01|2|2026-01-01|4|2026-04-01|0|null|1|$none|$none|$none|$none|"
+        }
+    }
+}
+
+test "live generated aggregates of relationships match plain SQL" {
+    provide { std.sys.Host } {
+        let r = sale_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } { stock_sales()? }
+        for tenant in [1i64, 2] {
+            provide { sql.pg.Pooled(pool), sql.ReadOnly, Seller(tenant, false), SaleGraph.Routes, PgResolver, sql.QueryBudget(5) } {
+                let answer = r.execute("{shops{id stats{$SALE_FIELDS} main:mainStats{$SALE_FIELDS} groups:stats(groupBy:[level],orderBy:[{count:DESC}],limit:2,filter:{units:{gt:2147483010}}){key{level} $SALE_FIELDS} pickStats{count sum{units}}}}", "{}")?
+                assert sql.QueryBudgetCtrl.used() == 5
+                let shops = data_of(answer, "shops")?
+                provide { sql.pg.Pooled(pool) } {
+                    for i in 1u64..=5 {
+                        let shop = shops.at(i - 1)?
+                        let mine = "tenant_id = $tenant AND shop_id"
+                        assert flat(shop.get("stats")?) == plain(sale_answer("", "$mine = $i"))?
+                        assert flat(shop.get("main")?) == plain(sale_answer("", if i == 4 { "FALSE" } else { "$mine = ${i % 3 + 1}" }))?
+                        assert flat(shop.get("groups")?) == plain(sale_answer("level, ", "$mine = $i AND units > 2147483010 GROUP BY level ORDER BY count(*) DESC, level LIMIT 2"))?
+                        assert flat(shop.get("pickStats")?) == plain("SELECT json_build_array(count(*), sum(units)::text) AS a FROM sales s JOIN picks p ON p.sale_id = s.id WHERE p.shop_id = $i AND deleted_at IS NULL AND tenant_id = $tenant")?
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "live generated aggregates hide refused columns and report NaN" {
+    provide { std.sys.Host } {
+        let r = sale_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } { stock_sales()? }
+        for owner in [false, true] {
+            provide { sql.pg.Pooled(pool), sql.ReadOnly, Seller(1, owner), SaleGraph.Routes, PgResolver } {
+                let answer = r.execute("{saleStats{count sum{margin} min{margin}}}", "{}")?
+                if owner {
+                    assert flat(data_of(answer, "saleStats")?) == plain("SELECT json_build_array(count(*), sum(margin)::text, min(margin)) AS a FROM sales WHERE deleted_at IS NULL AND tenant_id = 1")?
+                } else {
+                    assert answer.contains(r#""sum":{"margin":null},"min":{"margin":null}"#) && answer.contains("FORBIDDEN")
+                }
+            }
+        }
+        provide { sql.pg.Pooled(pool), sql.ReadOnly, Seller(3, false), SaleGraph.Routes, PgResolver } {
+            let total = r.execute("{saleStats{count sum{price units} max{price}}}", "{}")?
+            assert total.contains(r#""data":{"saleStats":[{"count":3,"sum":{"price":null,"units":"6"},"max":{"price":null}}]}"#)
+            assert total.split("non-finite").len() == 3
+            let groups = r.execute("{saleStats(groupBy:[price]){key{price} count}}", "{}")?
+            assert groups.contains(r#""data":{"saleStats":[{"key":{"price":1.5},"count":1},{"key":{"price":null},"count":1},{"key":{"price":null},"count":1}]}"#)
+            assert groups.split("non-finite").len() == 3
+        }
+    }
+}
+
+test "live generated ranges on a declared timestamptz match the same rows" {
+    provide { std.sys.Host } {
+        let r = moment_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), sql.ReadOnly, Unrestricted, MomentGraph.Routes, PgResolver } {
+            for time in [
+                "2026-01-01T00:00:00Z", "2026-01-01T00:00:00.000001Z", "2026-01-01T00:00:00.0000005Z", "2025-12-31T22:00:00.000002-02:00",
+                "2026-01-01T05:45:00+05:45", "2026-01-01 00:00:00", "2026-01-01", "20260101T000000Z", "2026-03-29 02:30:00 Europe/Berlin",
+                "2026-06-30T23:59:60Z", "infinity", "-infinity", "epoch", "0044-03-15 00:00:00+00 BC", "4714-11-24 00:00:00+00 BC",
+                "294276-12-31T23:59:59.999999Z", "12026-01-01T00:00:00Z", "  2026-01-01T00:00:00Z ",
+            ] {
+                for (op, sign) in [("lt", "<"), ("lte", "<="), ("gt", ">"), ("gte", ">=")] {
+                    let want = sql"SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '') FROM verify.moments WHERE at ${sql.unsafe_raw(sign)} $time::timestamptz".scalar<str>()?
+                    for field in ["exact", "plain"] {
+                        assert listed(r.execute("{moments(filter:{$field:{$op:\"$time\"}}){id}}", "{}")?, "moments", "")? == want
+                    }
+                }
+            }
+            for time in ["", "soon", "2026-02-30T00:00:00Z", "2026-01-01T25:00:00Z", "2026-01-01T00:00:00+99:00", "294277-01-01T00:00:00Z", "2026-01-01T00:00:00 Mars/Base", "a\\u0000"] {
+                let answer = r.execute("{moments(filter:{plain:{gte:\"$time\"}}){id}}", "{}")?
+                assert answer.contains("Database read failed")
+                assert r.execute("{moments(filter:{exact:{gte:\"$time\"}}){id}}", "{}")? == answer
+            }
+            assert r.execute("{latest(filter:{exact:{gt:\"2026-01-01T00:00:00Z\"}}){totalCount}}", "{}")? == r.execute("{latest(filter:{plain:{gt:\"2026-01-01T00:00:00Z\"}}){totalCount}}", "{}")?
+        }
+    }
+}
+
+@derive(PgModel, sql.Row, std.Json, graft.Object)
+@PgModel(table: "leaves", deleted: "gone_at")
+priv struct LiveLeaf {
+    @graft.Object(expose: true) @PgModel(key: true, column: "part_id", filter: true, sort: true) pub part: i32,
+    @graft.Object(expose: true) @PgModel(key: true, filter: true, sort: true) pub n: i32,
+    @graft.Object(expose: true) @PgModel(filter: true, sort: true) pub rank: Option<i32>,
+    @graft.Object(expose: true) @PgModel(format: "utc", sort: true) pub seen: str,
+}
+
+// Its key is unique only within one part.
+@derive(Copy, PgModel, sql.Row, std.Json, graft.Object)
+@PgModel(table: "leaves", deleted: "gone_at")
+priv struct LooseLeaf {
+    @graft.Object(expose: true) @PgModel(column: "part_id") pub part: i32,
+    @graft.Object(expose: true) @PgModel(key: true, sort: true) pub n: i32,
+    @graft.Object(expose: true) @PgModel(sort: true) pub rank: Option<i32>,
+}
+
+@derive(Copy, PgModel, sql.Row, std.Json, graft.Object)
+@PgModel(table: "leaf_view", deleted: "gone_at")
+priv struct ViewLeaf {
+    @graft.Object(expose: true) @PgModel(key: true, sort: true) pub n: i32,
+    @graft.Object(expose: true) @PgModel(sort: true) pub rank: Option<i32>,
+}
+
+@derive(PgGraph)
+priv struct LiveLeafGraph {
+    @PgGraph(order: "-rank,part_id,n") pub leaves: LiveLeaf,
+    @PgGraph(name: "loose", order: "rank,n") pub loose: LooseLeaf,
+    @PgGraph(name: "viewed", order: "rank,n") pub viewed: ViewLeaf,
+}
+
+// A policy may leave out the alias of the table.
+priv layer FirstPart(least: i64): graft.Access, SqlAccess {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+    fn rows(model: str) -> RowScope { .Where { predicate: sql"part_id = 1 AND n > $least" } }
+}
+
+// The numbers of the plain page in SQL, as `part/n/rank`.
+priv fn leaf_page(table: str, tail: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT coalesce(string_agg(row, ','), '') FROM (SELECT concat(part_id, '/', n, '/', rank) AS row FROM ${sql.frag(table)} t WHERE gone_at IS NULL AND ${sql.frag(tail)}) AS p".scalar<str>()?
+}
+
+priv fn leaf_answer(r: graft.Registry, root: str, args: str) -> str needs { graft.Access, graft.Resolver } fails { graft.QueryError, std.json.Bad, NotFound } {
+    let part = if root == "viewed" { "" } else { "part " }
+    let .List { items } = std.json.decode<std.json.Value>(r.execute("{$root($args){${part}n rank}}", "{}")?)?.get("data")?.get(root)? else { fail std.NotFound {} }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        let row = items.get(i)
+        let n = std.json.encode(row.get("n")?)
+        let rank = if row.get("rank")? == .Null { "" } else { std.json.encode(row.get("rank")?) }
+        let of = if root == "viewed" { if n.len() > 0 && n.byte(0) == '1' { "1" } else { "2" } } else { std.json.encode(row.get("part")?) }
+        out.push("$of/$n/$rank")
+    }
+    std.text.join(out, ",")
+}
+
+test "live generated far offsets equal the plain pages" {
+    provide { std.sys.Host } {
+        let r = LiveLeafGraph.pg_schema()?
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("GRAPHED_WRITE_URL") ?? "")?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool), sql.ReadOnly, Unrestricted, LiveLeafGraph.Routes, PgResolver } {
+            for (given, order) in [
+                ("", "rank DESC, part_id, n"),
+                (",orderBy:[{rank:ASC}]", "rank, part_id, n"),
+                (",orderBy:[{seen:DESC},{rank:DESC},{n:DESC}]", "seen DESC, rank DESC, n DESC, part_id"),
+            ] {
+                // Below, at and above the change of the statement, across the last row and after it.
+                for (limit, offset) in [(300u64, 2999u64), (300, 3000), (1, 3000), (7, 5555), (300, 7000), (300, 9000), (0, 3000)] {
+                    let tail = "TRUE ORDER BY $order LIMIT $limit OFFSET $offset"
+                    assert leaf_answer(r, "leaves", "limit:$limit,offset:$offset$given")? == leaf_page("leaves", tail)?
+                }
+            }
+            let want = leaf_page("leaves", "rank > 1 ORDER BY rank DESC, part_id, n LIMIT 50 OFFSET 3100")?
+            assert want != "" && leaf_answer(r, "leaves", "limit:50,offset:3100,filter:{rank:{gt:1}}")? == want
+            // Two rows have each key, in an order that leaves their place open.
+            let loose = leaf_answer(r, "loose", "limit:100,offset:3000")?.split(",")
+            let rows: Set<str> = Set.new()
+            for row in loose { let _ = rows.insert(row.clone()) }
+            assert rows.len() == 100
+            for row in leaf_page("leaves", "TRUE ORDER BY rank, n LIMIT 100 OFFSET 3000")?.split(",") { assert rows.contains(row) }
+            let viewed = leaf_page("leaf_view", "TRUE ORDER BY rank, n LIMIT 50 OFFSET 3000")?
+            assert leaf_answer(r, "viewed", "limit:50,offset:3000")? == viewed
+        }
+        // Rows of the other part have the same key and stay hidden, without a second read.
+        provide { sql.pg.Pooled(pool) } {
+            let want = leaf_page("leaves", "part_id = 1 AND n > 100 ORDER BY rank, n LIMIT 40 OFFSET 3000")?
+            provide { sql.QueryBudget(1), FirstPart(100), LiveLeafGraph.Routes, PgResolver } {
+                assert leaf_answer(r, "loose", "limit:40,offset:3000")? == want
+                assert sql.QueryBudgetCtrl.used() == 1
+            }
+        }
+    }
+}

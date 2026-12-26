@@ -63,6 +63,25 @@ export const access = `{
   }
 }`
 
+/** Who may find which tree by its notes? Asked on the PostgreSQL graph. */
+export const snoop = `{
+  trees(filter: {
+    notes: { some: { text: { contains: "Canker" } } }
+  }) {
+    variety
+  }
+}`
+
+/** The `notes` table. Trees 1 to 6 have the same notes in orchard.blood. */
+export const notes = [
+  {tree: 1, author: "Ada", text: "Canker on the north side"},
+  {tree: 2, author: "Lin", text: "Prune in July"},
+  {tree: 3, author: "Eve", text: "Net before June"},
+  {tree: 4, author: "Ada", text: "Silver leaf, do not cut"},
+  {tree: 5, author: "Lin", text: "Canker on a low branch"},
+  {tree: 6, author: "Eve", text: "Canker again, cut it out"},
+]
+
 export const mutation = `mutation Spring {
   first: graft(tree: 1, variety: "Discovery") {
     scions

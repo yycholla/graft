@@ -1,5 +1,9 @@
 Package {
     name: "orchard"
-    deps: [Dep { name: "graft" }]
+    deps: [
+        Dep { name: "graft" },
+        Dep { name: "graphed", caps: [.Clock] },
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
     ffi: Ffi { symbols: ["orchard_*"] }
 }

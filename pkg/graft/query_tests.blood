@@ -57,7 +57,7 @@ test "derived query batches typed object fields and preserves error paths" {
     let r = Store.schema()?
     provide { Unrestricted, Store.Memory, Store.Routes } {
         let result = r.execute("{labels{d:display(season:SUMMER)}}", "{}")?
-        assert result == r#"{"data":{"labels":[{"d":"A"},{"d":null}]},"errors":[{"message":"Unavailable","locations":[{"line":1,"column":9}],"path":["labels",1,"d"]}]}"#
+        assert result == r#"{"data":{"labels":[{"d":"A"},{"d":null}]},"errors":[{"message":"Unavailable","locations":[{"line":1,"column":9}],"path":["labels",1,"d"],"extensions":{"code":"APPLICATION_ERROR"}}]}"#
     }
 }
 
@@ -134,5 +134,60 @@ test "generated resolver respects field authorization and directive exclusion" {
     provide { DirectoryAccess("Ada"), NeverGreeting, Greeting.Routes } {
         assert (try r.execute("{alias:hello}", "{}")) is .Err(.Forbidden)
         assert r.execute("{hello @skip(if:true)}", "{}")? == r#"{"data":{}}"#
+    }
+}
+
+// Leads back to the query root.
+@derive(Copy)
+priv struct Again {}
+
+impl QueryOutput for Again {
+    fn output_type() -> OutputType { OutputType { ty: TypeRef { name: "Query", required: true } } }
+    fn output(value: Again) -> Result<std.json.Value, Fault> { .Ok(std.json.object().finish()) }
+}
+
+@derive(Query)
+priv service Loops {
+    fn hello() -> str
+    fn again() -> Vec<Again>
+}
+
+priv layer Loops.Live: Loops {
+    fn hello() -> str { "Hi" }
+    fn again() -> Vec<Again> { [Again {}, Again {}] }
+}
+
+test "a root field answers every parent of a batch" {
+    provide { Unrestricted, Loops.Live, Loops.Routes } {
+        assert Loops.schema()?.execute("{again{hello}}", "{}")? == r#"{"data":{"again":[{"hello":"Hi"},{"hello":"Hi"}]}}"#
+    }
+}
+
+test "validated sources are bounded and changing limits forgets validation" {
+    assert (try Registry.with_documents(Greeting.schema()?, ["{hello}"], 0)) is .Err(.Limit)
+    assert (try Registry.with_documents(Greeting.schema()?, ["{hello}"], 1, 6)) is .Err(.Limit)
+    assert (try Registry.with_documents(Greeting.schema()?, ["{unknown}"])).is_err()
+    let r = Registry.with_documents(Greeting.schema()?, ["{hello}"])?
+    assert r.validated.len() == 1
+    let small = Registry.with_limits(move r, Limits { document_bytes: 6 })
+    assert small.validated.is_empty()
+    assert (try small.prepare("{hello}", "{}")) is .Err(.Limit)
+}
+
+test "validated operations reselect and rebind directives for every request" {
+    let doc = r"query A($show:Boolean!){hello @include(if:$show)} query B{b:hello}"
+    let cold = Greeting.schema()?
+    let warm = Registry.with_documents(Greeting.schema()?, [doc.clone()])?
+    provide { Unrestricted, Greetings, Greeting.Routes } {
+        for name in ["A", "B", "missing"] {
+            for vars in ["{}", r#"{"show":true}"#, r#"{"show":false}"#, r#"{"show":null}"#] {
+                let a = try cold.execute_operation(doc, .Some(name.clone()), vars)
+                let b = try warm.execute_operation(doc, .Some(name.clone()), vars)
+                match a {
+                    .Ok(value) => { assert b is .Ok(other) && other == value },
+                    .Err(_) => { assert b.is_err() },
+                }
+            }
+        }
     }
 }

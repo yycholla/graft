@@ -1,0 +1,5 @@
+Package {
+    name: "graft.explorer"
+    version: "0.0.1"
+    deps: [Dep { name: "graft" }]
+}

@@ -1,0 +1,78 @@
+// A text and what is known about it, made together. No other namespace can write
+// the fields, and nothing here changes a `Text`: another text is another value.
+namespace graft.explorer.text
+
+pub struct Text {
+    priv body: str,
+    // Where each line after the first one starts, so that only those that show are read.
+    priv starts: Vec<u32> = [],
+    // Characters in the longest line.
+    priv widest: u64 = 0,
+    // The only tokens that cross lines are block strings. These are the ones that do.
+    priv blocks: Vec<graft.explorer.Span> = [],
+    // Whether `members` is kept, and `members_of` the text if so.
+    priv object: bool = false,
+    priv members: Option<(Vec<str>, Vec<std.json.Value>)> = .None,
+}
+
+pub fn Text.of(move body: str) -> graft.explorer.text.Text { made(move body, false) }
+
+/// A text that should be a JSON object, or empty. It keeps its members.
+pub fn Text.object(move body: str) -> graft.explorer.text.Text { made(move body, true) }
+
+/// Another text of the same sort.
+pub fn Text.with(t: graft.explorer.text.Text, move body: str) -> graft.explorer.text.Text { made(move body, t.object) }
+
+/// The text itself, for other packages.
+@inline(always)
+pub fn Text.str(t: graft.explorer.text.Text) -> view str { t.body }
+
+impl std.Show for graft.explorer.text.Text { fn show(x: graft.explorer.text.Text, mut s: str) { std.Show.show(x.body, mut s) } }
+
+priv fn made(move body: str, object: bool) -> graft.explorer.text.Text {
+    let bytes: [u8] = body
+    let starts = Vec.with_capacity<u32>(std.bytes.count_byte(bytes, '\n'))
+    let widest: u64 = 0
+    let blocks: Vec<graft.explorer.Span> = []
+    let start: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(bytes, start, bytes.len(), '\n')
+        // Characters are never more than bytes, so most lines need no count.
+        if end - start > widest { widest = std.num.max(widest, graft.explorer.columns_between(body, start, end)) }
+        if end == bytes.len() { break }
+        start = end + 1
+        starts.push(start.to_u32())
+    }
+    // JSON has no block strings, and most queries have none.
+    if body.contains("\"\"\"") {
+        for t in graft.explorer.tokens(body) {
+            if t.kind is .Text && graft.explorer.line_end(body, t.at) < t.end { blocks.push(graft.explorer.Span { at: t.at, end: t.end }) }
+        }
+    }
+    let members: Option<(Vec<str>, Vec<std.json.Value>)> = if object { graft.explorer.members_of(body) } else { .None }
+    graft.explorer.text.Text { body: move body, starts, widest, blocks, object, members }
+}
+
+fn Text.start(t: graft.explorer.text.Text, row: u64) -> u64 { if row == 0 { 0 } else { t.starts[row - 1].to_u64() } }
+
+// The row that holds a byte offset.
+fn Text.row(t: graft.explorer.text.Text, at: u64) -> u64 {
+    let low: u64 = 0
+    let high = t.starts.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if t.starts[mid].to_u64() <= at { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+// The block string over several lines that holds a byte offset.
+fn Text.block(t: graft.explorer.text.Text, at: u64) -> Option<graft.explorer.Span> {
+    let low: u64 = 0
+    let high = t.blocks.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if t.blocks[mid].end <= at { low = mid + 1 } else { high = mid }
+    }
+    if low < t.blocks.len() && t.blocks[low].at <= at { .Some(t.blocks[low]) } else { .None }
+}

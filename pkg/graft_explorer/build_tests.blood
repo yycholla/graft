@@ -1,0 +1,256 @@
+namespace graft.explorer
+
+priv const PAGE: str = r"query Notes($limit: Int) {
+  notes(limit: $limit) {
+    items {
+      id
+    }
+  }
+}
+"
+
+
+test "ticks write a whole query and unticks take it away" {
+    let b = Book.new(sample_schema())
+    let d = Draft {}.toggle_field(b, "query", "notes.items.title")
+    assert d.query == "query Notes {\n  notes {\n    items {\n      title\n    }\n  }\n}\n"
+    assert d.variables == ""
+    d = d.toggle_field(b, "query", "notes.items.author")
+    assert d.query == "query Notes {\n  notes {\n    items {\n      title\n      author {\n        id\n      }\n    }\n  }\n}\n"
+    d = d.toggle_field(b, "query", "notes.items.author.id")
+    assert d.query == "query Notes {\n  notes {\n    items {\n      title\n    }\n  }\n}\n"
+    d = d.toggle_field(b, "query", "notes.items.title")
+    assert d.query == "" && d.caret == 0
+}
+
+test "a ticked argument becomes a variable, and names never clash" {
+    let b = Book.new(sample_schema())
+    let d = Draft {}.toggle_argument(b, "query", "notes", "limit")
+    assert d.query == "query Notes($$limit: Int) {\n  notes(limit: $$limit) {\n    totalCount\n  }\n}\n"
+    assert d.variables == "{\n  \"limit\": 10\n}"
+    d = d.toggle_argument(b, "query", "members", "limit")
+    assert d.query == "query Notes($$limit: Int, $$membersLimit: Int) {\n  notes(limit: $$limit) {\n    totalCount\n  }\n  members(limit: $$membersLimit) {\n    id\n  }\n}\n"
+    d = d.set_value(b, graft.TypeRef { name: "Int" }, "membersLimit", "3")
+    assert d.variables == "{\n  \"limit\": 10,\n  \"membersLimit\": 3\n}"
+    d = d.toggle_argument(b, "query", "notes", "limit")
+    assert d.query == "query Notes($$membersLimit: Int) {\n  notes {\n    totalCount\n  }\n  members(limit: $$membersLimit) {\n    id\n  }\n}\n"
+    assert d.variables == "{\n  \"membersLimit\": 3\n}"
+    d = d.toggle_field(b, "query", "members")
+    assert d.query == "query Notes {\n  notes {\n    totalCount\n  }\n}\n" && d.variables == "{}"
+}
+
+test "required arguments come with the field" {
+    let b = Book.new(sample_schema())
+    let d = Draft {}.toggle_field(b, "mutation", "updateNote")
+    assert d.query == "mutation UpdateNote($$id: UUID!, $$input: NoteInput!) {\n  updateNote(id: $$id, input: $$input) {\n    id\n  }\n}\n"
+    assert d.variables == "{\n  \"id\": \"\",\n  \"input\": {\n    \"title\": \"\"\n  }\n}"
+}
+
+test "edits leave the rest of a handwritten query alone" {
+    let b = Book.new(sample_schema())
+    let source = "# mine\n{ page: notes { items { id } } # why\n}\n"
+    let d = Draft { query: source }.toggle_field(b, "query", "notes.items.title")
+    assert d.query == "# mine\n{ page: notes { items { id title } } # why\n}\n"
+    d = d.toggle_field(b, "query", "notes.items.author.name")
+    assert d.query == "# mine\n{ page: notes { items { id title author { name } } } # why\n}\n"
+    d = d.toggle_argument(b, "query", "notes", "limit")
+    assert d.query == "# mine\nquery ($$limit: Int) { page: notes(limit: $$limit) { items { id title author { name } } } # why\n}\n"
+    d = d.toggle_argument(b, "query", "notes", "limit")
+    assert d.query == "# mine\nquery { page: notes { items { id title author { name } } } # why\n}\n"
+    d = d.toggle_field(b, "query", "notes.items.author")
+    assert d.query == "# mine\nquery { page: notes { items { id title } } # why\n}\n"
+    d = d.toggle_field(b, "query", "members")
+    assert d.query == "# mine\nquery { page: notes { items { id title } } # why\n  members {\n    id\n  }\n}\n"
+}
+
+test "an operation of another kind goes at the end" {
+    let b = Book.new(sample_schema())
+    let d = Draft { query: PAGE, caret: 4 }.toggle_field(b, "mutation", "deleteNote.id")
+    assert d.query == "${PAGE}\nmutation DeleteNote($$id: UUID!) {\n  deleteNote(id: $$id) {\n    id\n  }\n}\n"
+    assert d.has("mutation", "deleteNote.id") && d.has("query", "notes.items.id")
+    // Unticking it leaves the first operation as it was.
+    assert d.toggle_field(b, "mutation", "deleteNote").query.trim() == PAGE.trim()
+}
+
+test "possible types become inline fragments" {
+    let b = Book.new(sample_schema())
+    let d = Draft {}.toggle_field(b, "query", "find.<Note>.title")
+    assert d.query == "query Find {\n  find {\n    ... on Note {\n      title\n    }\n  }\n}\n"
+    assert Draft {}.toggle_field(b, "query", "find").query == "query Find {\n  find {\n    __typename\n  }\n}\n"
+    assert d.toggle_field(b, "query", "find.<Note>.title").query == ""
+}
+
+test "broken variables are kept and reported" {
+    let b = Book.new(sample_schema())
+    let d = Draft { variables: "{ oops" }.toggle_argument(b, "query", "notes", "limit")
+    assert d.variables == "{ oops" && d.note.contains("$$limit")
+}
+
+test "every single tick gives a query that the schema accepts" {
+    let b = Book.new(sample_schema())
+    let .Some(registry) = b.registry else { assert false }
+    for keyword in b.roots() {
+        let queue: Vec<str> = b.fields(b.root_type(keyword) ?? "").map({ f => f.name.clone() })
+        let i: u64 = 0
+        let whole = Draft {}
+        while i < queue.len() {
+            let path = queue[i].clone()
+            i += 1
+            let d = Draft {}.toggle_field(b, keyword, path)
+            assert registry.check(d.query).is_empty()
+            assert d.has(keyword, path)
+            assert d.toggle_field(b, keyword, path).query == ""
+            whole = if whole.has(keyword, path) { whole } else { whole.toggle_field(b, keyword, path) }
+            assert registry.check(whole.query).is_empty()
+            if path.split(".").len() > 3 { continue }
+            let owner = b.type_at(keyword, path) ?? ""
+            for f in b.fields(owner) { queue.push("$path.${f.name}") }
+            for m in b.members(owner) { for f in b.fields(m) { queue.push("$path.<$m>.${f.name}") } }
+        }
+        // And back down to nothing, one at a time.
+        for path in queue { if whole.has(keyword, path) { whole = whole.toggle_field(b, keyword, path) }
+            assert whole.query == "" || registry.check(whole.query).is_empty()
+        }
+        assert whole.query == "" && (whole.variables == "" || whole.variables == "{}")
+    }
+}
+
+test "each operation keeps the variables that it still uses" {
+    let b = Book.new(sample_schema())
+    let d = Draft { query: "query A($$limit: Int) { notes(limit: $$limit) { totalCount } }\nquery B($$limit: Int) { members(limit: $$limit) { id } }\n", variables: "{\"limit\": 7}" }
+    d = d.toggle_argument(b, "query", "notes", "limit")
+    assert d.query == "query A { notes { totalCount } }\nquery B($$limit: Int) { members(limit: $$limit) { id } }\n"
+    assert d.variables == "{\"limit\": 7}"
+    d.caret = d.query.len()
+    d = d.toggle_argument(b, "query", "members", "limit")
+    assert d.query == "query A { notes { totalCount } }\nquery B { members { id } }\n" && d.variables == "{}"
+    // The last use takes every definition with it, however little text follows.
+    let short = Draft { query: "query A($$limit: Int) { notes(limit: $$limit) { totalCount } }\nquery B($$limit: Int)" }
+    assert short.toggle_argument(b, "query", "notes", "limit").query == "query A { notes { totalCount } }\nquery B"
+    // A fragment may belong to either operation.
+    let shared = Draft { query: "query A($$n: Int, $$o: Int) { notes(limit: $$n, offset: $$o) { totalCount } ...F }\nfragment F on Query { members(limit: $$n) { id } }" }
+    assert shared.toggle_field(b, "query", "notes").query == "query A($$n: Int) { ...F }\nfragment F on Query { members(limit: $$n) { id } }"
+}
+
+test "several variables leave one list together" {
+    let b = Book.new(sample_schema())
+    for (names, left) in [("a, b, x", "x"), ("x, a, b", "x"), ("a, x, b, y", "x, y"), ("a, b", "")] {
+        let defs = std.text.join(names.split(", ").map({ n => "$$$n: Int" }), ", ")
+        let kept = std.text.join(left.split(", ").filter({ n => !n.is_empty() }).map({ n => "$$$n: Int" }), ", ")
+        let d = Draft { query: "query Q($defs) { notes(limit: $$a, offset: $$b) { totalCount } members(limit: $$x, offset: $$y) { id } }" }
+        let list = if kept.is_empty() { "" } else { "($kept)" }
+        assert d.toggle_field(b, "query", "notes").query == "query Q$list { members(limit: $$x, offset: $$y) { id } }"
+    }
+}
+
+test "an unfinished list is cut without what follows it" {
+    let b = Book.new(sample_schema())
+    for (before, after) in [
+        ("{ notes(limit: 5", "{ notes"),
+        ("{ notes(limit: 5 }", "{ notes}"),
+        ("{ notes(limit: 5 { totalCount } }", "{ notes{ totalCount } }"),
+        ("query Q($$limit: Int { notes(limit: $$limit) { totalCount } }", "query Q { notes { totalCount } }"),
+    ] {
+        assert Draft { query: before.clone() }.toggle_argument(b, "query", "notes", "limit").query == after
+    }
+}
+
+test "what stood on both sides of a cut stays apart" {
+    let b = Book.new(sample_schema())
+    let d = Draft { query: "{ find { ... on Note { id author{id}title } } }" }
+    assert d.toggle_field(b, "query", "find.<Note>.author").query == "{ find { ... on Note { id title } } }"
+    let m = Draft { query: "mutation { updateNote(id:$$a input:{title:\"x\"}zed:1){id} }" }
+    assert m.toggle_argument(b, "mutation", "updateNote", "input").query == "mutation { updateNote(id:$$a zed:1){id} }"
+}
+
+test "nothing is written into a comment" {
+    let b = Book.new(sample_schema())
+    let d = Draft { query: "query Q(\n  $$limit: Int # size\n) { notes(\n  limit: $$limit # first\n) { totalCount } }" }
+    d = d.toggle_argument(b, "query", "notes", "offset")
+    assert d.query == "query Q(\n  $$limit: Int, $$offset: Int # size\n) { notes(\n  limit: $$limit, offset: $$offset # first\n) { totalCount } }"
+    assert Draft { query: "{ notes { totalCount # all" }.toggle_field(b, "query", "notes.items.id").query == "{ notes { totalCount # all\n  items {\n    id\n  }\n"
+}
+
+test "operations never share a variable by accident" {
+    let b = Book.new(sample_schema())
+    let d = Draft { query: "query A($$limit: Int) { notes(limit: $$limit) { totalCount } }\nquery B { members { id } }\n", variables: "{\"limit\": 77}" }
+    d.caret = d.query.len()
+    d = d.toggle_argument(b, "query", "members", "limit")
+    assert d.query.ends_with("query B($$membersLimit: Int) { members(limit: $$membersLimit) { id } }\n")
+    assert d.variables == "{\n  \"limit\": 77,\n  \"membersLimit\": 10\n}"
+}
+
+test "one tick fills in a bounded number of members" {
+    let schema = sample_schema()
+    let wide: Vec<graft.Input> = []
+    for i in 0..12 { wide.push(graft.Input { name: "f$i", ty: need("Wide") }) }
+    schema.inputs.push(graft.InputObject { name: "Wide", fields: wide })
+    schema.objects[0].fields.push(graft.Field { name: "ask", ty: maybe("Int"), args: [graft.Input { name: "a", ty: need("Wide") }, graft.Input { name: "b", ty: need("Wide") }] })
+    let d = Draft {}.toggle_field(Book.new(schema), "query", "ask")
+    assert d.variables.split("\"f").len() == MAX_MEMBERS + 1
+    let .Some((keys, _)) = members_of(d.variables) else { assert false }
+    assert keys == ["a", "b"]
+}
+
+test "a path that the schema lacks changes nothing" {
+    let b = Book.new(sample_schema())
+    let deep = "members"
+    for _ in 0..MAX_DEPTH / 2 { deep.push(".notes.author") }
+    for path in ["é", "<", "<é", "notes.é", "notes.<", deep] {
+        let d = Draft {}.toggle_field(b, "query", path)
+        assert d.query == "" && !d.note.is_empty()
+    }
+}
+
+test "a built-in scalar stays a scalar when a schema redefines it" {
+    let schema = sample_schema()
+    schema.objects.push(graft.ObjectType { name: "String", fields: [graft.Field { name: "s", ty: need("String") }] })
+    let d = Draft {}.toggle_field(Book.new(schema), "query", "notes.items.title")
+    assert d.has("query", "notes.items.title")
+}
+
+priv fn used(b: Book, name: str) -> str {
+    let out: Vec<str> = []
+    for u in b.uses(name) { out.push(u.clone()) }
+    std.text.join(out, " ")
+}
+
+test "a type's page lists every use in reading order" {
+    let b = Book.new(sample_schema())
+    assert used(b, "Note") == "Mutation.updateNote Mutation.deleteNote NotePage.items Member.notes"
+    assert used(b, "Int") == "Query.notes(limit) Query.notes(offset) Query.members(limit) Query.members(offset) NotePage.totalCount"
+    assert used(b, "State") == "Note.state NoteInput.state"
+    assert used(b, "NoteInput") == "Mutation.updateNote(input)"
+    assert b.uses("Query").len() == 0 && b.uses("Missing").len() == 0 && b.uses("").len() == 0
+}
+
+test "an interface lists its objects once each, in the schema's order" {
+    let schema = sample_schema()
+    let shared: Vec<graft.Field> = [graft.Field { name: "id", ty: need("UUID") }]
+    schema.interfaces.push(graft.ObjectType { name: "Node", fields: shared.clone() })
+    schema.interfaces.push(graft.ObjectType { name: "Unused", fields: shared.clone() })
+    // An interface that implements another is not a type an answer can have.
+    schema.interfaces.push(graft.ObjectType { name: "Entity", interfaces: ["Node"], fields: shared.clone() })
+    schema.objects.push(graft.ObjectType { name: "Tag", interfaces: ["Entity", "Node", "Node", "Missing"], fields: shared.clone() })
+    schema.objects.push(graft.ObjectType { name: "Badge", interfaces: ["Node"], fields: shared.clone() })
+    let b = Book.new(schema)
+    assert std.text.join(b.members("Node"), " ") == "Tag Badge"
+    assert std.text.join(b.members("Entity"), " ") == "Tag"
+    assert std.text.join(b.members("Found"), " ") == "Note Member"
+    assert b.members("Unused").len() == 0 && b.members("Missing").len() == 0 && b.members("Note").len() == 0
+}
+
+test "the type browser lists text scalars alongside custom codecs" {
+    let schema = sample_schema()
+    let codec = graft.ScalarCodec.string("UUID")
+    codec.description = .Some("A code.")
+    schema.scalars = [codec]
+    schema.text_scalars = [graft.TextScalar { name: "Day", description: .Some("A date.") }]
+    let b = Book.new(move schema)
+    assert b.registry is .Some(_)
+    assert b.kind("Day") is .Some(.Scalar)
+    assert b.names_of(.Scalar) == ["UUID", "Day"]
+    assert b.names.contains("Day")
+    assert b.description("Day") == "A date."
+    assert b.description("UUID") == "A code."
+}

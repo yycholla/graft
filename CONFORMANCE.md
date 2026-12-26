@@ -32,12 +32,12 @@ This page compares Graft with the [September 2025 GraphQL specification](https:/
 The specification makes these optional.
 
 - Reading SDL, schema extensions and schema coordinates
-- `extensions` in responses and errors. The HTTP endpoint accepts request `extensions` and ignores them
+- `extensions` in responses. Errors do have them, with a [code](docs/deep-dives/errors.md#codes). The HTTP endpoint accepts request `extensions` and ignores them
 - An initial value for the root object
 
 ## Choices the specification leaves open
 
-- **Limits.** Documents over a [request limit](README.md#request-limits) are refused even if they are valid. At most 50 validation errors are reported.
+- **Limits.** Documents over a [request limit](docs/deep-dives/request-limits.md) are refused even if they are valid. At most 50 validation errors are reported.
 - **Root types.** Other types may refer to the mutation or subscription root only with `Schema.allow_root_references`.
 - **Result conversion.** Results are not converted between types, so `"5"` is an error for an Int field.
 - **Discarded errors.** When a null spreads upwards, errors of other fields that already ran are still reported.
@@ -51,4 +51,4 @@ The endpoint follows the [GraphQL over HTTP draft](https://graphql.github.io/gra
 - Clients that accept only `application/json` get 200, not 294, for a partial result.
 - Invalid JSON in the `variables` parameter of a GET request gets 400, not 422.
 
-Subscriptions over HTTP are outside the draft. The endpoint answers them with 422 and runs nothing.
+Subscriptions over HTTP are outside the draft. `serve_streams` sends them as Server-Sent Events in the distinct connections mode of the [GraphQL over SSE protocol](https://github.com/enisdenjo/graphql-sse/blob/master/PROTOCOL.md). [Its tests](pkg/graft_http/stream_tests.blood) use real sockets, and the `graphql-sse` client was checked by hand in December 2026. The single connection mode is not provided. `serve_sockets` also speaks the [`graphql-transport-ws` protocol](https://github.com/enisdenjo/graphql-ws/blob/master/PROTOCOL.md), tested in the same way. Without an event stream the endpoint answers a subscription with 422 and runs nothing.

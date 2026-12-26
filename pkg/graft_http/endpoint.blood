@@ -43,6 +43,10 @@ priv struct Call {
     priv media: str,
     priv write: bool,
     priv query: str = "",
+    // Set when the request names its document only by `extensions`.
+    priv hash_only: bool = false,
+    // Kept only when it has a `persistedQuery`.
+    priv extensions: std.json.Value = .Null,
     priv operation: Option<str> = .None,
     priv variables: str = "{}",
 }
@@ -50,6 +54,7 @@ priv struct Call {
 priv struct Refusal {
     priv status: u16,
     priv message: str,
+    priv code: str = graft.BAD_REQUEST,
     priv media: str = GRAPHQL,
     // Tells the client what this endpoint does support.
     priv header: Option<(str, str)> = .None,
@@ -59,7 +64,9 @@ priv struct Refusal {
 priv const METHODS: str = "GET, HEAD, POST"
 
 priv fn refuse(refusal: Refusal) -> http.Response {
-    let response = send(refusal.status, refusal.media, "{\"errors\":[{\"message\":${std.json.encode(refusal.message)}}]}")
+    let body = "{\"errors\":[{\"message\":${std.json.encode(refusal.message)},\"extensions\":{\"code\":${std.json.encode(refusal.code)}}}]}"
+    if refusal.media == EVENTS { body = "${event_text(body)}$COMPLETE" }
+    let response = send(refusal.status, refusal.media, move body)
     if refusal.header is .Some(pair) {
         let (name, value) = pair
         return response.with_header(name, value)
@@ -79,6 +86,7 @@ priv fn send(status: u16, media: str, move body: str) -> http.Response {
 priv fn answer(r: graft.Registry, call: Call, result: Result<str, graft.QueryError>) -> http.Response {
     match result {
         .Ok(body) => {
+            if call.media == EVENTS { return send(200, EVENTS, "${event_text(body)}$COMPLETE") }
             // Data is an object or null, so only an errors list ends in a bracket.
             let partial = body.ends_with("]}") || body.starts_with("{\"errors\"")
             // The draft recommends 294 only beside the media type that defines it.
@@ -116,22 +124,38 @@ priv fn error_status(problem: graft.RequestError) -> u16 {
     }
 }
 
+// `expand` turns a hash into a document before this. Here the hash means nothing.
 priv fn read_call(req: http.Request) -> Result<Call, Refusal> {
-    let media = match list_header(req, "Accept") {
-        .None => GRAPHQL,
-        .Some(accept) => {
-            let best = negotiate(accept)
-            if best == "" {
-                return .Err(Refusal { status: 406, message: "Accept $GRAPHQL or $JSON", media: JSON })
-            }
-            best
-        },
+    let call = match read_parameters(req) {
+        .Ok(value) => value,
+        .Err(refusal) => return .Err(refusal.clone()),
+    }
+    if call.hash_only { return .Err(hash_refusal(call, "PersistedQueryNotSupported", graft.PERSISTED_QUERY_NOT_SUPPORTED)) }
+    .Ok(call)
+}
+
+priv fn read_parameters(req: http.Request) -> Result<Call, Refusal> {
+    let media = match accepted(req) {
+        .Ok(value) => value,
+        .Err(refusal) => return .Err(refusal.clone()),
     }
     match req.method() {
         .Get | .Head => read_get(req, media),
-        .Post => read_post(req, media),
+        .Post => match read_body(req) {
+            .Ok(body) => parameters(body, media, true),
+            .Err(refusal) => .Err(refusal.clone()),
+        },
         _ => .Err(Refusal { status: 405, message: "Use GET or POST" }),
     }
+}
+
+// The media type of the answer.
+priv fn accepted(req: http.Request) -> Result<str, Refusal> {
+    let .Some(accept) = list_header(req, "Accept") else { return .Ok(GRAPHQL) }
+    let best = negotiate(accept)
+    if best == "" && accepts_events(accept) { best = EVENTS }
+    if best == "" { return .Err(Refusal { status: 406, message: "Accept $GRAPHQL, $JSON or $EVENTS", media: JSON }) }
+    .Ok(best)
 }
 
 // A header may span several lines, which together form one list.
@@ -175,7 +199,7 @@ priv fn read_get(req: http.Request, media: str) -> Result<Call, Refusal> {
     parameters(fields.finish(), media, false)
 }
 
-priv fn read_post(req: http.Request, media: str) -> Result<Call, Refusal> {
+priv fn read_body(req: http.Request) -> Result<std.json.Value, Refusal> {
     // Browsers send JSON across origins only after a preflight, which keeps
     // cross-site forms from reaching a cookie-authenticated endpoint.
     if !json_content(list_header(req, "Content-Type") ?? "") {
@@ -188,11 +212,8 @@ priv fn read_post(req: http.Request, media: str) -> Result<Call, Refusal> {
         }
     }
     let bytes = req.body_bytes()
-    if (try std.text.from_utf8_slice(bytes)).is_err() { return bad_request("Request body is not UTF-8") }
-    match decode(bytes, "Request body") {
-        .Ok(body) => parameters(body, media, true),
-        .Err(refusal) => .Err(refusal.clone()),
-    }
+    if (try std.text.from_utf8_slice(bytes)).is_err() { return .Err(Refusal { status: 400, message: "Request body is not UTF-8" }) }
+    decode(bytes, "Request body")
 }
 
 // Unknown members and `extensions` may nest deeper than `variables`.
@@ -230,8 +251,14 @@ priv fn parameters(body: std.json.Value, media: str, write: bool) -> Result<Call
         if seen.contains(key) { return malformed("Duplicate parameter $key") }
         seen.push(key.clone())
     }
-    let .Str { value: query } = body.get("query") ?? .Null else { return malformed("query must be a string") }
-    let call = Call { media: media.clone(), write, query: query.clone() }
+    let call = Call { media: media.clone(), write }
+    let extensions = body.get("extensions") ?? .Null
+    if (extensions.get("persistedQuery") ?? .Null) != .Null { call.extensions = extensions.clone() }
+    match body.get("query") ?? .Null {
+        .Str { value } => { call.query = value.clone() },
+        .Null if call.extensions != .Null => { call.hash_only = true },
+        _ => return malformed("query must be a string"),
+    }
     match body.get("operationName") ?? .Null {
         .Null => (),
         .Str { value } => { call.operation = .Some(value.clone()) },
@@ -243,7 +270,7 @@ priv fn parameters(body: std.json.Value, media: str, write: bool) -> Result<Call
         .Object { .. } => { call.variables = std.json.encode(variables) },
         _ => return malformed("variables must be an object"),
     }
-    match body.get("extensions") ?? .Null {
+    match extensions {
         .Null | .Object { .. } => (),
         _ => return malformed("extensions must be an object"),
     }

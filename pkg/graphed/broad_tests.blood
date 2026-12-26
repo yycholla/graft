@@ -1,0 +1,345 @@
+namespace graphed
+
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(table: "tasks", deleted: "deleted_at")
+pub struct TaskRow {
+    @graft.Object(id: true) @PgModel(key: true, filter: true) pub id: i64,
+    @PgModel(column: "tenant_id", assign: "create") pub tenantId: i64,
+    @graft.Object(expose: true) @PgModel(create: true, filter: true) pub slug: str,
+    @graft.Object(expose: true) @PgModel(create: true, update: true, filter: true) pub title: str,
+    @graft.Object(expose: true) @PgModel(create: true, update: true, optional: true, filter: true) pub points: i32,
+    @PgModel(create: true, update: true, filter: true) pub secret: Option<str>,
+    @graft.Object(expose: true) @PgModel(assign: "both") pub editor: Option<str>,
+    @PgModel(column: "parent_id", create: true) pub parentId: Option<i64>,
+}
+
+@derive(PgGraph)
+pub struct TaskGraph {
+    pub tasks: TaskRow,
+    @PgGraph(owner: "TaskRow", parent: "parentId", kind: "integer", filterable: true) pub parent: TaskRow,
+    @PgGraph(owner: "TaskRow", parent: "id", result: "parentId", kind: "integer", many: true, filterable: true) pub children: TaskRow,
+    @PgGraph(write: "createMany", limit: 5) pub createTasks: TaskRow,
+    @PgGraph(write: "updateMany", limit: 3) pub updateTasks: TaskRow,
+    @PgGraph(write: "deleteMany") pub deleteTasks: TaskRow,
+    @PgGraph(write: "upsert", conflict: "tenantId,slug") pub saveTask: TaskRow,
+}
+
+/// Its name is unique across all tenants.
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(table: "labels", deleted: "deleted_at")
+pub struct LabelRow {
+    @graft.Object(id: true) @PgModel(key: true, filter: true) pub id: i64,
+    @graft.Object(id: true) @PgModel(column: "tenant_id", create: true, update: true, filter: true) pub tenantId: i64,
+    @graft.Object(expose: true) @PgModel(create: true, filter: true) pub name: str,
+    @graft.Object(expose: true) @PgModel(create: true, update: true) pub color: Option<str>,
+}
+
+@derive(PgGraph)
+pub struct LabelGraph {
+    pub labels: LabelRow,
+    @PgGraph(write: "createMany") pub createLabels: LabelRow,
+    @PgGraph(write: "updateMany") pub updateLabels: LabelRow,
+    @PgGraph(write: "upsert", conflict: "name") pub saveLabel: LabelRow,
+}
+
+/// Without soft deletion, and nothing in it accepts updates.
+@derive(PgModel, graft.Object, sql.Row, std.Json)
+@PgModel(table: "labels")
+pub struct TagRow {
+    @graft.Object(id: true) @PgModel(key: true, filter: true) pub id: i64,
+    @PgModel(column: "tenant_id", assign: "create") pub tenantId: i64,
+    @graft.Object(expose: true) @PgModel(create: true, filter: true) pub name: str,
+}
+
+@derive(PgGraph)
+pub struct TagGraph {
+    pub tags: TagRow,
+    @PgGraph(write: "deleteMany") pub deleteTags: TagRow,
+    @PgGraph(write: "upsert", conflict: "name") pub ensureTag: TagRow,
+}
+
+/// Creates report the editor "new", and updates "old".
+priv layer TaskWrites(tenant: i64): SqlWrite {
+    fn write_rows(model: str, action: WriteAction, args: std.json.Value) -> RowScope { .Where { predicate: sql"t.tenant_id = $tenant" } }
+    fn assign(model: str, action: WriteAction, field: str) -> Option<std.json.Value> {
+        if field == "tenantId" { return .Some(graft.id_value(tenant)) }
+        .Some(graft.string_value(if action == .Create { "new" } else { "old" }))
+    }
+    fn broad(model: str, write: BroadWrite) -> bool { true }
+}
+
+/// Reads cross tenants, but not to rows with negative points. `secret` cannot be filtered.
+priv layer TaskReads: graft.Access, SqlAccess {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+    fn rows(model: str) -> RowScope { .Where { predicate: sql"t.points >= 0" } }
+    fn queryable(model: str, field: str) -> bool { field != "secret" }
+}
+
+priv const TASK_COLUMNS: str = "id,tenantId,slug,title,points,secret,editor,parentId"
+
+priv fn task_cells(id: i64, title: str) -> Vec<sql.Val> {
+    [.Int(id), .Int(1), .Text("s$id"), .Text(title.clone()), .Int(1), .Null, .Null, .Null]
+}
+
+priv fn task_rows(count: i64) -> sql.Rows {
+    let items: Vec<sql.Record> = []
+    for i in 0..count { items.push(sql.Record { vals: task_cells(i, "T$i") }) }
+    sql.Rows { columns: TASK_COLUMNS.split(","), items }
+}
+
+// The answer of a write by filter that found `found` rows and changed `changed`.
+priv fn swept_rows(found: i64, kept: bool, changed: i64) -> sql.Rows {
+    let items: Vec<sql.Record> = []
+    for i in 0..std.num.max(changed, 1) {
+        let vals = if changed > 0 { task_cells(i, "T$i") } else { Vec.filled<sql.Val>(8, .Null) }
+        vals.push(.Int(found))
+        vals.push(.Bool(kept))
+        vals.push(.Bool(changed > 0))
+        items.push(sql.Record { vals })
+    }
+    sql.Rows { columns: "$TASK_COLUMNS,#n,#ok,#hit".split(","), items }
+}
+
+priv fn write_count() -> u64 needs { sql.RecorderCtrl } {
+    let count: u64 = 0
+    for call in sql.RecorderCtrl.calls() {
+        if call is .Returning { .. } { count += 1 }
+    }
+    count
+}
+
+test "broad writes describe their inputs and results" {
+    let sdl = TaskGraph.pg_schema()?.sdl()
+    assert sdl.contains("createTasks(input: [TaskRowCreateInput!]!): [TaskRow!]\n")
+    assert sdl.contains("updateTasks(filter: TaskRowFilter!, input: TaskRowUpdateInput!): TaskRowBatch\n")
+    assert sdl.contains("deleteTasks(filter: TaskRowFilter!): TaskRowBatch\n")
+    assert sdl.contains("saveTask(input: TaskRowCreateInput!): TaskRow\n")
+    assert sdl.contains("type TaskRowBatch {\n  count: Int!\n  items: [TaskRow!]!\n}")
+    assert sdl.split("input TaskRowCreateInput ").len() == 2
+    assert !sdl.contains("tenantId")
+}
+
+test "a bulk create is one ordered statement with one payload" {
+    let r = TaskGraph.pg_schema()?
+    provide { TaskReads, TaskWrites(1), sql.Recorder(.Postgres), TaskGraph.Routes, PgResolver } {
+        sql.RecorderCtrl.push_rows(task_rows(2))
+        let q = r#"mutation($t:String!){createTasks(input:[{slug:"b",title:$t},{slug:"a",title:"A"}]){id title}}"#
+        assert r.execute(q, r#"{"t":"O'Brien"}"#)? == r#"{"data":{"createTasks":[{"id":"0","title":"T0"},{"id":"1","title":"T1"}]}}"#
+        assert write_count() == 1
+        let (text, params) = last_write()
+        assert text.starts_with(r##"WITH "#rows" AS MATERIALIZED (SELECT i."#n", (t.tenant_id = $1) IS TRUE AS "#ok", t."tenant_id", t."slug", t."title", t."editor" FROM jsonb_array_elements($2::jsonb) WITH ORDINALITY"##)
+        assert text.contains(r##"WHERE (SELECT bool_and("#ok") FROM "#rows")) AS n ON FALSE WHEN NOT MATCHED THEN INSERT ("tenant_id", "slug", "title", "editor") VALUES (n."tenant_id", n."slug", n."title", n."editor") RETURNING n."#n", "##)
+        assert text.contains(r##"FROM "#done" AS d ORDER BY d."#n""##)
+        assert params == [.Int(1), .Text(r#"[{"tenant_id":"1","slug":"b","title":"O'Brien","editor":"new"},{"tenant_id":"1","slug":"a","title":"A","editor":"new"}]"#)]
+        // No rows came back, so the policy refused one.
+        assert r.execute(r#"mutation {createTasks(input:[{slug:"b",title:"B"}]){id}}"#, "{}")? == r#"{"data":{"createTasks":null},"errors":[{"message":"Forbidden","locations":[{"line":1,"column":11}],"path":["createTasks"],"extensions":{"code":"FORBIDDEN"}}]}"#
+    }
+}
+
+priv fn refuses(answer: str, message: str, code: str) -> bool {
+    answer.contains("\"message\":\"$message\"") && answer.contains("\"code\":\"$code\"")
+}
+
+test "bulk creates are checked before SQL" {
+    let r = TaskGraph.pg_schema()?
+    provide { TaskReads, TaskWrites(1), sql.Recorder(.Postgres), TaskGraph.Routes, PgResolver } {
+        for (rows, message, code) in [
+            (r#"{slug:"a",title:"A"},{slug:"b",title:"B",points:2}"#, "Row 2: every row must give the same fields", "BAD_USER_INPUT"),
+            (r#"{slug:"a",title:"A",points:1},{slug:"b",title:"B",points:null}"#, "Row 2: points cannot be null", "BAD_USER_INPUT"),
+            (r#"{slug:"a",title:"A"},"#.repeat(6), "One write can change at most 5 rows", "LIMIT_EXCEEDED"),
+        ] {
+            assert refuses(r.execute("mutation {createTasks(input:[$rows]){id}}", "{}")?, message, code)
+        }
+        assert (try r.execute(r#"mutation {createTasks(input:[{slug:"a",title:"A",tenantId:2}]){id}}"#, "{}")) is .Err(.InvalidInput { name: "tenantId" })
+        assert r.execute("mutation {createTasks(input:[]){id}}", "{}")? == r#"{"data":{"createTasks":[]}}"#
+        assert sql.RecorderCtrl.call_count() == 0
+    }
+}
+
+test "updates and deletes by filter count, check and change in one statement" {
+    let r = TaskGraph.pg_schema()?
+    provide { TaskReads, TaskWrites(1), sql.Recorder(.Postgres), TaskGraph.Routes, PgResolver } {
+        sql.RecorderCtrl.push_rows(swept_rows(2, true, 2))
+        let edit = r#"mutation {updateTasks(filter:{title:{eq:"x' --"}},input:{points:4}){count items{id}}}"#
+        assert r.execute(edit, "{}")? == r#"{"data":{"updateTasks":{"count":2,"items":[{"id":"0"},{"id":"1"}]}}}"#
+        let (text, params) = last_write()
+        assert text.starts_with(r##"WITH "#sum" AS MATERIALIZED (SELECT count(*) AS "#n", coalesce(bool_and(m."#ok"), TRUE) AS "#ok" FROM (SELECT EXISTS (SELECT 1 FROM jsonb_populate_record(t.*, $1::jsonb) AS t WHERE (TRUE) AND (t.tenant_id = $2)) AS "#ok" FROM "public"."tasks" AS t WHERE"##)
+        assert text.contains(r#"UPDATE "public"."tasks" AS t SET "points" = n."points", "editor" = n."editor" FROM"#)
+        assert text.contains(r##"(SELECT s."#n" <= $"##) && text.ends_with(r##"LEFT JOIN "#done" AS d ON TRUE ORDER BY d."#k0""##)
+        // Both parts apply the read policy, the write policy and soft deletion.
+        for part in [r#"AND t."deleted_at" IS NULL"#, "AND (t.points >= 0) AND (t.tenant_id = "] { assert text.split(part).len() == 3 }
+        assert !text.contains("x'") && params[0] == .Text(r#"{"points":4,"editor":"old"}"#)
+
+        for (rows, message, code) in [
+            (swept_rows(4, true, 0), "One write can change at most 3 rows", "LIMIT_EXCEEDED"),
+            (swept_rows(2, false, 0), "Forbidden", "FORBIDDEN"),
+        ] {
+            sql.RecorderCtrl.push_rows(rows)
+            assert refuses(r.execute(edit, "{}")?, message, code)
+        }
+
+        sql.RecorderCtrl.push_rows(swept_rows(0, true, 0))
+        assert r.execute(r#"mutation {deleteTasks(filter:{id:{in:["7"]}}){count items{id}}}"#, "{}")? == r#"{"data":{"deleteTasks":{"count":0,"items":[]}}}"#
+        let (removed, _) = last_write()
+        assert removed.contains(r#"UPDATE "public"."tasks" AS t SET "deleted_at" = now() WHERE"#) && !removed.contains("DELETE FROM")
+    }
+}
+
+test "filters that match every row or need hidden columns never reach SQL" {
+    let r = TaskGraph.pg_schema()?
+    provide { TaskReads, TaskWrites(1), sql.Recorder(.Postgres), TaskGraph.Routes, PgResolver } {
+        for filter in [
+            "{}", "{and:[]}", "{and:[{},{}]}", "{or:[{id:{eq:\"1\"}},{}]}", "{title:{}}", "{not:{or:[]}}", "{not:{id:{in:[]}}}", "{not:{not:{}}}",
+            "{id:{isNull:false}}", "{title:{contains:\"\"}}", "{children:{}}", "{children:{every:{}}}", "{children:{none:{or:[]}}}", "{not:{parent:{or:[]}}}",
+        ] {
+            for field in ["updateTasks(filter:$filter,input:{points:1})", "deleteTasks(filter:$filter)"] {
+                assert refuses(r.execute("mutation {$field{count}}", "{}")?, "The filter would match every row", "BAD_USER_INPUT")
+            }
+        }
+        for filter in ["{secret:{eq:\"a\"}}", "{not:{secret:{isNull:true}}}", "{parent:{secret:{startsWith:\"a\"}}}"] {
+            assert refuses(r.execute("mutation {deleteTasks(filter:$filter){count}}", "{}")?, "Forbidden", "FORBIDDEN")
+        }
+        assert refuses(r.execute(r#"mutation {updateTasks(filter:{title:{eq:"a"}},input:{}){count}}"#, "{}")?, "No fields to write", "BAD_USER_INPUT")
+        assert refuses(r.execute(r#"mutation {deleteTasks(filter:{title:null}){count}}"#, "{}")?, "title cannot be null", "BAD_USER_INPUT")
+        assert (try r.execute("mutation {deleteTasks{count}}", "{}")).is_err()
+        assert (try r.execute("mutation {deleteTasks(filter:null){count}}", "{}")).is_err()
+        assert sql.RecorderCtrl.call_count() == 0
+        // These conditions depend on the row.
+        for filter in ["{parent:{}}", "{children:{some:{}}}", "{points:{isNull:true}}"] {
+            let _ = r.execute("mutation {deleteTasks(filter:$filter){count}}", "{}")?
+        }
+        assert write_count() == 3
+    }
+}
+
+test "an upsert guards the stored row and says nothing about it" {
+    let r = TaskGraph.pg_schema()?
+    provide { TaskReads, TaskWrites(1), sql.Recorder(.Postgres), TaskGraph.Routes, PgResolver } {
+        sql.RecorderCtrl.push_rows(task_rows(1))
+        let save = r#"mutation {saveTask(input:{slug:"a",title:"A",parentId:"4"}){title}}"#
+        assert r.execute(save, "{}")? == r#"{"data":{"saveTask":{"title":"T0"}}}"#
+        let (text, params) = last_write()
+        assert text.starts_with(r#"INSERT INTO "public"."tasks" AS t ("tenant_id", "slug", "title", "editor", "parent_id") SELECT"#)
+        // The parent only applies to a new row.
+        assert text.contains(r#"WHERE (TRUE) AND (t.tenant_id = $2) ON CONFLICT ("tenant_id", "slug") WHERE "deleted_at" IS NULL DO UPDATE SET ("title", "editor") = (SELECT n."title", n."editor" FROM"#)
+        assert text.contains(r#"WHERE (TRUE AND t."deleted_at" IS NULL) AND (t.points >= 0) AND (t.tenant_id = $4) AND EXISTS (SELECT 1 FROM jsonb_populate_record(t.*, $5::jsonb) AS t WHERE (TRUE) AND (t.tenant_id = $6)) RETURNING"#)
+        assert params[0] == .Text(r#"{"tenant_id":"1","slug":"a","title":"A","editor":"new","parent_id":"4"}"#)
+        assert params[2] == .Text(r#"{"title":"A","editor":"old"}"#)
+        assert refuses(r.execute(save, "{}")?, "Forbidden", "FORBIDDEN")
+    }
+}
+
+test "models without soft deletion or updatable columns" {
+    let r = TagGraph.pg_schema()?
+    provide { Unrestricted, UnrestrictedWrites, sql.Recorder(.Postgres), TagGraph.Routes, PgResolver } {
+        // Nothing is assigned here, so the policy is incomplete.
+        assert refuses(r.execute(r#"mutation {ensureTag(input:{name:"a"}){id}}"#, "{}")?, "Database write failed", "INTERNAL_SERVER_ERROR")
+        assert sql.RecorderCtrl.call_count() == 0
+    }
+    provide { Unrestricted, TaskWrites(1), sql.Recorder(.Postgres), TagGraph.Routes, PgResolver } {
+        let _ = r.execute(r#"mutation {ensureTag(input:{name:"a"}){id}}"#, "{}")?
+        let (kept, _) = last_write()
+        assert kept.contains(r#"ON CONFLICT ("name") DO UPDATE SET "name" = t."name" WHERE (TRUE AND TRUE) AND (t.tenant_id = "#)
+        let _ = r.execute(r#"mutation {deleteTags(filter:{name:{eq:"a"}}){count}}"#, "{}")?
+        let (removed, _) = last_write()
+        assert removed.contains(r#"DELETE FROM "public"."labels" AS t WHERE"#) && removed.contains(r##"<= $"##)
+    }
+}
+
+/// Written before broad writes existed.
+priv layer OldPolicy: SqlWrite {
+    fn write_rows(model: str, action: WriteAction, args: std.json.Value) -> RowScope { .All }
+    fn assign(model: str, action: WriteAction, field: str) -> Option<std.json.Value> { .Some(graft.id_value(1)) }
+}
+
+/// Lets one of the three actions fail.
+priv layer AllBut(refused: WriteAction): SqlWrite {
+    fn write_rows(model: str, action: WriteAction, args: std.json.Value) -> RowScope { if action == refused { .Deny } else { .All } }
+    fn assign(model: str, action: WriteAction, field: str) -> Option<std.json.Value> { .Some(graft.id_value(1)) }
+    fn broad(model: str, write: BroadWrite) -> bool { true }
+}
+
+priv const TASK_WRITES: [str; 4] = [
+    "createTasks(input:[{slug:\"a\",title:\"A\"}]){id}", "updateTasks(filter:{id:{eq:\"1\"}},input:{points:1}){count}",
+    "deleteTasks(filter:{id:{eq:\"1\"}}){count}", "saveTask(input:{slug:\"a\",title:\"A\"}){id}",
+]
+
+test "an older policy refuses every broad write" {
+    let r = TaskGraph.pg_schema()?
+    provide { Unrestricted, OldPolicy, sql.Recorder(.Postgres), TaskGraph.Routes, PgResolver } {
+        for i in 0..4 { assert refuses(r.execute("mutation {${TASK_WRITES[i]}}", "{}")?, "Forbidden", "FORBIDDEN") }
+        assert sql.RecorderCtrl.call_count() == 0
+    }
+}
+
+test "an upsert needs the create and the update permission" {
+    let r = TaskGraph.pg_schema()?
+    provide { Unrestricted, sql.Recorder(.Postgres) } {
+        let save = "mutation {${TASK_WRITES[3]}}"
+        provide { AllBut(.Create), TaskGraph.Routes, PgResolver } { assert refuses(r.execute(save, "{}")?, "Forbidden", "FORBIDDEN") }
+        provide { AllBut(.Update), TaskGraph.Routes, PgResolver } { assert refuses(r.execute(save, "{}")?, "Forbidden", "FORBIDDEN") }
+        assert sql.RecorderCtrl.call_count() == 0
+        provide { AllBut(.Delete), TaskGraph.Routes, PgResolver } { let _ = r.execute(save, "{}")? }
+        assert write_count() == 1
+    }
+}
+
+@derive(PgGraph)
+priv struct EntriesGraph {
+    pub entries: EntryRow,
+    @PgGraph(write: "createMany") pub createEntries: EntryRow,
+}
+
+/// Counts how often it is asked.
+priv layer CountedWrites: SqlWrite {
+    let asked: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn write_rows(model: str, action: WriteAction, args: std.json.Value) -> RowScope { .All }
+    fn assign(model: str, action: WriteAction, field: str) -> Option<std.json.Value> {
+        let before = asked.fetch_add(1, .Relaxed)
+        .Some(graft.string_value("$field$before"))
+    }
+    fn broad(model: str, write: BroadWrite) -> bool { true }
+}
+
+test "a bulk create assigns keys for each row and other values once" {
+    let r = EntriesGraph.pg_schema()?
+    provide { Unrestricted, CountedWrites, sql.Recorder(.Postgres), EntriesGraph.Routes, PgResolver } {
+        let _ = r.execute(r#"mutation {createEntries(input:[{label:"A"},{label:"B"},{label:"C"}]){id}}"#, "{}")?
+        let (_, params) = last_write()
+        assert params == [.Text(r#"[{"id":"id0","label":"A","owner_id":"ownerId1"},{"id":"id2","label":"B","owner_id":"ownerId1"},{"id":"id3","label":"C","owner_id":"ownerId1"}]"#)]
+    }
+}
+
+@derive(PgGraph)
+priv struct NullTarget {
+    pub notes: NoteRow,
+    @PgGraph(write: "upsert", conflict: "body") pub saveNote: NoteRow,
+}
+
+@derive(PgGraph)
+priv struct DefaultTarget {
+    pub notes: NoteRow,
+    @PgGraph(write: "upsert", conflict: "title,level") pub saveNote: NoteRow,
+}
+
+@derive(PgGraph)
+priv struct ReadOnlyTarget {
+    pub notes: NoteRow,
+    @PgGraph(write: "upsert", conflict: "locked") pub saveNote: NoteRow,
+}
+
+@derive(PgGraph)
+priv struct NoFilter {
+    pub notes: NoteRow,
+    @PgGraph(write: "deleteMany") pub deleteNotes: NoteRow,
+}
+
+test "registration checks conflict targets and filters" {
+    let levels: Vec<graft.EnumType> = [NoteLevel.enum_type()]
+    assert (try NullTarget.pg_schema_with([], levels)) is .Err(.InvalidRoute { owner: "Mutation", field: "saveNote" })
+    assert (try DefaultTarget.pg_schema_with([], levels)) is .Err(.InvalidRoute { owner: "Mutation", field: "saveNote" })
+    assert (try ReadOnlyTarget.pg_schema_with([], levels)) is .Err(.InvalidRoute { owner: "Mutation", field: "saveNote" })
+    assert (try NoFilter.pg_schema_with([], levels)) is .Err(.InvalidRoute { owner: "Mutation", field: "deleteNotes" })
+}

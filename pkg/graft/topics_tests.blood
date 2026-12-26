@@ -1,0 +1,74 @@
+// The queue of one subscriber. Tests with real threads are in graft_http.
+namespace graft
+
+priv fn text_event(bytes: u64) -> std.json.Value {
+    event("said", std.text.join(Vec.filled<str>(bytes, "x"), ""))
+}
+
+priv fn offer(mut l: Listener, value: std.json.Value, limits: TopicLimits) {
+    queue_event(mut l, value, memory_of(value), limits)
+}
+
+test "a subscriber may have a number of bytes waiting" {
+    let small = text_event(100)
+    let size = memory_of(small)
+    let limits = TopicLimits { waiting_bytes: 2 * size }
+    let l = Listener { id: 1 }
+    for _ in 0..2 { offer(mut l, small, limits) }
+    assert !l.behind
+    // Delivered events make room again.
+    assert take_event(mut l) is .Some(.Value { .. })
+    offer(mut l, small, limits)
+    assert !l.behind
+    offer(mut l, small, limits)
+    assert l.behind
+    for _ in 0..2 { assert take_event(mut l) is .Some(.Value { .. }) }
+    assert take_event(mut l) is .Some(.Failed { .. })
+}
+
+test "an event over the limit is delivered when nothing else waits" {
+    let large = text_event(1000)
+    let limits = TopicLimits { waiting_bytes: 500 }
+    let l = Listener { id: 1 }
+    for _ in 0..3 {
+        offer(mut l, large, limits)
+        assert !l.behind
+        assert take_event(mut l) is .Some(.Value { value }) && value == large
+    }
+    offer(mut l, large, limits)
+    offer(mut l, int_value(1), limits)
+    assert l.behind
+}
+
+test "the size of an event covers its small values" {
+    let numbers = std.buf.new<std.json.Value>()
+    for _ in 0..1000 { numbers.push(int_value(1)) }
+    assert memory_of(.List { items: numbers }) >= 1000 * std.mem.size_of<std.json.Value>()
+    assert memory_of(text_event(5000)) >= 5000
+}
+
+test "the largest limits hold" {
+    let limits = TopicLimits { waiting: std.u64.MAX, waiting_bytes: std.u64.MAX }
+    let l = Listener { id: 1 }
+    for _ in 0..3 { offer(mut l, text_event(100), limits) }
+    assert !l.behind && take_event(mut l) is .Some(.Value { .. })
+}
+
+test "a subscriber that is always behind keeps its order in bounded memory" {
+    let l = Listener { id: 1 }
+    for i in 0..3 { offer(mut l, int_value(i.to_i32()), TopicLimits {}) }
+    for i in 3..1000 {
+        offer(mut l, int_value(i.to_i32()), TopicLimits {})
+        assert take_event(mut l) is .Some(.Value { value }) && value == int_value(i.to_i32() - 3)
+        assert l.events.len() <= 8
+    }
+}
+
+test "wake-ups do not pile up" {
+    let signal = std.sync.Semaphore.new(0)
+    for _ in 0..5 { wake(signal) }
+    assert signal.available_permits() == 1
+    assert signal.try_acquire_one()
+    wake(signal)
+    assert signal.available_permits() == 1
+}

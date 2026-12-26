@@ -1,22 +1,64 @@
 namespace graphed
 
 @derive(PgModel, sql.Row, std.Json, graft.Object)
-@PgModel(schema: "hr_public", table: "departments")
+@PgModel(schema: "library", table: "shelves")
 priv struct PgDemo {
     @PgModel(format: "text") pub id: str,
-    @PgModel(column: "parent_department_id", format: "text") pub parentId: Option<str>,
+    @PgModel(column: "parent_shelf_id", format: "text") pub parentId: Option<str>,
 }
 
 test "derived postgres projection" {
-    assert PgDemo.pg_table() == r#""hr_public"."departments" AS t"#
-    assert PgDemo.pg_projection() == r#"t."id"::text AS "id", t."parent_department_id"::text AS "parentId""#
+    assert PgDemo.pg_table() == r#""library"."shelves" AS t"#
+    assert PgDemo.pg_projection() == r#"t."id"::text AS "id", t."parent_shelf_id"::text AS "parentId""#
     let name = "O'Brien"
     let q = pg_select<PgDemo>(sql"WHERE t.name = $name")
     assert q.param_count() == 1
 }
 
+@derive(Copy, PgModel, sql.Row, std.Json, graft.Object)
+@PgModel(table: "probes")
+priv struct ProbeRow {
+    @graft.Object(id: true) @PgModel(key: true) pub id: i64,
+    @graft.Object(expose: true) pub level: Option<f64>,
+    @PgModel(column: "next_id") pub nextId: Option<i64>,
+}
+
+@derive(PgGraph)
+priv struct ProbeGraph {
+    @PgGraph(page: "ProbePage", cursors: true) pub probes: ProbeRow,
+    @PgGraph(owner: "ProbeRow", parent: "nextId", kind: "integer") pub next: ProbeRow,
+}
+
+test "a number that JSON cannot hold is a field error and not null" {
+    let r = ProbeGraph.pg_schema()?
+    let zero: f64 = 0.0
+    provide { Unrestricted, sql.Recorder(.Postgres), ProbeGraph.Routes, PgResolver } {
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id", "level", "nextId", "#cursor"], items: [
+            sql.Record { vals: [.Int(1), .Real(zero / zero), .Null, .Text("[1]")] },
+            sql.Record { vals: [.Int(2), .Null, .Null, .Text("[2]")] },
+            sql.Record { vals: [.Int(3), .Real(2.5), .Int(4), .Text("[3]")] },
+        ] })
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["id", "level", "nextId"], items: [sql.Record { vals: [.Int(4), .Real(1.0 / zero), .Null] }] })
+        let answer = r.execute("{probes{items{id level next{level}}}}", "{}")?
+        assert answer.starts_with(r#"{"data":{"probes":{"items":[{"id":"1","level":null,"next":null},{"id":"2","level":null,"next":null},{"id":"3","level":2.5,"next":{"level":null}}]}}"#)
+        assert answer.split("Float cannot represent a non-finite number").len() == 3
+        assert answer.contains(r#""path":["probes","items",0,"level"]"#) && answer.contains(r#""path":["probes","items",2,"next","level"]"#)
+    }
+}
+
+@derive(PgModel, sql.Row, std.Json, graft.Object)
+@PgModel(table: "slots")
+priv struct SlotRow {
+    @graft.Object(scalar: "DateTime") @PgModel(format: "utc") pub at: str,
+}
+
+// `to_char` gives null for an infinite timestamp, which a plain `str` cannot hold.
+test "the utc format keeps an infinite timestamp as text" {
+    assert SlotRow.pg_projection() == r#"COALESCE(to_char(t."at" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') || '+00:00', t."at"::text) AS "at""#
+}
+
 priv layer PgFailure: PgRoutes {
-    fn load(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> fails { sql.Error } {
+    fn load(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, graft.Fault>> fails { sql.Error } {
         fail .Connection
     }
 }
@@ -24,7 +66,7 @@ priv layer PgFailure: PgRoutes {
 test "postgres resolver keeps driver failures private" {
     let r = graft.Registry.new([graft.ObjectType { name: "Query", fields: [graft.describe_field("viewer", "String", false)] }], [])?
     provide { Unrestricted, PgFailure, PgResolver } {
-        assert r.execute("{ me:viewer }", "{}")? == r#"{"data":{"me":null},"errors":[{"message":"Database read failed","locations":[{"line":1,"column":3}],"path":["me"]}]}"#
+        assert r.execute("{ me:viewer }", "{}")? == r#"{"data":{"me":null},"errors":[{"message":"Database read failed","locations":[{"line":1,"column":3}],"path":["me"],"extensions":{"code":"DATABASE_ERROR"}}]}"#
     }
 }
 
@@ -42,5 +84,106 @@ test "empty postgres relation and negative pagination never query" {
             assert (try pg_page<PgDemo>(args, sql"TRUE", sql"ORDER BY t.id", true)).is_err()
             assert sql.QueryBudgetCtrl.used() == 0
         }
+    }
+}
+
+@derive(Copy, PgModel, sql.Row, std.Json, graft.Object)
+@PgModel(table: "leaves", deleted: "gone_at")
+priv struct LeafRow {
+    @graft.Object(expose: true) @PgModel(key: true, column: "part_id") pub part: i32,
+    @graft.Object(expose: true) @PgModel(key: true, sort: true) pub n: i32,
+    @graft.Object(expose: true) @PgModel(sort: true) pub rank: Option<i32>,
+}
+
+@derive(Copy, PgGraph)
+priv struct LeafGraph {
+    @PgGraph(order: "-rank,part_id,n") pub leaves: LeafRow,
+    @PgGraph(name: "leafPage", page: "LeafPage", order: "-rank,part_id,n") pub leafPage: LeafRow,
+    @PgGraph(name: "ranked", order: "-rank,n") pub ranked: LeafRow,
+}
+
+priv layer Leafy: graft.Access, SqlAccess {
+    fn select_field(owner: str, field: str, args: std.json.Value) -> bool { true }
+    fn read_field(owner: str, field: str, parent: std.json.Value) -> bool { true }
+    fn visible(model: str, row: std.json.Value) -> bool { true }
+    fn rows(model: str) -> RowScope {
+        let least: i64 = 7
+        .Where { predicate: sql"t.part_id > $least" }
+    }
+}
+
+// Rows as (n, place). Without places they answer the plain statement.
+priv fn leaf_rows(rows: Vec<(i64, str)>, places: bool) -> sql.Rows {
+    let items: Vec<sql.Record> = []
+    for (n, place) in rows {
+        let vals: Vec<sql.Val> = [.Int(8), .Int(n), .Null]
+        if places { vals.push(.Text(place.clone())) }
+        items.push(sql.Record { vals })
+    }
+    let columns: Vec<str> = ["part", "n", "rank"]
+    if places { columns.push("#cursor") }
+    sql.Rows { columns, items }
+}
+
+test "a far offset skips rows by key" {
+    let r = LeafGraph.pg_schema()?
+    provide { sql.Recorder(.Postgres), Leafy, LeafGraph.Routes, PgResolver } {
+        sql.RecorderCtrl.push_rows(leaf_rows([(5, "1"), (4, "2")], true))
+        assert r.execute("{leaves(limit:50,offset:3000){n}}", "{}")? == r#"{"data":{"leaves":[{"n":5},{"n":4}]}}"#
+        let (text, params) = last_statement()
+        assert statements().len() == 1
+        let inner = r##"FROM (SELECT k.*, row_number() OVER () AS "#place" FROM (SELECT t."part_id" AS "#0", t."n" AS "#1" FROM "public"."leaves" AS t WHERE "##
+        assert text.contains(inner)
+        assert text.contains(r#"ORDER BY t."rank" DESC, t."part_id" ASC, t."n" ASC LIMIT "#)
+        assert text.contains(r##"LEFT JOIN "public"."leaves" AS t ON t."part_id" = k."#0" AND t."n" = k."#1" AND (t.part_id > "##)
+        assert text.contains(r##"ORDER BY k."#place" LIMIT "##)
+        assert params == [.Int(7), .Int(50), .Int(3000), .Int(7), .Int(51)]
+        // The count stays its own plain statement.
+        sql.RecorderCtrl.push_rows(leaf_rows([(5, "1")], true))
+        sql.RecorderCtrl.push_rows(sql.Rows { columns: ["count"], items: [sql.Record { vals: [.Int(9)] }] })
+        assert r.execute("{leafPage(offset:5000){totalCount items{n}}}", "{}")? == r#"{"data":{"leafPage":{"totalCount":9,"items":[{"n":5}]}}}"#
+        let (count, _) = last_statement()
+        assert count.starts_with(r#"SELECT count(*) FROM "public"."leaves" AS t WHERE "#) && !count.contains("#place")
+    }
+}
+
+test "near offsets, orders without the whole key and application SQL keep the plain statement" {
+    let r = LeafGraph.pg_schema()?
+    provide { sql.Recorder(.Postgres), Leafy, LeafGraph.Routes, PgResolver } {
+        for field in ["leaves", "leaves(offset:0)", "leaves(offset:2999)", "leaves(limit:301,offset:3009)", "leaves(limit:5000,offset:9999)", "ranked(offset:100000)"] {
+            sql.RecorderCtrl.push_rows(leaf_rows([(1, "")], false))
+            assert r.execute("{$field{n}}", "{}")?.contains(r#"[{"n":1}]"#)
+            assert !last_statement().0.contains("#place")
+        }
+        // The caller's order gets the whole key.
+        for field in ["leaves(limit:300,offset:3000)", "leaves(limit:5000,offset:10000)", "ranked(offset:100000,orderBy:[{rank:ASC}])"] {
+            sql.RecorderCtrl.push_rows(leaf_rows([(1, "1")], true))
+            assert r.execute("{$field{n}}", "{}")?.contains(r#"[{"n":1}]"#)
+            assert last_statement().0.contains("#place")
+        }
+        let args = std.json.decode<std.json.Value>(r#"{"offset":100000}"#)?
+        sql.RecorderCtrl.push_rows(leaf_rows([(1, "")], false))
+        let _ = pg_page<LeafRow>(args, sql"TRUE", sql"ORDER BY t.part_id, t.n", false)?
+        assert !last_statement().0.contains("#place")
+    }
+}
+
+test "a key that is not unique falls back to the plain statement" {
+    let r = LeafGraph.pg_schema()?
+    provide { sql.Recorder(.Postgres), Leafy, LeafGraph.Routes, PgResolver } {
+        let gap = leaf_rows([(1, "1")], true)
+        gap.items[0].vals[1] = .Null
+        for wrong in [leaf_rows([(1, "1"), (2, "1")], true), leaf_rows([(1, "1"), (2, "2"), (3, "2")], true), gap] {
+            let before = statements().len()
+            sql.RecorderCtrl.push_rows(wrong)
+            sql.RecorderCtrl.push_rows(leaf_rows([(6, ""), (7, "")], false))
+            assert r.execute("{leaves(offset:3000){n}}", "{}")? == r#"{"data":{"leaves":[{"n":6},{"n":7}]}}"#
+            assert statements().len() == before + 2 && !last_statement().0.contains("#place")
+        }
+        // Other failures are not read twice.
+        let before = statements().len()
+        sql.RecorderCtrl.push_rows_err(.Connection)
+        assert r.execute("{leaves(offset:3000){n}}", "{}")?.contains("Database read failed")
+        assert statements().len() == before + 1
     }
 }

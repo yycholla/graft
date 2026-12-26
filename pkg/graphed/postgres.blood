@@ -7,15 +7,24 @@ pub struct PgAttrs {
     pub deleted: str = "",
     pub column: str = "",
     pub format: str = "",
+    /// The exact type of the column, without a domain or precision. Only
+    /// `timestamptz`, which lets PostgreSQL plan for the values of a filter.
+    pub type: str = "",
     pub joined: bool = false,
     pub key: bool = false,
     pub create: bool = false,
     pub update: bool = false,
     pub optional: bool = false,
     pub assign: str = "",
+    pub filter: bool = false,
+    pub sort: bool = false,
+    pub trigram: bool = false,
+    pub aggregate: bool = false,
+    pub group: bool = false,
+    pub periods: str = "",
 }
 
-@deriver(graphed.derive_pg, attrs: graphed.PgAttrs, uses: [graphed.PgColumn])
+@deriver(graphed.derive_pg, attrs: graphed.PgAttrs, uses: [graphed.PgColumn, graphed.PgShape])
 pub trait PgModel {
     fn pg_relation() -> str
     fn pg_columns() -> Vec<PgColumn>
@@ -26,6 +35,8 @@ pub trait PgModel {
     fn pg_joined() -> bool
     fn pg_column(key: str) -> str
     fn pg_projection() -> str
+    /// How each field reads its column, for `PgGraph.pg_check`.
+    fn pg_shapes() -> Vec<PgShape> { [] }
 }
 
 priv fn pg_ident(name: str) -> bool {
@@ -71,6 +82,40 @@ priv fn pg_input_scalar(s: std.meta.Schema, ty: std.meta.Ty) -> str {
     }
 }
 
+// The Blood type as `sql.FromVal` sees it. Empty for types that convert themselves.
+priv fn pg_shape_type(s: std.meta.Schema, ty: std.meta.Ty) -> str {
+    if std.meta.instance_item(s, ty, "std.Vec") is .Some(item) {
+        return if s.types[item.id] is .Scalar { kind: .U8 } { "bytes" } else { "" }
+    }
+    match s.types[ty.id] {
+        .Str => "str",
+        .Bool => "bool",
+        .Scalar { kind: .I8 } => "i8",
+        .Scalar { kind: .I16 } => "i16",
+        .Scalar { kind: .I32 } => "i32",
+        .Scalar { kind: .I64 } => "i64",
+        .Scalar { kind: .U8 } => "u8",
+        .Scalar { kind: .U16 } => "u16",
+        .Scalar { kind: .U32 } => "u32",
+        .Scalar { kind: .U64 } => "u64",
+        .Scalar { kind: .F32 } => "f32",
+        .Scalar { kind: .F64 } => "f64",
+        _ => "",
+    }
+}
+
+// The expression that reads `col` in one of the output formats.
+priv fn pg_format(col: str, format: str) -> Option<str> {
+    match format {
+        "" => .Some(col.clone()),
+        "text" => .Some("$col::text"),
+        "upper" => .Some("upper($col::text)"),
+        // An infinite timestamp stays the text "infinity", as `to_char` gives null for it.
+        "utc" => .Some("COALESCE(to_char($col AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US') || '+00:00', $col::text)"),
+        _ => .None,
+    }
+}
+
 // Only fixed SQL templates and validated identifiers enter generated fragments.
 pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
     let info = std.meta.def_info(s, s.target)
@@ -107,6 +152,7 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
     let columns: Vec<str> = []
     let keys: Vec<std.meta.Expr> = []
     let writes: Vec<std.meta.Expr> = []
+    let shapes: Vec<std.meta.Expr> = []
     let targets: Set<str> = Set.new()
     let writable = false
     for f in fields {
@@ -117,15 +163,24 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
         let optional = false
         let assign_create = false
         let assign_update = false
+        let filter = false
+        let sort = false
+        let trigram = false
+        let aggregate = false
+        let group = false
+        let periods = ""
         keys.push(std.meta.str_lit(mut b, pg_key_type(s, ty)))
         let column = f.name.clone()
         let format = ""
+        let exact = ""
         let alias = "t"
         for a in f.attrs {
             if a.key == "column" && a.value is .Str { value } {
                 column = value.clone()
             } else if a.key == "format" && a.value is .Str { value } {
                 format = value.clone()
+            } else if a.key == "type" && a.value is .Str { value } {
+                exact = value.clone()
             } else if a.key == "joined" && a.value is .Bool { value } {
                 if value { alias = "j" }
             } else if a.key == "key" && a.value is .Bool { value } {
@@ -136,6 +191,18 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
                 update = value
             } else if a.key == "optional" && a.value is .Bool { value } {
                 optional = value
+            } else if a.key == "filter" && a.value is .Bool { value } {
+                filter = value
+            } else if a.key == "sort" && a.value is .Bool { value } {
+                sort = value
+            } else if a.key == "trigram" && a.value is .Bool { value } {
+                trigram = value
+            } else if a.key == "aggregate" && a.value is .Bool { value } {
+                aggregate = value
+            } else if a.key == "group" && a.value is .Bool { value } {
+                group = value
+            } else if a.key == "periods" && a.value is .Str { value } {
+                periods = value.clone()
             } else if a.key == "assign" && a.value is .Str { value } {
                 assign_create = value == "create" || value == "both"
                 assign_update = value == "update" || value == "both"
@@ -143,7 +210,7 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
                     return .Refuse { field: f.name.clone(), reason: "expected assign: create, update or both" }
                 }
             } else {
-                return .Refuse { field: f.name.clone(), reason: "expected column, joined, format, key, create, update, optional or assign" }
+                return .Refuse { field: f.name.clone(), reason: "expected column, joined, format, type, key, create, update, optional, assign, filter, sort, trigram, aggregate, group or periods" }
             }
         }
         if !pg_ident(column) || !pg_ident(f.name) {
@@ -151,6 +218,41 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
         }
         let col = "$alias.\"$column\""
         if alias == "j" { joined = true }
+        if (filter || sort) && alias == "j" {
+            return .Refuse { field: f.name.clone(), reason: "a joined column cannot be filtered or sorted" }
+        }
+        if filter && format == "upper" {
+            return .Refuse { field: f.name.clone(), reason: "the upper format cannot be compared with the stored value" }
+        }
+        if filter && (f.name == "and" || f.name == "or" || f.name == "not") {
+            return .Refuse { field: f.name.clone(), reason: "and, or and not combine filters" }
+        }
+        if exact != "" && (exact != "timestamptz" || alias == "j" || pg_input_scalar(s, ty) != "String") {
+            return .Refuse { field: f.name.clone(), reason: "expected type: timestamptz, on a str column of the model's own table" }
+        }
+        if trigram && (!filter || pg_input_scalar(s, ty) != "String") {
+            return .Refuse { field: f.name.clone(), reason: "trigram applies to str columns with filter: true" }
+        }
+        if (aggregate || group) && (alias == "j" || format == "upper") {
+            return .Refuse { field: f.name.clone(), reason: "a joined or upper column cannot be aggregated or grouped" }
+        }
+        if (aggregate || group) && pg_input_scalar(s, ty) == "" {
+            return .Refuse { field: f.name.clone(), reason: "only text, integer, float and Boolean columns can be aggregated or grouped" }
+        }
+        if aggregate && pg_input_scalar(s, ty) == "Boolean" {
+            return .Refuse { field: f.name.clone(), reason: "a Boolean has no sum or minimum, but can be grouped" }
+        }
+        if periods != "" {
+            if !valid_periods(periods) {
+                return .Refuse { field: f.name.clone(), reason: "expected periods: hour, day, week, month, quarter or year, separated by commas and each once" }
+            }
+            if (format != "utc" && format != "text") || alias == "j" || pg_input_scalar(s, ty) != "String" {
+                return .Refuse { field: f.name.clone(), reason: "periods need a str column of the model's own table, with the utc format for a timestamptz or the text format for a date" }
+            }
+            if format == "text" && periods.split(",").contains("hour") {
+                return .Refuse { field: f.name.clone(), reason: "a date has no hours" }
+            }
+        }
         if optional && !create {
             return .Refuse { field: f.name.clone(), reason: "optional applies to create columns" }
         }
@@ -178,14 +280,14 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
             name: $(f.name), column: $column, scalar: $scalar, required: $required,
             key: $is_key, create: $create, update: $update, optional: $optional,
             assign_create: $assign_create, assign_update: $assign_update,
+            filter: $filter, sort: $sort, trigram: $trigram, aggregate: $aggregate, group: $group, format: $format, periods: $periods, type: $exact,
         } })
+        let shape = pg_shape_type(s, ty)
+        let bridged = alias == "j"
+        shapes.push(quote { $(s.uses[1]) { name: $(f.name), kind: $shape, format: $format, joined: $bridged } })
         lookup = quote { if $key == $(f.name) { $col } else { $lookup } }
-        let expr = match format {
-            "" => col.clone(),
-            "text" => "$col::text",
-            "upper" => "upper($col::text)",
-            "utc" => "to_char($col AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US') || '+00:00'",
-            _ => return .Refuse { field: f.name.clone(), reason: "unsupported PostgreSQL format" },
+        let .Some(expr) = pg_format(col, format) else {
+            return .Refuse { field: f.name.clone(), reason: "unsupported PostgreSQL format" }
         }
         columns.push("$expr AS \"${f.name}\"")
     }
@@ -195,6 +297,7 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
     let path = std.meta.str_lit(mut b, info.path)
     let relation = std.meta.str_lit(mut b, "\"$schema\".\"$table\"")
     let write_columns: std.meta.Expr = quote { [..$writes] }
+    let read_shapes: std.meta.Expr = quote { [..$shapes] }
     let key_types: std.meta.Expr = quote { [..$keys] }
     let deleted_col = std.meta.str_lit(mut b, deleted)
     let uses_join: std.meta.Expr = quote { $joined }
@@ -210,6 +313,7 @@ pub fn derive_pg(s: std.meta.Schema) -> std.meta.DerivePlan {
         std.meta.ImplFn { name: "pg_joined", overflow: .Default, body: uses_join },
         std.meta.ImplFn { name: "pg_column", overflow: .Default, body: lookup },
         std.meta.ImplFn { name: "pg_projection", overflow: .Default, body: projection },
+        std.meta.ImplFn { name: "pg_shapes", overflow: .Default, body: read_shapes },
     ])
 }
 
@@ -223,14 +327,51 @@ priv fn pg_json<T: std.Json>(row: T) -> std.json.Value fails { sql.Error } {
     value
 }
 
+// A row as JSON, which has no NaN and no infinity. They are errors of their
+// fields, because null would look like a missing value.
+priv fn pg_row<T: PgModel + std.Json + graft.Object>(row: T) -> std.json.Value fails { sql.Error } {
+    let data = pg_json(row)?
+    let lost = false
+    for shape in PgModel.pg_shapes<T>() {
+        if (shape.kind == "f64" || shape.kind == "f32") && (data.get(shape.name) ?? .Null) == .Null { lost = true }
+    }
+    if !lost { return data }
+    let shown = graft.Object.project<T>(row)
+    let out = std.json.object()
+    let .Object { keys, values } = data else { fail .Decode }
+    for i in 0..keys.len() {
+        let value = values.get(i)
+        out.push(keys.get(i), if value == .Null { shown.get(keys.get(i)) ?? .Null } else { value.clone() })
+    }
+    out.finish()
+}
+
+priv fn pg_rows<T: PgModel + std.Json + graft.Object>(rows: Vec<T>) -> std.json.Value fails { sql.Error } {
+    let items = std.buf.new<std.json.Value>()
+    for row in rows { items.push(pg_row(row)?) }
+    .List { items }
+}
+
 /// Root list or connection. A separate count also works for offsets beyond the last row.
 pub fn pg_page<T: PgModel + sql.Row + std.Json + graft.Object>(args: std.json.Value, predicate: sql.Query, ordering: sql.Query, connection: bool) -> std.json.Value needs { sql.Db, SqlAccess } fails { sql.Error } {
+    root_page<T>(args, predicate, ordering, connection, [])?
+}
+
+// `keys` are the key columns if `ordering` contains all of them, and otherwise
+// empty. The ordering of an application can be any SQL, so it has none.
+priv fn root_page<T: PgModel + sql.Row + std.Json + graft.Object>(args: std.json.Value, predicate: sql.Query, ordering: sql.Query, connection: bool, keys: Vec<str>) -> std.json.Value needs { sql.Db, SqlAccess } fails { sql.Error } {
     let .Ok(requested) = try page_number(args, "limit", 100) else { fail .Usage }
     let .Ok(offset) = try page_number(args, "offset", 0) else { fail .Usage }
     let limit = std.num.min(requested, 1000)
-    let scoped = scoped_where(predicate, SqlAccess.rows(graft.Object.description<T>().name))?
-    let rows = pg_select<T>(sql"$scoped $ordering LIMIT $limit OFFSET $offset").query_as<T>()?
-    let items = pg_json(rows)?
+    let scope = SqlAccess.rows(graft.Object.description<T>().name)
+    let scoped = scoped_where(predicate, scope)?
+    let tail = sql"$scoped $ordering LIMIT $limit OFFSET $offset"
+    let far = !keys.is_empty() && offset >= FAR_OFFSET && offset / FAR_PAGES >= limit
+    let keyed: Option<std.json.Value> = if far { keyed_rows<T>(keys, scope, tail, limit)? } else { .None }
+    let items = match keyed {
+        .Some(found) => found.clone(),
+        .None => pg_rows(pg_select<T>(tail).query_as<T>()?)?,
+    }
     if !connection { return items }
     let table = sql.frag(PgModel.pg_table<T>())
     let count = sql"SELECT count(*) FROM $table $scoped".scalar<i64>()?
@@ -238,6 +379,60 @@ pub fn pg_page<T: PgModel + sql.Row + std.Json + graft.Object>(args: std.json.Va
     result.push("items", items)
     result.push("totalCount", pg_json(count)?)
     result.finish()
+}
+
+// Looking up each row of the page by key costs more than a short offset saves.
+priv const FAR_OFFSET: u64 = 3000
+priv const FAR_PAGES: u64 = 10
+
+// The key columns of an order that contains all of them, which makes it total.
+// Otherwise two statements could order equal rows differently, and pages could
+// repeat or skip them.
+priv fn total_keys(columns: Vec<PgColumn>, terms: Vec<OrderTerm>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for c in columns {
+        if !c.key { continue }
+        let ordered = false
+        for term in terms {
+            if term.column == c.column { ordered = true }
+        }
+        if !ordered { return [] }
+        keys.push(c.column.clone())
+    }
+    keys
+}
+
+// Skips rows by key alone, so that only the rows of the page are projected.
+// None if the database does not keep the keys unique, because a key would then
+// find rows that are not on the page. The scope is repeated for an index that
+// starts with its columns. `#` keeps the names apart from those of the table.
+priv fn keyed_rows<T: PgModel + sql.Row + std.Json + graft.Object>(keys: Vec<str>, scope: RowScope, tail: sql.Query, limit: u64) -> Option<std.json.Value> needs { sql.Db } fails { sql.Error } {
+    let columns: Vec<str> = []
+    let matches: Vec<str> = []
+    for i in 0..keys.len() {
+        columns.push("t.\"${keys[i]}\" AS \"#$i\"")
+        matches.push("t.\"${keys[i]}\" = k.\"#$i\"")
+    }
+    let table = sql.frag(PgModel.pg_table<T>())
+    let page = sql"SELECT ${sql.frag(std.text.join(columns, ", "))} FROM $table $tail"
+    let on = sql.frag(std.text.join(matches, " AND "))
+    if scope is .Where { predicate } { on = sql"$on AND ($predicate)" }
+    let place = sql.frag("k.\"#place\"")
+    let projection = sql.frag("${PgModel.pg_projection<T>()}, k.\"#place\"::text AS \"$CURSOR\"")
+    let numbered = sql"SELECT k.*, row_number() OVER () AS ${sql.frag("\"#place\"")} FROM ($page) AS k"
+    let most = limit + 1
+    let found = match (try sql"SELECT $projection FROM ($numbered) AS k LEFT JOIN $table ON $on ORDER BY $place LIMIT $most".query_as<Placed<T>>()) {
+        .Ok(rows) => rows,
+        // A key without a row gives nulls. The plain statement tells whether that is an error.
+        .Err(.Decode) => return .None,
+        .Err(error) => fail error,
+    }
+    let items = std.buf.new<std.json.Value>()
+    for i in 0..found.len() {
+        if found[i].place != "${i + 1}" { return .None }
+        items.push(pg_row(found[i].row)?)
+    }
+    .Some(.List { items })
 }
 
 @derive(Copy)
@@ -272,47 +467,33 @@ priv fn pg_key(row: std.json.Value, name: str) -> Option<str> fails { sql.Error 
 
 /// A single bound JSON array avoids a separate parameter per parent.
 /// Casting on the parameter side preserves the database column's index type.
-pub fn pg_related<T: PgModel + sql.Row + std.Json + graft.Object>(parents: Vec<std.json.Value>, edge: PgRelation) -> Vec<Result<std.json.Value, str>> needs { sql.Db, SqlAccess } fails { sql.Error } {
-    let keys: Set<str> = Set.new()
-    let ids: Vec<Option<str>> = []
-    for parent in parents {
-        let id = pg_key(parent, edge.parent)?
-        if id is .Some(key) { let _ = keys.insert(key.clone()) }
-        ids.push(move id)
-    }
-    let groups: Map<str, Vec<std.json.Value>> = Map.new()
-    if keys.len() > 0 {
-        let unique: Vec<str> = []
-        for key in keys.items_view() { unique.push(key.clone()) }
-        let json = std.json.encode(unique)
-        let cast = match edge.kind {
-            .Uuid => sql"v::uuid",
-            .Integer => sql"v::bigint",
-            .Text => sql"v",
-        }
+pub fn pg_related<T: PgModel + sql.Row + std.Json + graft.Object>(parents: Vec<std.json.Value>, edge: PgRelation) -> Vec<Result<std.json.Value, graft.Fault>> needs { sql.Db, SqlAccess } fails { sql.Error } {
+    let keys = parent_keys(parents, edge.parent, edge.kind)?
+    let groups: Vec<Vec<std.json.Value>> = [[]]
+    for _ in 0..keys.count { groups.push([]) }
+    if keys.count > 0 {
         let scoped = scoped_where(edge.predicate, SqlAccess.rows(graft.Object.description<T>().name))?
-        let clause = sql"${edge.join} $scoped AND ${edge.column} IN (SELECT $cast FROM jsonb_array_elements_text($json::jsonb) AS k(v)) ${edge.ordering}"
+        let clause = sql"${edge.join} $scoped AND ${edge.column} IN (SELECT ${keys.value} FROM ${keys.table}) ${edge.ordering}"
         let rows = pg_select<T>(clause).query_as<T>()?
         for row in rows {
-            let value = pg_json(row)?
+            let value = pg_row(row)?
             let .Some(key) = pg_key(value, edge.result)? else { fail .Decode }
-            let group: Vec<std.json.Value> = groups.remove(key) ?? []
-            group.push(move value)
-            groups.insert(key.clone(), move group)
+            let .Some(at) = keys.seen.lookup(same_key(key, edge.kind)) else {
+                let error = graft.fault(graft.INTERNAL, "A related row has a key that no parent asked for")
+                return Vec.filled<Result<std.json.Value, graft.Fault>>(parents.len(), .Err(error))
+            }
+            groups[at].push(move value)
         }
     }
-    let results: Vec<Result<std.json.Value, str>> = []
-    for id in ids {
-        let rows: Vec<std.json.Value> = []
-        if id is .Some(key) { rows = groups.lookup(key) ?? [] }
+    if edge.many && too_many(groups, keys.at) { return too_many_rows(parents.len()) }
+    let results: Vec<Result<std.json.Value, graft.Fault>> = []
+    for at in keys.at {
         if edge.many {
-            let items = std.buf.new<std.json.Value>()
-            for row in rows { items.push(row.clone()) }
-            results.push(.Ok(.List { items }))
-        } else if rows.len() > 1 {
-            results.push(.Err("Expected at most one related row"))
+            results.push(.Ok(json_list(groups[at])))
+        } else if groups[at].len() > 1 {
+            results.push(.Err(graft.fault(graft.INTERNAL, "Expected at most one related row")))
         } else {
-            results.push(.Ok(rows.get_cloned(0) ?? .Null))
+            results.push(.Ok(groups[at].get_cloned(0) ?? .Null))
         }
     }
     results
@@ -321,13 +502,13 @@ pub fn pg_related<T: PgModel + sql.Row + std.Json + graft.Object>(parents: Vec<s
 /// Supply routes in an application layer that holds the request's authorization
 /// context and needs sql.Db. Database failures stay out of the public response.
 pub service PgRoutes {
-    fn load(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> from {} fails { sql.Error }
+    fn load(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, graft.Fault>> from {} fails { sql.Error }
 }
 
 pub layer PgResolver: graft.Resolver needs { PgRoutes } {
-    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>) -> Vec<Result<std.json.Value, str>> {
-        let .Ok(rows) = try PgRoutes.load(owner, field, args, parents) else {
-            return Vec.filled<Result<std.json.Value, str>>(parents.len(), .Err("Database read failed"))
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, graft.Fault>> {
+        let .Ok(rows) = try PgRoutes.load(owner, field, args, parents, selected) else {
+            return Vec.filled<Result<std.json.Value, graft.Fault>>(parents.len(), .Err(graft.fault(graft.DATABASE_ERROR, "Database read failed")))
         }
         rows
     }

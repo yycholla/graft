@@ -1,0 +1,35 @@
+#!/bin/bash
+# Builds the explorer, or another program that opens one.
+# `apps/explorer/build [--app FOLDER] [output] [blood build flags]`
+#
+# Blood does not let an external package include headers from outside its own
+# folder, and wgpu-native lives in a folder of its own. So the build runs in a
+# generated workspace, where `ui` is a local package. The versions still come
+# from package.lock.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+root="$PWD"
+app=apps/explorer
+if [[ "${1:-}" == --app ]]; then app="${2%/}"; shift 2; fi
+output="$(realpath -m "${1:-$root/.blood/graft-$(basename "$app")}")"
+shift || true
+export BLOOD_CC="$root/apps/explorer/wgpu-cc"
+work="$root/.blood/explorer-$(sha256sum package.lock | cut -c1-12)"
+blood pkg fetch
+while read -r hash path; do
+  [[ -f "$work/$path/package.blood" ]] && continue
+  mkdir -p "$work/$path"
+  cp -R ".blood/pkgs/$hash/." "$work/$path/"
+done < <(awk -F'"' '/hash: / {sub("blake3:", "", $2); hash=$2} /path: / {print hash, $2}' package.lock)
+rm -rf "$work/own"
+mkdir -p "$work/own"
+cp -R pkg/graft pkg/graft_explorer pkg/graft_explorer_remote pkg/graft_explorer_window "$app" "$work/own/"
+sed -i 's/, source: .Blood//g;s/, allow_callbacks: \[[^]]*\]//' "$work"/own/*/package.blood
+sed 's/members: .*/members: ["own\/*", "pkg\/**"]/' workspace.blood > "$work/workspace.blood"
+cd "$work"
+entry="$(sed -n 's/.*entry: "\(.*\)".*/\1/p' "own/$(basename "$app")/package.blood")"
+blood build --db "$work/.blood/store-main" "$entry" -o "$output" "$@"
+fonts="$(dirname "$output")/graft-explorer-fonts"
+mkdir -p "$fonts"
+cp "$root"/pkg/graft_explorer_window/fonts/* "$fonts/"
+echo "$output"

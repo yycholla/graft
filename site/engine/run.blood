@@ -16,6 +16,15 @@ pub fn run(query: [u8], variables: [u8], viewer: [u8], atomic: u32, mut out: [u8
     reply(report(q, v, who, atomic != 0), mut out)
 }
 
+/// Runs a request on the PostgreSQL graph. See `search`.
+@export("orchard_search")
+pub fn search_rows(query: [u8], viewer: [u8], rows: [u8], mut out: [u8]) -> u32 {
+    let .Ok(q) = try std.text.from_utf8_slice(query) else { return 0 }
+    let .Ok(who) = try std.text.from_utf8_slice(viewer) else { return 0 }
+    let .Ok(found) = try std.text.from_utf8_slice(rows) else { return 0 }
+    reply(search(q, who, found), mut out)
+}
+
 @export("orchard_sdl")
 pub fn sdl(mut out: [u8]) -> u32 {
     reply(schema_text(), mut out)
@@ -34,4 +43,16 @@ pub fn grow(data: [u8], width: f32, height: f32, reach: f32, mut out: [u8]) -> u
 @export("orchard_print")
 pub fn print(branches: [f32], width: u32, mut pixels: [u8], mut depth: [f32], mut light: [f32]) {
     ink(branches, width.to_u64(), mut pixels, mut depth, mut light)
+}
+
+/// Draws one depth of the forest, one tone per pixel. See `wood`.
+@export("orchard_wood")
+pub fn wood_layer(depth: u32, width: u32, mut tones: [u8], mut z: [f32], mut light: [f32]) {
+    wood(depth.to_u64(), width.to_u64(), mut tones, mut z, mut light)
+}
+
+/// Moves the fog one step. See `waft`.
+@export("orchard_waft")
+pub fn waft_step(was: [f32], mut now: [f32], width: u32, ax: f32, ay: f32, bx: f32, by: f32, radius: f32, dt: f32) {
+    waft(was, mut now, width.to_u64(), ax, ay, bx, by, radius, dt)
 }

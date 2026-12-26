@@ -20,11 +20,14 @@ priv fn sun(x: f32, y: f32, z: f32) -> f32 { -0.8 * x - 0.42 * y + 0.24 * z }
 priv fn halftone(x: u64, y: u64, light: f32) -> u8 {
     if light <= 0.0 { return 9 }
     let sy = y * 11 + x * 3
-    let sx = (x + 512) * 11 - y * 3
+    // Three less than 18 * 127 for each row, so that this never goes below zero.
+    // The grain repeats after 127 columns, so it stays the same.
+    let sx = (x + 512) * 11 + y * 2283
     let row = (sy + 9) / 18
-    let col = (sx + 9 + (row % 2) * 9) / 18
-    let dy = std.f32.abs((sy.to_f32() - row.to_f32() * 18.0) / 11.4)
-    let dx = std.f32.abs((sx.to_f32() - col.to_f32() * 18.0 + (row % 2).to_f32() * 9.0) / 11.4)
+    let across = sx + 9 + (row % 2) * 9
+    let col = across / 18
+    let dy = std.f32.abs((((sy + 9) % 18).to_f32() - 9.0) / 11.4)
+    let dx = std.f32.abs(((across % 18).to_f32() - 9.0) / 11.4)
     let grain = ((col * 7919 + row * 3137 + row * col * 149) % 127).to_f32() / 400.0
     let radius = 0.74 * std.f32.sqrt(std.num.clamp(light * (0.85 + grain), 0.0, 1.3))
     let dot = std.num.clamp((radius - std.num.max(dx, dy)) * 2.0 + 0.5, 0.0, 1.0)

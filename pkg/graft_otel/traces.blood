@@ -1,0 +1,73 @@
+// Collects spans in memory. `export` in export.blood sends them.
+namespace graft.otel
+
+@derive(Copy)
+pub struct TraceConfig {
+    /// Without this nothing is recorded, and requests keep the trace they came
+    /// with. A program can keep its layers and turn traces off.
+    pub on: bool = true,
+    /// The part of new traces to record, from 0 to 1. A request that continues a
+    /// trace follows the decision of its caller instead.
+    pub ratio: f64 = 1.0,
+    /// Whether a request with a `traceparent` header continues that trace. Turn
+    /// this off when clients that you do not control reach the server directly,
+    /// since they could then choose what is recorded. Spans still link to it.
+    pub follow: bool = true,
+    /// Most finished spans waiting to be sent. Any more are dropped and counted.
+    pub waiting: u64 = 8192,
+}
+
+/// One provider serves all threads.
+pub shareable service Traces {
+    /// Times are in nanoseconds since 1970.
+    fn start(name: str, kind: otel.SpanKind, parent: otel.SpanContext, at: u64) -> otel.Span
+    fn end(move span: otel.Span, at: u64)
+    /// Whether incoming traces continue.
+    fn follows() -> bool
+    /// Remove finished spans to send them, oldest first.
+    fn take(most: u64) -> Vec<otel.SpanData>
+    /// Count what happened to taken spans. `rejected` is part of `sent`.
+    fn sent(sent: u64, rejected: u64)
+    fn lost(count: u64)
+    fn stats() -> otel.BatchStats
+}
+
+pub layer Traces.Memory(config: TraceConfig): Traces needs { std.sys.Random, std.sys.Clock } {
+    let tracer: std.sync.Mutex<otel.Tracer> = new_tracer(config)
+    let queue: std.sync.Mutex<otel.BatchProcessor> = new_queue(config)
+
+    fn start(name: str, kind: otel.SpanKind, parent: otel.SpanContext, at: u64) -> otel.Span {
+        if !config.on { return otel.Span.non_recording(otel.SpanContext.invalid()) }
+        tracer.with { mut t => t.start_span(name, kind, parent, at) }
+    }
+    fn end(move span: otel.Span, at: u64) {
+        if !span.is_recording { return }
+        queue.with { mut q => { let _ = q.end_span(move span, at) } }
+    }
+    fn follows() -> bool { config.follow }
+    fn take(most: u64) -> Vec<otel.SpanData> {
+        let spans: Vec<otel.SpanData> = []
+        queue.with { mut q => { let _ = q.take_batch_up_to_into(0, most, mut spans) } }
+        spans
+    }
+    fn sent(sent: u64, rejected: u64) { queue.with { mut q => q.record_export_ok(sent, rejected) } }
+    fn lost(count: u64) { queue.with { mut q => q.record_export_error(count) } }
+    fn stats() -> otel.BatchStats { queue.with { mut q => q.stats() } }
+}
+
+priv fn new_tracer(config: TraceConfig) -> std.sync.Mutex<otel.Tracer> needs { std.sys.Random, std.sys.Clock } {
+    let settings = otel.TracerConfig { scope: otel.Scope.new("graft"), sampler: otel.Sampler.parent_based(otel.SampleRule.ratio(config.ratio)) }
+    // Trace IDs only have to differ, so the time will do when there is no randomness.
+    let made: Option<otel.Tracer> = try otel.Tracer.new(settings.clone())
+    std.sync.Mutex.new<otel.Tracer>(made ?? otel.Tracer.seeded(settings.clone(), wall()))
+}
+
+priv fn new_queue(config: TraceConfig) -> std.sync.Mutex<otel.BatchProcessor> {
+    let settings = otel.BatchConfig { max_queue_size: config.waiting, max_export_batch_size: std.num.max<u64>(BATCH, 1) }
+    std.sync.Mutex.new<otel.BatchProcessor>(otel.BatchProcessor.new(otel.Resource.empty(), settings))
+}
+
+priv fn wall() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns > 0 { ns.to_u64() } else { 0 }
+}

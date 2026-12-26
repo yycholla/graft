@@ -1,0 +1,205 @@
+namespace graft.otel
+
+priv const INCOMING: str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+
+priv fn meta_of(traceparent: str) -> http.RequestMeta { http.RequestMeta { trace: http.TraceContext.parse(traceparent) } }
+
+// Answers like a server with two nested resolver batches.
+layer Pretend(status: u16): http.WorkerHandler needs { graft.Observer, Traces, std.sys.Clock, std.sys.Clock.TestControl } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        provide { graft.Observation.Request, Traced(Origin.request(meta), SpanConfig {}) } { pretend() }
+        .Reply(http.Response.status(status))
+    }
+}
+
+priv fn pretend() needs { graft.Observation, std.sys.Clock.TestControl } {
+    graft.Observation.statement(graft.StatementReport { kind: "query_opt", started: graft.Observation.now() })
+    graft.Observation.begin(.Some("Team"))
+    graft.Observation.plan(.Query, "Team")
+    graft.Observation.enter("Query", "people", 1)
+    let started = graft.Observation.now()
+    std.sys.Clock.TestControl.advance(std.time.nanos(5))
+    graft.Observation.statement(graft.StatementReport { kind: "query", started, rows: 7, error: "busy" })
+    graft.Observation.leave(2)
+    graft.Observation.errors(["NOT_FOUND", "NOT_FOUND", "DATABASE_ERROR"])
+    graft.Observation.finish("")
+}
+
+priv fn text_of(span: otel.SpanData) -> str {
+    let parts: Vec<str> = []
+    for one in span.attributes {
+        let value = match one.value {
+            .Str(text) => text.clone(),
+            .Int(number) => "$number",
+            .StrArray(list) => std.text.join(list, "+"),
+            _ => "?",
+        }
+        parts.push("${one.key}=$value")
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn request() -> http.Request {
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("POST /graphql?query=secret HTTP/1.1\r\nHost: a\r\n\r\n")
+    let head = http.RequestHead {
+        method: .Post, target: std.bytes.Span { off: 5, len: 21 }, path_len: 8, minor: 1, headers: std.bytes.Span { off: 37, len: 9 },
+        header_count: 1, content_length: 0, chunked: false, keep_alive: true,
+    }
+    http.Request { head, body_span: std.bytes.Span { off: 0, len: 0 }, rx: move wire }
+}
+
+priv fn find(spans: Vec<otel.SpanData>, name: str) -> otel.SpanData {
+    for span in spans { if span.name == name { return span.clone() } }
+    assert name == ""
+    spans[0].clone()
+}
+
+test "a request, its operation, batches and statements form one trace" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, graft.observe.Timer, Traces.Memory(TraceConfig {}), Pretend(503), TracedWorker } {
+        std.sys.Clock.TestControl.advance(std.time.nanos(100))
+        let req = request()
+        let _ = http.WorkerHandler.handle(meta_of(INCOMING), mut req, .Buffered)
+        let spans = Traces.take(100)
+        assert spans.len() == 5
+        let request = find(spans, "POST request")
+        let operation = find(spans, "query")
+        let batch = find(spans, "Query.people")
+        let statement = find(spans, "sql query")
+        let sign_in = find(spans, "sql query_opt")
+        for span in spans { assert span.context.trace_id.to_hex() == "0af7651916cd43dd8448eb211c80319c" }
+        assert request.parent_span_id.to_hex() == "b7ad6b7169203331" && request.parent_is_remote
+        assert request.kind == .Server
+        assert sign_in.parent_span_id == request.context.span_id && !sign_in.parent_is_remote
+        assert operation.parent_span_id == request.context.span_id
+        assert batch.parent_span_id == operation.context.span_id
+        assert statement.parent_span_id == batch.context.span_id
+        assert statement.duration_ns() == 5 && batch.duration_ns() == 5
+        assert text_of(request) == "http.request.method=POST url.path=/graphql http.response.status_code=503 error.type=503"
+        assert text_of(operation) == "graphql.operation.type=query graphql.operation.name=Team error.type=DATABASE_ERROR graft.error_codes=NOT_FOUND+DATABASE_ERROR"
+        assert text_of(batch) == "graft.parents=1 graft.errors=2"
+        assert text_of(statement) == "db.system.name=postgresql db.operation.name=query graft.rows=7 error.type=busy"
+        assert operation.status.code == .Error && batch.status.code == .Unset && sign_in.status.code == .Unset
+    }
+}
+
+test "errors that a client can cause do not mark a trace as failed" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, graft.observe.Timer, Traces.Memory(TraceConfig {}), graft.Observation.Request, Traced(Origin.subscription(meta_of(INCOMING)), SpanConfig {}) } {
+        graft.Observation.statement(graft.StatementReport { kind: "query" })
+        graft.Observation.begin(.None)
+        graft.Observation.finish("GRAPHQL_PARSE_FAILED")
+        graft.Observation.begin(.None)
+        graft.Observation.finish("")
+        let spans = Traces.take(100)
+        // The statement outside of an event has no span, and each event has its own trace.
+        assert spans.len() == 2
+        assert spans[0].status.code == .Unset
+        assert text_of(spans[0]) == "graft.error_codes=GRAPHQL_PARSE_FAILED"
+        assert spans[0].context.trace_id != spans[1].context.trace_id
+        for span in spans {
+            assert !span.parent_span_id.is_valid()
+            assert span.links[0].context.span_id.to_hex() == "b7ad6b7169203331"
+        }
+    }
+}
+
+priv fn traced_request(traceparent: str) -> Vec<otel.SpanData> needs { http.WorkerHandler, Traces } {
+    let req = request()
+    let _ = http.WorkerHandler.handle(meta_of(traceparent), mut req, .Buffered)
+    Traces.take(100)
+}
+
+test "callers and the ratio decide what is recorded" {
+    let unsampled = INCOMING.replace("-01", "-00")
+    provide { std.sys.Clock.Test, std.sys.Random.Live, graft.observe.Timer, Traces.Memory(TraceConfig { ratio: 0.0 }), Pretend(200), TracedWorker } {
+        assert traced_request("").is_empty()
+        assert traced_request(INCOMING).len() == 5
+        assert traced_request(unsampled).is_empty()
+    }
+    provide { std.sys.Clock.Test, std.sys.Random.Live, graft.observe.Timer, Traces.Memory(TraceConfig { follow: false }), Pretend(200), TracedWorker } {
+        let spans = traced_request(unsampled)
+        assert spans.len() == 5
+        let request = find(spans, "POST request")
+        assert request.context.trace_id.to_hex() != "0af7651916cd43dd8448eb211c80319c"
+        assert request.links[0].context.trace_id.to_hex() == "0af7651916cd43dd8448eb211c80319c"
+        assert !request.parent_span_id.is_valid()
+    }
+    provide { std.sys.Clock.Test, std.sys.Random.Live, graft.observe.Timer, Traces.Memory(TraceConfig { on: false }), Pretend(200), TracedWorker } {
+        assert traced_request(INCOMING).is_empty()
+    }
+}
+
+priv fn finish_spans(count: u64) needs { Traces } {
+    for _ in 0..count { Traces.end(Traces.start("work", .Internal, otel.SpanContext.invalid(), 1), 2) }
+}
+
+priv fn note(event: ExportEvent) -> str {
+    match event {
+        .Reached => "reached ",
+        .Lost { .. } => "lost ",
+    }.clone()
+}
+
+priv fn hear(heard: std.sync.Mutex<str>, event: ExportEvent) { heard.with { mut all => all.push(note(event)) } }
+
+priv fn run_export(stop: std.sync.WaitFlag, heard: std.sync.Mutex<str>) needs { Traces, http.Client, std.sys.Clock } {
+    let target = otel.OtlpHttpConfig { endpoint: "http://collector/v1/traces", protocol: .Json }
+    export(stop, target, otel.Resource.with_service_name("notes"), ExportConfig { every_ms: 5 }, { event => hear(heard, event) })
+}
+
+priv fn wait_until(ready: || -> bool) needs { std.sys.Clock } {
+    let limit = std.sys.Clock.now() + 5_000_000_000
+    while !ready() && std.sys.Clock.now() < limit { std.sys.Clock.sleep(std.time.nanos(1_000_000)) }
+}
+
+test "export sends everything, survives an outage and flushes at the end" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, Traces.Memory(TraceConfig { waiting: 2000 }), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 503 }))
+        finish_spans(700)
+        let stop = std.sync.WaitFlag.new()
+        defer stop.close()
+        let heard: std.sync.Mutex<str> = std.sync.Mutex.new<str>("")
+        let early: u64 = 0
+        scope {
+            let sending = fork { run_export(stop, heard) }
+            // The first batch fails twice and stays complete.
+            wait_until() { http.ClientStubCtrl.request_count() >= 2 }
+            early = Traces.stats().exported
+            http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200 }))
+            wait_until() { Traces.stats().exported == 700 }
+            finish_spans(3)
+            stop.notify_all()
+            std.tasks.Task.join_ok(move sending)
+        }
+        assert early == 0
+        assert std.sync.Mutex.into_inner(move heard) == "lost reached "
+        let stats = Traces.stats()
+        assert stats.exported == 703 && stats.dropped == 0 && stats.queued == 0 && stats.export_errors == 0
+        let sent = http.ClientStubCtrl.requests()
+        let body = match sent[0].body {
+            .Bytes { data } => std.text.from_utf8_slice(data) ?? "",
+            _ => "",
+        }
+        assert body.contains("service.name") && body.contains("notes") && body.contains("\"work\"")
+    }
+}
+
+test "export drops a batch that the collector refuses and spans that do not fit" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, Traces.Memory(TraceConfig { waiting: 10 }), http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 400 }))
+        finish_spans(15)
+        assert Traces.stats().dropped == 5
+        let stop = std.sync.WaitFlag.new()
+        defer stop.close()
+        let heard: std.sync.Mutex<str> = std.sync.Mutex.new<str>("")
+        scope {
+            let sending = fork { run_export(stop, heard) }
+            wait_until() { Traces.stats().export_errors > 0 }
+            stop.notify_all()
+            std.tasks.Task.join_ok(move sending)
+        }
+        assert std.sync.Mutex.into_inner(move heard) == "lost "
+        assert http.ClientStubCtrl.request_count() == 1
+        assert Traces.stats().queued == 0
+    }
+}

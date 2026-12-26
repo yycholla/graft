@@ -1,0 +1,80 @@
+namespace graft.observe
+
+/// Tells the time and does nothing else. Provide it first. `Metrics.Memory` and
+/// `SlowLog` wrap it.
+pub layer Timer: graft.Observer needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() }
+}
+
+@derive(Copy)
+pub struct SlowLogConfig {
+    /// Log operations that took at least this long.
+    pub threshold_ms: u64 = 500,
+    /// How many of the slowest fields to name, up to `graft.SLOWEST`.
+    pub fields: u64 = 3,
+}
+
+/// Writes one `Warn` line to `std.Log` for each slow operation, on the target
+/// `graft.slow`. All times are in microseconds.
+///
+/// Every text in it consists of letters, digits, `_`, `.`, `=`, `,`, `/` and
+/// spaces, so no client can forge a line or a field.
+pub layer SlowLog(config: SlowLogConfig): graft.Observer needs { graft.Observer, std.Log } {
+    fn operation_finished(report: graft.OperationReport) {
+        graft.Observer.operation_finished(report)
+        if report.duration >= std.u64.saturating_mul(config.threshold_ms, 1_000_000) { log_slow(config, report) }
+    }
+    ..
+}
+
+priv fn log_slow(config: SlowLogConfig, report: graft.OperationReport) needs { std.Log } {
+    let kind = if report.kind is .Some(known) { known.name() } else { "unknown" }
+    let outcome = report.outcome.name()
+    let errors = error_text(report.errors)
+    let slowest = field_text(report.slowest, config.fields)
+    std.Log.log(.Warn, "graft.slow", "slow operation", [
+        .Str("kind", kind),
+        .Str("operation", report.name),
+        .Str("outcome", outcome),
+        .Uint("us", report.duration / 1000),
+        .Uint("prepare_us", report.prepare / 1000),
+        .Uint("batches", report.batches),
+        .Uint("statements", report.statements),
+        .Uint("sql_us", report.sql_duration / 1000),
+        .Str("errors", errors),
+        .Str("slowest", slowest),
+    ])
+}
+
+// `NOT_FOUND=2, TIMEOUT=1`
+priv fn error_text(errors: Vec<graft.ErrorCount>) -> str {
+    let parts: Vec<str> = []
+    for entry in errors {
+        if parts.len() == MAX_LOGGED { break }
+        parts.push("${plain(entry.code)}=${entry.count}")
+    }
+    std.text.join(parts, ", ")
+}
+
+// `Query.notes us=5200 parents=1 errors=0 sql_us=4100/2` where 2 is the number of statements.
+priv fn field_text(batches: Vec<graft.BatchReport>, count: u64) -> str {
+    let parts: Vec<str> = []
+    for b in batches {
+        if parts.len() >= count { break }
+        parts.push("${b.owner}.${b.field} us=${b.duration / 1000} parents=${b.parents} errors=${b.errors} sql_us=${b.sql_duration / 1000}/${b.statements}")
+    }
+    std.text.join(parts, ", ")
+}
+
+priv const MAX_LOGGED: u64 = 10
+
+// Applications choose their error codes, so one could contain anything.
+priv fn plain(code: str) -> str {
+    let out = ""
+    for i in 0..std.num.min<u64>(code.len(), graft.MAX_NAME) {
+        let c = code.byte(i)
+        let safe = std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c)
+        out.push(if safe { code[i..i + 1] } else { "_" })
+    }
+    out
+}

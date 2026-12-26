@@ -13,6 +13,8 @@ For CI or a clean local run on POSIX, use the same command with cached test verd
 BLOOD_NO_VERDICT_CACHE=1 blood run gdev.main -- verify
 ```
 
+[CI](../../.github/workflows/ci.yml) runs that command on every pull request and on pushes to master. The other jobs run the PostgreSQL and subscription checks in [tools](../../tools/), build and test the [website](../../site/), and build the [explorer](../explorer/) and [examples/library](../../examples/library/). CI installs the Blood version that `workspace.blood` names.
+
 The optional live comparison harness depends on external services and stays outside this suite.
 
 ## Regression ratchet

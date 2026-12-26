@@ -1,0 +1,205 @@
+// Turns requests, operations, resolver batches and SQL statements into spans.
+// Spans never hold variables, arguments, SQL text or error messages.
+namespace graft.otel
+
+/// One span for each request that a worker answers, including its wait for the
+/// worker. Provide it after the application's `http.WorkerHandler`. The handler
+/// finds the span in `meta.trace` and passes it on with `Origin.request`.
+pub layer TracedWorker: http.WorkerHandler needs { http.WorkerHandler, Traces, std.sys.Clock } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let now = wall()
+        // A call over a WebSocket has no start of its own.
+        let waited = if meta.start_ns == 0 { 0 } else { std.u64.saturating_sub(std.sys.Clock.now(), meta.start_ns) }
+        let method = http.method_name(req.head.method)
+        let came = context(meta.trace, true)
+        let parent = if Traces.follows() { came.clone() } else { otel.SpanContext.invalid() }
+        let span = Traces.start("$method request", .Server, parent, std.u64.saturating_sub(now, waited))
+        if span.is_recording {
+            span.set_str("http.request.method", method)
+            span.set_str("url.path", std.text.from_utf8_slice(req.path()) ?? "")
+            if came.is_valid() && !Traces.follows() { span.add_link(came.clone(), []) }
+        }
+        let inner = meta
+        if span.context.is_valid() { inner.trace = .Some(carry(span.context)) }
+        let outcome = http.WorkerHandler.handle(inner, mut req, body)
+        if outcome is .Reply(response) {
+            span.set_int("http.response.status_code", response.status.to_i64())
+            if response.status >= 500 {
+                span.set_str("error.type", "${response.status}")
+                span.set_status(.Error)
+            }
+        }
+        Traces.end(move span, wall())
+        outcome
+    }
+    ..
+}
+
+pub struct SpanConfig {
+    /// The `db.system.name` of statements.
+    pub database: str = "postgresql",
+}
+
+priv struct Open {
+    priv span: otel.Span,
+    priv operation: bool,
+}
+
+/// Where the spans of a handler belong.
+pub struct Origin {
+    priv parent: otel.SpanContext,
+    priv link: otel.SpanContext,
+}
+
+/// Operations are part of the request's trace.
+pub fn Origin.request(meta: http.RequestMeta) -> Origin {
+    Origin { parent: context(meta.trace, false), link: otel.SpanContext.invalid() }
+}
+
+/// Every event of a subscription is a trace of its own with a link to the
+/// request that subscribed, because a subscription can last for days.
+pub fn Origin.subscription(meta: http.RequestMeta) -> Origin {
+    Origin { parent: otel.SpanContext.invalid(), link: context(meta.trace, true) }
+}
+
+/// Spans for operations, their resolver batches and their SQL. Provide it for
+/// each request, between `graft.Observation.Request` and SQL layers such as
+/// `graphed.ObservedDb`. SQL outside of a trace, such as the sign-in of a
+/// subscription, has no span.
+pub layer Traced(origin: Origin, config: SpanConfig): graft.Observation needs { graft.Observation, Traces, std.sys.Clock } {
+    let open: std.sync.Mutex<Vec<Open>> = std.sync.Mutex.new<Vec<Open>>([])
+
+    fn begin(requested: Option<str>) {
+        graft.Observation.begin(requested)
+        open_span(open, "graphql", origin.parent, true)
+        link_to(open, origin.link)
+    }
+    fn plan(kind: graft.OperationKind, name: str) {
+        graft.Observation.plan(kind, name)
+        plan_span(open, kind, name)
+    }
+    fn errors(codes: Vec<str>) {
+        graft.Observation.errors(codes)
+        note_errors(open, codes)
+    }
+    fn finish(refusal: str) {
+        graft.Observation.finish(refusal)
+        if refusal != "" { note_errors(open, [refusal.clone()]) }
+        close_operation(open)
+    }
+    fn enter(owner: str, field: str, parents: u64) {
+        graft.Observation.enter(owner, field, parents)
+        enter_batch(open, origin.parent, owner, field, parents)
+    }
+    fn leave(errors: u64) {
+        graft.Observation.leave(errors)
+        leave_batch(open, errors)
+    }
+    fn statement(move report: graft.StatementReport) {
+        let took = std.u64.saturating_sub(graft.Observation.now(), report.started)
+        let parent = parent_of(open, origin.parent)
+        if parent.is_valid() { record_statement(parent, config, report, took) }
+        graft.Observation.statement(move report)
+    }
+    ..
+}
+
+// An invalid context when there is no trace.
+priv fn context(trace: Option<http.TraceContext>, remote: bool) -> otel.SpanContext {
+    let .Some(t) = trace else { return otel.SpanContext.invalid() }
+    let id = otel.TraceId.from_bytes(t.trace_id) ?? otel.TraceId.invalid()
+    let span = otel.SpanId.from_bytes(t.parent_id) ?? otel.SpanId.invalid()
+    otel.SpanContext.new(id, span, otel.TraceFlags { raw: t.flags }, remote)
+}
+
+priv fn carry(c: otel.SpanContext) -> http.TraceContext {
+    http.TraceContext { trace_id: c.trace_id.to_bytes(), parent_id: c.span_id.to_bytes(), flags: c.trace_flags.raw }
+}
+
+priv fn parent_of(open: std.sync.Mutex<Vec<Open>>, root: otel.SpanContext) -> otel.SpanContext {
+    open.with { mut all => if all.is_empty() { root.clone() } else { all[all.len() - 1].span.context.clone() } }
+}
+
+priv fn open_span(open: std.sync.Mutex<Vec<Open>>, name: str, root: otel.SpanContext, operation: bool) needs { Traces, std.sys.Clock } {
+    let span = Traces.start(name, .Internal, parent_of(open, root), wall())
+    open.with { mut all => all.push(Open { span: move span, operation }) }
+}
+
+priv fn link_to(open: std.sync.Mutex<Vec<Open>>, source: otel.SpanContext) {
+    if !source.is_valid() { return }
+    open.with { mut all => { if !all.is_empty() { all[all.len() - 1].span.add_link(source.clone(), []) } } }
+}
+
+priv fn plan_span(open: std.sync.Mutex<Vec<Open>>, kind: graft.OperationKind, name: str) {
+    open.with { mut all => {
+        if all.is_empty() { return }
+        let i = all.len() - 1
+        if !all[i].span.is_recording { return }
+        // The client chooses the operation's name, so it is not in the span's name.
+        all[i].span.update_name(kind.name())
+        all[i].span.set_str("graphql.operation.type", kind.name())
+        if name != "" { all[i].span.set_str("graphql.operation.name", name) }
+    } }
+}
+
+// These are defects or outages. Other codes are answers that a client can get
+// from a healthy server.
+priv fn is_failure(code: str) -> bool {
+    code == graft.INTERNAL || code == graft.DATABASE_ERROR || code == graft.TRANSACTION_FAILED || code == graft.UNAVAILABLE
+}
+
+priv fn note_errors(open: std.sync.Mutex<Vec<Open>>, codes: Vec<str>) {
+    let known: Vec<str> = []
+    for code in codes { if !known.contains(code) { known.push(code.clone()) } }
+    open.with { mut all => {
+        if all.is_empty() { return }
+        let i = all.len() - 1
+        for code in known {
+            if is_failure(code) {
+                all[i].span.set_str("error.type", code)
+                all[i].span.set_status(.Error, code)
+            }
+        }
+        all[i].span.set_attribute("graft.error_codes", .StrArray(known.clone()))
+    } }
+}
+
+priv fn pop_span(open: std.sync.Mutex<Vec<Open>>) -> Option<Open> { open.with { mut all => (try all.pop()).ok() } }
+
+priv fn close_operation(open: std.sync.Mutex<Vec<Open>>) needs { Traces, std.sys.Clock } {
+    while pop_span(open) is .Some(one) {
+        let operation = one.operation
+        Traces.end(one.span.clone(), wall())
+        if operation { return }
+    }
+}
+
+priv fn enter_batch(open: std.sync.Mutex<Vec<Open>>, root: otel.SpanContext, owner: str, field: str, parents: u64) needs { Traces, std.sys.Clock } {
+    open_span(open, "$owner.$field", root, false)
+    open.with { mut all => {
+        let i = all.len() - 1
+        all[i].span.set_int("graft.parents", parents.to_i64())
+    } }
+}
+
+priv fn leave_batch(open: std.sync.Mutex<Vec<Open>>, errors: u64) needs { Traces, std.sys.Clock } {
+    let .Some(one) = pop_span(open) else { return }
+    let span = one.span.clone()
+    if errors > 0 { span.set_int("graft.errors", errors.to_i64()) }
+    Traces.end(move span, wall())
+}
+
+priv fn record_statement(parent: otel.SpanContext, config: SpanConfig, report: graft.StatementReport, took: u64) needs { Traces, std.sys.Clock } {
+    let now = wall()
+    let span = Traces.start("sql ${report.kind}", .Client, parent, std.u64.saturating_sub(now, took))
+    if span.is_recording {
+        span.set_str("db.system.name", config.database)
+        span.set_str("db.operation.name", report.kind)
+        span.set_int("graft.rows", report.rows.to_i64())
+        if report.error != "" {
+            span.set_str("error.type", report.error)
+            span.set_status(.Error)
+        }
+    }
+    Traces.end(move span, now)
+}

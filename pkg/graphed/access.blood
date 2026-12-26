@@ -10,6 +10,15 @@ pub enum RowScope {
 
 pub service SqlAccess {
     fn rows(model: str) -> RowScope from {}
+
+    /// Whether this caller may filter, sort, group or aggregate by a column, named
+    /// by its Blood field. Doing so reveals values even when `Access.read_field`
+    /// hides them.
+    /// Asked for columns that the model opts in, for the column of a graph's own
+    /// Boolean `filter`, and for relationships that the graph marks `filterable`,
+    /// named by their GraphQL field. A filter column that is no field of the model
+    /// goes by the name of the filter.
+    fn queryable(model: str, field: str) -> bool from {} { true }
 }
 
 /// Explicit opt-in for public datasets and trusted test fixtures.

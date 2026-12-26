@@ -1,6 +1,6 @@
 Package {
     name: "graphed"
-    version: "0.1.0"
+    version: "0.0.1"
     deps: [
         Dep { name: "graft" },
         Dep { name: "sql", source: .Blood, caps: [.Clock] }

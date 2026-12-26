@@ -1,0 +1,47 @@
+// Where requests go. An application may run its own schema in the same process,
+// and the explorer app talks to a server over HTTP.
+namespace graft.explorer
+
+pub struct Call {
+    pub id: u64,
+    pub query: str,
+    /// A JSON object.
+    pub variables: str = "{}",
+    pub operation: Option<str> = .None,
+    pub headers: Vec<(str, str)> = [],
+}
+
+pub struct Answer {
+    pub id: u64,
+    /// The HTTP status, or 0 when there was none.
+    pub status: u64 = 0,
+    pub body: str = "",
+    /// Why there is no body to read.
+    pub problem: str = "",
+    pub micros: u64 = 0,
+}
+
+pub service Endpoint {
+    /// What the window calls this endpoint.
+    fn label() -> str
+    /// Starts a request. A quick endpoint may answer at once.
+    fn send(call: Call) -> Option<Answer>
+    /// The next answer that is ready. This never waits.
+    fn take() -> Option<Answer>
+}
+
+/// Runs requests on this thread with the application's own resolvers and access
+/// rules. Provide `Resolver` and `Access` around it as for `Registry.execute`.
+pub layer Endpoint.Local(name: str, registry: graft.Registry): Endpoint needs { graft.Resolver, graft.Access, std.sys.Clock } {
+    fn label() -> str { name.clone() }
+    fn send(call: Call) -> Option<Answer> {
+        let start = std.time.Timer.start()
+        let body = registry.execute_operation(call.query, call.operation, call.variables) catch { e => {
+            let problems = registry.check_request(call.query, call.operation, call.variables)
+            if problems.is_empty() { problems.push(graft.RequestError { error: e }) }
+            graft.refusal(problems)
+        } }
+        .Some(Answer { id: call.id, body, micros: start.elapsed_ns() / 1000 })
+    }
+    fn take() -> Option<Answer> { .None }
+}

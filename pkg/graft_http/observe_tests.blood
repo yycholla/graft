@@ -1,0 +1,138 @@
+namespace graft.http
+
+priv shareable service Sightings {
+    fn all() -> str
+}
+
+// Threads report in any order, so lines are sorted.
+priv layer Sightings.Memory: graft.Observer, Sightings needs { std.sys.Clock } {
+    let lines: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    fn all() -> str {
+        lines.with { mut all => {
+            all.sort()
+            std.text.join(all, "\n")
+        } }
+    }
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn request_finished(report: graft.RequestReport) {
+        let slow = if report.duration >= HELD_NS / 2 { " slow" } else { "" }
+        lines.with { mut all => all.push("${report.status}$slow") }
+    }
+    fn stream_changed(report: graft.StreamReport) {
+        let line = match report {
+            .Opened => "opened",
+            .Refused { status } => "refused $status",
+            .Closed { duration } => if duration > 0 { "closed" } else { "closed at once" },
+        }
+        lines.with { mut all => all.push(line.clone()) }
+    }
+}
+
+priv const HELD_NS: u64 = 200_000_000
+
+// Holds each request for a moment.
+priv layer Holding: http.WorkerHandler needs { std.sys.Clock } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        std.sys.Clock.sleep(std.time.nanos(HELD_NS))
+        .Reply(http.Response.status(204))
+    }
+}
+
+priv fn overload(port: u16) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let first = ask(port, "POST /graphql", "{}")?
+    defer std.sys.Net.close_quiet(move first)
+    std.sys.Clock.sleep(std.time.nanos(HELD_NS / 4))
+    if !reply(ask(port, "POST /graphql", "{}")?)?.starts_with("HTTP/1.1 503") { return "not refused" }
+    if !reply(ask(port, "GET /other")?)?.starts_with("HTTP/1.1 404") { return "found" }
+    let heard = std.bytes.Bytes.new()
+    if !hear(first, mut heard, "HTTP/1.1 204")? { return "first request" }
+    "ok"
+}
+
+priv fn listen_twice(port: u16) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let a = call_on(port, EVENTS, watch("a"))?
+    defer std.sys.Net.close_quiet(move a)
+    let heard = std.bytes.Bytes.new()
+    if !hear(a, mut heard, "\r\n\r\n")? { return "no head" }
+    if !reply(call_on(port, EVENTS, watch("a"))?)?.starts_with("HTTP/1.1 503") { return "two places" }
+    if !reply(call_on(port, JSON, "{\"query\":\"{ok}\"}")?)?.contains("\"ok\":\"ok\"") { return "query" }
+    if say(port, "a", "bye")? != reached(1) { return "last event" }
+    if !hear(a, mut heard, "event: complete")? { return "cut off" }
+    "ok"
+}
+
+priv fn listen_wrongly(port: u16) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let answer = reply(call_on(port, EVENTS, "{\"query\":\"subscription{unknown}\"}")?)?
+    if answer.starts_with("HTTP/1.1 422") { "ok" } else { answer }
+}
+
+// Serves until `client` is done. `slots` requests may run or wait.
+priv fn serve_one(client: |u16| -> str, slots: u64) -> str
+    needs { http.Exchange, http.WorkerHandler, Streams, StreamHandler, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { std.sys.IoError }
+{
+    let signals = std.sys.Signals.open([.Term])?
+    defer signals.close() ?? ()
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 5000 })?
+    defer handle.release()
+    let port = handle.port()
+    let workers = http.WorkerConfig { workers: 2, offload: http.OffloadOptions { max_in_flight: slots } }
+    scope {
+        let visitor = fork {
+            let said = client(port)
+            handle.shutdown()
+            said
+        }
+        let served: Option<()> = try serve_streams(move server, workers, signals)
+        let said = std.tasks.Task.join_ok(move visitor)
+        if served.is_some() { said } else { "server failed" }
+    }
+}
+
+test "requests that no worker accepted are reported with the others" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test,
+        Sightings.Memory, Holding, Streams.None, StreamHandler.None, WorkerEndpoint("/graphql"), ObservedExchange,
+    } {
+        let said = serve_one({ port => overload(port) catch { std.sys.IoError { .. } => "connection failed", std.Malformed { .. } => "not text" } }, 1)?
+        assert said == "ok"
+        assert Sightings.all() == "204 slow\n404\n503"
+    }
+}
+
+test "subscriptions are reported when they open, close or are refused" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test,
+        Sightings.Memory, graft.Topics.Memory(graft.TopicLimits { wait_ms: 20 }), Streams.Threads(StreamConfig { streams: 1 }), ObservedStreams,
+        Station, StreamEndpoint("/graphql"), ObservedExchange,
+    } {
+        let said = serve_one({ port => listen_twice(port) catch { std.sys.IoError { .. } => "connection failed", std.Malformed { .. } => "not text" } }, 8)?
+        assert said == "ok"
+        assert Sightings.all() == "200\n200\n200\n503\nclosed\nopened\nrefused 503"
+    }
+}
+
+test "a subscription that fails to start is reported as refused" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test,
+        Sightings.Memory, graft.Topics.Memory(graft.TopicLimits { wait_ms: 20 }), Streams.Threads(StreamConfig { streams: 1 }), ObservedStreams,
+        Station, StreamEndpoint("/graphql"), ObservedExchange,
+    } {
+        let said = serve_one({ port => listen_wrongly(port) catch { std.sys.IoError { .. } => "connection failed", std.Malformed { .. } => "not text" } }, 8)?
+        assert said == "ok"
+        assert Sightings.all() == "422\nrefused 422"
+    }
+}
+
+priv layer Counter: http.App needs { UserQuota } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/", 0)? }
+    fn handle(mut req: http.Request) -> http.Response { limited("ada") { http.Response.status(200).with_header("X-Kept", "yes") } }
+}
+
+test "limits for one user are reported and the response is unchanged" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, UserQuota.Memory(UserLimits { burst: 1 }), Sightings.Memory, Counter, ObservedApp } {
+        assert http.call(.Get, "/", "", "").header("X-Kept") == .Some("yes")
+        assert http.call(.Get, "/", "", "").status == 429
+        assert Sightings.all() == "200\n429"
+    }
+}

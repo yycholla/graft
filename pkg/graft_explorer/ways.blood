@@ -154,7 +154,7 @@ priv fn Taken.join(mut t: Taken, from: str, to: str) {
 }
 
 // The type that owns each pick, and the type it leads to. Blank if the schema has none.
-priv fn pick_ends(b: Book, o: Outline) -> Vec<(str, str)> {
+fn pick_ends(b: Book, o: Outline) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
     for p in o.picks {
         let owner = if p.parent is .Some(up) { let (_, to) = out[up]; to.clone() } else { block_type(b, o.blocks[p.operation]) ?? "" }

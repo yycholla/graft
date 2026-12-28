@@ -241,6 +241,7 @@ fn Desk.recall(mut s: Desk, to: Snapshot) {
     s.variables.show(to.variables)
     s.typing = false
     s.look()
+    s.follow()
 }
 
 // Takes a builder edit into the panes.
@@ -416,7 +417,7 @@ priv fn Desk.edit(mut s: Desk, at: Box, typed: bool, f: |mut Pane| -> ()) {
     } else if !changed { s.typing = false }
     if at is .Query | .Variables {
         s.note = ""
-        if changed { s.look() } else if at is .Query { s.look_here() }
+        if changed { s.look(); if at is .Query { s.follow() } } else if at is .Query { s.look_here() }
     }
 }
 

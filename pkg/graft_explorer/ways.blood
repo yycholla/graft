@@ -195,7 +195,7 @@ pub fn routes(b: Book, query: str, name: str) -> Vec<Way> {
         let keyword = o.blocks[p.operation].keyword.clone()
         if keyword == "fragment" { continue }
         let (owner, to) = ends[i]
-        if to == name { add_way(mut out, Way { keyword: keyword.clone(), path: p.path.clone(), used: true }) }
+        if to == name && b.composite(name) { add_way(mut out, Way { keyword: keyword.clone(), path: p.path.clone(), used: true }) }
         if b.field(owner, p.name) is .Some(f) { for a in p.args { for def in f.args {
             if def.name == a.name && def.ty.name == name && def.ty.lists.is_empty() { add_way(mut out, Way { keyword: keyword.clone(), path: p.path.clone(), argument: a.name.clone(), used: true }) }
         } } }
@@ -225,7 +225,11 @@ priv fn add_way(mut all: Vec<Way>, move w: Way) { if !all.any({ x => x.same(w) }
 
 /// The type that a way leads to.
 pub fn Book.end_of(b: Book, w: Way) -> Option<str> {
-    if w.argument.is_empty() { return b.type_at(w.keyword, w.path) }
+    if w.argument.is_empty() {
+        // A field that gives a plain value or an enum has no tree: there is nothing to pick in it.
+        let .Some(to) = b.type_at(w.keyword, w.path) else { return .None }
+        return if b.composite(to) { .Some(to) } else { .None }
+    }
     if b.argument_at(w) is .Some(a) { .Some(a.ty.name.clone()) } else { .None }
 }
 

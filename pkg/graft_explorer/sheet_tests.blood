@@ -140,3 +140,20 @@ test "sorting and filtering change the rows that show" {
     s.update(.Filter { text: "A" })
     assert s.shown == [1u64]
 }
+
+test "the builder shows the kind of operation that a request brings" {
+    let s = opened(sample_schema())
+    write(mut s, "mutation { addNote(input: {title: \"a\"}) { id } }")
+    assert s.keyword == "mutation"
+    s.update(.Save)
+    s.update(.Open)
+    s.update(.Root { keyword: "query" })
+    s.update(.Close { at: 0 })
+    assert s.query.text.body.is_empty() && s.keyword == "query"
+    s.update(.Load { at: 0 })
+    assert s.sheets.len() == 1 && s.keyword == "mutation"
+    write(mut s, "{ members { id } }")
+    assert s.keyword == "query"
+    s.update(.Undo)
+    assert s.query.text.body.starts_with("mutation") && s.keyword == "mutation"
+}

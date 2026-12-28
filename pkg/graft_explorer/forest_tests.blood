@@ -138,3 +138,19 @@ test "an argument that takes a list has no tree, so nothing can empty the list" 
     s.update(.Forest { step: .Choose { value: "OLD" } })
     assert trail(s) == "map" && s.variables.text.body == kept
 }
+
+test "an enum that a request only reads opens at an argument, where a value can be picked" {
+    let s = opened(large_schema())
+    write(mut s, "{ orders { edges { node { status } } } }")
+    let b = Book.new(large_schema())
+    let ways = routes(b, s.query.text.body, "OrderStatus")
+    assert !ways.is_empty() && ways.all({ w => !w.argument.is_empty() })
+    s.update(.Forest { step: .Enter { name: "OrderStatus" } })
+    s.update(.Forest { step: .Choose { value: "OPEN" } })
+    assert s.held().word() == "OPEN" && s.problems.is_empty()
+    // The field itself has no tree.
+    s.update(.Forest { step: .Whole })
+    s.update(.Forest { step: .Walk { path: "orders.edges.node.status" } })
+    s.update(.Forest { step: .Take { way: Way { path: "orders.edges.node.status" } } })
+    assert trail(s) == "map"
+}

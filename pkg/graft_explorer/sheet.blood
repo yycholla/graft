@@ -92,7 +92,14 @@ fn Desk.arrive(mut s: Desk) {
     let fresh = std.mem.replace(mut s.fresh, false)
     s.look()
     s.fresh = fresh
-    if s.sight.keyword != "fragment" && !s.query.text.body.is_empty() && !(s.mode is .Forest && s.forest.trail is .Some(_)) { s.turn(s.operation().0.clone()) }
+    s.follow()
+}
+
+// Shows the kind of operation that the request holds, after its text was replaced
+// or edited. A tree that is open in the forest stays.
+fn Desk.follow(mut s: Desk) {
+    if s.sight.keyword == "fragment" || (s.mode is .Forest && s.forest.trail is .Some(_)) { return }
+    if outline(s.query.text.body).blocks.any({ b => b.keyword != "fragment" }) { s.turn(s.operation().0.clone()) }
 }
 
 // Shows a request in a tab: the one that has it, a blank one in front, or a new one.
@@ -104,6 +111,7 @@ fn Desk.open_with(mut s: Desk, query: str, variables: str) {
         }
         if s.query.text.body.trim().is_empty() && s.pending is .None {
             s.adopt(Draft { query: query.clone(), variables: variables.clone() })
+            s.follow()
             return
         }
     }

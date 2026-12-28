@@ -94,6 +94,7 @@ graft.explorer.an answer gives the tree the same data as its last data member
 graft.explorer.an answer goes to the tab that asked
 graft.explorer.an answer without GraphQL in it is a failure when its status says so
 graft.explorer.an argument that takes a list has no tree, so nothing can empty the list
+graft.explorer.an enum that a request only reads opens at an argument, where a value can be picked
 graft.explorer.an enum tree picks a value for its argument, and picks it off again
 graft.explorer.an input tree fills the members of its argument
 graft.explorer.an interface lists its objects once each, in the schema's order
@@ -143,6 +144,7 @@ graft.explorer.several variables leave one list together
 graft.explorer.signs on the map never overlap or leave it
 graft.explorer.sorting and filtering change the rows that show
 graft.explorer.tabs keep their own request, answer and undo steps
+graft.explorer.the builder shows the kind of operation that a request brings
 graft.explorer.the caret names the field and argument under it
 graft.explorer.the command for a shell keeps the token to itself
 graft.explorer.the endpoint in this process tells which resolvers ran

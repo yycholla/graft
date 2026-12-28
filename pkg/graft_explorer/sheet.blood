@@ -190,7 +190,9 @@ fn fruits_of(source: str, name: Option<str>, keyword: str, data: std.json.Value,
             while end < p.name_span.end && word_byte(source.byte(end)) { end += 1 }
             way.push(source[p.span.at..end].clone())
         }
-        if p.operation == at && !p.name.starts_with("<") {
+        // Of several aliases for one path, the first counts: `Outline.find` takes it
+        // too, so the values on a branch are those of the field that it edits.
+        if p.operation == at && !p.name.starts_with("<") && !out.contains("$at:${p.path}") {
             let f = Fruit {}
             gather_fruit(data, way, 0, mut f)
             if failures.lookup(std.text.join(way, ".")) is .Some((n, word)) { f.failed = n; f.word = word.clone() }

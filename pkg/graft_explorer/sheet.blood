@@ -157,65 +157,145 @@ pub struct Fruit {
 
 priv const MAX_FRUIT: u64 = 160
 
-// Follows response keys through objects and every item of a list.
-priv fn gather_fruit(v: std.json.Value, keys: Vec<str>, at: u64, mut out: Fruit) {
+// One step from a value in an answer to the value of a picked field: a response
+// key, or a type condition that the object there has to meet.
+priv struct Rung {
+    priv key: str = "",
+    /// The object types that meet the condition.
+    priv kinds: Vec<str> = [],
+    /// The object's type, if the schema leaves only one.
+    priv sure: str = "",
+}
+
+// Whether an object meets a type condition, if the answer or the schema tells.
+priv fn Rung.met(r: Rung, v: std.json.Value) -> Option<bool> {
+    if v.get_view("__typename") is .Some(.Str { value }) { return .Some(r.kinds.contains(value)) }
+    if r.sure.is_empty() { .None } else { .Some(r.kinds.contains(r.sure)) }
+}
+
+// Follows a way through objects and every item of a list. Returns false if a type
+// condition could not be told on the way.
+priv fn gather_fruit(v: std.json.Value, way: Vec<Rung>, at: u64, mut out: Fruit) -> bool {
     match v {
-        .List { items } => for i in 0..items.len() { gather_fruit(items[i], keys, at, mut out) },
-        .Object { .. } if at < keys.len() => if v.get_view(keys[at]) is .Some(next) { gather_fruit(next, keys, at + 1, mut out) },
+        .List { items } => {
+            let told = true
+            for i in 0..items.len() { if !gather_fruit(items[i], way, at, mut out) { told = false } }
+            told
+        },
+        .Object { .. } if at < way.len() => {
+            if way[at].key.is_empty() {
+                let met = way[at].met(v)
+                if met == .Some(false) { return true }
+                return gather_fruit(v, way, at + 1, mut out) && met is .Some(_)
+            }
+            if v.get_view(way[at].key) is .Some(next) { gather_fruit(next, way, at + 1, mut out) } else { true }
+        },
         _ => {
-            if at < keys.len() { return }
-            if v is .Null { out.nulls += 1; return }
+            if at < way.len() { return true }
+            if v is .Null { out.nulls += 1; return true }
             if out.back == 0 { out.text = match v { .Str { value } => cut_short(value), .Object { .. } => "", _ => cut_short(std.json.encode(v)) } }
             out.back += 1
+            true
         },
     }
+}
+
+// A failure's place in the answer, and the word for it.
+priv struct Failure { priv steps: Vec<std.json.Value>, priv word: str }
+
+// Whether a failure with the response keys of a way is a failure of that way.
+// `v` is what the first `step` steps lead to, and the first `at` rungs.
+priv fn Failure.on(f: Failure, v: std.json.Value, way: Vec<Rung>, at: u64, step: u64) -> Option<bool> {
+    if at >= way.len() { return .Some(true) }
+    if step < f.steps.len() && !(f.steps[step] is .Str { .. }) {
+        let n = std.num.parse_u64(std.json.encode(f.steps[step])) catch { std.Malformed { .. } | std.Overflow { .. } => std.u64.MAX }
+        if v is .List { items } { if n < items.len() { return f.on(items[n], way, at, step + 1) } }
+        return f.on(.Null, way, at, step + 1)
+    }
+    if way[at].key.is_empty() {
+        let met = way[at].met(v)
+        if met == .Some(false) { return met }
+        let rest = f.on(v, way, at + 1, step)
+        return if met is .None && rest == .Some(true) { .None } else { rest }
+    }
+    if v.get_view(way[at].key) is .Some(next) { return f.on(next, way, at + 1, step + 1) }
+    f.on(.Null, way, at + 1, step + 1)
 }
 
 priv fn cut_short(text: str) -> str { text[0..text.floor_char_boundary(std.num.min(text.len(), MAX_FRUIT))].clone() }
 
 // Every picked field of one operation with what came back for it. The key has
 // the operation's place, because two of them may pick the same path.
-fn fruits_of(source: str, name: Option<str>, keyword: str, data: std.json.Value, failures: Map<str, (u64, str)>) -> Map<str, Fruit> {
+fn fruits_of(b: Book, source: str, name: Option<str>, keyword: str, data: std.json.Value, failures: Map<str, Vec<Failure>>) -> Map<str, Fruit> {
     let out: Map<str, Fruit> = Map.new()
     let o = outline(source)
     let block: Option<u64> = .None
     for i in 0..o.blocks.len() { if block is .None && o.blocks[i].keyword == keyword && (name ?? o.blocks[i].name) == o.blocks[i].name { block = .Some(i) } }
     let .Some(at) = block else { return out }
-    let ways: Vec<Vec<str>> = []
-    for p in o.picks {
-        let way: Vec<str> = if p.parent is .Some(up) { ways[up].clone() } else { [] }
+    let ends = pick_ends(b, o)
+    let ways: Vec<Vec<Rung>> = []
+    let places: Vec<str> = []
+    // The path that each place in the answer belongs to, and the places with several.
+    let takers: Map<str, str> = Map.new()
+    let shared: Set<str> = Set.new()
+    for i in 0..o.picks.len() {
+        let p = o.picks[i]
+        let way: Vec<Rung> = if p.parent is .Some(up) { ways[up].clone() } else { [] }
+        let place = if p.parent is .Some(up) { places[up].clone() } else { "" }
+        let (owner, to) = ends[i]
         if !p.name.starts_with("<") {
             // An alias stands before the name.
             let end = p.span.at
             while end < p.name_span.end && word_byte(source.byte(end)) { end += 1 }
-            way.push(source[p.span.at..end].clone())
-        }
-        // Of several aliases for one path, the first counts: `Outline.find` takes it
-        // too, so the values on a branch are those of the field that it edits.
-        if p.operation == at && !p.name.starts_with("<") && !out.contains("$at:${p.path}") {
-            let f = Fruit {}
-            gather_fruit(data, way, 0, mut f)
-            if failures.lookup(std.text.join(way, ".")) is .Some((n, word)) { f.failed = n; f.word = word.clone() }
-            out.insert("$at:${p.path}", f)
+            let key = source[p.span.at..end].clone()
+            place = joined(place, key)
+            way.push(Rung { key })
+            if p.operation == at {
+                if takers.lookup(place) is .Some(path) { if path != p.path { let _ = shared.insert(place.clone()) } }
+                else { takers.insert(place.clone(), p.path.clone()) }
+            }
+        } else if to != owner {
+            let kinds: Vec<str> = if b.kind(to) is .Some(.Object) { [to.clone()] } else { b.members(to) }
+            way.push(Rung { kinds, sure: if b.kind(owner) is .Some(.Object) { owner.clone() } else { "" } })
         }
         ways.push(way)
+        places.push(place)
+    }
+    // A fragment with a name may ask for the same place, and the outline does not follow it there.
+    let named = o.blocks.any({ x => x.keyword == "fragment" })
+    let seen: Set<str> = Set.new()
+    for i in 0..o.picks.len() {
+        let p = o.picks[i]
+        if p.operation != at || p.name.starts_with("<") { continue }
+        // Of several aliases for one path, the first counts: `Outline.find` takes it
+        // too, so the values on a branch are those of the field that it edits.
+        if !seen.insert(p.path.clone()) { continue }
+        let f = Fruit {}
+        let told = gather_fruit(data, ways[i], 0, mut f)
+        if failures.get_view(places[i]) is .Some(all) { for k in 0..all.len() {
+            let on = all[k].on(data, ways[i], 0, 0)
+            if on is .None { told = false }
+            if on != .Some(false) { f.failed += 1; f.word = all[k].word.clone() }
+        } }
+        // Without the object's type, a place that several fields share belongs to none of them.
+        if !told && (named || shared.contains(places[i])) { continue }
+        out.insert("$at:${p.path}", f)
     }
     out
 }
 
-// Failed places by their response keys, without the list indexes.
-fn failures_in(answer: std.json.Value) -> Map<str, (u64, str)> {
-    let out: Map<str, (u64, str)> = Map.new()
+// Failures by their response keys, without the list indexes.
+fn failures_in(answer: std.json.Value) -> Map<str, Vec<Failure>> {
+    let out: Map<str, Vec<Failure>> = Map.new()
     let .Some(.List { items }) = answer.get_view("errors") else { return out }
     for i in 0..items.len() {
         let .Some(.List { items: steps }) = items[i].get_view("path") else { continue }
         let keys: Vec<str> = []
-        for j in 0..steps.len() { if steps[j] is .Str { value } { keys.push(value.clone()) } }
+        let path: Vec<std.json.Value> = []
+        for j in 0..steps.len() { path.push(steps[j].clone()); if steps[j] is .Str { value } { keys.push(value.clone()) } }
         let code = if items[i].get_view("extensions") is .Some(more) { if more.get_view("code") is .Some(.Str { value }) { value.clone() } else { "" } } else { "" }
         let word = if code == graft.FORBIDDEN || code == graft.UNAUTHENTICATED { "refused" } else { "failed" }
-        let key = std.text.join(keys, ".")
-        let (n, _) = out.lookup(key) ?? (0, "")
-        out.insert(key, (n + 1, word))
+        out.push_entry(std.text.join(keys, "."), Failure { steps: path, word })
     }
     out
 }
@@ -235,7 +315,7 @@ fn Desk.receive(mut s: Desk, move a: Answer) {
         // Only an answer to the text that still stands belongs on the branches.
         if s.sent is .Some(p) { if p.query == s.query.text.body && p.variables == s.variables.text.body {
             s.fresh = true
-            s.fruits = fruits_of(p.query, p.operation, p.keyword, s.data, failures)
+            if s.book is .Some(b) { s.fruits = fruits_of(b, p.query, p.operation, p.keyword, s.data, failures) }
         } }
         s.reply = Pane { height: s.reply.height, columns: s.reply.columns, ..Pane.read_only(std.json.format_pretty(a.body) catch { std.json.Bad { .. } => a.body.clone() }) }
     } else { s.reply = Pane { height: s.reply.height, columns: s.reply.columns, ..Pane.read_only(a.body.clone()) } }

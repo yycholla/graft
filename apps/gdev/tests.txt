@@ -87,6 +87,7 @@ graft.explorer.a tree is entered by the best way, and its fields go into the req
 graft.explorer.a tree with many fields comes in parts that hold them all once
 graft.explorer.a type that no request leads to opens in the docs
 graft.explorer.a type's page lists every use in reading order
+graft.explorer.a value and a failure belong to the fragment whose type came back
 graft.explorer.a way adds its field and shows it
 graft.explorer.after any acts the panes are as if they were made from their texts
 graft.explorer.after any edits a pane is as if it were made from its text
@@ -105,6 +106,7 @@ graft.explorer.arguments count toward the row limit
 graft.explorer.brackets pair, close over themselves and wrap a selection
 graft.explorer.broken variables are kept and reported
 graft.explorer.each address keeps its own file, without its secrets
+graft.explorer.each item of a mixed list counts for its own fragment
 graft.explorer.each operation keeps the variables that it still uses
 graft.explorer.each picked field knows what came back for it
 graft.explorer.edits leave the rest of a handwritten query alone

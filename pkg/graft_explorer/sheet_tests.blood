@@ -119,6 +119,45 @@ test "of two aliases for a field, the one that a branch edits shows its answer" 
     assert got(s, "members.name") == Fruit { text: "Ada", back: 1, nulls: 1 }
 }
 
+test "a value and a failure belong to the fragment whose type came back" {
+    let s = opened(sample_schema())
+    write(mut s, "{ find { __typename ... on Note { id author { name } } ... on Member { id name } } }")
+    answer_with(mut s, """
+{"data":{"find":{"__typename":"Member","id":"m1","name":null}},"errors":[{"message":"no","path":["find","id"]},{"message":"no","path":["find","name"]}]}
+""")
+    assert got(s, "find.<Member>.id") == Fruit { text: "m1", back: 1, failed: 1, word: "failed" }
+    assert got(s, "find.<Note>.id") == Fruit {} && got(s, "find.<Note>.author.name") == Fruit {}
+    assert got(s, "find.<Member>.name").failed == 1
+    // Without the type, only a key that one fragment asks for tells whose it is.
+    write(mut s, "{ find { ... on Note { id title } ... on Member { id name } } }")
+    answer_with(mut s, "{\"data\":{\"find\":{\"id\":\"m1\",\"name\":\"Ada\"}}}")
+    assert !s.fruits.contains("0:find.<Note>.id") && !s.fruits.contains("0:find.<Member>.id")
+    assert got(s, "find.<Member>.name").text == "Ada" && got(s, "find.<Note>.title") == Fruit {}
+    // A failure that emptied the whole object does not tell either.
+    answer_with(mut s, "{\"data\":{\"find\":null},\"errors\":[{\"message\":\"no\",\"path\":[\"find\",\"id\"]}]}")
+    assert !s.fruits.contains("0:find.<Note>.id") && !s.fruits.contains("0:find.<Member>.id")
+    write(mut s, "{ find { ... on Note { id } ...F } } fragment F on Member { id }")
+    answer_with(mut s, "{\"data\":{\"find\":{\"id\":\"m1\"}}}")
+    assert !s.fruits.contains("0:find.<Note>.id")
+    // An object type leaves nothing open, and each item of a list has its own type.
+    write(mut s, "{ members { id ... on Member { id } } }")
+    answer_with(mut s, "{\"data\":{\"members\":[{\"id\":\"1\"},{\"id\":\"2\"}]},\"errors\":[{\"message\":\"no\",\"path\":[\"members\",1,\"id\"]}]}")
+    assert got(s, "members.<Member>.id") == Fruit { text: "1", back: 2, failed: 1, word: "failed" }
+}
+
+test "each item of a mixed list counts for its own fragment" {
+    let schema = sample_schema()
+    schema.objects[0].fields.push(graft.Field { name: "all", ty: maybe("Found").list(true) })
+    let s = opened(move schema)
+    write(mut s, "{ all { __typename ... on Note { id } ... on Member { id } } }")
+    answer_with(mut s, """
+{"data":{"all":[{"__typename":"Note","id":"n1"},{"__typename":"Member","id":"m1"},{"__typename":"Member","id":"m2"}]},
+"errors":[{"message":"no","path":["all",0,"id"]},{"message":"no","path":["all",2,"id"],"extensions":{"code":"FORBIDDEN"}}]}
+""")
+    assert got(s, "all.<Note>.id") == Fruit { text: "n1", back: 1, failed: 1, word: "failed" }
+    assert got(s, "all.<Member>.id") == Fruit { text: "m1", back: 2, failed: 1, word: "refused" }
+}
+
 test "what came back stays with the operation that ran" {
     let s = opened(sample_schema())
     write(mut s, "query A { members { name } }\nquery B { members { name } }")

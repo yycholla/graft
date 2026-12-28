@@ -1,163 +1,167 @@
 // Draws an editor pane and turns its input into acts.
 namespace graft.explorer.window
 
-priv const GUTTER: f32 = 44.0
-priv const TOP: f32 = 8.0
-priv const CODE: f32 = 14.0
+const GUTTER: f32 = 44.0
+const TOP: f32 = 8.0
+const CODE: f32 = 14.0
 
 @derive(Copy)
-priv enum Tongue { Query, Json, Plain }
+enum Tongue { Query, Json, Plain }
 
-priv fn token_color(kind: graft.explorer.TokenKind, text: str, tongue: Tongue, typed: bool) -> ui.Color {
+fn token_color(kind: graft.explorer.TokenKind, text: str, tongue: Tongue, typed: bool) -> ui.Color {
     match kind {
-        .Comment => grey(137),
+        .Comment => rgb(137, 131, 122),
         .Text => ui.Color.srgb(239, 214, 164, 1.0),
         .Number => ui.Color.srgb(255, 174, 128, 1.0),
-        .Variable => ui.Color.srgb(255, 147, 126, 1.0),
-        .Directive => ui.Color.srgb(193, 190, 235, 1.0),
-        .Mark | .Spread => grey(150),
+        .Variable => rgb(255, 147, 126),
+        .Directive => rgb(239, 214, 164),
+        .Mark | .Spread => rgb(150, 143, 133),
         .Word => match text {
             "query" | "mutation" | "subscription" | "fragment" | "on" | "type" | "input" | "enum" | "union" | "interface" | "scalar" | "schema" | "directive" | "implements" | "extend" | "true" | "false" | "null" => ui.Color.srgb(255, 90, 112, 1.0),
-            _ if typed && !(tongue is .Json) => ui.Color.srgb(193, 190, 235, 1.0),
-            _ => grey(237),
+            _ if typed && !(tongue is .Json) => rgb(239, 214, 164),
+            _ => bone(),
         },
     }
 }
 
-priv fn pane_style(mut v: ui.View<Msg>) -> ui.StyleId { v.style(ui.Style { bg: .Some(grey(12)), clip_children: true }) }
+fn pane_style(mut v: ui.View<Msg>) -> ui.StyleId { v.style(ui.Style { bg: .Some(pit()), clip_children: true }) }
 
 // Walks along one row and only counts what is new, so a long row costs one pass.
 @derive(Copy)
-priv struct Pen { priv at: u64, priv column: u64 = 0, priv left: f32, priv cell: f32 }
+struct Pen { at: u64, column: u64 = 0, left: f32, cell: f32 }
 
 // Moves to a byte offset and returns its x.
-priv fn Pen.move_to(mut p: Pen, text: str, at: u64) -> f32 {
+fn Pen.move_to(mut p: Pen, text: str, at: u64) -> f32 {
     if at > p.at { p.column += columns(text, p.at, at); p.at = at }
     p.left + p.column.to_f32() * p.cell
 }
 
 // Text that ends this far left of a pane cannot show, and the toolkit would
 // drop it. A long line has much of it.
-priv const AWAY: f32 = -40.0
+const AWAY: f32 = -40.0
 
 // Draws the commas between two tokens. `w` is the pane's width.
-priv fn commas(mut v: ui.View<Msg>, text: str, mut pen: Pen, at: u64, end: u64, w: f32, y: f32, f: ui.Font) {
+fn commas(mut v: ui.View<Msg>, text: str, mut pen: Pen, at: u64, end: u64, w: f32, y: f32, f: ui.Font) {
     let i = at
     while i < end {
         if text.byte(i) == ',' {
             let x = pen.move_to(text, i)
             if x >= w { return }
-            if x + 20.0 > AWAY { let _ = v.paint_text(",", ui.PaintText { at: ui.Rect { x, y, w: 20.0, h: graft.explorer.LINE }, color: grey(140), font: f }) }
+            if x + 20.0 > AWAY { let _ = v.paint_text(",", ui.PaintText { at: ui.Rect { x, y, w: 20.0, h: graft.explorer.LINE }, color: rgb(150, 143, 133), font: f }) }
         }
         i += 1
     }
 }
 
-priv fn code_pane(mut v: ui.View<Msg>, s: Stage, which: graft.explorer.Box, key: str, tongue: Tongue, w: f32, h: f32, hint: str) {
+fn code_pane(mut v: ui.View<Msg>, s: Stage, which: graft.explorer.Box, key: str, tongue: Tongue, wide: f32, h: f32, hint: str) {
     let p = s.desk.pane(which)
     let f = font(CODE)
     let cell = std.num.max(1.0, v.measure_text("0000000000", f) / 10.0)
     let line = graft.explorer.LINE
     let gutter = if which is .Query | .Reply | .Sdl { GUTTER } else { 14.0f32 }
-    let left = gutter - p.left * cell
+    // Code that scrolls sideways goes under the line numbers, so each has a place.
+    let edge = if gutter == GUTTER { GUTTER - 6.0 } else { 0.0f32 }
+    let left = gutter - edge - p.left * cell
+    let w = wide - edge
     let focused = s.focus == .Some(which)
-    v.stack(key, ui.Box { h: .Fixed(h), style: pane_style(mut v) }) { mut v =>
-        let first = (std.num.max(0.0, p.top - TOP) / line).to_u64()
-        let last = ((p.top + h) / line).to_u64() + 1
-        let chosen = p.selection()
-        let (caret_row, caret_column) = p.spot(p.caret)
-        if focused && !p.read_only && chosen.at == chosen.end {
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: TOP + caret_row.to_f32() * line - p.top, w, h: line }, fill: grey(18) })
-        }
-        // Only what shows is read: the visible rows, each up to the right edge.
-        // The selection goes under the text of each.
-        let typed: Option<bool> = .None
-        for row in first..std.num.min(last + 1, p.rows()) {
-            let graft.explorer.Span { at: start, end } = p.row(row)
-            let y = TOP + row.to_f32() * line - p.top
-            let pen = Pen { at: start, left, cell }
-            if chosen.at < chosen.end && chosen.at <= end && chosen.end > start {
-                let a = columns(p.text.str(), start, std.num.max(start, chosen.at))
-                let b = columns(p.text.str(), start, std.num.min(end, chosen.end)) + (if chosen.end > end { 1 } else { 0 })
-                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: left + a.to_f32() * cell, y, w: (b - a).to_f32() * cell, h: line }, fill: if focused { ui.Color.srgb(96, 20, 36, 1.0) } else { grey(44) } })
-            }
-            // Whether a name here would be a type, because of the token before it.
-            let after = typed ?? (!(tongue is .Json) && p.names_type(row))
-            typed = .None
-            // Commas are not tokens in GraphQL, so they are drawn on their own.
-            let bare = start
-            loop {
-                let .Some(t) = p.token(bare, end) else {
-                    commas(mut v, p.text.str(), mut pen, bare, end, w, y, f)
-                    typed = .Some(after)
-                    break
-                }
-                // Block strings cross lines, so a token may start on an earlier one.
-                let from = std.num.max(t.at, start)
-                let to = std.num.min(t.end, end)
-                commas(mut v, p.text.str(), mut pen, bare, from, w, y, f)
-                let color = token_color(t.kind, p.text.str()[t.at..t.end], tongue, after)
-                // A name before a colon is a key in JSON.
-                if tongue is .Json && t.kind is .Text && t.end < p.text.str().len() && p.text.str().byte(t.end) == ':' { color = grey(214) }
-                let x = pen.move_to(p.text.str(), from)
-                if x >= w { break }
-                let room = std.num.max(4000.0, w)
-                if x + room > AWAY { let _ = v.paint_text(p.text.str()[from..to], ui.PaintText { at: ui.Rect { x, y, w: room, h: line }, color, font: f }) }
-                after = t.kind is .Mark && (p.text.str().byte(t.at) == ':' || p.text.str().byte(t.at) == '[')
-                bare = to
-            }
-        }
-        if which is .Query {
-            for problem in s.desk.problems {
-                let .Some(span) = problem.span else { continue }
-                let (r, c) = p.spot(span.at)
-                let n = std.num.max(1, columns(p.text.str(), span.at, std.num.max(span.at, std.num.min(span.end, p.text.str().len()))))
-                let y = TOP + r.to_f32() * line - p.top + line - 3.0
-                // A dotted line, like the printed screen.
-                for i in 0..std.num.min(200, (n.to_f32() * cell / 4.0).to_u64()) {
-                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: left + c.to_f32() * cell + i.to_f32() * 4.0, y, w: 2.0, h: 2.0 }, fill: blood() })
-                }
-            }
-        }
-        if focused && !p.read_only {
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: left + caret_column.to_f32() * cell - 1.0, y: TOP + caret_row.to_f32() * line - p.top + 1.0, w: 2.0, h: line - 2.0 }, fill: blood() })
-        }
-        if gutter == GUTTER {
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: GUTTER - 6.0, h }, fill: grey(12) })
+    let first = (std.num.max(0.0, p.top - TOP) / line).to_u64()
+    let last = ((p.top + h) / line).to_u64() + 1
+    let (caret_row, caret_column) = p.spot(p.caret)
+    v.row(key, ui.Box { h: .Fixed(h), style: pane_style(mut v) }) { mut v =>
+        if edge > 0.0 { v.stack("lines", ui.Box { w: .Fixed(edge), h: .Fixed(h), style: pane_style(mut v) }) { mut v =>
             for r in first..std.num.min(last + 1, p.rows()) {
                 let n = "${r + 1}"
                 let bad = which is .Query && s.desk.problems.any({ x => x.line == r + 1 })
-                let _ = v.paint_text(n, ui.PaintText { at: ui.Rect { x: 32.0 - n.len().to_f32() * 6.6, y: TOP + r.to_f32() * line - p.top, w: 60.0, h: line }, color: if bad { blood() } else { grey(if focused && r == caret_row { 150 } else { 84 }) }, font: font(11.0) })
+                let _ = v.paint_text(n, ui.PaintText { at: ui.Rect { x: 32.0 - n.len().to_f32() * 6.6, y: TOP + r.to_f32() * line - p.top, w: 60.0, h: line }, color: if bad { amber() } else if focused && r == caret_row { ash() } else { rgb(87, 82, 76) }, font: font(11.0) })
             }
-        }
-        if p.text.str().is_empty() && !hint.is_empty() {
-            let _ = v.paint_text(hint, ui.PaintText { at: ui.Rect { x: gutter, y: TOP, w: 4000.0, h: line }, color: grey(112), font: f })
-        }
-        // A thumb for texts that are taller than the pane.
-        let tall = p.rows().to_f32() * line + 16.0
-        if tall > h {
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: w - 5.0, y: p.top / tall * h, w: 3.0, h: std.num.max(18.0, h / tall * h) }, fill: grey(58) })
+        } }
+        v.stack("code", ui.Box { w: .Fixed(w), h: .Fixed(h), style: pane_style(mut v) }) { mut v =>
+            let chosen = p.selection()
+            if focused && !p.read_only && chosen.at == chosen.end {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: TOP + caret_row.to_f32() * line - p.top, w, h: line }, fill: rgb(18, 17, 16) })
+            }
+            // Only what shows is read: the visible rows, each up to the right edge.
+            // The selection goes under the text of each.
+            let typed: Option<bool> = .None
+            for row in first..std.num.min(last + 1, p.rows()) {
+                let graft.explorer.Span { at: start, end } = p.row(row)
+                let y = TOP + row.to_f32() * line - p.top
+                let pen = Pen { at: start, left, cell }
+                if chosen.at < chosen.end && chosen.at <= end && chosen.end > start {
+                    let a = columns(p.text.str(), start, std.num.max(start, chosen.at))
+                    let b = columns(p.text.str(), start, std.num.min(end, chosen.end)) + (if chosen.end > end { 1 } else { 0 })
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: left + a.to_f32() * cell, y, w: (b - a).to_f32() * cell, h: line }, fill: if focused { rgb(92, 24, 36) } else { rgb(52, 48, 45) } })
+                }
+                // Whether a name here would be a type, because of the token before it.
+                let after = typed ?? (!(tongue is .Json) && p.names_type(row))
+                typed = .None
+                // Commas are not tokens in GraphQL, so they are drawn on their own.
+                let bare = start
+                loop {
+                    let .Some(t) = p.token(bare, end) else {
+                        commas(mut v, p.text.str(), mut pen, bare, end, w, y, f)
+                        typed = .Some(after)
+                        break
+                    }
+                    // Block strings cross lines, so a token may start on an earlier one.
+                    let from = std.num.max(t.at, start)
+                    let to = std.num.min(t.end, end)
+                    commas(mut v, p.text.str(), mut pen, bare, from, w, y, f)
+                    let color = token_color(t.kind, p.text.str()[t.at..t.end], tongue, after)
+                    // A name before a colon is a key in JSON.
+                    if tongue is .Json && t.kind is .Text && t.end < p.text.str().len() && p.text.str().byte(t.end) == ':' { color = bone() }
+                    let x = pen.move_to(p.text.str(), from)
+                    if x >= w { break }
+                    let room = std.num.max(4000.0, w)
+                    if x + room > AWAY { let _ = v.paint_text(p.text.str()[from..to], ui.PaintText { at: ui.Rect { x, y, w: room, h: line }, color, font: f }) }
+                    after = t.kind is .Mark && (p.text.str().byte(t.at) == ':' || p.text.str().byte(t.at) == '[')
+                    bare = to
+                }
+            }
+            if which is .Query {
+                for problem in s.desk.problems {
+                    let .Some(span) = problem.span else { continue }
+                    let (r, c) = p.spot(span.at)
+                    let n = std.num.max(1, columns(p.text.str(), span.at, std.num.max(span.at, std.num.min(span.end, p.text.str().len()))))
+                    let y = TOP + r.to_f32() * line - p.top + line - 3.0
+                    // A dotted line, like the printed screen.
+                    for i in 0..std.num.min(200, (n.to_f32() * cell / 4.0).to_u64()) {
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: left + c.to_f32() * cell + i.to_f32() * 4.0, y, w: 2.0, h: 2.0 }, fill: amber() })
+                    }
+                }
+            }
+            if focused && !p.read_only {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: left + caret_column.to_f32() * cell - 1.0, y: TOP + caret_row.to_f32() * line - p.top + 1.0, w: 2.0, h: line - 2.0 }, fill: blood() })
+            }
+            if p.text.str().is_empty() && !hint.is_empty() {
+                let _ = v.paint_text(hint, ui.PaintText { at: ui.Rect { x: gutter - edge, y: TOP, w: 4000.0, h: line }, color: bark(), font: f })
+            }
+            // A thumb for texts that are taller than the pane.
+            let tall = p.rows().to_f32() * line + 16.0
+            if tall > h {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: w - 5.0, y: p.top / tall * h, w: 3.0, h: std.num.max(18.0, h / tall * h) }, fill: rgb(58, 54, 51) })
+            }
         }
     }
     v.on_input { move ev => reply(p, which, ev, cell, gutter, s.held == .Some(which)) }
 }
 
-priv fn columns(s: str, from: u64, to: u64) -> u64 {
+fn columns(s: str, from: u64, to: u64) -> u64 {
     let n: u64 = 0
     for i in from..to { if s.byte(i) < 0x80 || s.byte(i) >= 0xc0 { n += 1 } }
     n
 }
 
-priv fn point(p: graft.explorer.Pane, x: f32, y: f32, cell: f32, gutter: f32) -> u64 {
+fn point(p: graft.explorer.Pane, x: f32, y: f32, cell: f32, gutter: f32) -> u64 {
     let row = std.num.max(0.0, (y - TOP + p.top) / graft.explorer.LINE).to_u64()
     let column = std.num.max(0.0, (x - gutter) / cell + p.left + 0.5).to_u64()
     if row >= p.rows() { return p.text.str().len() }
     p.offset(row, column)
 }
 
-priv fn does(act: graft.explorer.Act) -> ui.Reply<Msg> { .Send(.Do { act: act.clone() }) }
+fn does(act: graft.explorer.Act) -> ui.Reply<Msg> { .Send(.Do { act: act.clone() }) }
 
-priv fn reply(p: graft.explorer.Pane, pane: graft.explorer.Box, ev: ui.InputEvent, cell: f32, gutter: f32, held: bool) -> ui.Reply<Msg> {
+fn reply(p: graft.explorer.Pane, pane: graft.explorer.Box, ev: ui.InputEvent, cell: f32, gutter: f32, held: bool) -> ui.Reply<Msg> {
     let shift = ev.mods.shift
     match ev.kind {
         .Down { button, clicks } => {
@@ -178,7 +182,7 @@ priv fn reply(p: graft.explorer.Pane, pane: graft.explorer.Box, ev: ui.InputEven
     }
 }
 
-priv fn key_reply(pane: graft.explorer.Box, key: ui.KeyIn, mods: ui.Mods, read_only: bool) -> ui.Reply<Msg> {
+fn key_reply(pane: graft.explorer.Box, key: ui.KeyIn, mods: ui.Mods, read_only: bool) -> ui.Reply<Msg> {
     let word = mods.cmd || mods.ctrl
     let extend = mods.shift
     let stroke: Option<graft.explorer.Stroke> = match key {

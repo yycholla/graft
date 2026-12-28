@@ -1,0 +1,38 @@
+namespace graft.explorer
+
+priv layer Notes: graft.Resolver {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, graft.Fault>> {
+        match field {
+            "members" => { let .Ok(v) = try std.json.decode<std.json.Value>(r#"[{"name":"Ada"},{"name":"Lin"},{"name":"Bo"}]"#) else { return [] }; [.Ok(v)] },
+            "notes" => parents.map { _ => .Err(graft.fault(graft.FORBIDDEN, "No")) },
+            _ => graft.properties(field, parents),
+        }
+    }
+}
+
+test "the endpoint in this process tells which resolvers ran" {
+    let .Some(r) = Book.new(sample_schema()).registry else { assert false; return }
+    provide { std.sys.Host, graft.Unrestricted, Notes, Endpoint.Local("here", r) } {
+        let .Some(a) = Endpoint.send(Call { id: 3, query: "{ members { name notes { id } } }" }) else { assert false; return }
+        let .Some(calls) = a.calls else { assert false; return }
+        assert calls.map({ c => "${c.owner}.${c.field}" }) == ["Query.members", "Member.name", "Member.notes"] || calls.len() >= 2
+        assert calls[0].parents == 1 && calls[0].back == 3 && calls[0].failed == 0
+        for c in calls { if c.field == "notes" { assert c.parents == 3 && c.failed == 3 && c.back == 0 } }
+        let (made, asked) = call_counts(calls)
+        assert made == calls.len() && asked > made
+        // Every request starts from nothing.
+        let .Some(again) = Endpoint.send(Call { id: 4, query: "{ members { name } }" }) else { assert false; return }
+        assert (again.calls ?? []).len() < calls.len()
+        assert !Endpoint.has_token()
+    }
+}
+
+test "a trace in the answer is read, with the calls of a field together" {
+    let v = std.json.decode<std.json.Value>(r#"{"data":{},"extensions":{"tracing":{"version":1,"execution":{"resolvers":[
+        {"path":["a"],"parentType":"Query","fieldName":"a","startOffset":1000,"duration":5000},
+        {"path":["a",0,"b"],"parentType":"A","fieldName":"b","startOffset":7000,"duration":2000},
+        {"path":["a",1,"b"],"parentType":"A","fieldName":"b","startOffset":8000,"duration":9000}, 4]}}}}"#)?
+    let .Some(all) = trace_in(v) else { assert false; return }
+    assert all.len() == 2 && all[1].calls == 2 && all[1].started == 7 && all[1].micros == 10
+    assert trace_in(std.json.decode<std.json.Value>(r#"{"data":{},"extensions":{"tracing":7}}"#)?) is .None
+}

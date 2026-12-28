@@ -1,0 +1,14 @@
+namespace graft.explorer
+
+test "a cut text fits its room, and its mark takes two cells" {
+    assert shortened("orders", 6) == "orders"
+    assert shortened("orders", 5) == "ord…"
+    assert cells("ord…") == 5
+    assert shortened("save(…)", 7) == "save(…"
+    assert shortened("save(…)", 8) == "save(…)"
+    assert shortened("one\ntwo", 9) == "one…"
+    assert shortened("orders", 1) == ""
+    assert shortened("", 0) == ""
+    // The cut never lands inside a character.
+    assert shortened("größe", 4) == "gr…" && shortened("🌲🌲🌲🌲", 3) == "🌲…"
+}

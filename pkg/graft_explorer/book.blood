@@ -31,6 +31,9 @@ pub struct Book {
     /// Pages ask on every frame, so both are worked out once.
     priv used: Map<str, Vec<str>> = Map.new(),
     priv implementers: Map<str, Vec<str>> = Map.new(),
+    /// Which types lead to each type, and how far each is from an operation.
+    priv entrances: Map<str, Vec<str>> = Map.new(),
+    priv distances: Map<str, u64> = Map.new(),
 }
 
 pub fn Book.new(move schema: graft.Schema) -> Book {
@@ -55,6 +58,8 @@ pub fn Book.new(move schema: graft.Schema) -> Book {
     }
     book.used = uses_in(book)
     book.implementers = implementers_in(book.schema)
+    book.entrances = entrances_in(book)
+    book.distances = hops_in(book)
     if (try graft.Registry.build(from.clone())) is .Ok(registry) {
         book.sdl = registry.sdl()
         book.registry = .Some(registry)

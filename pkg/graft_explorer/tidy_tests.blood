@@ -1,0 +1,62 @@
+namespace graft.explorer
+
+test "tidy lays out a request and keeps its comments" {
+    let source = """
+# Books by shelf
+query Shelf($$s:Shelf=FICTION,$$ids:[ID!]! , $$o: In = {a:1,b:[1 2]}) @cached(ttl:60) { books(shelf:$$s filter:{year:{gt:1800},tags:["a" "b"]}){title # The title
+ id  first:author{...Name}
+# On its own
+... on Book @include(if:true){year} ... {id} } }
+fragment Name on Writer{name}
+"""
+    let want = """
+# Books by shelf
+query Shelf($$s: Shelf = FICTION, $$ids: [ID!]!, $$o: In = {a: 1, b: [1, 2]}) @cached(ttl: 60) {
+  books(shelf: $$s, filter: {year: {gt: 1800}, tags: ["a", "b"]}) {
+    title # The title
+    id
+    first: author {
+      ...Name
+    }
+    # On its own
+    ... on Book @include(if: true) {
+      year
+    }
+    ... {
+      id
+    }
+  }
+}
+
+fragment Name on Writer {
+  name
+}
+"""
+    let got = tidied(source) ?? "refused"
+    assert got.trim() == want.trim()
+    // Doing it again changes nothing.
+    assert tidied(got) == .Some(got)
+}
+
+test "tidy refuses what is not finished, and leaves odd text whole" {
+    assert tidied("{ a { b }") is .None && tidied("{ a ( b } )") is .None && tidied("}") is .None
+    assert tidied("") == .Some("")
+    assert tidied("{a}") == .Some("{\n  a\n}\n")
+    for odd in ["{ on on: on { on } }", "query { query mutation }", "{ a(x: \"\"\"\n  b # no\n\"\"\") }", "{ a(x: # why\n 1) }", "{ a(\n# why\nx: 1, y: {z: 2}) # end\n}\n# last", "{ é }", "{ ...on ...F ... @skip(if: $$a) { b } }"] {
+        let .Some(once) = tidied(odd) else { continue }
+        assert same_words(odd, once)
+        assert tidied(once) == .Some(once)
+    }
+    assert tidied("{ a } # one\n# two\n{ b }") is .Some(_)
+}
+
+test "a copied command never holds the token, and quotes everything" {
+    let call = Call { id: 1, query: "{ a(x: \"it's\") }", variables: "{\"n\": 1}", operation: .Some("A"), headers: [("X-Team", "a'b")] }
+    let text = curl("http://127.0.0.1:8080/graphql?a=1&b", call, true)
+    assert text.contains("curl 'http://127.0.0.1:8080/graphql?a=1&b' \\\n")
+    assert text.contains("\"Authorization: Bearer $$GRAFT_TOKEN\"") && text.contains("-H 'X-Team: a'\\''b'")
+    assert text.contains("it'\\''s") && text.contains(",\"operationName\":\"A\"}'")
+    assert !curl("http://a", call, false).contains("Authorization")
+    call.headers = [("authorization", "Basic x")]
+    assert !curl("http://a", call, true).contains("GRAFT_TOKEN")
+}

@@ -1,0 +1,130 @@
+// A response as a table: its first list, one row for each item, with nested
+// objects spread over the columns.
+namespace graft.explorer
+
+@derive(Eq)
+pub struct Cell {
+    pub text: str = "",
+    /// Set if the value is a number, which sorts and aligns as one.
+    pub number: Option<f64> = .None,
+    /// Null, or not there at all.
+    pub empty: bool = true,
+}
+
+pub struct Table {
+    /// Names joined by dots, such as `author.name`.
+    pub columns: Vec<str> = [],
+    /// Each row has a cell for each column.
+    pub rows: Vec<Vec<Cell>> = [],
+    /// Rows left out for want of room.
+    pub hidden: u64 = 0,
+}
+
+@derive(Copy, Eq)
+pub struct Sorting { pub column: u64, pub down: bool = false }
+
+priv const MAX_TABLE_ROWS: u64 = 5000
+priv const MAX_COLUMNS: u64 = 60
+
+// The way to the first list in reading order, or `.None`.
+priv fn first_list(v: std.json.Value, mut way: Vec<u64>) -> bool {
+    match v {
+        .List { .. } => true,
+        .Object { values, .. } => {
+            for i in 0..values.len() {
+                way.push(i)
+                if first_list(values[i], mut way) { return true }
+                let _ = way.pop() catch { std.NotFound {} => 0 }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+pub fn table_of(data: std.json.Value) -> Table {
+    let out = Table {}
+    if data is .Null { return out }
+    let known: Map<str, u64> = Map.new()
+    let way: Vec<u64> = []
+    if first_list(data, mut way) { fill(data, way, 0, mut out, mut known) }
+    else { add_row(data, mut out, mut known) }
+    // Later rows may have brought columns that earlier ones lack.
+    for row in mut out.rows { while row.len() < out.columns.len() { row.push(Cell {}) } }
+    out
+}
+
+priv fn fill(v: std.json.Value, way: Vec<u64>, at: u64, mut out: Table, mut known: Map<str, u64>) {
+    match v {
+        .Object { values, .. } => if at < way.len() { fill(values[way[at]], way, at + 1, mut out, mut known) },
+        .List { items } => for i in 0..items.len() {
+            if out.rows.len() == MAX_TABLE_ROWS { out.hidden = items.len() - i; return }
+            add_row(items[i], mut out, mut known)
+        },
+        _ => {},
+    }
+}
+
+priv fn add_row(v: std.json.Value, mut out: Table, mut known: Map<str, u64>) {
+    let row: Vec<Cell> = []
+    spread(v, "", mut row, mut out.columns, mut known)
+    out.rows.push(row)
+}
+
+priv fn spread(v: std.json.Value, path: str, mut row: Vec<Cell>, mut columns: Vec<str>, mut known: Map<str, u64>) {
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { spread(values[i], joined(path, keys[i]), mut row, mut columns, mut known) }
+        return
+    }
+    let name = if path.is_empty() { "value" } else { path.clone() }
+    let at = known.lookup(name) ?? columns.len()
+    if at == columns.len() {
+        if at == MAX_COLUMNS { return }
+        known.insert(name.clone(), at)
+        columns.push(name)
+    }
+    while row.len() <= at { row.push(Cell {}) }
+    row[at] = cell_of(v, path)
+}
+
+priv fn cell_of(v: std.json.Value, path: str) -> Cell {
+    match v {
+        .Null => Cell { text: "null" },
+        .Str { value } => Cell { text: value.clone(), empty: false },
+        .List { items } => {
+            let (_, word) = parted(path)
+            let n = items.len()
+            if n == 1 && word.ends_with("s") { word = word[0..word.len() - 1].clone() }
+            Cell { text: "$n $word", number: .Some(n.to_f64()), empty: false }
+        },
+        _ => {
+            let text = std.json.encode(v)
+            let number: Option<f64> = if v is .Bool { .. } { .None } else { (try std.num.parse_f64(text)).ok() }
+            Cell { text, number, empty: false }
+        },
+    }
+}
+
+/// The rows to show, in order. Empty cells come last whichever way the rest goes.
+pub fn Table.shown(t: Table, sorting: Option<Sorting>, filter: str) -> Vec<u64> {
+    let small = std.text.ascii_lower_str(filter.trim())
+    let out: Vec<u64> = []
+    for i in 0..t.rows.len() {
+        if small.is_empty() || t.rows[i].any({ c => std.text.ascii_lower_str(c.text).contains(small) }) { out.push(i) }
+    }
+    let .Some(s) = sorting else { return out }
+    if s.column >= t.columns.len() { return out }
+    out.sort_by { a, b =>
+        let x = t.rows[a][s.column]
+        let y = t.rows[b][s.column]
+        if x.empty || y.empty { return if x.empty == y.empty { a.cmp(b) } else if x.empty { .Greater } else { .Less } }
+        let order = if x.number is .Some(n) && y.number is .Some(m) { if n < m { std.Ordering.Less } else if n > m { std.Ordering.Greater } else { std.Ordering.Equal } }
+            else { std.text.ascii_lower_str(x.text).cmp(std.text.ascii_lower_str(y.text)) }
+        match order {
+            .Equal => a.cmp(b),
+            .Less => if s.down { .Greater } else { .Less },
+            .Greater => if s.down { .Less } else { .Greater },
+        }
+    }
+    out
+}

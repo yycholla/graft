@@ -1,0 +1,136 @@
+// The request: its tabs, its text, what is wrong with it, and its variables.
+namespace graft.explorer.window
+
+fn request(mut v: ui.View<Msg>, s: Stage, f: Frame, now: u64) {
+    v.col("request", ui.Box { w: .Fixed(f.middle), h: .Fill }) { mut v =>
+        sheaf(mut v, s, f.middle)
+        bar(mut v, "tools", TOOLS) { mut v =>
+            word(mut v, "tidy", "Tidy", quiet(), act(.Tidy))
+            if s.desk.has_address() { word(mut v, "curl", if f.middle < 380.0 { "cURL" } else { "Copy as cURL" }, quiet(), act(.CopyCommand)) }
+            word(mut v, "save", "Save", quiet(), act(.Save))
+            v.space()
+            word(mut v, "undo", "Undo", quiet(), act(.Undo))
+            word(mut v, "redo", "Redo", quiet(), act(.Redo))
+        }
+        v.stack("editor", ui.Box { h: .Fixed(f.query) }) { mut v =>
+            code_pane(mut v, s, .Query, "query", .Query, f.middle, f.query, "Tick a field, or write a query")
+            if s.desk.offering && s.focus == .Some(graft.explorer.Box.Query) { offers(mut v, s, f) }
+        }
+        for i in 0..f.problems { problem(mut v, s, i, f.middle, now) }
+        splitter(mut v, "lower_split", .Lower)
+        bar(mut v, "lower", BAR) { mut v =>
+            tab(mut v, s.kit, "Variables", s.desk.lower is .Variables, act(.Lower { pane: .Variables }))
+            tab(mut v, s.kit, "Headers", s.desk.lower is .Headers, act(.Lower { pane: .Headers }))
+        }
+        if s.desk.lower is .Headers { code_pane(mut v, s, .Headers, "headers", .Plain, f.middle, f.lower, "Name: value, one on each line") }
+        else { code_pane(mut v, s, .Variables, "variables", .Json, f.middle, f.lower, "{}") }
+    }
+}
+
+// Request tabs. When they do not all fit, the row starts further on, so that
+// the one in front always shows.
+priv fn sheaf(mut v: ui.View<Msg>, s: Stage, w: f32) {
+    let titles = s.desk.titles()
+    let cell = cell_of(mut v, SIZE)
+    let widths: Vec<f32> = []
+    for t in titles { widths.push(std.num.min(cells(t), 18.0) * cell + (if titles.len() > 1 { 42.0 } else { 22.0 })) }
+    let room = w - 60.0 - widths[s.desk.at]
+    let from = s.desk.at
+    while from > 0 && room >= widths[from - 1] { from -= 1; room -= widths[from] }
+    bar(mut v, "sheaf", BAR) { mut v =>
+        if from > 0 { word(mut v, "less", "…", quiet(), act(.Turn { at: from - 1 })) }
+        let used: f32 = 0.0
+        let end = from
+        for i in from..titles.len() {
+            if i > s.desk.at && used + widths[i] > w - 60.0 { break }
+            used += widths[i]
+            end = i + 1
+            let on = i == s.desk.at
+            v.stack_at("tab", i, ui.Box { w: .Fixed(widths[i]), h: .Fill }) { mut v =>
+                v.row("in", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 8.0, right: 4.0, top: 0.0, bottom: 4.0 } }) { mut v =>
+                    v.row("name", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                        v.text("t", shortened(titles[i], 18), v.style(ui.Style { font: font(SIZE), color: .Some(if on { bone() } else { ash() }), hover_color: .Some(bone()), inherit_hover: true }))
+                    }
+                    v.on_click(act(.Turn { at: i }))
+                    if titles.len() > 1 {
+                        v.row("shut", ui.Box { w: .Fixed(20.0), h: .Fixed(22.0), align: .Center, justify: .Center }) { mut v =>
+                            v.text("t", "×", v.style(ui.Style { font: font(SIZE), color: .Some(bark()), hover_color: .Some(bone()), inherit_hover: true }))
+                        }
+                        v.on_click(act(.Close { at: i }))
+                    }
+                }
+                if on { at(mut v, "u", 0.0, 38.0) { mut v => v.rect("r", ui.Box { w: .Fixed(widths[i]), h: .Fixed(2.0), style: v.style(ui.Style { bg: .Some(blood()) }) }) } }
+            }
+        }
+        if end < titles.len() { word(mut v, "more", "…", quiet(), act(.Turn { at: end })) }
+        word(mut v, "new", "+", quiet(), act(.Open))
+    }
+}
+
+@inline
+fn problem_row(mut v: ui.View<Msg>, key: str, awake: bool, body: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { h: .Fixed(STRIP), align: .Center, gap: 10.0, pad: ui.Insets { left: 14.0, right: 6.0, top: 0.0, bottom: 0.0 }, style: v.style(ui.Style { bg: .Some(rgb(28, 19, 10)), hover_bg: .Some(rgb(39, 26, 13)) }) }) { mut v =>
+        eyes(mut v, "eyes", awake)
+        body(mut v)
+    }
+}
+
+priv fn problem(mut v: ui.View<Msg>, s: Stage, i: u64, w: f32, now: u64) {
+    let p = s.desk.problems[i].clone()
+    let cell = cell_of(mut v, SIZE)
+    let fix = if p.repair is .Some(text) { "Change to $text" } else if i == 2 && s.desk.problems.len() > 3 { "${s.desk.problems.len() - 3} more" } else { "" }
+    problem_row(mut v, "problem$i", wide_awake(s, now)) { mut v =>
+        v.row("what", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+            clipped(mut v, "t", p.message, SIZE, bone(), w - 60.0 - (if fix.is_empty() { 0.0 } else { cells(fix) * cell + 24.0 }))
+        }
+        v.on_click(act(.Visit { at: i }))
+        if p.repair is .Some(_) { word(mut v, "fix", fix, Tone { color: amber() }, act(.Repair { at: i })) }
+        else if !fix.is_empty() { say(mut v, "more", fix, SIZE, bark()); gap(mut v, "g", 8.0) }
+    }
+}
+
+// A border that can be dragged. It says where it went, not how far.
+fn splitter(mut v: ui.View<Msg>, key: str, edge: graft.explorer.Edge) {
+    let flat = edge is .Lower
+    let style = v.style(ui.Style { hover_bg: .Some(rgb(56, 16, 24)) })
+    let long = v.style(ui.Style { bg: .Some(line_ink()) })
+    if flat {
+        v.col(key, ui.Box { h: .Fixed(SPLIT), pad: ui.Insets.xy(0.0, 3.0), style }) { mut v => v.rect("r", ui.Box { h: .Fixed(1.0), style: long }) }
+    } else {
+        v.row(key, ui.Box { w: .Fixed(SPLIT), h: .Fill, pad: ui.Insets.xy(3.0, 0.0), style }) { mut v => v.rect("r", ui.Box { w: .Fixed(1.0), h: .Fill, style: long }) }
+    }
+    v.on_drag { ev => match ev.kind {
+        .Start => .Some(.Grab { edge }),
+        .Move => .Some(.Drag { edge, by: if flat { ev.dy } else { ev.dx } }),
+        _ => .None,
+    } }
+}
+
+fn offers(mut v: ui.View<Msg>, s: Stage, f: Frame) {
+    let all = s.desk.sight.offers
+    let cell = std.num.max(1.0, v.measure_text("0000000000", font(CODE)) / 10.0)
+    let (row, column) = s.desk.query.spot(s.desk.sight.word.at)
+    let shown = std.num.min(8, all.len())
+    let height = shown.to_f32() * 24.0 + 2.0
+    let width = std.num.min(340.0, f.middle - 20.0)
+    let left = std.num.clamp(GUTTER + (column.to_f32() - s.desk.query.left) * cell - 9.0, 4.0, std.num.max(4.0, f.middle - width - 8.0))
+    let top = TOP + (row + 1).to_f32() * graft.explorer.LINE - s.desk.query.top + 2.0
+    if top + height > f.query { top = std.num.max(0.0, top - height - graft.explorer.LINE - 4.0) }
+    let first = if s.desk.offer >= shown { s.desk.offer + 1 - shown } else { 0 }
+    let layer = ui.Style { overlay: true, blocks_input: false }
+    v.row("offers", ui.Box { w: .Hug, h: .Fixed(top + height), pad: ui.Insets { left, right: 0.0, top, bottom: 0.0 }, style: v.style(layer) }) { mut v =>
+        v.col("list", ui.Box { w: .Fixed(width), h: .Fixed(height), pad: ui.Insets.all(1.0), style: v.style(ui.Style { overlay: true, bg: .Some(lift()), border: .Some(frame_ink()), border_w: 1.0 }) }) { mut v =>
+            for i in first..std.num.min(all.len(), first + shown) {
+                let o = all[i].clone()
+                let on = i == s.desk.offer
+                v.row_ix(i, ui.Box { h: .Fixed(24.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { overlay: true, bg: .Some(if on { rgb(52, 48, 45) } else { lift() }), hover_bg: .Some(rgb(52, 48, 45)) }) }) { mut v =>
+                    v.text("label", o.label, v.style(ui.Style { font: font(13.5), color: .Some(if o.deprecated { bark() } else if on { bone() } else { rgb(217, 211, 200) }), ..layer }))
+                    v.space()
+                    v.text("detail", o.detail, v.style(ui.Style { font: font(12.0), color: .Some(bark()), ..layer }))
+                }
+                v.on_click(act(.Accept { at: i }))
+            }
+        }
+    }
+}
+

@@ -48,3 +48,68 @@ priv fn sample_schema() -> graft.Schema {
         ] }],
     }
 }
+
+priv fn low(name: str) -> str {
+    let head = name[0..1].clone()
+    let rest = name[1..name.len()].clone()
+    "${std.text.ascii_lower_str(head)}$rest"
+}
+priv fn many(name: str) -> str {
+    let l = low(name)
+    if l.ends_with("y") { "${l[0..l.len() - 1]}ies" } else if l.ends_with("s") || l.ends_with("x") || l.ends_with("h") { "${l}es" } else { "${l}s" }
+}
+priv fn plain(name: str, ty: graft.TypeRef) -> graft.Field { graft.Field { name: name.clone(), ty: ty.clone() } }
+priv fn cursor() -> Vec<graft.Input> { [graft.Input { name: "first", ty: maybe("Int"), fallback: .Some(std.json.Value.from_i64(10)) }, graft.Input { name: "after", ty: maybe("String") }] }
+
+// The size and shape of a real shop's schema: 24 families of names, pages of
+// lists, and one type with 56 fields.
+priv fn large_schema() -> graft.Schema {
+    let families: Vec<(str, str)> = [
+        ("Order", "Line Payment Refund Note Tax Discount Shipment Event Risk"), ("Product", "Variant Option Media Review Price Tag Bundle"), ("Customer", "Address Group Note Consent Session Credit"), ("Stall", "Staff Hours Location Licence Banner"),
+        ("Shipment", "Parcel Label Carrier Rate"), ("Market", "Night Zone Permit Sponsor"), ("Inventory", "Item Level Transfer Count"), ("Payment", "Method Attempt Dispute Payout"), ("Collection", "Rule Image Schedule"), ("Campaign", "Audience Message Click Budget"),
+        ("Gift", "Card Wrap Message"), ("Invoice", "Line Reminder Credit"), ("Supplier", "Contact Contract Delivery"), ("Subscriber", "Plan Cycle Pause"), ("Return", "Line Reason Label"), ("Ticket", "Message Agent Macro"), ("Article", "Comment Author Section"),
+        ("Menu", "Entry Translation"), ("Report", "Chart Export"), ("Webhook", "Attempt Secret"), ("Employee", "Role Shift Badge"), ("Lantern", "Bulb Flicker Keeper"),
+    ]
+    let words: Vec<str> = ["name", "title", "note", "reference", "handle", "colour", "locale", "summary"]
+    let names: Vec<str> = []
+    for (n, _) in families { names.push(n.clone()) }
+    let out = graft.Schema { objects: [], mutation: .Some("Mutation"), scalars: [graft.ScalarCodec.string("DateTime"), graft.ScalarCodec.string("Money")] }
+    let query: Vec<graft.Field> = []
+    let mutation: Vec<graft.Field> = []
+    let rest: Vec<graft.ObjectType> = [graft.ObjectType { name: "PageInfo", fields: [plain("hasNextPage", need("Boolean")), plain("endCursor", maybe("String"))] }]
+    for i in 0..families.len() {
+        let (n, kids) = families[i]
+        query.push(graft.Field { name: low(n), ty: maybe(n), args: [graft.Input { name: "id", ty: need("ID") }] })
+        let args = cursor()
+        args.push(graft.Input { name: "status", ty: maybe("${n}Status") })
+        query.push(graft.Field { name: many(n), ty: need("${n}Connection"), args })
+        mutation.push(graft.Field { name: "${low(n)}Save", ty: need("${n}SavePayload"), args: [graft.Input { name: "id", ty: maybe("ID") }, graft.Input { name: "input", ty: need("${n}Input") }] })
+        let fields: Vec<graft.Field> = [plain("id", need("ID"))]
+        for w in words { fields.push(plain(w, maybe("String"))) }
+        if n == "Order" {
+            for k in 0..36 { fields.push(plain("total$k", maybe("Money"))) }
+            fields.push(graft.Field { name: "gateway", ty: maybe("String"), deprecated: .Some("Use payments") })
+            fields.push(plain("customer", maybe("Customer")))
+        }
+        fields.push(plain("createdAt", need("DateTime")))
+        fields.push(plain("status", need("${n}Status")))
+        for k in kids.split(" ") {
+            fields.push(plain(many(k), need("$n$k").list(true)))
+            rest.push(graft.ObjectType { name: "$n$k", fields: [plain("id", need("ID")), plain("note", maybe("String")), plain("quantity", maybe("Int")), plain(low(n), need(n))] })
+        }
+        let near = names[(i + 5) % names.len()].clone()
+        fields.push(graft.Field { name: "near${many(near)}", ty: need("${near}Connection"), args: cursor() })
+        rest.push(graft.ObjectType { name: n.clone(), fields })
+        rest.push(graft.ObjectType { name: "${n}Connection", fields: [plain("edges", need("${n}Edge").list(true)), plain("pageInfo", need("PageInfo")), plain("totalCount", need("Int"))] })
+        rest.push(graft.ObjectType { name: "${n}Edge", fields: [plain("node", need(n)), plain("cursor", need("String"))] })
+        rest.push(graft.ObjectType { name: "${n}SavePayload", fields: [plain(low(n), maybe(n)), plain("problem", maybe("String"))] })
+        out.enums.push(graft.EnumType { name: "${n}Status", values: ["OPEN", "HELD", "DONE"] })
+        out.inputs.push(graft.InputObject { name: "${n}Input", fields: [graft.Input { name: "name", ty: need("String") }, graft.Input { name: "note", ty: maybe("String") }, graft.Input { name: "status", ty: maybe("${n}Status"), fallback: .Some(.Str { value: "OPEN" }) }] })
+    }
+    query.push(graft.Field { name: "search", ty: need("SearchHit").list(true), args: [graft.Input { name: "text", ty: need("String") }] })
+    out.unions.push(graft.UnionType { name: "SearchHit", members: names.slice(0, 8) })
+    out.objects.push(graft.ObjectType { name: "Query", fields: query })
+    out.objects.push(graft.ObjectType { name: "Mutation", fields: mutation })
+    for t in rest { out.objects.push(t.clone()) }
+    out
+}

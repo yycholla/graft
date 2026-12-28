@@ -5,63 +5,105 @@ pub struct Options {
     pub title: str = "Graft explorer",
     pub width: f32 = 1440.0,
     pub height: f32 = 900.0,
-    /// The folder that holds `openmono-kinky-400.ttf`. Without the font, text
-    /// uses the system's monospaced face.
+    /// The folder that holds `openmono-kinky-400.ttf` and `anton.ttf`. Without
+    /// them, text uses the system's faces.
     pub fonts: str = "",
     /// Draw into this PNG file and stop, with no window on screen.
     pub picture: Option<str> = .None,
+    /// The folder that remembers requests between windows. Blank keeps nothing.
+    pub keep: str = "",
     /// Done in order once the schema is in.
     pub script: Vec<graft.explorer.Act> = [],
 }
 
-// Tells the desk how large its panes are, and grows the trees to match.
-priv fn fit(mut s: Stage, size: ui.Size, now: u64, still: bool) {
+// Tells the desk how large its panes are, and makes the pictures to match.
+priv fn fit(mut s: Stage, mut window: ui.Window, size: ui.Size, now: u64, still: bool) needs { ui.WindowHost } {
+    s.now = now
     let f = frame(s.desk, size)
     let cell = 8.4f32
     s.desk.fit(.Query, (f.middle - GUTTER - 10.0) / cell, f.query)
     s.desk.fit(.Variables, (f.middle - 24.0) / cell, f.lower)
     s.desk.fit(.Headers, (f.middle - 24.0) / cell, f.lower)
     s.desk.fit(.Reply, (f.right - GUTTER - 10.0) / cell, f.reply)
-    s.desk.fit(.Sdl, (f.left - GUTTER - 10.0) / cell, f.body - BAR - 2.0)
-    if s.desk.mode is .Overview && s.desk.book is .Some(b) {
-        let w = std.f32.floor(f.left)
-        let h = std.f32.floor(f.body - BAR - 2.0)
-        let key = "${s.desk.keyword} ${s.desk.perch} $w $h ${s.desk.query.text}"
-        if key != s.crown.key {
-            let reach = std.num.max(40.0, std.num.min(w * 0.3, w / 2.0 - 230.0))
-            let grove = graft.explorer.schema_grove(b, s.desk.draft(), s.desk.keyword, s.desk.perch, w, h, reach)
-            if turn(mut s.crown, key, grove, w, h, now, still) { s.hover = .None }
+    s.desk.fit(.Sdl, (f.left - GUTTER - 10.0) / cell, f.body - BAR)
+    if s.desk.mode is .Forest { fit_forest(mut s, f, if still { 0 } else { now }) }
+    if scene_of(s.desk) is .Wild { fit_wild(mut s, f) }
+    if s.desk.book is .Some(b) && s.desk.left is .Docs && f.left > 0.0 {
+        let topic = topic_of(s.desk, b)
+        let key = "$topic ${b.names.len()}"
+        if key != s.roads_key {
+            let (owner, name) = graft.explorer.parted(topic)
+            s.roads = if owner.is_empty() { b.ways(topic, "", 5) } else { b.ways(owner, name, 5) }
+            s.roads_key = key
         }
     }
-    if s.desk.mode is .Workbench && s.desk.reply_tab is .Tree && s.desk.answer is .Some(a) {
-        let w = std.f32.floor(f.right)
-        let h = std.f32.floor(f.reply)
-        let key = "${a.id} $w $h"
-        if key != s.answer.key {
-            let reach = std.num.max(40.0, std.num.min(w * 0.26, w / 2.0 - 150.0))
-            let _ = turn(mut s.answer, key, graft.explorer.response_grove(s.desk.data, w, h, reach), w, h, now, still)
-        }
+    if !(s.desk.mode is .Workbench) { return }
+    match s.desk.reply_tab {
+        .Table => fit_table(mut s, f),
+        .Trace => fit_trace(mut s, mut window, f),
+        .Tree => if s.desk.answer is .Some(a) {
+            let w = std.f32.floor(f.right)
+            let h = std.f32.floor(f.reply)
+            let key = "${a.id} ${s.desk.at} $w $h"
+            if key != s.answer.key {
+                let reach = std.num.max(40.0, std.num.min(w * 0.26, w / 2.0 - 150.0))
+                let _ = turn(mut s.answer, key, graft.explorer.response_grove(s.desk.data, w, h, reach), w, h, now, still || s.desk.still)
+            }
+        },
+        .Json => {},
     }
 }
 
+priv fn fit_wild(mut s: Stage, f: Frame) {
+    let (w, h) = if s.desk.mode is .Forest { (f.stage, f.body) } else { (f.right, f.body - BAR) }
+    // Something watches from the trees for each thing that is wrong.
+    let key = "${std.f32.floor(w)} ${std.f32.floor(h)} ${s.desk.problems.len()}"
+    if key == s.wild_key { return }
+    s.wild = .Some(graft.explorer.wilds(w.to_u64(), h.to_u64(), std.num.min(6, s.desk.problems.len() + 1)))
+    s.wild_key = key
+    s.board.stale = true
+}
+
+// Everything that is drawn dot by dot.
+priv fn ink(mut s: Stage, mut window: ui.Window, now: u64) needs { ui.WindowHost } {
+    if s.desk.mode is .Workbench { print(mut s.answer, mut window, now) }
+    print_board(mut s, mut window, now)
+}
+
 // The query's pane, by its place in `draw`.
-priv fn editor() -> ui.Id { ui.key("root").child("body").child("request").child("editor").child("query") }
+priv fn editor() -> ui.Id { ui.key("root").child("main").child("body").child("request").child("editor").child("query") }
 
 // Applies one message, and the effects that it asks for.
-priv fn handle(mut s: Stage, window: ui.Window, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { graft.explorer.Endpoint, ui.WindowHost } {
+priv fn handle(mut s: Stage, window: ui.Window, msg: Msg, size: ui.Size, mut cmds: ui.Cmds<Msg>) needs { graft.explorer.Endpoint, ui.WindowHost, std.sys.Fs } {
     match msg {
         .Do { act } => {
             if act is .Place { pane, .. } { s.held = .Some(pane); s.focus = .Some(pane) }
-            s.desk.update(act.clone())
-            // These leave the caret where the person will want to type next.
-            if act is .Accept { .. } | .Repair { .. } | .Visit { .. } | .Restore { .. } { cmds.focus(editor()) }
+            does_(mut s, act)
+            // Everything that should last goes through the desk.
+            if !s.memory.is_empty() && !s.keeping { s.keeping = true; cmds.after(std.time.millis(1000), .Keep) }
         },
         .Focus { pane } => {
             s.focus = pane
             if pane is .None { s.held = .None }
         },
         .Release => { s.held = .None },
-        .Hover { at, tree } => { s.hover = at; s.hover_tree = tree },
+        .Over { path } => { s.hover = path.clone() },
+        .Point { x, y, over } => { s.board.pointer = .Some((x, y)); s.hover = over.clone() },
+        .Away => { s.board.pointer = .None; s.hover = "" },
+        .Open { menu } => { s.menu = .Some(menu.clone()) },
+        .Shut => { s.menu = .None },
+        .Picked { act } => { s.menu = .None; does_(mut s, act) },
+        .Grab { edge } => {
+            let f = frame(s.desk, size)
+            s.grabbed = match edge { .Left => f.left, .Right => if s.desk.mode is .Forest { f.middle } else { f.right }, .Lower => f.lower }
+        },
+        .Drag { edge, by } => {
+            let (low, high): (f32, f32) = match edge { .Left => (270.0, 520.0), .Right => (320.0, 820.0), .Lower => (70.0, 460.0) }
+            let to = if edge is .Left { s.grabbed + by } else { s.grabbed - by }
+            does_(mut s, .Size { edge, to: std.num.clamp(to, low, high) })
+            if !s.memory.is_empty() && !s.keeping { s.keeping = true; cmds.after(std.time.millis(1000), .Keep) }
+        },
+        .Slide { dx, dy } => { s.slide.x += dx; s.slide.y += dy },
         .Poll => {
             s.polling = false
             loop {
@@ -69,13 +111,54 @@ priv fn handle(mut s: Stage, window: ui.Window, msg: Msg, mut cmds: ui.Cmds<Msg>
                 s.desk.update(.Ready { answer })
             }
         },
-        .Grow => { s.growing = false },
+        .Tick => {},
+        .Keep => { s.keeping = false; keep(mut s) },
     }
     settle(mut s, window)
     if s.desk.waiting() && !s.polling {
         s.polling = true
         cmds.after(std.time.millis(25), .Poll)
     }
+}
+
+priv fn does_(mut s: Stage, act: graft.explorer.Act) {
+    let seeking = s.desk.seeking is .Some(_)
+    s.desk.update(act.clone())
+    // These leave the caret where the person will want to type next.
+    if act is .Accept { .. } | .Repair { .. } | .Visit { .. } | .Restore { .. } | .Open | .Turn { .. } | .Close { .. } | .Load { .. } | .Tidy { s.want = .Some(editor()) }
+    if s.desk.seeking is .Some(_) { if !seeking { s.want = .Some(seeker()) } } else if seeking { s.want = .Some(editor()) }
+}
+
+priv fn keep(mut s: Stage) needs { std.sys.Fs } {
+    if s.memory.is_empty() { return }
+    let text = s.desk.remembered()
+    if text == s.kept { return }
+    let folder = std.path.parent(s.memory) catch { NotFound {} => return }
+    try { std.sys.Fs.make_dir_all(folder)?; std.sys.write_text(s.memory, text)? } catch { std.sys.IoError { .. } => {
+        s.desk.note = "Could not write ${s.memory}, so this window will not be remembered"
+        s.memory = ""
+        return
+    } }
+    s.kept = text
+}
+
+// Takes back what the last window left. A file that makes no sense is moved
+// aside, because the next write would replace it.
+priv fn recall(mut s: Stage, path: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    s.memory = path.clone()
+    let there = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => true }
+    if !there { return }
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => { s.desk.note = "Could not read $path, so this window will not be remembered"; s.memory = ""; return },
+    }
+    if (try std.text.from_utf8(bytes)) is .Ok(text) { if s.desk.recollect(text) { s.kept = text; return } }
+    std.sys.Fs.rename(path, "$path.bad") catch { std.sys.IoError { .. } => {
+        s.desk.note = "What the last window kept in $path makes no sense, so this window will not be remembered"
+        s.memory = ""
+        return
+    } }
+    s.desk.note = "What the last window kept makes no sense. It is now in $path.bad"
 }
 
 priv fn settle(mut s: Stage, window: ui.Window) needs { graft.explorer.Endpoint, ui.WindowHost } {
@@ -96,14 +179,17 @@ priv fn soon(mut w: ui.Scene<Msg>, ms: u64, move msg: Msg) {
 
 /// Opens the explorer on whatever `Endpoint` is provided, and returns when its
 /// window closes. False means that no window could open.
-pub fn run(options: Options) -> bool needs { graft.explorer.Endpoint, ui.WindowHost, std.sys.Clock } {
+pub fn run(options: Options) -> bool needs { graft.explorer.Endpoint, ui.WindowHost, std.sys.Clock, std.sys.Fs } {
     let small = ui.SurfaceMode.Standard { min_w_pt: 980.0, min_h_pt: 560.0 }
     let mode = if options.picture is .Some(_) { ui.SurfaceMode.Headless { scale: .Scale1x } } else { small }
     let window = ui.Window.open(options.width, options.height, options.title, .Dark, mode)
     if !window.is_open() { return false }
     // Without a font of its own, this face draws as the system's.
     let _ = window.font(ui.FACE_USER, "${options.fonts}/openmono-kinky-400.ttf", 0)
-    let s = Stage { desk: graft.explorer.Desk.new(graft.explorer.Endpoint.label()), focus: .Some(.Query) }
+    let _ = window.font(FACE_ANTON, "${options.fonts}/anton.ttf", 0)
+    let label = graft.explorer.Endpoint.label()
+    let s = Stage { desk: graft.explorer.Desk.new(label), focus: .Some(.Query), want: .Some(editor()) }
+    s.desk.token = graft.explorer.Endpoint.has_token()
     s.kit = kit(mut window)
     let w = ui.Scene.open<Msg>(8192, options.width, options.height)
     if options.picture is .Some(path) {
@@ -111,36 +197,38 @@ pub fn run(options: Options) -> bool needs { graft.explorer.Endpoint, ui.WindowH
         window.close()
         return ok
     }
+    if !options.keep.is_empty() { recall(mut s, "${options.keep}/${kept_as(label)}.json") }
     s.polling = true
     settle(mut s, window)
     let (drv, pump) = ui.engine.RunDriver.begin(mut window, mut w, 16)
     let first = true
-    let greeted = false
     let script = options.script.clone()
     loop {
         match move pump {
             .Done => break,
             .Draw => {
                 let now = std.sys.Clock.now()
-                fit(mut s, w.vp(), now, false)
-                print(mut s.crown, mut window, now)
-                print(mut s.answer, mut window, now)
-                let grow = (s.crown.moving || s.answer.moving) && !s.growing
-                if grow { s.growing = true; soon(mut w, 16, .Grow) }
+                fit(mut s, mut window, w.vp(), now, false)
+                ink(mut s, mut window, now)
+                if restless(s, now) is .Some(ms) {
+                    let next = now + ms * 1000000
+                    // A timer that is out already will do, unless it is too late.
+                    if s.due <= now + 1000000 || s.due > next + 1000000 { s.due = next; soon(mut w, ms, .Tick) }
+                }
                 if first { first = false; soon(mut w, 10, .Poll) }
+                if s.want is .Some(_) { soon(mut w, 10, .Tick) }
                 draw(s, mut w.draft)
                 let (next, step) = ui.engine.RunDriver.after_draw(move drv, mut window, mut w, 16)
                 drv = move next
                 pump = move step
             },
             .On { msg } => {
-                // The query can take the keyboard only once a frame has shown it.
-                let shown = w.control(editor()) is .Some(_)
+                // Nothing can take the keyboard before a frame has shown it.
+                let ready = if s.want is .Some(id) { w.control(id) is .Some(_) } else { false }
+                let size = w.vp()
                 let cmds = ui.dispatch_prepare(mut w)
-                handle(mut s, window, msg, mut cmds)
-                if !greeted {
-                    if shown { greeted = true; cmds.focus(editor()) } else { cmds.after(std.time.millis(16), .Grow) }
-                }
+                if ready && s.want is .Some(id) { cmds.focus(id); s.want = .None }
+                handle(mut s, window, msg, size, mut cmds)
                 if s.desk.link is .Open && !script.is_empty() {
                     for a in script { s.desk.update(a.clone()); settle(mut s, window) }
                     script = []
@@ -150,7 +238,30 @@ pub fn run(options: Options) -> bool needs { graft.explorer.Endpoint, ui.WindowH
             },
         }
     }
+    keep(mut s)
     true
+}
+
+// A file name for an endpoint. An address may hold a password or a key, which
+// has no place in a file name.
+priv fn kept_as(label: str) -> str {
+    let text = label.clone()
+    for mark in ["?", "#"] { let at_ = text.find(mark) catch { NotFound {} => continue }; text = text[0..at_].clone() }
+    let from = (try text.find("://")).ok() ?? 0
+    let host = if from == 0 { 0 } else { from + 3 }
+    let slash = (try text.find_from("/", host)).ok() ?? text.len()
+    let name = text[host..slash].clone()
+    let parts = name.split("@")
+    let out = "${parts[parts.len() - 1]}${text[slash..text.len()]}"
+    if host > 0 { out = "${text[0..from]}-$out" }
+    let slug = ""
+    for i in 0..out.len() {
+        let c = out.byte(i)
+        let good = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-'
+        if good { slug.push(out[i..i + 1]) } else if !slug.ends_with("_") { slug.push("_") }
+        if slug.len() > 120 { break }
+    }
+    if slug.is_empty() || slug.starts_with(".") { "explorer$slug" } else { slug }
 }
 
 // Answers come from another thread, so wait for them, but not for ever.
@@ -164,16 +275,16 @@ priv fn waited(mut s: Stage, window: ui.Window) needs { graft.explorer.Endpoint,
 }
 
 priv fn picture(mut s: Stage, mut window: ui.Window, mut w: ui.Scene<Msg>, options: Options, path: str) -> bool needs { graft.explorer.Endpoint, ui.WindowHost, std.sys.Clock } {
+    // One moment for all, so that the same steps make the same picture.
+    let now: u64 = 1000000000
     waited(mut s, window)
-    fit(mut s, w.vp(), 0, true)
+    fit(mut s, mut window, w.vp(), now, true)
     for a in options.script {
         s.desk.update(a.clone())
         waited(mut s, window)
-        fit(mut s, w.vp(), 0, true)
+        fit(mut s, mut window, w.vp(), now, true)
     }
-    let now = std.sys.Clock.now()
-    print(mut s.crown, mut window, now)
-    print(mut s.answer, mut window, now)
+    ink(mut s, mut window, now)
     for _ in 0..3 {
         let kind = w.step_host_with(s, mut window, draw)
         let _ = window.present_offscreen(mut w, kind, false)

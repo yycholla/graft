@@ -1,0 +1,95 @@
+// The moonlit picture behind the forest and behind an empty response. Only one
+// of them shows at a time, so they share a texture.
+namespace graft.explorer.window
+
+/// Which night shows.
+@derive(Copy, Eq)
+enum Scene { Map, Close, Wild, Nothing }
+
+struct Board {
+    image: ui.ImageId = ui.ImageId.none(),
+    w: u64 = 0,
+    h: u64 = 0,
+    weather: Option<graft.explorer.Weather> = .None,
+    scene: Scene = .Nothing,
+    /// Whether what is on the plate changed since the last print.
+    stale: bool = true,
+    /// Seconds that the fog has moved for.
+    clock: f32 = 40.0,
+    last: u64 = 0,
+    lamp: graft.explorer.Lamp = graft.explorer.Lamp { x: 0.0, y: 0.0, strength: 0.0 },
+    /// Where the pointer is, if it is over the picture.
+    pointer: Option<(f32, f32)> = .None,
+    /// When the person last went to another place, for the way there.
+    stepped: u64 = 0,
+}
+
+/// How often the fog moves.
+const FOG_MS: u64 = 60
+priv const STEP_NS: u64 = 380000000
+
+/// How far the way to a new place has come, from 0 to 1.
+fn Board.arrival(b: Board, now: u64) -> f32 {
+    if b.stepped == 0 || now >= b.stepped + STEP_NS { return 1.0 }
+    if now <= b.stepped { return 0.0 }
+    let t = ((now - b.stepped) / 1000).to_f32() / (STEP_NS / 1000).to_f32()
+    let u = 1.0 - t
+    1.0 - u * u * u
+}
+
+fn scene_of(d: graft.explorer.Desk) -> Scene {
+    if d.mode is .Forest { return if d.book is .None { .Wild } else if d.forest.trail is .Some(_) { .Close } else { .Map } }
+    if d.answer is .None { .Wild } else { .Nothing }
+}
+
+fn print_board(mut s: Stage, mut window: ui.Window, now: u64) needs { ui.WindowHost } {
+    let scene = scene_of(s.desk)
+    if scene != s.board.scene { s.board.scene = scene; s.board.stale = true }
+    if scene is .Nothing { return }
+    let moving = !s.desk.still && now >= s.board.last + (FOG_MS - 5) * 1000000
+    if !s.board.stale && !moving { return }
+    let seconds = std.num.min(0.1, ((now - std.num.min(now, s.board.last)) / 1000).to_f32() / 1000000.0)
+    s.board.last = now
+    if !s.desk.still { s.board.clock += seconds }
+    let still = s.desk.still
+    let busy = s.desk.pending is .Some(_)
+    match scene {
+        .Map => if s.wood is .Some(w) { press(mut s.board, mut window, w.night, seconds, still, busy) },
+        .Close => if s.close.tree is .Some(t) { press(mut s.board, mut window, t.night, seconds, still, busy) },
+        _ => if s.wild is .Some(n) { press(mut s.board, mut window, n, seconds, still, busy) },
+    }
+}
+
+priv fn press(mut o: Board, mut window: ui.Window, n: graft.explorer.Night, seconds: f32, still: bool, busy: bool) needs { ui.WindowHost } {
+    let w = n.plate.w
+    let h = n.plate.h
+    if w < 8 || h < 8 { return }
+    let clock = o.clock
+    let idle = if o.scene is .Close { (w.to_f32() / 2.0, h.to_f32() * 0.4) } else { (w.to_f32() * (0.6 + 0.16 * std.f32.sin(clock * 0.19)), h.to_f32() * (0.62 + 0.1 * std.f32.sin(clock * 0.13))) }
+    let (x, y) = if still { idle } else { o.pointer ?? idle }
+    let old = o.lamp
+    // The lamp swings after the pointer.
+    let k = if still || old.strength == 0.0 { 1.0 } else { 1.0 - std.f32.exp(-seconds * 6.0) }
+    let lamp = graft.explorer.Lamp { x: old.x + (x - old.x) * k, y: old.y + (y - old.y) * k, strength: if busy { 0.2 } else { 1.0 }, glow: if busy { 1.15 + 0.2 * std.f32.sin(clock * 5.0) } else { 1.0 } }
+    if o.weather is .None { o.weather = .Some(graft.explorer.Weather.new()) }
+    let .Some(weather) = o.weather else { return }
+    let pixels = weather.print(n, clock, lamp)
+    o.lamp = lamp
+    o.image = if o.image.is_none() { window.upload_image(pixels, w, h) } else { window.replace_image(o.image, pixels, w, h) }
+    o.w = w
+    o.h = h
+    o.stale = false
+}
+
+// Milliseconds until something moves on its own, or `.None` if nothing does.
+fn restless(s: Stage, now: u64) -> Option<u64> {
+    if s.answer.moving || s.board.arrival(now) < 1.0 { return .Some(16) }
+    if s.desk.still { return .None }
+    if !(scene_of(s.desk) is .Nothing) { return .Some(FOG_MS) }
+    if s.desk.problems.is_empty() && s.desk.errors.is_empty() { return .None }
+    // Eyes stay open for long, and shut for a moment.
+    let at = now / 1000000 % 7000
+    .Some(if at < 6800 { 6800 - at } else { 7000 - at })
+}
+
+fn wide_awake(s: Stage, now: u64) -> bool { s.desk.still || now / 1000000 % 7000 < 6800 }

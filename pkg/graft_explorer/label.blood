@@ -1,0 +1,27 @@
+/// How much room a label takes in type of one width, and how it gives way.
+namespace graft.explorer
+
+/// The cells that `text` takes. The type has no "…" of its own, and the one it
+/// borrows is two cells wide.
+pub fn cells(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() { n += if c == '…' { 2 } else { 1 } }
+    n
+}
+
+/// The first line of `text`, cut to `room` cells.
+pub fn shortened(text: str, room: u64) -> str {
+    let n: u64 = 0
+    let i: u64 = 0
+    let cut: u64 = 0
+    for c in text.chars() {
+        if c == '\n' || n > room { break }
+        if n + 2 <= room { cut = i }
+        n += if c == '…' { 2 } else { 1 }
+        i += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    }
+    if n <= room && i == text.len() { return text.clone() }
+    if room < 2 { return "" }
+    if n + 2 <= room { cut = i }
+    "${text[0..cut]}…"
+}

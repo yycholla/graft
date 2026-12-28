@@ -1,0 +1,481 @@
+// The forest: which types stand on the map, where, and one tree close by. The
+// layout is worked out here, so that a test can check that nothing overlaps.
+namespace graft.explorer
+
+/// A tree on the map. In a large schema it may stand for a grove of types that
+/// share the start of their names.
+@derive(Eq)
+pub struct Stand {
+    pub name: str,
+    /// Every type in the grove, with the one it is named after first.
+    pub kin: Vec<str> = [],
+    /// Types that share nothing but the lack of room.
+    pub loose: bool = false,
+}
+
+/// The most trees that a map shows without groves.
+pub const MOST: u64 = 12
+
+/// The types that the map can show. In a large schema, inputs, enums and pages
+/// of lists stay on the trees that lead to them.
+pub fn standing(b: Book, taken: Taken, mine: bool) -> Vec<str> {
+    let all: Vec<str> = []
+    for name in b.names { if !(b.kind(name) is .None | .Some(.Scalar)) { all.push(name.clone()) } }
+    let large = all.len() > MOST
+    all.filter { name => (!large || (b.composite(name) && b.beyond(name) == name && name != "PageInfo")) && (!mine || taken.types.contains(name)) }
+}
+
+priv fn is_root(b: Book, name: str) -> bool { b.hops(name) == .Some(0) }
+
+// `OrderLine` starts with the name `Order`, and `Orderly` does not.
+priv fn begins_with(name: str, lead: str) -> bool {
+    if name.len() <= lead.len() || !name.starts_with(lead) { return false }
+    let c = name.byte(lead.len())
+    c == '_' || (c >= 'A' && c <= 'Z') || std.text.is_ascii_digit(c)
+}
+
+priv fn family(name: str, all: Vec<str>) -> bool { all.any { m => begins_with(m, name) || begins_with(name, m) } }
+
+/// How many trees a map of this width shows.
+pub fn room_for(w: f32) -> u64 { std.num.clamp((std.num.max(0.0, w) / CELL).to_u64() * 3, MOST, 18) }
+
+priv const CELL: f32 = 138.0
+
+/// Gathers types into at most `room` stands.
+pub fn gather(b: Book, list: Vec<str>, room: u64) -> Vec<Stand> {
+    if list.len() <= room { return list.map { n => Stand { name: n.clone(), kin: [n.clone()] } } }
+    let out: Vec<Stand> = []
+    let rest: Vec<str> = []
+    let here: Set<str> = Set.new()
+    for n in list { if is_root(b, n) { out.push(Stand { name: n.clone(), kin: [n.clone()] }) } else { rest.push(n.clone()); let _ = here.insert(n.clone()) } }
+    // How many types lead to each one, and which stand next to each other.
+    let degree: Map<str, u64> = Map.new()
+    let beside: Map<str, Vec<str>> = Map.new()
+    for n in rest {
+        let seen: Set<str> = Set.new()
+        for (_, end) in b.exits(n) {
+            let to = b.beyond(end)
+            if to == n || !here.contains(to) || !seen.insert(to.clone()) { continue }
+            degree.insert(to.clone(), (degree.lookup(to) ?? 0) + 1)
+            beside.push_entry(n.clone(), to.clone())
+            beside.push_entry(to.clone(), n.clone())
+        }
+    }
+    let ranked: Vec<Ranked> = []
+    for n in rest {
+        let score = degree.lookup(n) ?? 0
+        if !rest.any({ m => begins_with(n, m) }) { score += 1000 }
+        for m in rest { if begins_with(m, n) { score += 3 } }
+        ranked.push(Ranked { score, name: n.clone() })
+    }
+    ranked.sort_by { x, y => if x.score != y.score { y.score.cmp(x.score) } else { x.name.cmp(y.name) } }
+    let leads: Vec<str> = []
+    let home: Map<str, str> = Map.new()
+    for r in ranked { if leads.len() + out.len() + 1 < room { leads.push(r.name.clone()); home.insert(r.name.clone(), r.name.clone()) } }
+    for n in rest {
+        if home.contains(n) { continue }
+        let best = ""
+        for l in leads { if begins_with(n, l) && l.len() > best.len() { best = l.clone() } }
+        if !best.is_empty() { home.insert(n.clone(), best) }
+    }
+    // A type with no family joins the grove that it has the shortest way to.
+    // Families that found no room stay together.
+    let edge = leads.clone()
+    while !edge.is_empty() {
+        let next: Vec<str> = []
+        for n in edge {
+            let at = home.lookup(n) ?? ""
+            for m in beside.lookup(n) ?? [] {
+                if home.contains(m) || family(m, rest) { continue }
+                home.insert(m.clone(), at.clone())
+                next.push(m.clone())
+            }
+        }
+        edge = next
+    }
+    for l in leads {
+        let kin: Vec<str> = [l.clone()]
+        for n in rest { if n != l && home.lookup(n) == .Some(l.clone()) { kin.push(n.clone()) } }
+        out.push(Stand { name: l.clone(), kin })
+    }
+    let lost = rest.filter { n => !home.contains(n) }
+    if lost.len() == 1 { out.push(Stand { name: lost[0].clone(), kin: lost }) }
+    else if !lost.is_empty() { out.push(Stand { name: "Others", kin: lost, loose: true }) }
+    out
+}
+
+priv struct Ranked { priv score: u64, priv name: str }
+
+/// The stands to show inside `groves`, which are entered one by one. Groves that
+/// are gone are dropped from the list.
+pub fn clearing(b: Book, list: Vec<str>, room: u64, mut groves: Vec<str>) -> Vec<Stand> {
+    let shown = gather(b, list, room)
+    for i in 0..groves.len() {
+        let inside: Option<Vec<str>> = .None
+        for s in shown { if s.name == groves[i] && s.kin.len() > 1 { inside = .Some(s.kin.clone()) } }
+        let .Some(kin) = inside else { groves.truncate(i); break }
+        shown = gather(b, kin, room)
+    }
+    shown
+}
+
+/// A tree's place on the map. Its sign hangs below `y`, within `cell`.
+pub struct Spot { pub stand: Stand, pub x: f32, pub y: f32, pub row: u64, pub cell: f32 }
+
+pub struct Wood {
+    pub night: Night,
+    pub spots: Vec<Spot>,
+    // Without the roots that a request joins trees with.
+    priv bare: Plate,
+}
+
+/// The height that a sign takes below its tree.
+pub const SIGN: f32 = 58.0
+priv const OWN: u64 = 10
+priv const ROOT: u8 = 254
+
+/// Plants a map. Trees nearer to an operation stand nearer.
+pub fn plant(b: Book, shown: Vec<Stand>, wide: u64, high: u64) -> Wood {
+    let p = Plate.new(wide, high)
+    let w = wide.to_f32()
+    let h = std.num.max(1.0, high.to_f32())
+    let far = Growing {}
+    let d = Chance.new("orchard")
+    let n = (w / h * 16.0).to_u64()
+    for i in 0..n {
+        let x = (i.to_f32() + d.roll()) / n.to_f32() * w
+        let tall = h * (0.08 + 0.12 * d.roll())
+        far.pine(mut d, x, h * 0.36 + 8.0 * std.f32.sin(x / 90.0), tall, 0.0)
+    }
+    far.draw(mut p, 1)
+    let rows = rows_of(b, shown, std.num.max(3, (w / CELL).to_u64()))
+    let spots: Vec<Spot> = []
+    // Each row has a band of its own, and each tree a cell in it, so crowns and
+    // signs do not meet.
+    let shares: Vec<f32> = []
+    let whole = 0.0f32
+    for r in 0..rows.len() {
+        let share: f32 = match r { 0 => 1.0, 1 => 0.84, 2 => 0.7, 3 => 0.6, _ => 0.5 }
+        shares.push(share)
+        whole += share
+    }
+    let top = h * (if rows.len() > 2 { 0.2 } else { 0.3 })
+    let unit = (h - top - 6.0) / std.num.max(1.0, whole)
+    let y = h - 6.0
+    for r in 0..rows.len() {
+        let tall = unit * shares[r]
+        let cell = w / std.num.max(1, rows[r].len()).to_f32()
+        let z = (4.0 - r.to_f32()) * 300.0
+        y -= SIGN
+        for i in 0..rows[r].len() {
+            let s = rows[r][i].clone()
+            let ink = (OWN + spots.len()).to_u8()
+            let x = cell * (i.to_f32() + 0.5)
+            grow_stand(b, mut p, s, ink, x, y, std.num.min(cell, 260.0) - 10.0, std.num.max(16.0, tall - SIGN - 8.0), h, z)
+            if !lowly(b, s) {
+                let k = r.to_f32()
+                for side in [-1.0f32, 1.0f32] { p.limb(Shape { x0: x + side * 3.0, y0: y, r0: std.num.max(0.8, 3.2 - k * 0.6), cx: x + side * 13.0, cy: y + 2.0, x1: x + side * std.num.max(8.0, 30.0 - 6.0 * k), y1: y + 7.0, r1: 0.7 }, ink, .Limb, z) }
+            }
+            spots.push(Spot { stand: s, x, y, row: r, cell })
+        }
+        y -= tall - SIGN
+    }
+    let eyes: Vec<(f32, f32)> = []
+    for s in spots { if s.stand.kin.any({ k => b.fields(k).any { f => f.deprecated is .Some(_) } }) { eyes.push((s.x + 26.0, s.y - 9.0)) } }
+    let moon = Moon { x: w * 0.67, y: h * 0.17, r: std.num.max(1.0, std.num.min(h * 0.13, w * 0.12)) }
+    Wood { night: Night { plate: p.clone(), moon, eyes, looks: Vec.filled<Look>(256, Look {}) }, spots, bare: p }
+}
+
+// Inputs, enums and leftovers have no distance of their own.
+priv fn lowly(b: Book, s: Stand) -> bool { !s.loose && b.kind(s.name) is .Some(.Input) | .Some(.Enum) }
+
+// Rows by distance, or in chunks if that takes too many rows or too wide ones.
+priv fn rows_of(b: Book, shown: Vec<Stand>, cap: u64) -> Vec<Vec<Stand>> {
+    let out: Vec<Vec<Stand>> = []
+    let line: Vec<Stand> = []
+    for hop in 0..10 {
+        let row = shown.filter { s => (if s.loose || lowly(b, s) { 0 } else { std.num.min(9, b.hops(s.name) ?? 9) }) == hop }
+        if row.is_empty() { continue }
+        for s in row { line.push(s.clone()) }
+        out.push(row)
+    }
+    if out.len() <= 3 && !out.any({ r => r.len() > cap }) { return out }
+    out = []
+    let left = (line.len() + cap - 1) / cap
+    let at: u64 = 0
+    while left > 0 {
+        let take = (line.len() - at) / left
+        out.push(line.slice(at, at + take))
+        at += take
+        left -= 1
+    }
+    out
+}
+
+priv fn grow_stand(b: Book, mut p: Plate, s: Stand, ink: u8, x: f32, y: f32, room: f32, up: f32, h: f32, z: f32) {
+    let d = Chance.new(s.name)
+    let size = std.num.min(1.0, 0.72 + 0.02 * (if s.loose { 4 } else { b.fields(s.name).len() }).to_f32())
+    let g = Growing {}
+    if !s.loose { match b.kind(s.name) {
+        .Some(.Enum) => return stump(mut p, ink, x, y, std.num.min(up * 0.3, h * 0.034), z),
+        .Some(.Input) => {
+            g.bush(mut d, 0.0, 0.0, 55.0, 60.0, z)
+            g.stand(mut p, ink, x, y, room, up * 0.5)
+            return
+        },
+        .Some(.Union) | .Some(.Interface) => {
+            g.pine(mut d, -28.0, 0.0, 130.0, z)
+            g.pine(mut d, 26.0, 0.0, 105.0, z)
+            g.stand(mut p, ink, x, y, room, up * size)
+            return
+        },
+        _ => {},
+    } }
+    let lean = (d.roll() - 0.5) * 0.16
+    g.fork(mut d, 0.0, 4.0, -1.57 + lean, 40.0, 5.4, 6, z)
+    // Young trees around the first one stand for the rest of the grove.
+    let young: u64 = 0
+    while young < 4 && (1 << young) < s.kin.len() {
+        let side = if young % 2 == 1 { -1.0f32 } else { 1.0f32 }
+        let foot = side * (42.0 + 17.0 * (young / 2).to_f32())
+        let angle = -1.57 + (d.roll() - 0.5) * 0.3
+        let len = 13.0 + 5.0 * d.roll()
+        g.fork(mut d, foot, 3.0, angle, len, 2.0, 4, z - 20.0)
+        young += 1
+    }
+    g.stand(mut p, ink, x, y, room, up * size)
+}
+
+/// Which stand holds each type.
+priv fn Wood.home(w: Wood, b: Book, name: str) -> Option<u64> {
+    let end = b.beyond(name)
+    for i in 0..w.spots.len() { if w.spots[i].stand.kin.contains(end) { return .Some(i) } }
+    .None
+}
+
+/// Whether the request picks from a stand.
+pub fn Wood.lit(w: Wood, at: u64) -> bool { w.night.looks[OWN + at].hue == PICKED }
+
+priv const PICKED: Hue = Hue { r: 1.0, g: 0.15, b: 0.24 }
+
+/// Turns what the request picks red, with roots over the ground between.
+pub fn Wood.light(mut w: Wood, b: Book, taken: Taken) {
+    let p = w.bare.clone()
+    let lit: Set<u64> = Set.new()
+    for name in taken.types.items_view() { if w.home(b, name) is .Some(i) { let _ = lit.insert(i) } }
+    let done: Set<u64> = Set.new()
+    for j in taken.joins {
+        let .Some(from) = w.home(b, j.from) else { continue }
+        let .Some(to) = w.home(b, j.to) else { continue }
+        if from == to || !done.insert(from * 100 + to) { continue }
+        let a = w.spots[from]
+        let z = w.spots[to]
+        let low = std.num.max(a.y, z.y) + 16.0 + std.f32.abs(a.x - z.x) * 0.05
+        p.limb(Shape { x0: a.x, y0: a.y + 5.0, r0: 3.4, cx: (a.x + z.x) / 2.0, cy: low, x1: z.x, y1: z.y + 5.0, r1: 1.3 }, ROOT, .Limb, 280.0 * (4.0 - std.num.max(a.row, z.row).to_f32()) + 20.0)
+    }
+    w.night.plate = p
+    w.night.looks[1] = Look { shine: 0.16, fog: 0.8 }
+    w.night.looks[ROOT.to_u64()] = Look { hue: PICKED, shine: 1.5 }
+    for i in 0..w.spots.len() {
+        let row = w.spots[i].row
+        w.night.looks[OWN + i] = if lit.contains(i) { Look { hue: PICKED, shine: 1.5, fog: 0.1 * row.to_f32() } } else { match row {
+            0 => Look { shine: 0.75, fog: 0.1 },
+            1 => Look { shine: 0.7, fog: 0.25 },
+            2 => Look { shine: 0.6, fog: 0.4 },
+            3 => Look { shine: 0.5, fog: 0.5 },
+            _ => Look { shine: 0.45, fog: 0.6 },
+        } }
+    }
+}
+
+// ---- One tree ----
+
+/// Something to pick on a tree: a field, a member, a value or a part of an input.
+@derive(Eq)
+pub struct Twig {
+    /// The step that picks it.
+    pub step: str,
+    pub label: str,
+    /// Its type, or how many fields its tree has.
+    pub detail: str = "",
+    pub description: str = "",
+    /// The type to walk to. Blank for a leaf.
+    pub to: str = "",
+    /// Whether the way there goes through a page of a list.
+    pub paged: bool = false,
+    pub arguments: bool = false,
+    pub required: bool = false,
+    pub deprecated: bool = false,
+    /// Where it ends, and its label starts.
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    /// The room for its label.
+    pub room: f32 = 0.0,
+}
+
+/// Everything on a type's tree, in the schema's order.
+pub fn twigs(b: Book, name: str) -> Vec<Twig> {
+    let out: Vec<Twig> = []
+    for f in b.fields(name) {
+        let past = b.paged(f.ty.name)
+        let to = if past is .Some(end) { end.clone() } else if b.composite(f.ty.name) { f.ty.name.clone() } else { "" }
+        out.push(Twig { step: f.name.clone(), label: f.name.clone(), detail: if past is .Some(end) { "$end, paged" } else { f.ty.sdl() }, description: f.description.clone() ?? "", to, paged: past is .Some(_), arguments: !f.args.is_empty(), deprecated: f.deprecated is .Some(_) })
+    }
+    for m in b.members(name) { out.push(Twig { step: "<$m>", label: "on $m", detail: "${b.kind(m).map({ move k => k.word() }) ?? ""}, ${b.fields(m).len()} fields", description: b.description(m), to: m.clone() }) }
+    if b.enum_type(name) is .Some(def) { for v in def.values {
+        let about = ""
+        for n in def.notes { if n.value == v { about = n.description.clone() ?? "" } }
+        out.push(Twig { step: v.clone(), label: v.clone(), description: about })
+    } }
+    if b.input(name) is .Some(def) { for f in def.fields {
+        out.push(Twig { step: f.name.clone(), label: f.name.clone(), detail: f.ty.sdl(), description: f.description.clone() ?? "", required: f.ty.non_null() && f.fallback is .None, deprecated: f.deprecated is .Some(_) })
+    } }
+    out
+}
+
+/// What a tree shows at once: branches, and roots that run to other trees.
+pub struct Part { pub branches: Vec<Twig> = [], pub roots: Vec<Twig> = [] }
+
+/// Splits a tree into parts that fit. There is always at least one.
+pub fn parts(all: Vec<Twig>, w: f32, h: f32) -> Vec<Part> {
+    let crown = std.num.max(6, ((std.num.max(0.0, h * 0.5 - 10.0)) / 23.0 * 2.0).to_u64())
+    let ground = 2 * std.num.clamp(1 + (std.num.max(0.0, w / 2.0 - 257.0) / 76.0).to_u64(), 1, 4)
+    let plain = all.filter { t => t.to.is_empty() }
+    let deep = all.filter { t => !t.to.is_empty() }
+    let out: Vec<Part> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < plain.len() || j < deep.len() {
+        let part = Part {}
+        while j < deep.len() && part.roots.len() < ground { part.roots.push(deep[j].clone()); j += 1 }
+        while i < plain.len() && part.branches.len() < crown { part.branches.push(plain[i].clone()); i += 1 }
+        while j < deep.len() && part.branches.len() < crown { part.branches.push(deep[j].clone()); j += 1 }
+        out.push(part)
+    }
+    if out.is_empty() { out.push(Part {}) }
+    out
+}
+
+pub struct Tree {
+    pub night: Night,
+    pub part: Part,
+    /// Where the trunk meets the ground.
+    pub ground: f32,
+}
+
+priv const CROWN: u64 = 20
+priv const GROUND: u64 = 140
+
+/// Grows one tree. `foot` is the height of what is written below its trunk.
+pub fn grow(b: Book, name: str, move part: Part, wide: u64, high: u64, foot: f32) -> Tree {
+    let p = Plate.new(wide, high)
+    let w = wide.to_f32()
+    let h = std.num.max(1.0, high.to_f32())
+    let mid = w / 2.0
+    let d = Chance.new("close$name")
+    let ground = std.num.max(h * 0.4, std.num.min(h * 0.8, h - foot - 10.0))
+    let far = Growing {}
+    let n = (w / h * 16.0).to_u64()
+    for i in 0..n {
+        let x = (i.to_f32() + d.roll()) / n.to_f32() * w
+        let tall = h * (0.12 + 0.16 * d.roll())
+        far.pine(mut d, x, h * 0.6 + 8.0 * std.f32.sin(x / 90.0), tall, 0.0)
+    }
+    far.draw(mut p, 2)
+    let count = part.branches.len()
+    if count > 0 { grow_crown(mut p, mut d, mut part.branches, w, h, ground) }
+    else {
+        let bare = Growing {}
+        bare.fork(mut d, mid, ground + 4.0, -1.57, h * 0.16, h * 0.022, 6, 500.0)
+        bare.draw(mut p, 3)
+    }
+    grow_roots(b, mut p, mut part.roots, w, h, ground)
+    for side in [-1.0f32, 1.0f32] { for k in [1.0f32, 1.7f32] {
+        p.limb(Shape { x0: mid + side * 5.0, y0: ground - 4.0, r0: 6.0 / k, cx: mid + side * 22.0 * k, cy: ground + 2.0, x1: mid + side * 38.0 * k, y1: ground + 14.0 / k, r1: 0.8 }, 3, .Limb, 590.0)
+    } }
+    let eyes: Vec<(f32, f32)> = []
+    for t in part.branches { if t.deprecated { eyes.push((t.x, t.y - 15.0)) } }
+    let moon = Moon { x: mid, y: h * 0.3, r: std.num.max(1.0, std.num.min(h * 0.24, w * 0.2)), glow: 0.42 }
+    Tree { night: Night { plate: p, moon, eyes, looks: Vec.filled<Look>(256, Look {}) }, part, ground }
+}
+
+priv fn grow_crown(mut p: Plate, mut d: Chance, mut all: Vec<Twig>, w: f32, h: f32, ground: f32) {
+    let many = all.len() > 14
+    let top = std.num.min(h * 0.68, ground - h * 0.1)
+    let plan = Grove {}
+    plan.branches.push(Branch { path: "trunk", label: "", kind: .Trunk, leaves: all.len() })
+    for t in all { plan.branches.push(Branch { path: t.step.clone(), label: "", kind: .Fruit, from: .Some(0), depth: 1, leaves: 1 }) }
+    arrange(mut plan, all.len(), w, top + 64.0, std.num.max(40.0, std.num.min(w * 0.3, w / 2.0 - 210.0)))
+    let trunk = plan.branches[0].shape
+    trunk.y0 = ground
+    trunk.cy = (ground + trunk.y1) / 2.0
+    trunk.r0 = std.num.min(h * 0.03, std.num.max(trunk.r0, h * 0.02))
+    trunk.r1 = std.num.min(h * 0.02, std.num.max(trunk.r1, h * 0.012))
+    p.limb(trunk, 3, .Trunk, 600.0)
+    for i in 0..all.len() {
+        let q = plan.branches[i + 1].shape
+        let ink = (CROWN + i % 100).to_u8()
+        q.r0 = if many { 3.0 } else { std.num.max(q.r0, 4.5) }
+        q.r1 = if many { 1.4 } else { std.num.max(q.r1, 2.0) }
+        p.limb(q, ink, .Fruit, 500.0)
+        let twig = Growing {}
+        let spots: Vec<f32> = if many { [0.6, 0.85] } else { [0.35, 0.5, 0.65, 0.8, 0.9] }
+        for k in spots {
+            let j = 1.0 - k
+            let x = j * j * q.x0 + 2.0 * j * k * q.cx + k * k * q.x1
+            let y = j * j * q.y0 + 2.0 * j * k * q.cy + k * k * q.y1
+            let side = if d.roll() > 0.5 { 1.0f32 } else { -1.0f32 }
+            let angle = std.f32.atan2(q.y1 - q.y0, q.x1 - q.x0) + side * (0.5 + 0.5 * d.roll())
+            let len = h * (if many { 0.016 + 0.01 * d.roll() } else { 0.022 + 0.03 * d.roll() })
+            twig.fork(mut d, x, y, angle, len, if many { 1.1 } else { 1.5 }, if many { 2 } else { 3 }, 450.0)
+        }
+        twig.draw(mut p, ink)
+        all[i].x = q.x1
+        all[i].y = q.y1
+        all[i].room = (if q.x1 < w / 2.0 { q.x1 } else { w - q.x1 }) - 21.0
+    }
+}
+
+priv const NEAR: f32 = 78.0
+/// The room for the name of a root's tree.
+pub const ROOT_SIGN: f32 = 144.0
+
+priv fn grow_roots(b: Book, mut p: Plate, mut all: Vec<Twig>, w: f32, h: f32, ground: f32) {
+    let mid = w / 2.0
+    let west = (all.len() + 1) / 2
+    let edge = std.num.max(NEAR, mid - 191.0)
+    for i in 0..all.len() {
+        let left = i < west
+        let n = if left { west } else { all.len() - west }
+        let k = if left { i } else { i - west }
+        let slot = if left { k } else { n - 1 - k }
+        let out = if n > 1 { NEAR + (edge - NEAR) * slot.to_f32() / (n - 1).to_f32() } else { (NEAR + edge) / 2.0 }
+        let x = if left { out } else { w - out }
+        // Neighbors take turns to stand high and low, so that their signs have room.
+        let high = n > 1 && k % 2 != (if left { 1 } else { 0 })
+        let y = h * (if high { 0.76 } else { 0.885 })
+        let ink = (GROUND + i % 100).to_u8()
+        let z = 300.0 + y / h * 100.0
+        let room = if n > 1 { std.num.min(190.0, (edge - NEAR) / (n - 1).to_f32() * 1.8) } else { 170.0f32 }
+        let tall = h * (if n > 2 { if high { 0.13 } else { 0.085 } } else { 0.15 })
+        let d = Chance.new(all[i].to)
+        let g = Growing {}
+        let lean = (d.roll() - 0.5) * 0.16
+        if b.kind(all[i].to) is .Some(.Object) { g.fork(mut d, 0.0, 3.0, -1.57 + lean, 40.0, 7.0, 5, z) }
+        else { g.pine(mut d, -30.0, 0.0, 130.0, z); g.pine(mut d, 28.0, 0.0, 108.0, z) }
+        g.stand(mut p, ink, x, y, room, tall)
+        p.limb(Shape { x0: mid, y0: ground, r0: 5.0, cx: (mid + x) / 2.0, cy: std.num.max(ground, y) + 14.0, x1: x, y1: y + 4.0, r1: 1.6 }, ink, .Limb, z + 150.0)
+        all[i].x = x
+        all[i].y = y
+        all[i].room = ROOT_SIGN
+    }
+}
+
+/// Turns what the request picks red. `whole` says whether it reads the type.
+pub fn Tree.light(mut t: Tree, whole: bool, picked: Set<str>) {
+    t.night.looks[1] = Look { hue: PICKED, shine: 1.3 }
+    t.night.looks[2] = Look { shine: 0.16, fog: 0.8 }
+    t.night.looks[3] = Look { shine: if whole { 1.2 } else { 0.8 } }
+    for i in 0..t.part.branches.len() { t.night.looks[CROWN + i % 100] = if picked.contains(t.part.branches[i].step) { Look { hue: PICKED, shine: 1.7 } } else { Look { shine: 0.85 } } }
+    for i in 0..t.part.roots.len() { t.night.looks[GROUND + i % 100] = if picked.contains(t.part.roots[i].step) { Look { hue: PICKED, shine: 1.7 } } else { Look { shine: 0.6, fog: 0.2 } } }
+}

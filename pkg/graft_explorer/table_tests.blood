@@ -1,0 +1,28 @@
+namespace graft.explorer
+
+priv fn json(text: str) -> std.json.Value { std.json.decode<std.json.Value>(text) catch { std.json.Bad { .. } => .Null } }
+
+test "a table takes the first list and spreads nested objects" {
+    let t = table_of(json(r#"{"total":3,"page":{"items":[{"id":"b","author":{"name":"Ada","tags":["x"]}},{"id":"a","year":-430,"author":null},{"id":"C","year":1818,"author":{"name":"Lin","tags":[]}}]}}"#))
+    assert t.columns == ["id", "author.name", "author.tags", "year", "author"]
+    assert t.rows[0].map({ c => c.text.clone() }) == ["b", "Ada", "1 tag", "", ""]
+    assert t.rows[2][2].text == "0 tags" && t.rows[1][4].empty
+    assert t.shown(.None, "") == [0, 1, 2]
+    assert t.shown(.Some(Sorting { column: 0 }), "") == [1, 0, 2]
+    // Numbers sort as numbers, and what is missing stays last both ways.
+    assert t.shown(.Some(Sorting { column: 3 }), "") == [1, 2, 0]
+    assert t.shown(.Some(Sorting { column: 3, down: true }), "") == [2, 1, 0]
+    assert t.shown(.None, " LIN ") == [2]
+    assert t.shown(.Some(Sorting { column: 99 }), "nothing").is_empty()
+}
+
+test "a table of anything else still has a row, and long lists are cut" {
+    assert table_of(json(r#"{"book":{"title":"X","ok":true}}"#)).rows[0].map({ c => c.text.clone() }) == ["X", "true"]
+    assert table_of(json(r#"{"all":[]}"#)).rows.is_empty()
+    assert table_of(json(r#"{"all":[1,2]}"#)).columns == ["value"]
+    assert table_of(.Null).columns.is_empty()
+    let many: Vec<str> = []
+    for i in 0..5003 { many.push("$i") }
+    let t = table_of(json("{\"all\":[${std.text.join(many, ",")}]}"))
+    assert t.rows.len() == 5000 && t.hidden == 3
+}

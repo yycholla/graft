@@ -57,22 +57,43 @@ graft.explorer.Down remembers its column over a short line
 graft.explorer.a built-in scalar stays a scalar when a schema redefines it
 graft.explorer.a changing tree starts at the old shape and ends at the new one
 graft.explorer.a click past the end lands at the end
+graft.explorer.a copied command never holds the token, and quotes everything
+graft.explorer.a cut text fits its room, and its mark takes two cells
+graft.explorer.a desk comes back as it was, without its headers and answers
 graft.explorer.a desk learns its schema, builds a query, runs it and remembers it
 graft.explorer.a double click picks the token under it, also in a string of many lines
 graft.explorer.a late answer to an earlier question changes nothing
 graft.explorer.a mistake can be visited and repaired
+graft.explorer.a name typed in full is offered first
+graft.explorer.a night prints within its plate at any size
+graft.explorer.a page of a list stands for what it lists
+graft.explorer.a paged list, a value and an input each make their own twigs
 graft.explorer.a path that the schema lacks changes nothing
 graft.explorer.a read-only pane moves and copies but never changes
 graft.explorer.a recursive schema stays within the row limit
+graft.explorer.a request's types, joins and members are known, in fragments too
 graft.explorer.a response tree keeps null apart from values and counts what it hides
+graft.explorer.a saved request opens once, and saving it again updates it
+graft.explorer.a schema that loses the tree in front goes back to the map
 graft.explorer.a server that refuses says what to do, and an older one is asked again
 graft.explorer.a set beyond the deepest level is skipped whole
+graft.explorer.a small schema stands whole, and can show only what is picked
+graft.explorer.a table of anything else still has a row, and long lists are cut
+graft.explorer.a table takes the first list and spreads nested objects
 graft.explorer.a ticked argument becomes a variable, and names never clash
-graft.explorer.a type's fields grow in order and red follows the query
+graft.explorer.a trace in the answer is read, with the calls of a field together
+graft.explorer.a tree is entered by the best way, and its fields go into the request
+graft.explorer.a tree with many fields comes in parts that hold them all once
+graft.explorer.a type that no request leads to opens in the docs
 graft.explorer.a type's page lists every use in reading order
+graft.explorer.a way adds its field and shows it
 graft.explorer.after any acts the panes are as if they were made from their texts
 graft.explorer.after any edits a pane is as if it were made from its text
 graft.explorer.an answer gives the tree the same data as its last data member
+graft.explorer.an answer goes to the tab that asked
+graft.explorer.an answer without GraphQL in it is a failure when its status says so
+graft.explorer.an enum tree picks a value for its argument, and picks it off again
+graft.explorer.an input tree fills the members of its argument
 graft.explorer.an interface lists its objects once each, in the schema's order
 graft.explorer.an operation of another kind goes at the end
 graft.explorer.an unfinished list is cut without what follows it
@@ -81,9 +102,11 @@ graft.explorer.arguments count toward the row limit
 graft.explorer.brackets pair, close over themselves and wrap a selection
 graft.explorer.broken variables are kept and reported
 graft.explorer.each operation keeps the variables that it still uses
+graft.explorer.each picked field knows what came back for it
 graft.explorer.edits leave the rest of a handwritten query alone
 graft.explorer.equal answers grow equal trees
 graft.explorer.every single tick gives a query that the schema accepts
+graft.explorer.every type of a large schema can be reached through groves
 graft.explorer.every way to change a pane's text keeps its rows and tokens in step
 graft.explorer.everything that is drawn or labelled counts as a change
 graft.explorer.headers are read line by line, and comments are left out
@@ -95,7 +118,6 @@ graft.explorer.no key sequence leaves the caret inside a character
 graft.explorer.nothing is written into a comment
 graft.explorer.offers follow the type at the caret, also in unfinished text
 graft.explorer.one tick fills in a bounded number of members
-graft.explorer.only an edit that shows on the tree changes its arrangement
 graft.explorer.only near names are repairs
 graft.explorer.operations never share a variable by accident
 graft.explorer.panes keep in step with their text whatever changes it
@@ -111,17 +133,31 @@ graft.explorer.rows, columns and tokens are those of the whole text
 graft.explorer.scrolling and selecting in a response leave its text where it is
 graft.explorer.scrolling follows the caret and stops at the ends
 graft.explorer.search finds types and fields, with prefixes first
+graft.explorer.search leads to trees, fields and actions
+graft.explorer.search says how it would add a field
 graft.explorer.selected lines indent and outdent together
 graft.explorer.several variables leave one list together
+graft.explorer.signs on the map never overlap or leave it
+graft.explorer.sorting and filtering change the rows that show
+graft.explorer.tabs keep their own request, answer and undo steps
 graft.explorer.the caret names the field and argument under it
+graft.explorer.the command for a shell keeps the token to itself
+graft.explorer.the endpoint in this process tells which resolvers ran
+graft.explorer.the map turns red where the request goes
 graft.explorer.the outline follows fields, aliases, arguments and fragments
 graft.explorer.the type browser lists text scalars alongside custom codecs
 graft.explorer.the undo list drops its oldest entry and keeps the order of the rest
+graft.explorer.the ways that a request goes come first
+graft.explorer.there is an end to the tabs
 graft.explorer.ticks write a whole query and unticks take it away
+graft.explorer.tidy lays out a request and keeps its comments
+graft.explorer.tidy refuses what is not finished, and leaves odd text whole
 graft.explorer.tips on one side never share a line
 graft.explorer.tokens cover every byte that is not space
 graft.explorer.typing offers names, and one undo takes back the whole word
 graft.explorer.unfinished text still has an outline
+graft.explorer.ways to a type come shortest first, and a field ends them
+graft.explorer.what is not a memory changes nothing
 graft.explorer.what stood on both sides of a cut stays apart
 graft.expose: false keeps a field and its value out
 graft.field errors include alias and list path and preserve siblings

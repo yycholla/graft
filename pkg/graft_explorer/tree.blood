@@ -1,6 +1,5 @@
-// Arranges a type or a response as a tree. Composite members are boughs,
-// leaves are fruit, and red marks what the query selects. The arrangement is
-// the one from Graft's website.
+// Arranges a response as a tree. Objects and lists are boughs, and values are
+// fruit. The arrangement is the one from Graft's website.
 namespace graft.explorer
 
 priv const MAX_LEAVES: u64 = 44
@@ -9,7 +8,7 @@ priv const MAX_LEAVES: u64 = 44
 pub enum Growth {
     Limb,
     Fruit,
-    /// A sawn end: null in a response, and a type to climb into in a schema.
+    /// A sawn end: null.
     Cut,
     Trunk,
     Root,
@@ -37,8 +36,8 @@ pub struct Branch {
     pub deprecated: bool = false,
     pub depth: u64 = 0,
     pub shape: Shape = Shape {},
-    priv from: Option<u64> = .None,
-    priv leaves: u64 = 0,
+    pub from: Option<u64> = .None,
+    pub leaves: u64 = 0,
 }
 
 @derive(Eq)
@@ -77,66 +76,13 @@ priv fn sprout(v: std.json.Value, path: str, label: str, from: Option<u64>, dept
     out.branches[at].leaves = leaves - before
 }
 
-/// A response's data. `red` holds the paths to mark, which start at `data`.
+/// A response's data.
 pub fn response_grove(v: std.json.Value, w: f32, h: f32, reach: f32) -> Grove {
     let out = Grove {}
     let total: u64 = 0
     sprout(v, "data", "data", .None, 0, mut out, mut total)
     arrange(mut out, total, w, h, reach)
     out
-}
-
-priv struct Shoot { priv step: str, priv label: str, priv detail: str, priv deep: bool, priv deprecated: bool }
-
-priv fn shoots(b: Book, owner: str) -> Vec<Shoot> {
-    let out: Vec<Shoot> = []
-    for f in b.fields(owner) {
-        out.push(Shoot { step: f.name.clone(), label: f.name.clone(), detail: f.ty.sdl(), deep: b.composite(f.ty.name), deprecated: f.deprecated is .Some(_) })
-    }
-    for m in b.members(owner) { out.push(Shoot { step: "<$m>", label: "on $m", detail: m.clone(), deep: true, deprecated: false }) }
-    out
-}
-
-/// The type at `perch`, its fields, and their fields where there is room.
-pub fn schema_grove(b: Book, d: Draft, keyword: str, perch: str, w: f32, h: f32, reach: f32) -> Grove {
-    let out = Grove {}
-    let owner = b.type_at(keyword, perch) ?? ""
-    let o = outline(d.query)
-    let block = d.block(o, keyword)
-    let first = shoots(b, owner)
-    let room = std.num.min(MAX_LEAVES, std.num.max(4, (h / 19.0).to_u64() * 2))
-    // Show the second level only if every field of every bough fits.
-    let whole: u64 = 0
-    for s in first { if whole > room { break }; whole += if s.deep { std.num.max(1, shoots(b, b.type_at(keyword, joined(perch, s.step)) ?? "").len()) } else { 1 } }
-    let two = whole <= room
-    out.branches.push(Branch { path: "$keyword:$perch", label: owner.clone(), kind: .Trunk })
-    let total: u64 = 0
-    for s in first {
-        if total >= room { out.hidden += 1; continue }
-        let path = joined(perch, s.step)
-        let at = out.branches.len()
-        let red = if block is .Some(i) { o.find(i, path) is .Some(_) } else { false }
-        out.branches.push(Branch { path: "$keyword:$path", label: s.label.clone(), detail: s.detail.clone(), red, deep: s.deep, deprecated: s.deprecated, from: .Some(0), depth: 1, kind: if s.deep { .Cut } else { .Fruit }, leaves: 1 })
-        let below = if two && s.deep { shoots(b, b.type_at(keyword, path) ?? "") } else { [] }
-        if below.is_empty() { total += 1; continue }
-        out.branches[at].kind = .Limb
-        out.branches[at].leaves = below.len()
-        for t in below {
-            let deeper = joined(path, t.step)
-            let picked = if block is .Some(i) { o.find(i, deeper) is .Some(_) } else { false }
-            out.branches.push(Branch { path: "$keyword:$deeper", label: t.label.clone(), detail: t.detail.clone(), red: picked, deep: t.deep, deprecated: t.deprecated, from: .Some(at), depth: 2, kind: if t.deep { .Cut } else { .Fruit }, leaves: 1 })
-        }
-        total += below.len()
-    }
-    out.branches[0].leaves = total
-    arrange(mut out, total, w, h, reach)
-    out
-}
-
-/// The builder path in a branch of a `schema_grove`.
-pub fn Branch.steps(b: Branch) -> str {
-    let at = b.path.find(":") catch { NotFound {} => return b.path.clone() }
-    b.path[at + 1..b.path.len()].clone()
 }
 
 priv fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
@@ -146,7 +92,7 @@ priv fn girth(leaves: u64) -> f32 { 1.4 + 2.6 * std.f32.sqrt(leaves.to_f32()) }
 // The crown is an ellipse with every leaf on its edge, in order from the lower
 // left over the top to the lower right. Each side spaces its leaves evenly in
 // y, so labels beside them never collide.
-priv fn arrange(mut plan: Grove, total: u64, w: f32, h: f32, reach: f32) {
+pub fn arrange(mut plan: Grove, total: u64, w: f32, h: f32, reach: f32) {
     let mid = w * 0.5
     let ground = h - 64.0
     let top = 16.0f32

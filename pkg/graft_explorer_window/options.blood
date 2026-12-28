@@ -4,15 +4,32 @@ namespace graft.explorer.window
 pub const OPTIONS: str = """
 --picture FILE   Draw the window into a PNG file instead of opening it.
 --size WxH       The size of the window or picture in points.
---do STEP        Do something once the schema is in. Steps run in order:
-                 pick=PATH, argument=PATH:NAME, set=PATH:NAME=VALUE, query=TEXT,
-                 type=TEXT, keyword=mutation, overview, climb=PATH, docs=TOPIC,
-                 sdl, history, headers, tree, open=PATH, search=TEXT, run.
+--do STEP        Do something once the schema is in. Steps run in order.
+--forget         Neither read nor write what the last window kept.
+
+Steps for the request:
+  pick=PATH, argument=PATH:NAME, set=PATH:NAME=VALUE, reach=PATH, query=TEXT,
+  type=TEXT, variables=TEXT, keyword=mutation, run, tidy, undo, save, new,
+  turn=N, close=N
+Steps for the panes:
+  workbench, builder, open=PATH, fold, docs=TOPIC, search=TEXT, sdl, saved,
+  history, headers, json, table, sort=N, filter=TEXT, tree, trace, seek=TEXT,
+  still
+Steps in the forest:
+  forest, whole, mine, grove=NAME/NAME, enter=TYPE, walk=PATH, way=PATH:ARGUMENT,
+  sift=TEXT, only, page=N, road=PATH, read=NAME, fill, wish=NAME=VALUE,
+  choose=VALUE
 """
 
 priv fn split_at(text: str, mark: str) -> (str, str) {
     let at = text.find(mark) catch { NotFound {} => return (text.clone(), "") }
     (text[0..at].clone(), text[at + mark.len()..text.len()].clone())
+}
+
+// Places count from 1 on the command line.
+priv fn place(text: str) -> u64 {
+    let n = std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow { .. } => 1 }
+    std.num.max(1, n) - 1
 }
 
 priv fn step(text: str) -> Option<graft.explorer.Act> {
@@ -28,8 +45,6 @@ priv fn step(text: str) -> Option<graft.explorer.Act> {
         "query" => .Pasted { pane: .Query, text: rest },
         "type" => .Type { pane: .Query, text: rest },
         "keyword" => .Root { keyword: rest },
-        "overview" => .Show { mode: .Overview },
-        "climb" => .Climb { path: rest },
         "docs" => if rest.is_empty() { .Left { tab: .Docs } } else { .Topic { name: rest } },
         "sdl" => .Left { tab: .Sdl },
         "history" => .Left { tab: .History },
@@ -38,6 +53,43 @@ priv fn step(text: str) -> Option<graft.explorer.Act> {
         "open" => .Expand { path: rest },
         "search" => .Search { text: rest },
         "run" => .Run,
+        "variables" => .Pasted { pane: .Variables, text: rest },
+        "reach" => .Reach { way: graft.explorer.Way { path: rest } },
+        "tidy" => .Tidy,
+        "undo" => .Undo,
+        "save" => .Save,
+        "new" => .Open,
+        "turn" => .Turn { at: place(rest) },
+        "close" => .Close { at: place(rest) },
+        "workbench" => .Show { mode: .Workbench },
+        "builder" => .Left { tab: .Builder },
+        "fold" => .Fold,
+        "saved" => .Left { tab: .Saved },
+        "json" => .Reply { tab: .Json },
+        "table" => .Reply { tab: .Table },
+        "trace" => .Reply { tab: .Trace },
+        "sort" => .Sort { column: place(rest) },
+        "filter" => .Filter { text: rest },
+        "seek" => .Seek { text: rest },
+        "still" => .Still,
+        "forest" => .Show { mode: .Forest },
+        "whole" => .Forest { step: .Whole },
+        "mine" => .Forest { step: .Mine },
+        "grove" => .Forest { step: .Grove { names: rest.split("/") } },
+        "enter" => .Forest { step: .Enter { name: rest } },
+        "walk" => .Forest { step: .Walk { path: rest } },
+        "way" => .Forest { step: .Take { way: graft.explorer.Way { path, argument: tail } } },
+        "sift" => .Forest { step: .Sift { text: rest } },
+        "only" => .Forest { step: .Only },
+        "page" => .Forest { step: .Page { at: place(rest) } },
+        "road" => .Forest { step: .Road { path: rest } },
+        "read" => .Forest { step: .Read { name: rest } },
+        "fill" => .Forest { step: .Fill },
+        "wish" => {
+            let (name, value) = split_at(rest, "=")
+            .Forest { step: .Wish { name, text: value } }
+        },
+        "choose" => .Forest { step: .Choose { value: rest } },
         _ => return .None,
     })
 }
@@ -45,13 +97,14 @@ priv fn step(text: str) -> Option<graft.explorer.Act> {
 /// Reads the options in `OPTIONS`, and returns the words that are not options.
 /// An error is a sentence for the person who typed it.
 pub fn options(args: Vec<str>) -> Result<(Options, Vec<str>), str> needs { std.sys.Env, std.sys.Fs } {
-    let out = Options { fonts: fonts() }
+    let out = Options { fonts: fonts(), keep: memory_folder() }
     let rest: Vec<str> = []
     let i: u64 = 0
     while i < args.len() {
         let word = args[i].clone()
         i += 1
         if !word.starts_with("--") { rest.push(word); continue }
+        if word == "--forget" { out.keep = ""; continue }
         if word != "--picture" && word != "--size" && word != "--do" { return .Err("Unknown option $word") }
         if i >= args.len() { return .Err("$word needs a value") }
         let value = args[i].clone()
@@ -73,6 +126,13 @@ pub fn options(args: Vec<str>) -> Result<(Options, Vec<str>), str> needs { std.s
         }
     }
     .Ok((out, rest))
+}
+
+// Where programs keep what they can lose without harm.
+priv fn memory_folder() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(path) && path.starts_with("/") { return "$path/graft-explorer" }
+    if std.sys.Env.var("HOME") is .Some(path) && path.starts_with("/") { return "$path/.local/state/graft-explorer" }
+    ""
 }
 
 /// The font folder that the build made, or `$GRAFT_EXPLORER_FONTS`.

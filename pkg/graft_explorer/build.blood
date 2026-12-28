@@ -488,7 +488,7 @@ pub enum Filling {
 pub fn filling(d: Draft, o: Outline, pick: Pick, arg: str) -> Filling { filled(d.query, members_of(d.variables), pick, arg) }
 
 // `filling` for a caller that has many arguments and one set of variables.
-priv fn filled(query: str, variables: Option<(Vec<str>, Vec<std.json.Value>)>, pick: Pick, arg: str) -> Filling {
+fn filled(query: str, variables: Option<(Vec<str>, Vec<std.json.Value>)>, pick: Pick, arg: str) -> Filling {
     for a in pick.args {
         if a.name != arg { continue }
         let text = query[a.value.at..a.value.end].clone()
@@ -503,14 +503,33 @@ priv fn filled(query: str, variables: Option<(Vec<str>, Vec<std.json.Value>)>, p
     .Absent
 }
 
+// A value as someone types it. Text needs no quotes, and what does not parse stays text.
+fn typed_value(b: Book, ty: graft.TypeRef, text: str) -> std.json.Value {
+    let textual = ty.lists.is_empty() && ty.name != "Int" && ty.name != "Float" && ty.name != "Boolean" && b.input(ty.name) is .None
+    if !textual { if (try std.json.decode<std.json.Value>(text)) is .Ok(v) { return v } }
+    .Str { value: text.clone() }
+}
+
 /// Types a value for an argument that a variable fills.
 pub fn Draft.set_value(d: Draft, b: Book, ty: graft.TypeRef, variable: str, text: str) -> Draft {
-    let textual = ty.lists.is_empty() && ty.name != "Int" && ty.name != "Float" && ty.name != "Boolean" && b.input(ty.name) is .None
-    let value: std.json.Value = .Str { value: text.clone() }
-    if !textual { if (try std.json.decode<std.json.Value>(text)) is .Ok(v) { value = v } }
     let next = d.clone()
     next.note = ""
-    if assigned(d.variables, variable, value) is .Some(json) { next.variables = json }
+    if assigned(d.variables, variable, typed_value(b, ty, text)) is .Some(json) { next.variables = json }
     else { next.note = "Variables are not a JSON object" }
     next
+}
+
+/// Sets an argument that the request has, in its variable or in the text.
+pub fn Draft.with_argument(d: Draft, b: Book, w: Way, ty: graft.TypeRef, text: str) -> Draft {
+    let o = outline(d.query)
+    let .Some(block) = d.block(o, w.keyword) else { return d.clone() }
+    let .Some(i) = o.find(block, w.path) else { return d.clone() }
+    for a in o.picks[i].args {
+        if a.name != w.argument { continue }
+        if filling(d, o, o.picks[i], a.name) is .Variable { name, .. } { return d.set_value(b, ty, name, text) }
+        // An enum value has no quotes in a request.
+        let bare = if b.enum_type(ty.name) is .Some(def) { def.values.contains(text) } else { false }
+        return d.accept(a.value, Offer { label: "", detail: "", text: if bare { text.clone() } else { literal(typed_value(b, ty, text), ty) } })
+    }
+    d.clone()
 }

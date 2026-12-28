@@ -1,0 +1,88 @@
+// Search over fields, types and actions, from the keyboard.
+namespace graft.explorer
+
+/// Something to do, by name.
+pub struct Hit {
+    pub label: str,
+    /// Its type, or the keys that do the same.
+    pub side: str = "",
+    /// What choosing it does.
+    pub sub: str = "",
+    pub act: Act,
+}
+
+pub struct Seek { pub text: str = "", pub hits: Vec<Hit> = [], pub at: u64 = 0 }
+
+fn Seek.step(mut k: Seek, by: i64) {
+    let n = k.hits.len().to_i64()
+    if n > 0 { k.at = (((k.at.to_i64() + by) % n + n) % n).to_u64() }
+}
+
+priv const MAX_HITS: u64 = 40
+
+/// Whether a request here can be sent from a shell too.
+pub fn Desk.has_address(s: Desk) -> bool { s.label.starts_with("http://") || s.label.starts_with("https://") }
+
+fn Desk.actions(s: Desk) -> Vec<Hit> {
+    let out: Vec<Hit> = [
+        Hit { label: "Run the request", side: "Ctrl+Enter", act: .Run },
+        Hit { label: "Tidy the request", act: .Tidy },
+        Hit { label: "Save the request", act: .Save },
+        Hit { label: "New request", act: .Open },
+        Hit { label: "Go to Workbench", side: "Ctrl+1", act: .Show { mode: .Workbench } },
+        Hit { label: "Go to Forest", side: "Ctrl+2", act: .Show { mode: .Forest } },
+        Hit { label: "Answer as JSON", act: .Reply { tab: .Json } },
+        Hit { label: "Answer as a table", act: .Reply { tab: .Table } },
+        Hit { label: "Answer as a tree", act: .Reply { tab: .Tree } },
+        Hit { label: "Answer as a trace", act: .Reply { tab: .Trace } },
+        Hit { label: "Undo", side: "Ctrl+Z", act: .Undo },
+        Hit { label: "Redo", side: "Ctrl+Shift+Z", act: .Redo },
+        Hit { label: "Reload the schema", side: "Ctrl+R", act: .Reload },
+        Hit { label: if s.still { "Stir the fog" } else { "Still the fog" }, act: .Still },
+    ]
+    if s.has_address() { out.push(Hit { label: "Copy as cURL", act: .CopyCommand }) }
+    out
+}
+
+// Zero for the whole name, then its start, then any place in it.
+priv fn rank(name: str, small: str) -> Option<u64> {
+    let lower = std.text.ascii_lower_str(name)
+    let (_, last) = parted(lower)
+    if lower == small || last == small { return .Some(0) }
+    if lower.starts_with(small) || last.starts_with(small) { return .Some(1) }
+    if lower.contains(small) { .Some(2) } else { .None }
+}
+
+priv struct Lead { priv rank: u64, priv order: u64, priv owner: str = "", priv field: str = "", priv ty: str = "", priv hit: Option<Hit> = .None }
+
+fn Desk.seek(mut s: Desk, text: str) {
+    let small = std.text.ascii_lower_str(text.trim())
+    if small.is_empty() { s.seeking = .Some(Seek { text: text.clone(), hits: s.actions() }); return }
+    let all: Vec<Lead> = []
+    if s.book is .Some(b) {
+        for name in b.names {
+            let .Some(kind) = b.kind(name) else { continue }
+            if kind is .Scalar { continue }
+            if rank(name, small) is .Some(n) {
+                let about = b.description(name)
+                all.push(Lead { rank: n, order: all.len(), hit: .Some(Hit { label: name.clone(), side: kind.word(), sub: if about.is_empty() { "Find it in the forest" } else { about }, act: .Forest { step: .Enter { name: name.clone() } } }) })
+            }
+        }
+        for name in b.names { for f in b.fields(name) {
+            if rank("$name.${f.name}", small) is .Some(n) { all.push(Lead { rank: n, order: all.len(), owner: name.clone(), field: f.name.clone(), ty: f.ty.sdl() }) }
+        } }
+    }
+    for a in s.actions() { if rank(a.label, small) is .Some(n) { all.push(Lead { rank: n, order: all.len(), hit: .Some(a.clone()) }) } }
+    all.sort_by { x, y => if x.rank != y.rank { x.rank.cmp(y.rank) } else { x.order.cmp(y.order) } }
+    let hits: Vec<Hit> = []
+    for l in all {
+        if hits.len() == MAX_HITS { break }
+        if l.hit is .Some(h) { hits.push(h.clone()); continue }
+        let .Some(b) = s.book else { break }
+        // A field that no request leads to has nothing to add.
+        let ways = b.ways(l.owner, l.field, 1)
+        if ways.is_empty() { continue }
+        hits.push(Hit { label: "${l.owner}.${l.field}", side: l.ty.clone(), sub: "Add ${ways[0].words(b)}", act: .Reach { way: ways[0].clone() } })
+    }
+    s.seeking = .Some(Seek { text: text.clone(), hits })
+}

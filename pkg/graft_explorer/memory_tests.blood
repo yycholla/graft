@@ -1,0 +1,35 @@
+namespace graft.explorer
+
+test "a desk comes back as it was, without its headers and answers" {
+    let s = opened(sample_schema())
+    write(mut s, "query Who { members { id } }")
+    answer_with(mut s, "{\"data\":{\"members\":[{\"id\":\"SECRET-ANSWER\"}]}}")
+    s.update(.Save)
+    s.update(.Open)
+    write(mut s, "{ notes { totalCount } }")
+    s.update(.Pasted { pane: .Headers, text: "Authorization: SECRET" })
+    s.update(.Expand { path: "notes" })
+    s.update(.Size { edge: .Left, to: 333.0 })
+    s.update(.Still)
+    s.update(.Show { mode: .Forest })
+    let text = s.remembered()
+    assert !text.contains("SECRET")
+    let n = Desk.new("x")
+    assert n.recollect(text)
+    assert n.titles() == ["Who", "notes"] && n.at == 1 && n.query.text.body == "{ notes { totalCount } }"
+    assert n.saved == s.saved && n.past.len() == 1 && n.open.contains("query:notes") && n.left_size == 333.0 && n.still && n.mode is .Forest
+    assert n.remembered() == text
+    n.update(.Turn { at: 0 })
+    assert n.query.text.body == "query Who { members { id } }" && n.answer is .None
+}
+
+test "what is not a memory changes nothing" {
+    for text in ["", "{}", "[1]", "{\"version\":1}", "{\"version\":9,\"tabs\":[{\"query\":\"a\",\"variables\":\"\"}],\"at\":0,\"saved\":[],\"past\":[],\"open\":[],\"left\":0,\"right\":0,\"lower\":0,\"still\":false,\"forest\":false}"] {
+        let s = Desk.new("x")
+        assert !s.recollect(text) && s.sheets.len() == 1 && s.query.text.body.is_empty()
+    }
+    // A place that is out of range is brought back into it.
+    let s = Desk.new("x")
+    assert s.recollect("{\"version\":1,\"tabs\":[{\"query\":\"a\",\"variables\":\"\"}],\"at\":99,\"saved\":[],\"past\":[],\"open\":[],\"left\":99999999,\"right\":0,\"lower\":0,\"still\":false,\"forest\":false}")
+    assert s.at == 0 && s.query.text.body == "a" && s.left_size == 4000.0
+}

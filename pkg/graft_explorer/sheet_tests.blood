@@ -1,0 +1,132 @@
+namespace graft.explorer
+
+fn opened(move schema: graft.Schema) -> Desk {
+    let s = Desk.new("x")
+    s.book = .Some(Book.new(move schema))
+    s.link = .Open
+    s.asking = .None
+    s.outbox = []
+    s
+}
+fn write(mut s: Desk, query: str) {
+    s.update(.Press { pane: .Query, stroke: .All, extend: false })
+    s.update(.Pasted { pane: .Query, text: query.clone() })
+}
+fn answer_with(mut s: Desk, body: str) {
+    s.update(.Run)
+    s.update(.Ready { answer: Answer { id: s.pending ?? 0, status: 200, body: body.clone() } })
+}
+
+test "tabs keep their own request, answer and undo steps" {
+    let s = opened(sample_schema())
+    write(mut s, "query First { members { id } }")
+    answer_with(mut s, "{\"data\":{\"members\":[{\"id\":\"1\"}]}}")
+    s.update(.Open)
+    assert s.titles() == ["First", "Untitled"] && s.at == 1 && s.answer is .None && s.query.text.body.is_empty()
+    write(mut s, "{ notes { totalCount } }")
+    s.update(.Undo)
+    assert s.query.text.body.is_empty()
+    s.update(.Undo)
+    assert s.query.text.body.is_empty()
+    s.update(.Redo)
+    s.update(.Turn { at: 0 })
+    assert s.query.text.body.contains("First") && s.answer is .Some(_) && s.fresh
+    assert s.table.rows.len() == 1 && s.fruits.contains("query:members.id")
+    s.update(.Close { at: 0 })
+    assert s.titles() == ["notes"] && s.at == 0 && s.query.text.body.contains("notes")
+    // The last tab stays.
+    s.update(.Close { at: 0 })
+    assert s.sheets.len() == 1
+}
+
+test "an answer goes to the tab that asked" {
+    let s = opened(sample_schema())
+    write(mut s, "{ members { id } }")
+    s.update(.Run)
+    let id = s.pending ?? 0
+    s.update(.Open)
+    // The window goes on waiting for the tab in the back.
+    assert s.pending is .None && s.waiting()
+    s.update(.Ready { answer: Answer { id, status: 200, body: "{\"data\":{\"members\":[]}}" } })
+    assert s.answer is .None && s.at == 1 && s.past.len() == 1 && !s.waiting()
+    s.update(.Turn { at: 0 })
+    assert s.answer is .Some(_) && s.pending is .None
+}
+
+test "an answer without GraphQL in it is a failure when its status says so" {
+    let s = opened(sample_schema())
+    write(mut s, "{ members { id } }")
+    let cases: Vec<(u64, bool)> = [(502, true), (200, false)]
+    for (status, failed) in cases {
+        s.update(.Run)
+        s.update(.Ready { answer: Answer { id: s.pending ?? 0, status, body: "<html></html>" } })
+        assert s.past[0].failed == failed
+    }
+}
+
+test "a saved request opens once, and saving it again updates it" {
+    let s = opened(sample_schema())
+    s.update(.Save)
+    assert s.saved.is_empty() && !s.note.is_empty()
+    write(mut s, "query Who { members { id } }")
+    s.update(.Save)
+    s.update(.Save)
+    assert s.saved.len() == 1 && s.saved[0].title == "Who" && s.left is .Saved
+    write(mut s, "{ notes { totalCount } }")
+    s.update(.Load { at: 0 })
+    s.update(.Turn { at: 0 })
+    s.update(.Load { at: 0 })
+    assert s.sheets.len() == 2 && s.at == 1
+    s.update(.Forget { at: 0 })
+    s.update(.Forget { at: 7 })
+    assert s.saved.is_empty()
+}
+
+test "there is an end to the tabs" {
+    let s = opened(sample_schema())
+    for _ in 0..60 { s.update(.Open) }
+    assert s.sheets.len() == 40 && s.note.contains("Close a tab")
+}
+
+fn got(s: Desk, path: str) -> Fruit { s.fruits.lookup("query:$path") ?? Fruit { text: "missing" } }
+
+test "each picked field knows what came back for it" {
+    let s = opened(sample_schema())
+    write(mut s, "{ people: members { id mail: email name notes { title body } } find { ... on Note { title } } }")
+    answer_with(mut s, """
+{"data":{"people":[{"id":"1","mail":null,"name":"Ada","notes":[{"title":"a","body":null}]},{"id":"2","mail":"g@x","name":null,"notes":[]}],"find":{"title":"t"}},
+"errors":[{"message":"no","path":["people",0,"mail"],"extensions":{"code":"FORBIDDEN"}},{"message":"no","path":["people",1,"name"]}]}
+""")
+    assert got(s, "members.id") == Fruit { text: "1", back: 2 }
+    assert got(s, "members.email") == Fruit { text: "g@x", back: 1, nulls: 1, failed: 1, word: "refused" }
+    assert got(s, "members.name") == Fruit { text: "Ada", back: 1, nulls: 1, failed: 1, word: "failed" }
+    assert got(s, "members.notes").back == 1 && got(s, "members.notes.title").text == "a" && got(s, "members.notes.body").nulls == 1
+    assert got(s, "find.<Note>.title").text == "t"
+    // Once the request changes, the values are no longer its answer.
+    s.update(.Type { pane: .Query, text: " " })
+    assert !s.fresh && s.fruits.is_empty() && s.answer is .Some(_)
+}
+
+test "the command for a shell keeps the token to itself" {
+    let s = opened(sample_schema())
+    s.label = "https://x.test/graphql"
+    s.token = true
+    write(mut s, "{ members { id } }")
+    s.update(.CopyCommand)
+    let .Some(.Copy { text }) = s.next_effect() else { assert false }
+    assert text.contains("$$GRAFT_TOKEN") && text.contains("https://x.test/graphql") && s.calm
+}
+
+test "sorting and filtering change the rows that show" {
+    let s = opened(sample_schema())
+    write(mut s, "{ members { id name } }")
+    answer_with(mut s, "{\"data\":{\"members\":[{\"id\":\"10\",\"name\":\"b\"},{\"id\":\"9\",\"name\":\"a\"}]}}")
+    assert s.shown == [0u64, 1]
+    s.update(.Sort { column: 1 })
+    assert s.shown == [1u64, 0]
+    s.update(.Sort { column: 1 })
+    s.update(.Sort { column: 1 })
+    assert s.sorting is .None
+    s.update(.Filter { text: "A" })
+    assert s.shown == [1u64]
+}

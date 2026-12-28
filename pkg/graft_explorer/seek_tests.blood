@@ -1,0 +1,33 @@
+namespace graft.explorer
+
+test "search leads to trees, fields and actions" {
+    let s = opened(large_schema())
+    s.update(.Seek { text: "" })
+    let .Some(first) = s.seeking else { assert false }
+    assert first.hits[0].label == "Run the request" && !first.hits.any({ h => h.label == "Copy as cURL" })
+    s.update(.Seek { text: "customer" })
+    let .Some(k) = s.seeking else { assert false }
+    assert k.hits[0].label == "Customer" && k.hits.len() == 40
+    assert k.hits.any { h => h.label == "Order.customer" }
+    s.update(.SeekTake { at: .None })
+    assert s.seeking is .None && s.mode is .Forest && trail(s) == "query customer"
+    s.update(.Seek { text: "order.gateway" })
+    s.update(.SeekTake { at: .None })
+    assert s.query.text.body.contains("gateway") && s.forest.sift.show == "gateway"
+    s.update(.Seek { text: "tidy" })
+    s.update(.SeekBy { by: -1 })
+    let .Some(t) = s.seeking else { assert false }
+    assert t.at == t.hits.len() - 1
+    s.update(.Seek { text: "no such thing" })
+    s.update(.SeekBy { by: 1 })
+    s.update(.SeekTake { at: .None })
+    s.update(.SeekEnd)
+    assert s.seeking is .None
+}
+
+test "search says how it would add a field" {
+    let s = opened(sample_schema())
+    s.update(.Seek { text: "email" })
+    let .Some(k) = s.seeking else { assert false }
+    assert k.hits.len() == 1 && k.hits[0].sub == "Add members / email" && k.hits[0].side == "String!"
+}

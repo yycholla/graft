@@ -1,0 +1,225 @@
+// The answer: as text, as a table, as a tree, and by the calls that made it.
+namespace graft.explorer.window
+
+priv fn bytes_text(n: u64) -> str { if n < 1024 { "$n B" } else if n < 1048576 { "${n / 1024}.${n % 1024 * 10 / 1024} KB" } else { "${n / 1048576}.${n % 1048576 * 10 / 1048576} MB" } }
+
+fn response(mut v: ui.View<Msg>, s: Stage, f: Frame, now: u64) {
+    v.col("response", ui.Box { w: .Fixed(f.right), h: .Fill }) { mut v =>
+        let spare = std.num.clamp((f.right - 270.0) / 4.0, 6.0, 20.0)
+        bar(mut v, "tabs", BAR) { mut v =>
+            tab_in(mut v, s.kit, "Response", s.desk.reply_tab is .Json, spare, act(.Reply { tab: .Json }))
+            tab_in(mut v, s.kit, "Table", s.desk.reply_tab is .Table, spare, act(.Reply { tab: .Table }))
+            tab_in(mut v, s.kit, "Tree", s.desk.reply_tab is .Tree, spare, act(.Reply { tab: .Tree }))
+            tab_in(mut v, s.kit, "Trace", s.desk.reply_tab is .Trace, spare, act(.Reply { tab: .Trace }))
+            v.space()
+            if s.desk.pending is .Some(_) { say(mut v, "wait", "Waiting", 12.5, ash()); gap(mut v, "g", 8.0) }
+            else if s.desk.answer is .Some(a) {
+                let bad = !a.problem.is_empty() || !s.desk.errors.is_empty() || a.status >= 400
+                if a.status > 0 && f.right > 420.0 { say(mut v, "status", "${a.status}", 12.5, if bad { amber() } else { ash() }); gap(mut v, "g1", 6.0) }
+                if f.right > 370.0 { say(mut v, "ms", took(a.micros), 12.5, ash()) }
+                if f.right > 520.0 { gap(mut v, "g2", 6.0); say(mut v, "size", bytes_text(a.body.len()), 12.5, ash()) }
+                word(mut v, "copy", "Copy", quiet(), act(.CopyReply))
+            }
+        }
+        let room = f.body - BAR
+        let .Some(a) = s.desk.answer else {
+            v.stack("wild", ui.Box { h: .Fixed(room), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                backdrop(mut v, s, f.right, room, now)
+                let busy = s.desk.pending is .Some(_)
+                at(mut v, "empty", 14.0, std.num.max(0.0, room - 76.0)) { mut v =>
+                    v.col("in", ui.Box { w: .Hug, gap: 4.0, pad: ui.Insets.xy(6.0, 4.0), style: v.style(ui.Style { bg: .Some(veil()) }) }) { mut v =>
+                        clipped(mut v, "t", if busy { "Something is coming back" } else { "Nothing has come back yet" }, 18.0, bone(), f.right - 40.0)
+                        clipped(mut v, "s", if busy { "Waiting for the answer" } else { "Run the request to see its answer here." }, SIZE, ash(), f.right - 40.0)
+                    }
+                }
+            }
+            v.on_input { move ev => match ev.kind {
+                .Move => .Send(.Point { x: ev.x, y: ev.y, over: "" }),
+                .Leave => .Send(.Away),
+                _ => .Pass,
+            } }
+            return
+        }
+        for i in 0..f.errors {
+            problem_row(mut v, "error$i", wide_awake(s, now)) { mut v => clipped(mut v, "what", if i == 2 && s.desk.errors.len() > 3 { "${s.desk.errors.len() - 2} more errors" } else { s.desk.errors[i] }, SIZE, bone(), f.right - 60.0) }
+        }
+        if !a.problem.is_empty() {
+            v.col("failed", ui.Box { pad: ui.Insets.all(16.0) }) { mut v => v.text_box("t", a.problem, .Fixed(f.right - 32.0), .Hug, v.style(ui.Style { font: font(SIZE), color: .Some(bone()) })) }
+            return
+        }
+        match s.desk.reply_tab {
+            .Tree => tree_view(mut v, s.answer, "grove", f.right, f.reply),
+            .Table => table_view(mut v, s, f.right, f.reply),
+            .Trace => trace_view(mut v, s, f.right, f.reply),
+            .Json => code_pane(mut v, s, .Reply, "json_text", .Json, f.right, f.reply, "The answer is empty"),
+        }
+    }
+}
+
+// ---- The table ----
+
+const FIND: f32 = 50.0
+priv const LINE_H: f32 = 32.0
+priv const HEAD_H: f32 = 34.0
+
+/// Where a table is scrolled to, and how wide its columns are.
+struct Slide { x: f32 = 0.0, y: f32 = 0.0, widths: Vec<f32> = [], for_: str = "" }
+
+fn fit_table(mut s: Stage, f: Frame) {
+    let .Some(a) = s.desk.answer else { return }
+    let t = s.desk.table
+    let key = "${a.id} ${s.desk.at} ${t.columns.len()} ${t.rows.len()}"
+    if key != s.slide.for_ {
+        let widths: Vec<f32> = []
+        for c in 0..t.columns.len() {
+            let n = cells(t.columns[c]) + 2.0
+            for r in 0..std.num.min(200, t.rows.len()) { n = std.num.max(n, std.num.min(34.0, cells(t.rows[r][c].text))) }
+            widths.push(n * SIZE * 0.6 + 28.0)
+        }
+        s.slide = Slide { widths, for_: key }
+    }
+    let wide: f32 = 0.0
+    for x in s.slide.widths { wide += x }
+    s.slide.x = std.num.clamp(s.slide.x, 0.0, std.num.max(0.0, wide - f.right))
+    s.slide.y = std.num.clamp(s.slide.y, 0.0, std.num.max(0.0, s.desk.shown.len().to_f32() * LINE_H + 12.0 - (f.reply - FIND - HEAD_H)))
+}
+
+priv fn table_view(mut v: ui.View<Msg>, s: Stage, w: f32, h: f32) {
+    let t = s.desk.table
+    if t.columns.is_empty() { v.col("none", ui.Box { pad: ui.Insets.all(16.0) }) { mut v => say(mut v, "t", "The answer has nothing to put in a table.", SIZE, ash()) }; return }
+    v.row("find", ui.Box { h: .Fixed(FIND), align: .Center, gap: 12.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        let style = field_style(mut v, SIZE, 30.0, s.desk.filter.is_empty())
+        v.field("filter", "Filter ${t.rows.len()} rows", s.desk.filter, ui.FieldSpec { h: .Fixed(30.0), style }) { move text => act(.Filter { text }) }
+        if s.desk.shown.len() < t.rows.len() || t.hidden > 0 { say(mut v, "n", if t.hidden > 0 { "${s.desk.shown.len()} of ${t.rows.len() + t.hidden}" } else { "${s.desk.shown.len()} shown" }, 12.5, bark()) }
+    }
+    let slide = s.slide.clone()
+    let tall = h - FIND
+    v.stack("table", ui.Box { h: .Fixed(tall), style: v.style(ui.Style { bg: .Some(pit()), clip_children: true }) }) { mut v =>
+        if slide.widths.len() != t.columns.len() { return }
+        let first = (slide.y / LINE_H).to_u64()
+        let last = std.num.min(s.desk.shown.len(), first + (tall / LINE_H).to_u64() + 2)
+        for r in first..last {
+            let y = HEAD_H + r.to_f32() * LINE_H - slide.y
+            let row = t.rows[s.desk.shown[r]].clone()
+            let x = -slide.x
+            for c in 0..row.len() {
+                let wide = slide.widths[c]
+                if x + wide > 0.0 && x < w {
+                    let one = row[c].clone()
+                    let text = if one.empty { "null" } else { shortened(one.text, ((wide - 26.0) / (SIZE * 0.6)).to_u64()) }
+                    let left = if one.number is .Some(_) { x + wide - 14.0 - cells(text) * SIZE * 0.6 } else { x + 14.0 }
+                    let _ = v.paint_text(text, ui.PaintText { at: ui.Rect { x: left, y: y + 6.0, w: 900.0, h: 20.0 }, color: if one.empty { bark() } else { bone() }, font: font(SIZE) })
+                }
+                x += wide
+            }
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: y + LINE_H - 1.0, w, h: 1.0 }, fill: rgb(29, 26, 25) })
+        }
+        v.stack("heads", ui.Box { h: .Fixed(HEAD_H), style: v.style(ui.Style { bg: .Some(rgb(21, 19, 18)), clip_children: true }) }) { mut v =>
+            let x = -slide.x
+            for c in 0..t.columns.len() {
+                let order = match s.desk.sorting { .Some(o) if o.column == c => if o.down { " ↓" } else { " ↑" }, _ => "" }
+                let _ = v.paint_text("${t.columns[c]}$order", ui.PaintText { at: ui.Rect { x: x + 14.0, y: 7.0, w: 900.0, h: 20.0 }, color: if order.is_empty() { ash() } else { bone() }, font: font(SIZE) })
+                x += slide.widths[c]
+            }
+        }
+        if s.desk.shown.is_empty() { let _ = v.paint_text("No row has that.", ui.PaintText { at: ui.Rect { x: 14.0, y: HEAD_H + 8.0, w: 400.0, h: 20.0 }, color: ash(), font: font(SIZE) }) }
+        let whole = s.desk.shown.len().to_f32() * LINE_H + 12.0
+        let room = tall - HEAD_H
+        if whole > room { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: w - 5.0, y: HEAD_H + slide.y / whole * room, w: 3.0, h: std.num.max(18.0, room / whole * room) }, fill: rgb(58, 54, 51) }) }
+        let wide: f32 = 0.0
+        for x in slide.widths { wide += x }
+        if wide > w { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: slide.x / wide * w, y: tall - 5.0, w: w / wide * w, h: 3.0 }, fill: rgb(58, 54, 51) }) }
+    }
+    v.on_input { move ev => match ev.kind {
+        .Wheel { dx, dy, precise } => {
+            let by: f32 = if precise { 1.0 } else { LINE_H }
+            .Send(.Slide { dx: (if ev.mods.shift { dy } else { dx }) * by, dy: if ev.mods.shift { 0.0 } else { dy * by } })
+        },
+        .Down { button, .. } => {
+            if !(button is .Left) || ev.y > HEAD_H { return .Pass }
+            let x = -slide.x
+            for c in 0..slide.widths.len() {
+                if ev.x >= x && ev.x < x + slide.widths[c] { return .Send(act(.Sort { column: c })) }
+                x += slide.widths[c]
+            }
+            .Pass
+        },
+        _ => .Pass,
+    } }
+}
+
+// ---- The trace ----
+
+priv const CALL_H: f32 = 56.0
+priv const MOST_CALLS: u64 = 120
+
+/// The branches of a trace, printed once for each answer and width.
+struct Limbs { image: ui.ImageId = ui.ImageId.none(), key: str = "", w: f32 = 0.0, h: f32 = 0.0 }
+
+fn fit_trace(mut s: Stage, mut window: ui.Window, f: Frame) needs { ui.WindowHost } {
+    let .Some(a) = s.desk.answer else { return }
+    let .Some(all) = a.calls else { return }
+    let w = std.f32.floor(f.right - 12.0)
+    let key = "${a.id} ${s.desk.at} $w"
+    let n = std.num.min(MOST_CALLS, all.len())
+    if key == s.limbs.key || n == 0 || w < 60.0 { return }
+    let wide = w.to_u64()
+    let high = n * CALL_H.to_u64()
+    let p = graft.explorer.Plate.new(wide, high)
+    let end = std.num.max(1.0, a.micros.to_f32())
+    for c in all { end = std.num.max(end, (c.started + c.micros).to_f32()) }
+    let room = w - 24.0
+    for i in 0..n {
+        let c = all[i].clone()
+        let y = i.to_f32() * CALL_H + 28.0
+        let x0 = 3.0 + c.started.to_f32() / end * (room - 14.0)
+        let x1 = std.num.min(w - 8.0, std.num.max(x0 + 14.0, 3.0 + (c.started + c.micros).to_f32() / end * room))
+        let ink = if c.failed > 0 { graft.explorer.AMBER } else { graft.explorer.RED }
+        p.limb(graft.explorer.Shape { x0: 0.0, y0: y + 19.0, r0: 0.5, cx: x0 / 2.0, cy: y + 18.0, x1: x0, y1: y + 19.0, r1: 0.5 }, graft.explorer.DIM, .Limb, 0.0)
+        p.limb(graft.explorer.Shape { x0, y0: y + 19.0, r0: 3.6, cx: (x0 + x1) / 2.0, cy: y + 17.0, x1, y1: y + 18.0, r1: 2.0 }, ink, .Limb, 10.0)
+        let fruits = std.num.min(14, c.parents)
+        for k in 0..fruits {
+            let at_ = x0 + (x1 - x0) * (k.to_f32() + 0.7) / (fruits.to_f32() + 0.4)
+            let up = y + 7.0 + (k % 3).to_f32()
+            p.limb(graft.explorer.Shape { x0: at_ - 2.0, y0: y + 17.0, r0: 0.7, cx: at_ - 1.0, cy: y + 12.0, x1: at_ + 1.0, y1: up, r1: 0.5 }, ink, .Limb, 0.0)
+            p.ball(at_ + 1.0, up, std.num.min(3.4, (x1 - x0) / fruits.to_f32() * 0.4 + 0.8), if c.failed > 0 { graft.explorer.AMBER } else { graft.explorer.BONE }, false, 20.0)
+        }
+    }
+    let pixels = p.printed()
+    s.limbs = Limbs { image: if s.limbs.image.is_none() { window.upload_image(pixels, wide, high) } else { window.replace_image(s.limbs.image, pixels, wide, high) }, key, w, h: high.to_f32() }
+}
+
+priv fn trace_view(mut v: ui.View<Msg>, s: Stage, w: f32, h: f32) {
+    let .Some(a) = s.desk.answer else { return }
+    let all = a.calls ?? []
+    if all.is_empty() {
+        v.col("none", ui.Box { gap: 6.0, pad: ui.Insets.all(16.0) }) { mut v =>
+            say(mut v, "t", "No trace came back", 18.0, bone())
+            v.text_box("s", "The request took ${took(a.micros)}. A server says what it did in extensions.tracing, and an explorer inside a program can always tell.", .Fixed(w - 32.0), .Hug, v.style(ui.Style { font: font(SIZE), color: .Some(ash()) }))
+        }
+        return
+    }
+    let (made, asked) = graft.explorer.call_counts(all)
+    v.col("sum", ui.Box { h: .Fixed(96.0), gap: 4.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 12.0, bottom: 0.0 } }) { mut v =>
+        clipped(mut v, "t", if asked > made { "$made ${if made == 1 { "call" } else { "calls" }} instead of $asked" } else { "$made ${if made == 1 { "call" } else { "calls" }}" }, 20.0, bone(), w - 32.0)
+        v.text_box("s", "Each branch is a field's resolver, from left to right in time. Each fruit is a parent that it served.", .Fixed(w - 32.0), .Hug, v.style(ui.Style { font: font(SMALL), color: .Some(ash()) }))
+    }
+    let n = std.num.min(MOST_CALLS, all.len())
+    v.scroll("calls", ui.Box { h: .Fixed(h - 96.0) }) { mut v =>
+        v.stack("in", ui.Box { h: .Fixed(n.to_f32() * CALL_H) }) { mut v =>
+            if !s.limbs.image.is_none() { at(mut v, "ink", 6.0, 0.0) { mut v => v.image("i", ui.Size { w: s.limbs.w, h: s.limbs.h }, s.limbs.image) } }
+            v.col("names", ui.Box {}) { mut v => for i in 0..n {
+                let c = all[i].clone()
+                let side = if c.failed > 0 { "${took(c.micros)}, ${c.failed} failed" } else if c.back > 0 { "${took(c.micros)}, ${c.back} back" } else { took(c.micros) }
+                v.row_ix(i, ui.Box { h: .Fixed(CALL_H), gap: 10.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 6.0, bottom: 0.0 } }) { mut v =>
+                    say(mut v, "o", "${c.owner} /", SIZE, bark())
+                    clipped(mut v, "f", c.field, SIZE, bone(), w - 60.0 - (cells(side) + cells(c.owner) + 2.0) * 8.1)
+                    v.space()
+                    say(mut v, "s", side, SIZE, if c.failed > 0 { amber() } else { ash() })
+                }
+                v.on_click(act(.Topic { name: "${c.owner}.${c.field}" }))
+            } }
+        }
+        if all.len() > n { v.row("more", ui.Box { h: .Fixed(32.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v => say(mut v, "t", "${all.len() - n} more fields", SIZE, bark()) } }
+    }
+}

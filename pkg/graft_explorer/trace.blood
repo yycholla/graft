@@ -1,0 +1,96 @@
+// What a server did for an answer: which resolvers it called, for how many
+// parents each, and how long they took.
+namespace graft.explorer
+
+/// One resolver call. Times are in microseconds from the start of the request.
+@derive(Eq)
+pub struct Called {
+    pub owner: str,
+    pub field: str,
+    /// How many rows it served at once.
+    pub parents: u64 = 1,
+    /// Values that came back, with the items of a list one by one.
+    pub back: u64 = 0,
+    /// Rows that failed.
+    pub failed: u64 = 0,
+    /// How many calls this stands for. Servers without batches make one for each row.
+    pub calls: u64 = 1,
+    pub started: u64 = 0,
+    pub micros: u64 = 0,
+}
+
+/// How many calls there were, and how many one for each row would have been.
+pub fn call_counts(all: Vec<Called>) -> (u64, u64) {
+    let made: u64 = 0
+    let asked: u64 = 0
+    for c in all { made += c.calls; asked += c.parents }
+    (made, asked)
+}
+
+shareable service Tracing {
+    fn passed() -> u64
+    fn add(move call: Called)
+    fn all() -> Vec<Called>
+}
+
+layer Tracing.Memory(start: u64): Tracing needs { std.sys.Clock } {
+    let calls: std.sync.Mutex<Vec<Called>> = std.sync.Mutex.new<Vec<Called>>([])
+    fn passed() -> u64 { std.u64.saturating_sub(std.sys.Clock.now(), start) / 1000 }
+    fn add(move call: Called) { calls.with { mut all => all.push(move call) } }
+    fn all() -> Vec<Called> { calls.with { mut all => std.mem.take(mut all) } }
+}
+
+// Times each call of the resolvers below it.
+layer TracedResolver: graft.Resolver needs { graft.Resolver, Tracing } {
+    fn batch(owner: str, field: str, args: std.json.Value, parents: Vec<std.json.Value>, selected: Vec<str>) -> Vec<Result<std.json.Value, graft.Fault>> {
+        let started = Tracing.passed()
+        let results = graft.Resolver.batch(owner, field, args, parents, selected)
+        let micros = Tracing.passed() - started
+        let back: u64 = 0
+        let failed: u64 = 0
+        for r in results { match r {
+            .Ok(v) => { back += match v { .List { items } => items.len(), .Null => 0, _ => 1 } },
+            .Err(_) => { failed += 1 },
+        } }
+        Tracing.add(Called { owner: owner.clone(), field: field.clone(), parents: parents.len(), back, failed, started, micros })
+        results
+    }
+    ..
+}
+
+/// Reads the trace that Apollo's servers and others add to an answer. `.None`
+/// means that there is none.
+pub fn trace_in(answer: std.json.Value) -> Option<Vec<Called>> {
+    let .Some(extensions) = answer.get_view("extensions") else { return .None }
+    let .Some(tracing) = extensions.get_view("tracing") else { return .None }
+    let .Some(execution) = tracing.get_view("execution") else { return .None }
+    let .Some(.List { items }) = execution.get_view("resolvers") else { return .None }
+    let out: Vec<Called> = []
+    let known: Map<str, u64> = Map.new()
+    for i in 0..items.len() {
+        let owner = text_in(items[i], "parentType")
+        let field = text_in(items[i], "fieldName")
+        if field.is_empty() { continue }
+        let started = number_in(items[i], "startOffset") / 1000
+        let micros = number_in(items[i], "duration") / 1000
+        if known.lookup("$owner.$field") is .Some(at) {
+            // Calls of one field may run at the same time, so take the whole span.
+            let end = std.num.max(out[at].started + out[at].micros, started + micros)
+            out[at].started = std.num.min(out[at].started, started)
+            out[at].micros = end - out[at].started
+            out[at].calls += 1
+            out[at].parents += 1
+        } else {
+            known.insert("$owner.$field", out.len())
+            out.push(Called { owner, field, started, micros })
+        }
+    }
+    .Some(out)
+}
+
+priv fn text_in(v: std.json.Value, name: str) -> str { if v.get_view(name) is .Some(.Str { value }) { value.clone() } else { "" } }
+
+priv fn number_in(v: std.json.Value, name: str) -> u64 {
+    let .Some(found) = v.get_view(name) else { return 0 }
+    std.num.parse_u64(std.json.encode(found)) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+}

@@ -42,6 +42,7 @@ pub fn main() -> u8 {
         }
         options.title = "$url - Graft explorer"
         let server = graft.explorer.remote.Server { url: url.clone(), token: std.sys.Env.var("GRAFT_TOKEN") ?? "" }
+        let secret = !server.token.is_empty()
         let calls = std.sync.Channel.new<graft.explorer.Call>(16)
         let answers = std.sync.Channel.new<graft.explorer.Answer>(16)
         let ok = scope {
@@ -51,7 +52,7 @@ pub fn main() -> u8 {
                 }
             }
             let done = false
-            provide { graft.explorer.remote.Queued(url, calls, answers) } { done = graft.explorer.window.run(options) }
+            provide { graft.explorer.remote.Queued(url, secret, calls, answers) } { done = graft.explorer.window.run(options) }
             std.sync.Channel.close(calls)
             std.sync.Channel.close(answers)
             std.tasks.Task.cancel(move worker)

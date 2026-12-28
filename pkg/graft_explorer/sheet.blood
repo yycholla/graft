@@ -1,0 +1,248 @@
+// Request tabs. The desk holds the one in front, and the others wait here.
+namespace graft.explorer
+
+/// A request tab in the back, with its answer.
+pub struct Sheet {
+    pub title: str = "",
+    query: Pane = Pane.new(""),
+    variables: Pane = Pane { text: graft.explorer.text.Text.object("") },
+    reply: Pane = Pane.read_only(""),
+    answer: Option<Answer> = .None,
+    errors: Vec<str> = [],
+    data: std.json.Value = .Null,
+    table: Table = Table {},
+    sorting: Option<Sorting> = .None,
+    filter: str = "",
+    shown: Vec<u64> = [],
+    fruits: Map<str, Fruit> = Map.new(),
+    fresh: bool = false,
+    pub pending: Option<u64> = .None,
+    sent: Option<Past> = .None,
+    undo: Vec<Snapshot> = [],
+    redo: Vec<Snapshot> = [],
+}
+
+/// A name for a request: its operation's, or else that of its first field.
+pub fn title_of(query: str) -> str {
+    let o = outline(query)
+    for b in o.blocks { if b.keyword != "fragment" && !b.name.is_empty() { return b.name.clone() } }
+    for p in o.picks { if p.parent is .None && o.blocks[p.operation].keyword != "fragment" { return p.name.clone() } }
+    "Untitled"
+}
+
+/// The name of each tab, in order.
+pub fn Desk.titles(s: Desk) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..s.sheets.len() { out.push(if i == s.at { title_of(s.query.text.body) } else { s.sheets[i].title.clone() }) }
+    out
+}
+
+// Puts another tab in front. Nothing is copied, because answers may be long.
+fn Desk.swap(mut s: Desk, to: u64) {
+    if to == s.at { return }
+    let (height, columns, read, across) = (s.query.height, s.query.columns, s.reply.height, s.reply.columns)
+    s.sheets[s.at] = Sheet {
+        title: title_of(s.query.text.body),
+        query: std.mem.replace(mut s.query, Pane.new("")),
+        variables: std.mem.replace(mut s.variables, Pane { text: graft.explorer.text.Text.object("") }),
+        reply: std.mem.replace(mut s.reply, Pane.read_only("")),
+        answer: std.mem.replace(mut s.answer, .None),
+        errors: std.mem.replace(mut s.errors, []),
+        data: std.mem.replace(mut s.data, .Null),
+        table: std.mem.replace(mut s.table, Table {}),
+        sorting: s.sorting,
+        filter: std.mem.replace(mut s.filter, ""),
+        shown: std.mem.replace(mut s.shown, []),
+        fruits: std.mem.replace(mut s.fruits, Map.new()),
+        fresh: s.fresh,
+        pending: s.pending,
+        sent: std.mem.replace(mut s.sent, .None),
+        undo: std.mem.replace(mut s.undo, []),
+        redo: std.mem.replace(mut s.redo, []),
+    }
+    let next = std.mem.replace(mut s.sheets[to], Sheet {})
+    s.query = std.mem.replace(mut next.query, Pane.new(""))
+    s.variables = std.mem.replace(mut next.variables, Pane.new(""))
+    s.reply = std.mem.replace(mut next.reply, Pane.new(""))
+    s.answer = std.mem.replace(mut next.answer, .None)
+    s.errors = std.mem.replace(mut next.errors, [])
+    s.data = std.mem.replace(mut next.data, .Null)
+    s.table = std.mem.replace(mut next.table, Table {})
+    s.sorting = next.sorting
+    s.filter = std.mem.replace(mut next.filter, "")
+    s.shown = std.mem.replace(mut next.shown, [])
+    s.fruits = std.mem.replace(mut next.fruits, Map.new())
+    s.fresh = next.fresh
+    s.pending = next.pending
+    s.sent = std.mem.replace(mut next.sent, .None)
+    s.undo = std.mem.replace(mut next.undo, [])
+    s.redo = std.mem.replace(mut next.redo, [])
+    s.at = to
+    s.query.height = height
+    s.query.columns = columns
+    s.reply.height = read
+    s.reply.columns = across
+    s.typing = false
+}
+
+// Brings what depends on the text up to date after a swap, and keeps the answer.
+fn Desk.arrive(mut s: Desk) {
+    s.note = ""
+    s.offering = false
+    let fresh = std.mem.replace(mut s.fresh, false)
+    s.look()
+    s.fresh = fresh
+    if s.sight.keyword != "fragment" && !s.query.text.body.is_empty() && !(s.mode is .Forest && s.forest.trail is .Some(_)) { s.turn(s.operation().0.clone()) }
+}
+
+// Shows a request in a tab: the one that has it, a blank one in front, or a new one.
+fn Desk.open_with(mut s: Desk, query: str, variables: str) {
+    if !query.is_empty() {
+        for i in 0..s.sheets.len() {
+            let same = if i == s.at { s.query.text.body == query && s.variables.text.body == variables } else { s.sheets[i].query.text.body == query && s.sheets[i].variables.text.body == variables }
+            if same { s.swap(i); s.arrive(); return }
+        }
+        if s.query.text.body.trim().is_empty() && s.pending is .None {
+            s.adopt(Draft { query: query.clone(), variables: variables.clone() })
+            return
+        }
+    }
+    if s.sheets.len() >= MAX_SHEETS { s.note = "Close a tab first. There is room for $MAX_SHEETS."; return }
+    s.sheets.push(Sheet {})
+    s.swap(s.sheets.len() - 1)
+    s.query.show(query)
+    s.variables.show(variables)
+    s.arrive()
+}
+
+const MAX_SHEETS: u64 = 40
+
+fn Desk.close(mut s: Desk, at: u64) {
+    if at >= s.sheets.len() || s.sheets.len() == 1 { return }
+    if at == s.at { s.swap(if at + 1 < s.sheets.len() { at + 1 } else { at - 1 }); s.arrive() }
+    let _ = s.sheets.try_remove(at)
+    if s.at > at { s.at -= 1 }
+}
+
+fn Desk.save(mut s: Desk) {
+    let query = s.query.text.body.clone()
+    if query.trim().is_empty() { s.note = "Write a request first, then save it"; return }
+    let entry = Kept { title: title_of(query), query, variables: s.variables.text.body.clone() }
+    s.left = .Saved
+    s.forest.read = true
+    for i in 0..s.saved.len() { if s.saved[i].query == entry.query { s.saved[i] = entry; return } }
+    s.saved.push(entry)
+}
+
+/// What came back for a field, over all the places where it was asked for.
+@derive(Eq)
+pub struct Fruit {
+    /// The first value.
+    pub text: str = "",
+    /// How many values came back that are not null.
+    pub back: u64 = 0,
+    pub nulls: u64 = 0,
+    /// How many places failed, and the word for it.
+    pub failed: u64 = 0,
+    pub word: str = "",
+}
+
+priv const MAX_FRUIT: u64 = 160
+
+// Follows response keys through objects and every item of a list.
+priv fn gather_fruit(v: std.json.Value, keys: Vec<str>, at: u64, mut out: Fruit) {
+    match v {
+        .List { items } => for i in 0..items.len() { gather_fruit(items[i], keys, at, mut out) },
+        .Object { .. } if at < keys.len() => if v.get_view(keys[at]) is .Some(next) { gather_fruit(next, keys, at + 1, mut out) },
+        _ => {
+            if at < keys.len() { return }
+            if v is .Null { out.nulls += 1; return }
+            if out.back == 0 { out.text = match v { .Str { value } => cut_short(value), .Object { .. } => "", _ => cut_short(std.json.encode(v)) } }
+            out.back += 1
+        },
+    }
+}
+
+priv fn cut_short(text: str) -> str { text[0..text.floor_char_boundary(std.num.min(text.len(), MAX_FRUIT))].clone() }
+
+// Every picked field of one operation with what came back for it.
+fn fruits_of(source: str, name: Option<str>, keyword: str, data: std.json.Value, failures: Map<str, (u64, str)>) -> Map<str, Fruit> {
+    let out: Map<str, Fruit> = Map.new()
+    let o = outline(source)
+    let block: Option<u64> = .None
+    for i in 0..o.blocks.len() { if block is .None && o.blocks[i].keyword == keyword && (name ?? o.blocks[i].name) == o.blocks[i].name { block = .Some(i) } }
+    let .Some(at) = block else { return out }
+    let ways: Vec<Vec<str>> = []
+    for p in o.picks {
+        let way: Vec<str> = if p.parent is .Some(up) { ways[up].clone() } else { [] }
+        if !p.name.starts_with("<") {
+            // An alias stands before the name.
+            let end = p.span.at
+            while end < p.name_span.end && word_byte(source.byte(end)) { end += 1 }
+            way.push(source[p.span.at..end].clone())
+        }
+        if p.operation == at && !p.name.starts_with("<") {
+            let f = Fruit {}
+            gather_fruit(data, way, 0, mut f)
+            if failures.lookup(std.text.join(way, ".")) is .Some((n, word)) { f.failed = n; f.word = word.clone() }
+            out.insert("$keyword:${p.path}", f)
+        }
+        ways.push(way)
+    }
+    out
+}
+
+// Failed places by their response keys, without the list indexes.
+fn failures_in(answer: std.json.Value) -> Map<str, (u64, str)> {
+    let out: Map<str, (u64, str)> = Map.new()
+    let .Some(.List { items }) = answer.get_view("errors") else { return out }
+    for i in 0..items.len() {
+        let .Some(.List { items: steps }) = items[i].get_view("path") else { continue }
+        let keys: Vec<str> = []
+        for j in 0..steps.len() { if steps[j] is .Str { value } { keys.push(value.clone()) } }
+        let code = if items[i].get_view("extensions") is .Some(more) { if more.get_view("code") is .Some(.Str { value }) { value.clone() } else { "" } } else { "" }
+        let word = if code == graft.FORBIDDEN || code == graft.UNAUTHENTICATED { "refused" } else { "failed" }
+        let key = std.text.join(keys, ".")
+        let (n, _) = out.lookup(key) ?? (0, "")
+        out.insert(key, (n + 1, word))
+    }
+    out
+}
+
+// Takes in the answer to the request in front.
+fn Desk.receive(mut s: Desk, move a: Answer) {
+    s.pending = .None
+    s.errors = []
+    s.data = .Null
+    s.fruits = Map.new()
+    s.fresh = false
+    if (try std.json.decode<std.json.Value>(a.body)) is .Ok(v) {
+        s.errors = error_messages(v)
+        if a.calls is .None { a.calls = trace_in(v) }
+        let failures = failures_in(v)
+        s.data = data_of(move v)
+        // Only an answer to the text that still stands belongs on the branches.
+        if s.sent is .Some(p) { if p.query == s.query.text.body && p.variables == s.variables.text.body {
+            s.fresh = true
+            s.fruits = fruits_of(p.query, p.operation, p.keyword, s.data, failures)
+        } }
+        s.reply = Pane { height: s.reply.height, columns: s.reply.columns, ..Pane.read_only(std.json.format_pretty(a.body) catch { std.json.Bad { .. } => a.body.clone() }) }
+    } else { s.reply = Pane { height: s.reply.height, columns: s.reply.columns, ..Pane.read_only(a.body.clone()) } }
+    // Another shape of table cannot keep an order by column.
+    let old = std.mem.replace(mut s.table, table_of(s.data))
+    if old.columns != s.table.columns { s.sorting = .None; s.filter = "" }
+    s.shown = s.table.shown(s.sorting, s.filter)
+    if s.sent is .Some(p) {
+        let done = p.clone()
+        done.status = a.status
+        done.micros = a.micros
+        done.failed = !a.problem.is_empty() || !s.errors.is_empty() || a.status >= 400
+        // Repeating a request updates its entry.
+        let kept = s.past.filter({ x => x.query != done.query || x.variables != done.variables })
+        let past: Vec<Past> = [done]
+        for x in kept { if past.len() < 100 { past.push(x.clone()) } }
+        s.past = past
+        s.sent = .None
+    }
+    s.answer = .Some(move a)
+}

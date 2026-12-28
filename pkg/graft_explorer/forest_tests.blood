@@ -96,3 +96,21 @@ test "a schema that loses the tree in front goes back to the map" {
     s.update(.Forest { step: .Mine })
     assert s.held().on == false && s.forest.routes.is_empty()
 }
+
+priv fn told(leads: str) -> str {
+    let b = "{\"kind\":\"OBJECT\",\"name\":\"B\",\"fields\":[{\"name\":\"x\",\"args\":[],\"type\":{\"kind\":\"SCALAR\",\"name\":\"String\"}}]}"
+    let fields = std.text.join(leads.split(" ").map({ n => "{\"name\":\"$n\",\"args\":[],\"type\":{\"kind\":\"OBJECT\",\"name\":\"B\"}}" }), ",")
+    "{\"data\":{\"__schema\":{\"queryType\":{\"name\":\"Query\"},\"directives\":[],\"types\":[{\"kind\":\"OBJECT\",\"name\":\"Query\",\"fields\":[$fields]},$b,{\"kind\":\"SCALAR\",\"name\":\"String\"}]}}}"
+}
+
+test "a schema that is read again replaces what the forest worked out" {
+    let s = Desk.new("x")
+    s.update(.Ready { answer: Answer { id: s.asking ?? 0, status: 200, body: told("a") } })
+    s.update(.Forest { step: .Enter { name: "B" } })
+    let before = s.revision
+    assert s.link is .Open && s.forest.routes.len() == 1
+    // As many types as before, but one more way to B.
+    s.update(.Reload)
+    s.update(.Ready { answer: Answer { id: s.asking ?? 0, status: 200, body: told("a b") } })
+    assert s.revision == before + 1 && s.forest.routes.len() == 2
+}

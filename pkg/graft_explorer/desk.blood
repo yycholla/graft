@@ -111,6 +111,8 @@ pub struct Desk {
     pub label: str = "",
     pub link: Link = .Asking,
     pub book: Option<Book> = .None,
+    /// Counts the schemas that were read, so that what is drawn from one can tell.
+    pub revision: u64 = 0,
     pub mode: Mode = .Workbench,
     pub left: LeftTab = .Builder,
     pub lower: Box = .Variables,
@@ -355,6 +357,7 @@ priv fn Desk.ready(mut s: Desk, move a: Answer) {
         s.asking = .None
         if (try graft.Schema.from_introspection(a.body)) is .Ok(schema) {
             s.book = .Some(Book.new(schema))
+            s.revision += 1
             s.link = .Open
             if s.book is .Some(b) {
                 if b.registry is .None && s.note.is_empty() { s.note = "This schema breaks a rule of the specification, so queries are not checked before they run" }

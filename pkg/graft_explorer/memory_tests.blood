@@ -33,3 +33,17 @@ test "what is not a memory changes nothing" {
     assert s.recollect("{\"version\":1,\"tabs\":[{\"query\":\"a\",\"variables\":\"\"}],\"at\":99,\"saved\":[],\"past\":[],\"open\":[],\"left\":99999999,\"right\":0,\"lower\":0,\"still\":false,\"forest\":false}")
     assert s.at == 0 && s.query.text.body == "a" && s.left_size == 4000.0
 }
+
+test "each address keeps its own file, without its secrets" {
+    let names: Set<str> = Set.new()
+    let long = std.text.join(Vec.filled<str>(80, "abc"), "/")
+    let all = ["https://example.com/a/b", "https://example.com/a_b", "https://example.com/A/b", "http://example.com/a/b", "https://example.com:81/a/b", "https://x/$long/1", "https://x/$long/2", "library, in this process", "..", ""]
+    for label in all {
+        let name = kept_as(label)
+        assert names.insert(name.clone()) && name == kept_as(label)
+        assert name.len() < 140 && !name.contains("/") && !name.starts_with(".")
+    }
+    let plain = kept_as("https://example.com/graphql")
+    assert plain.starts_with("https-example.com_graphql-")
+    assert kept_as("https://me:SECRET@example.com/graphql?key=SECRET#SECRET") == plain
+}

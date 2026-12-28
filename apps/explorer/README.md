@@ -13,19 +13,41 @@ It works with any GraphQL server that allows introspection. Set `GRAFT_TOKEN` to
 
 ## What it does
 
-| Place | Purpose |
+There are two views. The Workbench has the schema, the request and the response side by side. The Forest draws the schema as a wood, with the request beside it. Both work on the same request, so a change in one shows in the other. Red is in the request, and amber needs your attention.
+
+| Workbench | Purpose |
 |---|---|
 | Builder | Tick fields and arguments. Each argument becomes a variable with a value to fill in. |
-| Docs | Search types and fields, and see what uses a type. |
+| Docs | Search types and fields, and see the ways to reach one from the root. Add puts a way into the request. |
 | SDL | Read the schema as text. |
-| History | Go back to a request that you ran in this window. |
-| Request | Edit the same query as text. Names are offered while you type, and mistakes are underlined with a repair where one is close. |
-| Response | Read the answer as JSON or as a tree. |
-| Overview | Climb the schema as a tree. The trunk is the current type and the boughs are its fields. Click a bough to climb, or a fruit to add or remove the field. Red is in the query. |
+| Saved | Keep a request, and open it again in a tab. |
+| History | Go back to a request that you ran. |
+| Request | Edit the request as text, in as many as 40 tabs. Names are offered while you type, and mistakes are underlined with a repair where one is close. Tidy lays the text out. |
+| Response | Read the answer as JSON. |
+| Table | Read a list in the answer as rows. Click a column to sort, or type to filter. |
+| Tree | See the shape of the answer. |
+| Trace | See how long each resolver took. This needs a server that sends `extensions.tracing`, or your own program. |
 
-The ticks, the text and the tree all show one request, so a change in any of them shows in the others.
+In the Forest, each tree is a type. Similar types stand together in a grove, so a schema with hundreds of types still fits. Go to a tree to see its fields as branches, and tick a branch to pick it. The roots lead to other types. Arguments are carved under the trunk, and an input object has a tree of its own to fill in. "Only what I picked" leaves the types in the request.
 
-Ctrl+Enter runs the request. If the text holds several operations, the one with the caret runs. Ctrl+Space offers names.
+| Keys | |
+|---|---|
+| Ctrl+K | Search fields, types and actions. Enter adds a field or goes to a type. |
+| Ctrl+Enter | Run the request. If the text holds several operations, the one with the caret runs. |
+| Ctrl+Space | Offer names |
+| Ctrl+Z, Ctrl+Shift+Z | Undo and redo |
+| Ctrl+1, Ctrl+2 | Workbench and Forest |
+| Ctrl+R | Read the schema again |
+
+Drag the lines between the panes to resize them. "Still the fog" stops the movement in the drawings.
+
+## What it keeps
+
+The explorer keeps your tabs, saved requests, history and pane sizes for each address, in `$XDG_STATE_HOME/graft-explorer` or `~/.local/state/graft-explorer`. Only you can read the files. They hold the variables that you typed, which may be secret. Headers, answers and `GRAFT_TOKEN` are never kept.
+
+"Copy as cURL" copies the headers that you typed. For the token it names `$GRAFT_TOKEN` instead of the value.
+
+`--forget` opens a window that neither reads nor writes these files. To forget an address for good, delete its file. If two windows are open on one address, the last one to change wins.
 
 ## In your own program
 
@@ -47,8 +69,8 @@ So far this has only been built and run on Linux with Wayland.
 ## Limits
 
 - Subscriptions can be written, but not run.
-- History is kept until the window closes.
 - The builder shows up to 600 rows, and follows a query down to 200 levels. Deeper text can still be edited and run.
+- The table shows up to 5,000 rows and 60 columns.
 - A ticked field fills in at most 200 members of its required input objects. You add the rest.
 - A schema with a name that GraphQL does not allow, or with one field name twice in a type, is refused.
 - `GRAFT_TOKEN` and Headers apply to every request, including the one that reads the schema.

@@ -1,0 +1,41 @@
+namespace graft.explorer
+
+test "ways to a type come shortest first, and a field ends them" {
+    let b = Book.new(sample_schema())
+    assert b.ways("Note", "", 4).map({ w => w.path.clone() }) == ["notes.items", "members.notes", "find.<Note>", "find.<Member>.notes"]
+    let one = b.ways("Member", "email", 1)
+    assert one.len() == 1 && one[0].path == "members.email"
+    assert b.ways("Query", "", 4) == [Way {}]
+    assert b.ways("State", "", 4).is_empty()
+    assert b.hops("Query") == .Some(0) && b.hops("Note") == .Some(1) && b.hops("NoteInput") == .Some(1) && b.hops("State") == .Some(2)
+}
+
+test "the ways that a request goes come first" {
+    let b = Book.new(sample_schema())
+    let all = routes(b, "{ members { notes { title } } }", "Note")
+    assert all[0].path == "members.notes" && all[0].used && !all[1].used
+    assert all.filter({ w => w.path == "members.notes" }).len() == 1
+    let into = routes(b, "mutation { updateNote(input: {title: \"a\"}) { id } }", "NoteInput")
+    assert into == [Way { keyword: "mutation", path: "updateNote", argument: "input", used: true }]
+    assert into[0].words(b) == "mutation updateNote (input)"
+    assert b.end_of(into[0]) == .Some("NoteInput")
+    assert routes(b, "", "Note")[0].words(b) == "notes / items"
+}
+
+test "a request's types, joins and members are known, in fragments too" {
+    let b = Book.new(sample_schema())
+    let t = taken_by(b, "query Q { find { ... on Note { title author { ...F } } } } fragment F on Member { name nope }")
+    for name in ["Query", "Found", "Note", "Member"] { assert t.types.contains(name) }
+    assert !t.types.contains("NotePage")
+    assert t.members.lookup("Note") == .Some(["title", "author"])
+    assert t.members.lookup("Member") == .Some(["name"])
+    assert t.joins.contains(Join { from: "Note", to: "Member" })
+}
+
+test "a page of a list stands for what it lists" {
+    let b = Book.new(large_schema())
+    assert b.paged("OrderConnection") == .Some("Order") && b.beyond("OrderEdge") == "Order"
+    assert b.paged("Order") is .None && b.beyond("PageInfo") == "PageInfo"
+    assert b.ways("Order", "", 4)[0].words(b) == "order"
+    assert Way { path: "orders.edges.node.customer" }.words(b) == "orders / customer"
+}

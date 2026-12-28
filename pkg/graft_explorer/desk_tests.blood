@@ -41,9 +41,10 @@ test "a desk learns its schema, builds a query, runs it and remembers it" {
         assert s.errors == ["Out of stock at broken"]
         assert s.past.len() == 2 && s.past[0].failed && !s.past[1].failed
         s.update(.Restore { at: 1 })
-        assert !s.query.text.body.contains("broken")
-        s.update(.Undo)
-        assert s.query.text.body.contains("broken")
+        // It opens in a tab of its own, so nothing is lost.
+        assert !s.query.text.body.contains("broken") && s.titles() == ["Hello", "Hello"] && s.at == 1
+        s.update(.Turn { at: 0 })
+        assert s.query.text.body.contains("broken") && s.errors.len() == 1
     }
 }
 
@@ -157,7 +158,8 @@ test "panes keep in step with their text whatever changes it" {
             .SetValue { path: "hello", name: "name", text: "A\nda" }, .Run, .Undo, .Undo, .Redo, .Restore { at: 1 }, .Restore { at: 0 },
             .ToggleArgument { path: "hello", name: "name" }, .Pasted { pane: .Variables, text: "\n\n" }, .Undo,
             .Type { pane: .Variables, text: "[" }, .Undo, .Pasted { pane: .Headers, text: "a: b\n\nc" },
-            .Press { pane: .Query, stroke: .All, extend: false }, .Copy { pane: .Query, cut: true }, .Undo, .Reload,
+            .Press { pane: .Query, stroke: .All, extend: false }, .Copy { pane: .Query, cut: true }, .Undo, .Reload, .Open, .Pasted { pane: .Query, text: "{ broken }" }, .Run, .Turn { at: 0 }, .Close { at: 0 },
+            .Pasted { pane: .Query, text: "{ broken }" }, .Run,
         ]
         for a in acts {
             s.update(a.clone())

@@ -1,0 +1,67 @@
+// What an explorer keeps between openings. Headers and answers are never part
+// of it, because they may hold secrets or be large.
+namespace graft.explorer
+
+@derive(std.Json)
+priv struct KeptTab { pub query: str, pub variables: str }
+
+@derive(std.Json)
+priv struct Memory {
+    pub version: u64,
+    pub tabs: Vec<KeptTab>,
+    pub at: u64,
+    pub saved: Vec<Kept>,
+    pub past: Vec<Past>,
+    pub open: Vec<str>,
+    pub left: u64,
+    pub right: u64,
+    pub lower: u64,
+    pub still: bool,
+    pub forest: bool,
+}
+
+priv const VERSION: u64 = 1
+
+/// Everything to keep, as JSON.
+pub fn Desk.remembered(s: Desk) -> str {
+    let tabs: Vec<KeptTab> = []
+    for i in 0..s.sheets.len() {
+        tabs.push(if i == s.at { KeptTab { query: s.query.text.body.clone(), variables: s.variables.text.body.clone() } }
+            else { KeptTab { query: s.sheets[i].query.text.body.clone(), variables: s.sheets[i].variables.text.body.clone() } })
+    }
+    let open: Vec<str> = []
+    for key in s.open.items_view() { open.push(key.clone()) }
+    std.json.encode(Memory {
+        version: VERSION, tabs, at: s.at, saved: s.saved.clone(), past: s.past.clone(), open,
+        left: s.left_size.to_u64(), right: s.right_size.to_u64(), lower: s.lower_size.to_u64(), still: s.still, forest: s.mode is .Forest,
+    })
+}
+
+/// Takes back what `remembered` kept. False means that the text is something else.
+pub fn Desk.recollect(mut s: Desk, text: str) -> bool {
+    let .Ok(m) = try std.json.decode<Memory>(text) else { return false }
+    if m.version != VERSION || m.tabs.is_empty() { return false }
+    s.saved = m.saved.clone()
+    s.past = m.past.clone()
+    for key in m.open { let _ = s.open.insert(key.clone()) }
+    s.left_size = std.num.min(m.left, 4000).to_f32()
+    s.right_size = std.num.min(m.right, 4000).to_f32()
+    s.lower_size = std.num.min(m.lower, 4000).to_f32()
+    s.still = m.still
+    s.mode = if m.forest { .Forest } else { .Workbench }
+    s.sheets = []
+    for t in m.tabs { if s.sheets.len() < MAX_SHEETS {
+        let sheet = Sheet { title: title_of(t.query) }
+        sheet.query.show(t.query)
+        sheet.variables.show(t.variables)
+        s.sheets.push(move sheet)
+    } }
+    // The desk is still blank, so what it puts away can go.
+    let at = std.num.min(m.at, s.sheets.len() - 1)
+    s.at = s.sheets.len()
+    s.sheets.push(Sheet {})
+    s.swap(at)
+    let _ = s.sheets.pop() catch { std.NotFound {} => Sheet {} }
+    s.arrive()
+    true
+}

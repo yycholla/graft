@@ -27,6 +27,16 @@ test "offers follow the type at the caret, also in unfinished text" {
     }
 }
 
+test "a name typed in full is offered first" {
+    let text = graft.TypeRef { name: "String" }
+    let b = Book.new(graft.Schema { objects: [graft.ObjectType { name: "Query", fields: [
+        graft.Field { name: "statusUrl", ty: text.clone() },
+        graft.Field { name: "status", ty: text },
+    ] }] })
+    assert labels(sight(b, "{ stat", 6)) == "statusUrl status"
+    assert labels(sight(b, "{ status", 8)) == "status statusUrl"
+}
+
 test "the caret names the field and argument under it" {
     let s = seen("{ notes { items { aut|hor { id } } } }")
     assert s.signature == "Note.author: Member" && s.path == "notes.items.author"

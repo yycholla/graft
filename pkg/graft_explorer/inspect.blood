@@ -95,6 +95,17 @@ priv fn offer_fields(b: Book, owner: str, typed: str, mut out: Vec<Offer>) {
 }
 
 pub fn sight(b: Book, source: str, caret: u64) -> Sight {
+    let out = look(b, source, caret)
+    // A name typed in full comes before the longer names that begin with it.
+    let typed = source[out.word.at..caret].clone()
+    let sorted: Vec<Offer> = out.offers.filter { x => x.label == typed }
+    if sorted.is_empty() { return out }
+    for x in out.offers { if x.label != typed { sorted.push(x.clone()) } }
+    out.offers = sorted
+    out
+}
+
+priv fn look(b: Book, source: str, caret: u64) -> Sight {
     let word = Span { at: caret, end: caret }
     let quiet = false
     for t in tokens(source) {

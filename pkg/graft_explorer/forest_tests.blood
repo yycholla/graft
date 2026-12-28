@@ -1,0 +1,98 @@
+namespace graft.explorer
+
+fn trail(s: Desk) -> str { if s.forest.trail is .Some(w) { "${w.keyword} ${w.path}${if w.argument.is_empty() { "" } else { " (${w.argument})" }}" } else { "map" } }
+
+test "a tree is entered by the best way, and its fields go into the request" {
+    let s = opened(large_schema())
+    s.update(.Show { mode: .Forest })
+    s.update(.Forest { step: .Enter { name: "Customer" } })
+    assert trail(s) == "query customer"
+    s.update(.Forest { step: .Road { path: "customer.name" } })
+    assert s.query.text.body.contains("customer(id: $$id)") && s.query.text.body.contains("name")
+    assert s.forest.routes[0].used && s.forest.taken.types.contains("Customer")
+    // A page of a list is picked and walked as one step.
+    s.update(.Forest { step: .Walk { path: "" } })
+    s.update(.Forest { step: .Road { path: "orders" } })
+    let d = s.draft()
+    assert d.has("query", "orders.edges.node")
+    s.update(.Forest { step: .Road { path: "orders" } })
+    assert !s.draft().has("query", "orders") && s.draft().has("query", "customer.name")
+    // The ways that the request goes come first.
+    s.update(.Forest { step: .Road { path: "orders" } })
+    s.update(.Forest { step: .Enter { name: "Order" } })
+    assert trail(s) == "query orders.edges.node" && s.problems.is_empty()
+    let .Some(b) = s.book else { assert false }
+    assert stops(b, Way { path: "orders.edges.node.customer" }) == [Stop { name: "orders", path: "orders.edges.node" }, Stop { name: "customer", path: "orders.edges.node.customer" }]
+    assert Way { path: "orders.edges.node" }.spot(b) == "orders"
+    s.update(.Forest { step: .Whole })
+    assert trail(s) == "map"
+}
+
+test "a type that no request leads to opens in the docs" {
+    let schema = sample_schema()
+    schema.objects.push(graft.ObjectType { name: "Island", fields: [graft.Field { name: "x", ty: need("Int") }] })
+    let s = opened(move schema)
+    s.update(.Forest { step: .Enter { name: "Island" } })
+    assert trail(s) == "map" && s.topics[s.topics.len() - 1] == "Island" && s.forest.read && !s.note.is_empty()
+}
+
+test "an enum tree picks a value for its argument, and picks it off again" {
+    let s = opened(large_schema())
+    s.update(.Forest { step: .Take { way: Way { path: "orders.edges.node", argument: "" } } })
+    s.update(.Forest { step: .Road { path: "orders" } })
+    s.update(.Forest { step: .Take { way: Way { path: "orders", argument: "status" } } })
+    assert !s.held().on
+    s.update(.Forest { step: .Choose { value: "HELD" } })
+    assert s.held().word() == "HELD" && s.variables.text.body.contains("\"HELD\"") && s.problems.is_empty()
+    s.update(.Forest { step: .Choose { value: "DONE" } })
+    assert s.held().word() == "DONE"
+    s.update(.Forest { step: .Choose { value: "DONE" } })
+    assert !s.held().on && !s.query.text.body.contains("status")
+    // A value that is written in the request changes there.
+    write(mut s, "{ orders(status: OPEN) { totalCount } }")
+    assert s.held().word() == "OPEN"
+    s.update(.Forest { step: .Choose { value: "HELD" } })
+    assert s.query.text.body == "{ orders(status: HELD) { totalCount } }"
+}
+
+test "an input tree fills the members of its argument" {
+    let s = opened(large_schema())
+    s.update(.Root { keyword: "mutation" })
+    s.update(.Forest { step: .Enter { name: "OrderInput" } })
+    assert trail(s) == "mutation orderSave (input)" && !s.held().on
+    s.update(.Forest { step: .Fill })
+    assert s.held().on && s.problems.is_empty()
+    s.update(.Forest { step: .Wish { name: "name", text: "Moth" } })
+    s.update(.Forest { step: .Wish { name: "note", text: "42" } })
+    assert s.held().member("name") == "Moth" && s.held().member("note") == "42" && s.variables.text.body.contains("\"42\"") && s.problems.is_empty()
+    s.update(.Forest { step: .Wish { name: "note", text: "" } })
+    assert !s.variables.text.body.contains("note")
+    // What is required stays, although blank.
+    s.update(.Forest { step: .Wish { name: "name", text: "" } })
+    assert s.variables.text.body.contains("\"name\": \"\"")
+}
+
+test "a way adds its field and shows it" {
+    let s = opened(sample_schema())
+    let way = Way { path: "notes.items.author.email" }
+    s.update(.Reach { way: way.clone() })
+    assert s.draft().has("query", way.path) && s.open.contains("query:notes.items.author") && s.note.is_empty()
+    s.update(.Reach { way: way.clone() })
+    assert s.draft().has("query", way.path) && s.note.contains("already") && s.calm
+    s.update(.Forest { step: .Enter { name: "Note" } })
+    s.update(.Reach { way: way.clone() })
+    assert trail(s) == "query notes.items.author" && s.forest.sift.show == "email"
+    // Another operation starts at its own root.
+    s.update(.Root { keyword: "mutation" })
+    assert trail(s) == "mutation "
+}
+
+test "a schema that loses the tree in front goes back to the map" {
+    let s = Desk.new("x")
+    s.book = .Some(Book.new(large_schema()))
+    s.update(.Forest { step: .Enter { name: "Lantern" } })
+    assert trail(s) == "query lantern"
+    s.book = .Some(Book.new(sample_schema()))
+    s.update(.Forest { step: .Mine })
+    assert s.held().on == false && s.forest.routes.is_empty()
+}

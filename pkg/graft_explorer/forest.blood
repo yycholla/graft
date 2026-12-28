@@ -1,0 +1,256 @@
+// Where the person stands in the forest, and what they do there. Each type is a
+// tree. A trail leads from an operation to the tree in front.
+namespace graft.explorer
+
+/// What narrows a tree with many fields down.
+@derive(Eq)
+pub struct Sift {
+    pub text: str = "",
+    /// The part that shows.
+    pub page: u64 = 0,
+    /// Only what the request picks.
+    pub only: bool = false,
+    /// A step whose part should show next. The window finds the part.
+    pub show: str = "",
+}
+
+pub struct Forest {
+    /// The way to the tree in front, or `.None` for the map.
+    pub trail: Option<Way> = .None,
+    /// Groves entered one inside the other.
+    pub groves: Vec<str> = [],
+    /// Whether the map shows only what the request picks.
+    pub mine: bool = false,
+    pub sift: Sift = Sift {},
+    /// Whether the docs stand beside the forest.
+    pub read: bool = false,
+    pub taken: Taken = Taken {},
+    /// Ways to the tree in front, with those that the request goes first.
+    pub routes: Vec<Way> = [],
+    // What `taken` and `routes` were worked out for.
+    known: str = "",
+}
+
+pub enum Stroll {
+    /// To a type's tree by the best way there.
+    Enter { name: str },
+    /// To the tree at a path from the current operation.
+    Walk { path: str },
+    Take { way: Way },
+    Whole,
+    Mine,
+    Grove { names: Vec<str> },
+    Page { at: u64 },
+    Only,
+    Sift { text: str },
+    /// Opens the docs on a type, or closes them.
+    Read { name: str },
+    /// Picks a field. The list behind a page is picked with it.
+    Road { path: str },
+    /// Picks a value for the argument that the trail ends in.
+    Choose { value: str },
+    /// Adds the argument that the trail ends in.
+    Fill,
+    /// Sets one member of the input that the trail ends in. Blank takes it out.
+    Wish { name: str, text: str },
+}
+
+/// How the request fills the argument that a trail ends in.
+pub struct Held {
+    pub on: bool = false,
+    /// Blank if the value is written in the request.
+    pub variable: str = "",
+    /// The value written in the request.
+    pub literal: str = "",
+    pub value: std.json.Value = .Null,
+}
+
+pub fn Desk.held(s: Desk) -> Held {
+    let .Some(w) = s.forest.trail else { return Held {} }
+    s.held_at(w)
+}
+
+fn Desk.held_at(s: Desk, w: Way) -> Held {
+    let o = outline(s.query.text.body)
+    let .Some(block) = s.draft_head().block(o, w.keyword) else { return Held {} }
+    let .Some(i) = o.find(block, w.path) else { return Held {} }
+    match filled(s.query.text.body, s.variables.text.members, o.picks[i], w.argument) {
+        .Absent => Held {},
+        .Literal { text } => Held { on: true, literal: text },
+        .Variable { name, .. } => {
+            let value: std.json.Value = .Null
+            if s.variables.text.members is .Some((keys, values)) { for k in 0..keys.len() { if keys[k] == name { value = values[k].clone() } } }
+            Held { on: true, variable: name, value }
+        },
+    }
+}
+
+// A draft without the variables, which may be long.
+fn Desk.draft_head(s: Desk) -> Draft { Draft { query: s.query.text.body.clone(), caret: s.query.caret } }
+
+/// The text of one member of a held input, as a field shows it.
+pub fn Held.member(h: Held, name: str) -> str {
+    match h.value.get_view(name) { .None => "", .Some(.Str { value }) => value.clone(), .Some(v) => std.json.encode(v) }
+}
+
+/// The name of a held enum value.
+pub fn Held.word(h: Held) -> str {
+    if !h.literal.is_empty() { return h.literal.clone() }
+    if h.value is .Str { value } { value.clone() } else { "" }
+}
+
+/// Where the arguments at the foot of the trunk belong: the last field of the trail.
+pub fn Way.spot(w: Way, b: Book) -> str {
+    // `orders.edges.node` is a list of orders, so its arguments are those of `orders`.
+    if w.path.ends_with(".edges.node") {
+        let field = w.path[0..w.path.len() - 11].clone()
+        if b.paged(b.type_at(w.keyword, field) ?? "") is .Some(_) { return field }
+    }
+    w.path.clone()
+}
+
+/// A stop on a trail, with the way there.
+@derive(Eq)
+pub struct Stop { pub name: str, pub path: str }
+
+/// The stops of a trail. The steps through a page of a list are part of the list's.
+pub fn stops(b: Book, w: Way) -> Vec<Stop> {
+    let out: Vec<Stop> = []
+    if w.path.is_empty() { return out }
+    let path = ""
+    let steps = w.path.split(".")
+    let i: u64 = 0
+    while i < steps.len() {
+        path = joined(path, steps[i])
+        let name = steps[i].replace("<", "").replace(">", "")
+        if i + 2 < steps.len() && steps[i + 1] == "edges" && steps[i + 2] == "node" && b.paged(b.type_at(w.keyword, path) ?? "") is .Some(_) { path = "$path.edges.node"; i += 2 }
+        out.push(Stop { name, path: path.clone() })
+        i += 1
+    }
+    out
+}
+
+fn Desk.go(mut s: Desk, way: Way) {
+    s.forest.trail = .Some(way.clone())
+    s.forest.sift = Sift {}
+    s.keyword = way.keyword.clone()
+}
+
+// Works out what the map and the tree show, if the request or the place changed.
+fn Desk.survey(mut s: Desk) {
+    if !(s.mode is .Forest) { return }
+    let .Some(b) = s.book else { return }
+    let place = if s.forest.trail is .Some(w) { b.end_of(w) ?? "" } else { "" }
+    let key = "$place ${b.names.len()} ${s.query.text.body}"
+    if key == s.forest.known { return }
+    s.forest.taken = taken_by(b, s.query.text.body)
+    s.forest.routes = if place.is_empty() { [] } else { routes(b, s.query.text.body, place) }
+    s.forest.known = key
+}
+
+fn Desk.stroll(mut s: Desk, step: Stroll) {
+    let .Some(b) = s.book else { return }
+    match step {
+        .Enter { name } => {
+            s.mode = .Forest
+            let ways = routes(b, s.query.text.body, name)
+            if ways.is_empty() {
+                s.note = "No request leads to $name"
+                s.topics.push(name.clone())
+                s.left = .Docs
+                s.forest.read = true
+            } else { s.note = ""; s.go(ways[0]) }
+        },
+        .Walk { path } => { s.mode = .Forest; s.go(Way { keyword: s.keyword.clone(), path: path.clone() }) },
+        .Take { way } => { s.mode = .Forest; s.go(way) },
+        .Whole => { s.forest.trail = .None; s.forest.groves = []; s.forest.mine = false },
+        .Mine => { s.forest.mine = !s.forest.mine; s.forest.groves = [] },
+        .Grove { names } => { s.forest.trail = .None; s.forest.groves = names.clone() },
+        .Page { at } => { s.forest.sift.page = at; s.forest.sift.show = "" },
+        .Only => { s.forest.sift.only = !s.forest.sift.only; s.forest.sift.page = 0; s.forest.sift.show = "" },
+        .Sift { text } => { s.forest.sift.text = text.clone(); s.forest.sift.page = 0; s.forest.sift.show = "" },
+        .Read { name } => {
+            s.forest.read = !s.forest.read
+            if s.forest.read {
+                s.left = .Docs
+                s.search = ""
+                if s.topics.is_empty() || s.topics[s.topics.len() - 1] != name { s.topics.push(name.clone()) }
+            }
+        },
+        .Road { path } => {
+            let far = path.clone()
+            if !s.draft_head().has(s.keyword, path) && b.paged(b.type_at(s.keyword, path) ?? "") is .Some(_) { far = "$path.edges.node" }
+            let d = s.draft().toggle_field(b, s.keyword, far)
+            s.adopt(d)
+        },
+        .Choose { value } => {
+            let .Some(w) = s.forest.trail else { return }
+            let .Some(a) = b.argument_at(w) else { return }
+            let h = s.held()
+            if h.on && h.word() == value && !(a.ty.non_null() && a.fallback is .None) {
+                let d = s.draft().toggle_argument(b, w.keyword, w.path, w.argument)
+                s.adopt(d)
+                return
+            }
+            let d = s.draft()
+            if !h.on { d = d.toggle_argument(b, w.keyword, w.path, w.argument) }
+            s.adopt(d.with_argument(b, w, a.ty, value))
+        },
+        .Fill => {
+            let .Some(w) = s.forest.trail else { return }
+            if s.held().on { return }
+            let d = s.draft().toggle_argument(b, w.keyword, w.path, w.argument)
+            s.adopt(d)
+        },
+        .Wish { name, text } => {
+            let .Some(w) = s.forest.trail else { return }
+            let .Some(a) = b.argument_at(w) else { return }
+            let .Some(def) = b.input(a.ty.name) else { return }
+            let h = s.held()
+            if h.variable.is_empty() { s.note = "This argument is written in the request, so change it there"; return }
+            for f in def.fields { if f.name == name {
+                let member: Option<std.json.Value> = if text.is_empty() && !(f.ty.non_null() && f.fallback is .None) { .None } else { .Some(typed_value(b, f.ty, text)) }
+                let next = s.draft()
+                if assigned(next.variables, h.variable, with_member(h.value, name, member)) is .Some(json) { next.variables = json }
+                else { s.note = "Variables are not a JSON object"; return }
+                if !s.typing { s.remember() }
+                s.typing = true
+                s.variables.show(next.variables)
+                s.note = ""
+                s.look()
+            } }
+        },
+    }
+}
+
+// An object with one member set or taken out. The others keep their places.
+fn with_member(v: std.json.Value, name: str, member: Option<std.json.Value>) -> std.json.Value {
+    let out = std.json.object()
+    let found = false
+    if v is .Object { keys, values } { for i in 0..keys.len() {
+        if keys[i] != name { out.push(keys[i], values[i]); continue }
+        if !found { if member is .Some(m) { out.push(name, m) } }
+        found = true
+    } }
+    if !found { if member is .Some(m) { out.push(name, m) } }
+    out.finish()
+}
+
+// Adds the field at the end of a way, and shows it.
+fn Desk.reach(mut s: Desk, way: Way) {
+    let .Some(b) = s.book else { return }
+    s.turn(way.keyword)
+    let had = s.draft_head().has(way.keyword, way.path)
+    if !had && !way.path.is_empty() {
+        let d = s.draft().toggle_field(b, way.keyword, way.path)
+        s.adopt(d)
+    }
+    let steps = ""
+    for step in way.path.split(".") { steps = joined(steps, step); let _ = s.open.insert("${way.keyword}:$steps") }
+    if had { s.tell("The request has that already") }
+    if s.mode is .Forest && s.forest.trail is .Some(_) {
+        let (before, last) = parted(way.path)
+        s.go(Way { keyword: way.keyword.clone(), path: before })
+        s.forest.sift.show = last
+    } else if s.mode is .Workbench { s.left = .Builder }
+}

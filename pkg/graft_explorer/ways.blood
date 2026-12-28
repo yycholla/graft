@@ -1,0 +1,235 @@
+// How to get from an operation to a type, and what a request picks on its way.
+namespace graft.explorer
+
+/// A path from an operation to a type or a field. With an argument, it leads to
+/// the type of that argument of the last field.
+@derive(Eq, std.Json)
+pub struct Way {
+    pub keyword: str = "query",
+    pub path: str = "",
+    pub argument: str = "",
+    /// Whether the request goes this way.
+    pub used: bool = false,
+}
+
+pub fn Way.same(w: Way, o: Way) -> bool { w.keyword == o.keyword && w.path == o.path && w.argument == o.argument }
+
+/// The way in words. A page of a list goes without saying.
+pub fn Way.words(w: Way, b: Book) -> str {
+    let steps: Vec<str> = []
+    for s in w.path.split(".") {
+        let name = s.replace("<", "").replace(">", "")
+        if !name.is_empty() { steps.push(name) }
+    }
+    let text = std.text.join(steps, " / ").replace(" / edges / node", "")
+    if text.is_empty() { text = b.root_type(w.keyword) ?? "" } else if w.keyword != "query" { text = "${w.keyword} $text" }
+    if w.argument.is_empty() { text } else { "$text (${w.argument})" }
+}
+
+// The types that a field or a member leads to, with the step that goes there.
+pub fn Book.exits(b: Book, name: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for f in b.fields(name) { if b.composite(f.ty.name) { out.push((f.name.clone(), f.ty.name.clone())) } }
+    for m in b.members(name) { out.push(("<$m>", m.clone())) }
+    out
+}
+
+// The types that lead to each type in one step.
+priv fn entrances_in(b: Book) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    for name in b.names {
+        let seen: Set<str> = Set.new()
+        for (_, to) in b.exits(name) { if seen.insert(to.clone()) { out.push_entry(to.clone(), name.clone()) } }
+    }
+    out
+}
+
+// Steps from an operation root. Inputs and enums count from the field that takes them.
+priv fn hops_in(b: Book) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    let edge: Vec<str> = []
+    for r in b.roots() { let name = b.root_type(r) ?? ""; out.insert(name.clone(), 0); edge.push(name) }
+    let d: u64 = 0
+    while !edge.is_empty() {
+        d += 1
+        let next: Vec<str> = []
+        for name in edge {
+            let near = b.members(name)
+            for f in b.fields(name) { near.push(f.ty.name.clone()); for a in f.args { near.push(a.ty.name.clone()) } }
+            for to in near {
+                if out.contains(to) || b.kind(to) is .None | .Some(.Scalar) { continue }
+                out.insert(to.clone(), d)
+                next.push(to.clone())
+            }
+        }
+        edge = next
+    }
+    out
+}
+
+/// Steps from the nearest operation root, if there is a way.
+pub fn Book.hops(b: Book, name: str) -> Option<u64> { b.distances.lookup(name) }
+
+// Steps to one type from each type that has a way there.
+pub fn Book.toward(b: Book, name: str) -> Map<str, u64> {
+    let far: Map<str, u64> = Map.new()
+    far.insert(name.clone(), 0)
+    let edge: Vec<str> = [name.clone()]
+    let d: u64 = 0
+    while !edge.is_empty() {
+        d += 1
+        let next: Vec<str> = []
+        for at in edge {
+            let .Some(from) = b.entrances.get_view(at) else { continue }
+            for n in from.view_of() { if !far.contains(n) { far.insert(n.clone(), d); next.push(n.clone()) } }
+        }
+        edge = next
+    }
+    far
+}
+
+// A schema where every type leads to every other has more ways than anyone can read.
+priv const MAX_VISITS: u64 = 4000
+
+priv struct Search { priv far: Map<str, u64>, priv field: str, priv most: u64, priv visits: u64 = 0, priv out: Vec<Way> = [] }
+
+priv fn Search.walk(mut s: Search, b: Book, keyword: str, at: str, path: str, seen: Vec<str>, left: u64) {
+    if s.out.len() >= s.most || s.visits >= MAX_VISITS { return }
+    s.visits += 1
+    if left == 0 {
+        if s.far.lookup(at) == .Some(0) { s.out.push(Way { keyword: keyword.clone(), path: if s.field.is_empty() { path.clone() } else { joined(path, s.field) } }) }
+        return
+    }
+    for (step, to) in b.exits(at) {
+        let .Some(rest) = s.far.lookup(to) else { continue }
+        if rest >= left || seen.contains(to) { continue }
+        let more = seen.clone()
+        more.push(to.clone())
+        s.walk(b, keyword, to, joined(path, step), more, left - 1)
+    }
+}
+
+/// Ways to a type, or to one of its fields if `field` is not blank, shortest first.
+pub fn Book.ways(b: Book, name: str, field: str, most: u64) -> Vec<Way> {
+    let s = Search { far: b.toward(name), field: field.clone(), most }
+    for keyword in b.roots() {
+        let root = b.root_type(keyword) ?? ""
+        let .Some(least) = s.far.lookup(root) else { continue }
+        for n in least..=std.num.max(4, least) { s.walk(b, keyword, root, "", [root.clone()], n) }
+    }
+    s.out
+}
+
+/// What a page of a list holds, if the type is one: `edges` of a `node`.
+pub fn Book.paged(b: Book, name: str) -> Option<str> {
+    if !name.ends_with("Connection") { return .None }
+    let .Some(edges) = b.field(name, "edges") else { return .None }
+    let .Some(node) = b.field(edges.ty.name, "node") else { return .None }
+    if b.composite(node.ty.name) { .Some(node.ty.name.clone()) } else { .None }
+}
+
+/// The type that a page or an edge is there for, or the type itself.
+pub fn Book.beyond(b: Book, name: str) -> str {
+    if b.paged(name) is .Some(to) { return to }
+    if name.ends_with("Edge") { if b.field(name, "node") is .Some(node) { if b.composite(node.ty.name) { return node.ty.name.clone() } } }
+    name.clone()
+}
+
+/// Two types that a request joins.
+@derive(Eq)
+pub struct Join { pub from: str, pub to: str }
+
+/// What a request picks: the types it reads, how it joins them, and which of
+/// their members it takes.
+pub struct Taken {
+    pub types: Set<str> = Set.new(),
+    pub joins: Vec<Join> = [],
+    pub members: Map<str, Vec<str>> = Map.new(),
+}
+
+priv fn Taken.join(mut t: Taken, from: str, to: str) {
+    let _ = t.types.insert(to.clone())
+    let j = Join { from: from.clone(), to: to.clone() }
+    if !t.joins.contains(j) { t.joins.push(j) }
+}
+
+// The type that owns each pick, and the type it leads to. Blank if the schema has none.
+priv fn pick_ends(b: Book, o: Outline) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for p in o.picks {
+        let owner = if p.parent is .Some(up) { let (_, to) = out[up]; to.clone() } else { block_type(b, o.blocks[p.operation]) ?? "" }
+        let to = if p.name.starts_with("<") { if p.name.len() > 2 { p.name[1..p.name.len() - 1].clone() } else { owner.clone() } }
+            else if b.field(owner, p.name) is .Some(f) { f.ty.name.clone() } else { "" }
+        out.push((owner, to))
+    }
+    out
+}
+
+pub fn taken_by(b: Book, query: str) -> Taken {
+    let o = outline(query)
+    let out = Taken {}
+    let ends = pick_ends(b, o)
+    for block in o.blocks { if block_type(b, block) is .Some(name) { let _ = out.types.insert(name) } }
+    for i in 0..o.picks.len() {
+        let (owner, to) = ends[i]
+        if owner.is_empty() || to.is_empty() { continue }
+        let p = o.picks[i]
+        let known = out.members.lookup(owner) ?? []
+        if !known.contains(p.name) { out.members.push_entry(owner.clone(), p.name.clone()) }
+        if b.composite(to) && to != owner { out.join(owner, to) } else if b.composite(to) { let _ = out.types.insert(to.clone()) }
+        if b.field(owner, p.name) is .Some(f) { for a in p.args { for def in f.args {
+            if def.name == a.name && b.kind(def.ty.name) is .Some(.Input) | .Some(.Enum) { out.join(owner, def.ty.name) }
+        } } }
+    }
+    out
+}
+
+/// Ways to a type, with those that the request goes first.
+pub fn routes(b: Book, query: str, name: str) -> Vec<Way> {
+    let out: Vec<Way> = []
+    let o = outline(query)
+    let ends = pick_ends(b, o)
+    for block in o.blocks { if block.keyword != "fragment" && b.root_type(block.keyword) == .Some(name.clone()) { add_way(mut out, Way { keyword: block.keyword.clone(), used: true }) } }
+    for i in 0..o.picks.len() {
+        let p = o.picks[i]
+        let keyword = o.blocks[p.operation].keyword.clone()
+        if keyword == "fragment" { continue }
+        let (owner, to) = ends[i]
+        if to == name { add_way(mut out, Way { keyword: keyword.clone(), path: p.path.clone(), used: true }) }
+        if b.field(owner, p.name) is .Some(f) { for a in p.args { for def in f.args {
+            if def.name == a.name && def.ty.name == name { add_way(mut out, Way { keyword: keyword.clone(), path: p.path.clone(), argument: a.name.clone(), used: true }) }
+        } } }
+    }
+    if b.composite(name) { for w in b.ways(name, "", 4) { add_way(mut out, w.clone()) } }
+    else {
+        for use_ in b.uses(name) {
+            if out.len() >= MAX_ROUTES { break }
+            // `Owner.field(argument)`. An input's own members have no argument.
+            let open = use_.find("(") catch { NotFound {} => continue }
+            let place = use_[0..open].clone()
+            let (owner, field) = parted(place)
+            let argument = use_[open + 1..use_.len() - 1].clone()
+            for w in b.ways(owner, field, 2) { add_way(mut out, Way { keyword: w.keyword.clone(), path: w.path.clone(), argument: argument.clone() }) }
+        }
+    }
+    out.truncate(std.num.min(out.len(), MAX_ROUTES))
+    out
+}
+
+priv const MAX_ROUTES: u64 = 5
+
+priv fn add_way(mut all: Vec<Way>, move w: Way) { if !all.any({ x => x.same(w) }) { all.push(w) } }
+
+/// The type that a way leads to.
+pub fn Book.end_of(b: Book, w: Way) -> Option<str> {
+    if w.argument.is_empty() { return b.type_at(w.keyword, w.path) }
+    if b.argument_at(w) is .Some(a) { .Some(a.ty.name.clone()) } else { .None }
+}
+
+/// The argument that a way ends in.
+pub fn Book.argument_at(b: Book, w: Way) -> Option<graft.Input> {
+    let .Some((owner, last)) = b.owner_at(w.keyword, w.path) else { return .None }
+    let .Some(f) = b.field(owner, last) else { return .None }
+    for a in f.args { if a.name == w.argument { return .Some(a.clone()) } }
+    .None
+}

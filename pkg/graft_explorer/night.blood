@@ -1,0 +1,354 @@
+// The forest at night: trees grown from chance, fog, a red moon and a lamp. The
+// light is that of the website's night, site/src/night.ts.
+namespace graft.explorer
+
+/// Chance that is the same each time for the same seed.
+pub struct Chance { priv state: u64 }
+
+pub fn Chance.new(seed: str) -> Chance {
+    let h: u64 = 2166136261
+    for i in 0..seed.len() { h = (h ^ seed.byte(i).to_u64()) * 16777619 % 4294967296 }
+    Chance { state: h }
+}
+
+/// The next number, from 0 up to 1.
+pub fn Chance.roll(mut d: Chance) -> f32 {
+    let h = (d.state ^ (d.state >> 15)) * 2246822507 % 4294967296
+    h = (h ^ (h >> 13)) * 3266489909 % 4294967296
+    h = h ^ (h >> 16)
+    d.state = h
+    (h >> 8).to_f32() / 16777216.0
+}
+
+/// Something grown, before it has a place on a plate.
+pub struct Growing {
+    priv limbs: Vec<(Shape, f32)> = [],
+    /// Center, radius, and lift.
+    priv balls: Vec<(f32, f32, f32, f32)> = [],
+}
+
+priv fn Growing.limb(mut g: Growing, b: Shape, z: f32) { g.limbs.push((b, z)) }
+
+/// A bare tree. Each fork keeps some of its parent's direction.
+pub fn Growing.fork(mut g: Growing, mut d: Chance, x: f32, y: f32, angle: f32, len: f32, girth: f32, left: u64, z: f32) {
+    let turn = angle + (d.roll() - 0.5) * 0.9
+    let mx = x + std.f32.cos(angle) * len / 2.0
+    let my = y + std.f32.sin(angle) * len / 2.0
+    let x1 = mx + std.f32.cos(turn) * len / 2.0
+    let y1 = my + std.f32.sin(turn) * len / 2.0
+    g.limb(Shape { x0: x, y0: y, r0: girth, cx: mx, cy: my, x1, y1, r1: girth * 0.68 }, z)
+    if left == 0 || girth < 0.35 { return }
+    let count: u64 = if d.roll() > 0.62 { 3 } else { 2 }
+    for i in 0..count {
+        let side = if i % 2 == 0 { 1.0f32 } else { -1.0f32 }
+        let spread = side * (0.24 + 0.55 * d.roll())
+        let reach = len * (0.6 + 0.3 * d.roll())
+        g.fork(mut d, x1, y1, turn + spread, reach, girth * (if i == 0 { 0.66 } else { 0.46 }), left - 1, z)
+    }
+}
+
+pub fn Growing.pine(mut g: Growing, mut d: Chance, x: f32, ground: f32, tall: f32, z: f32) {
+    let lean = (d.roll() - 0.5) * tall * 0.06
+    let rows = (tall / 8.0).to_u64()
+    g.limb(Shape { x0: x, y0: ground, r0: tall * 0.017, cx: x, cy: ground - tall / 2.0, x1: x + lean, y1: ground - tall, r1: 0.8 }, z)
+    for i in 1..std.num.max(1, rows) { for side in [-1.0f32, 1.0f32] {
+        let t = i.to_f32() / rows.to_f32()
+        let y = ground - tall * (1.0 - t * 0.86)
+        let reach = tall * 0.21 * t * (0.55 + 0.6 * d.roll())
+        let at = x + lean * (1.0 - t)
+        g.limb(Shape { x0: at, y0: y, r0: 2.4, cx: at + side * reach * 0.6, cy: y + reach * 0.12, x1: at + side * reach, y1: y + reach / 2.0, r1: 0.8 }, z)
+    } }
+}
+
+pub fn Growing.bush(mut g: Growing, mut d: Chance, x: f32, ground: f32, wide: f32, tall: f32, z: f32) {
+    for _ in 0..4 {
+        let foot = x + (d.roll() - 0.5) * wide
+        let angle = -0.6 - 1.94 * d.roll()
+        g.fork(mut d, foot, ground, angle, tall * 0.6, 1.3, 2, z)
+    }
+    for _ in 0..(wide * tall / 11.0).to_u64() {
+        let angle = -3.1416 * d.roll()
+        let far = std.f32.sqrt(d.roll()) * (0.8 + 0.3 * d.roll())
+        g.balls.push((x + std.f32.cos(angle) * far * wide, ground + std.f32.sin(angle) * far * tall, 7.0 * (0.85 - 0.4 * far) * (0.6 + 0.6 * d.roll()), z))
+    }
+}
+
+/// Draws what has grown at its own coordinates.
+pub fn Growing.draw(g: Growing, mut p: Plate, ink: u8) {
+    for (b, z) in g.limbs { p.limb(b, ink, .Limb, z) }
+    for (x, y, r, z) in g.balls { p.ball(x, y, r, ink, false, z) }
+}
+
+/// Stands what has grown around `(0, 0)` in a cell above `(x, y)`, scaled so that
+/// no part can leave the cell.
+pub fn Growing.stand(g: Growing, mut p: Plate, ink: u8, x: f32, y: f32, wide: f32, tall: f32) {
+    let across = 0.0f32
+    let up = 1.0f32
+    for (b, _) in g.limbs {
+        // The curve goes through the middle of its corner and its ends.
+        for (u, v, r) in [(b.x0, b.y0, b.r0), (b.x1, b.y1, b.r1), ((b.x0 + 2.0 * b.cx + b.x1) / 4.0, (b.y0 + 2.0 * b.cy + b.y1) / 4.0, 0.0f32)] {
+            across = std.num.max(across, std.f32.abs(u) + r)
+            up = std.num.max(up, r - v)
+        }
+    }
+    for (u, v, r, _) in g.balls {
+        across = std.num.max(across, std.f32.abs(u) + r)
+        up = std.num.max(up, r - v)
+    }
+    let k = std.num.min(wide / 2.0 / std.num.max(1.0, across), tall / up)
+    for (b, z) in g.limbs {
+        p.limb(Shape { x0: x + b.x0 * k, y0: y + b.y0 * k, r0: std.num.max(0.5, b.r0 * k), cx: x + b.cx * k, cy: y + b.cy * k, x1: x + b.x1 * k, y1: y + b.y1 * k, r1: std.num.max(0.4, b.r1 * k) }, ink, .Limb, z)
+    }
+    for (u, v, r, z) in g.balls { p.ball(x + u * k, y + v * k, r * k, ink, false, z) }
+}
+
+pub fn stump(mut p: Plate, ink: u8, x: f32, ground: f32, size: f32, z: f32) {
+    p.limb(Shape { x0: x, y0: ground + 3.0, r0: size * 0.62, cx: x + 1.0, cy: ground - size * 0.6, x1: x, y1: ground - size * 1.5, r1: size * 0.5 }, ink, .Limb, z)
+    p.ball(x, ground - size * 1.5, size * 0.55, ink, true, z + 30.0)
+    for s in [-1.0f32, 1.0f32] { p.limb(Shape { x0: x + s * size * 0.4, y0: ground, r0: size * 0.22, cx: x + s * size, cy: ground + 1.0, x1: x + s * size * 1.7, y1: ground + 6.0, r1: 0.7 }, ink, .Limb, z) }
+}
+
+// ---- Light ----
+
+/// Parts from 0 to 1. Bark, if nothing else is said.
+@derive(Copy, Eq)
+pub struct Hue { pub r: f32 = 0.93, pub g: f32 = 0.84, pub b: f32 = 0.78 }
+
+/// How the light treats one ink of a plate.
+@derive(Copy, Eq)
+pub struct Look { pub hue: Hue = Hue {}, pub shine: f32 = 0.0, pub fog: f32 = 0.0 }
+
+@derive(Copy, Eq)
+pub struct Moon { pub x: f32, pub y: f32, pub r: f32, pub glow: f32 = 1.0 }
+
+pub struct Night {
+    pub plate: Plate,
+    pub moon: Moon,
+    /// Pairs of eyes, between the two.
+    pub eyes: Vec<(f32, f32)> = [],
+    /// By ink.
+    pub looks: Vec<Look>,
+}
+
+/// A light that the pointer carries.
+@derive(Copy)
+pub struct Lamp {
+    pub x: f32,
+    pub y: f32,
+    pub strength: f32 = 1.0,
+    /// How bright the moon is beside its usual light.
+    pub glow: f32 = 1.0,
+}
+
+priv fn smooth(a: f32, b: f32, x: f32) -> f32 { smooth_unit((x - a) / (b - a)) }
+
+/// Values that a `Weather` looks up instead of working them out again.
+pub struct Weather { priv grain: Vec<f32> }
+
+pub fn Weather.new() -> Weather {
+    let grain = Vec.with_capacity<f32>(4096)
+    let s: u64 = 1
+    for _ in 0..4096 {
+        s = s * 48271 % 2147483647
+        grain.push(((s >> 8) & 255).to_f32() / 255.0)
+    }
+    Weather { grain }
+}
+
+@inline(always)
+priv fn Weather.at(e: Weather, x: i64, y: i64) -> f32 { e.grain[(((y & 63) << 6) | (x & 63)).to_u64()] }
+
+priv fn Weather.noise(e: Weather, x: f32, y: f32) -> f32 {
+    let fx = std.f32.floor(x)
+    let fy = std.f32.floor(y)
+    let i = fx.to_i64()
+    let j = fy.to_i64()
+    let f = x - fx
+    let g = y - fy
+    f = f * f * (3.0 - 2.0 * f)
+    g = g * g * (3.0 - 2.0 * g)
+    mix(mix(e.at(i, j), e.at(i + 1, j), f), mix(e.at(i, j + 1), e.at(i + 1, j + 1), f), g)
+}
+
+priv fn Weather.cloud(e: Weather, x: f32, y: f32) -> f32 {
+    e.noise(x, y) * 0.55 + e.noise(x * 2.06 + 23.7, y * 2.06 + 23.7) * 0.3 + e.noise(x * 4.9 + 45.4, y * 4.9 + 45.4) * 0.15
+}
+
+priv const PITCH: f32 = 3.4
+priv const COS: f32 = 0.966
+priv const SIN: f32 = 0.259
+priv const FOG: f32 = 14.0
+
+/// How far the lamp reaches.
+priv fn reach_of(n: Night) -> f32 { std.num.min(n.plate.h.to_f32(), n.plate.w.to_f32() * 1.4) * 0.24 }
+
+/// Prints a night as RGBA pixels. `time` is in seconds and moves the fog.
+pub fn Weather.print(e: Weather, n: Night, time: f32, lamp: Lamp) -> Vec<u8> {
+    let wide = n.plate.w
+    let high = n.plate.h
+    let w = wide.to_f32()
+    let h = high.to_f32()
+    let pixels = Vec.filled<u8>(wide * high * 4, 9)
+    for i in 0..wide * high { pixels[i * 4 + 3] = 255 }
+    if wide < 8 || high < 8 { return pixels }
+    // Fog changes slowly across the screen, so a coarse grid is enough.
+    let gw = std.f32.ceil(w / FOG).to_u64() + 2
+    let gh = std.f32.ceil(h / FOG).to_u64() + 2
+    let fog = Vec.with_capacity<f32>(gw * gh)
+    for y in 0..gh { for x in 0..gw {
+        fog.push(smooth(0.34, 0.68, e.cloud(x.to_f32() * FOG / h * 4.0 - time * 0.1, y.to_f32() * FOG / h * 7.5 + time * 0.02)))
+    } }
+    let reach = reach_of(n)
+    let moon = n.moon
+    let first = std.f32.floor(-w * SIN / PITCH).to_i64() - 1
+    let last = std.f32.ceil(h * COS / PITCH).to_i64() + 1
+    let across = std.f32.ceil((w * COS + h * SIN) / PITCH).to_i64() + 1
+    for r in first..last {
+        let shift = if r & 1 == 1 { 0.0f32 } else { 0.5f32 }
+        let sy = (r.to_f32() + 0.5) * PITCH
+        for c in 0..across {
+            let sx = (c.to_f32() + shift) * PITCH
+            let ax = sx * COS - sy * SIN
+            let ay = sx * SIN + sy * COS
+            if ax < 0.0 || ay < 0.0 || ax >= w || ay >= h { continue }
+            let i = ay.to_u64() * wide + ax.to_u64()
+            let fx = ax / FOG
+            let fy = ay / FOG
+            let u = fx - std.f32.floor(fx)
+            let v = fy - std.f32.floor(fy)
+            let k = fy.to_u64() * gw + fx.to_u64()
+            let f = mix(mix(fog[k], fog[k + 1], u), mix(fog[k + gw], fog[k + gw + 1], u), v)
+            let low = smooth(0.12, 0.95, ay / h)
+            let d = std.f32.hypot(ax - moon.x, ay - moon.y) / moon.r
+            let halo = if d < 6.0 { std.f32.exp(-std.num.max(d - 1.0, 0.0) * 1.5) } else { 0.0f32 }
+            let red = 0.17 * halo * halo
+            let ring = std.f32.hypot(ax - lamp.x, ay - lamp.y) / reach
+            let edge = smooth(2.1, 0.9, ring)
+            let beam = lamp.strength * (0.86 * smooth(1.08, 0.84, ring) * mix(1.0, 0.5, smooth(0.1, 1.0, ring)) + 0.15 * edge * edge)
+            let l0 = 0.03 + 0.96 * red
+            let l1 = 0.027 + 0.13 * red
+            let l2 = 0.03 + 0.22 * red
+            if d < 1.0 {
+                let a = (ax - moon.x) / moon.r
+                let b = (ay - moon.y) / moon.r
+                let seas = smooth(0.42, 0.7, e.cloud(a * 3.0 + 9.0, b * 3.0 + 9.0)) * 0.4 + smooth(0.46, 0.6, e.cloud(a * 8.0 + 21.0, b * 8.0 + 21.0)) * 0.12
+                let s = (0.78 - 0.8 * seas) * mix(0.78, 1.0, std.f32.sqrt(1.0 - d * d)) * moon.glow * lamp.glow
+                l0 = 0.96 * s
+                l1 = 0.13 * s
+                l2 = 0.22 * s
+            }
+            // The fog takes its color from the moon, and its light from the lamp.
+            let m0 = mix(0.33, 0.68, halo * 0.8) * 0.3 + 0.16 * beam
+            let m1 = mix(0.305, 0.13, halo * 0.8) * 0.3 + 0.15 * beam
+            let m2 = mix(0.3, 0.17, halo * 0.8) * 0.3 + 0.14 * beam
+            let back = std.num.clamp(f * 0.62 * (0.35 + low), 0.0, 1.0) * (if d < 1.2 { 0.5 } else { 1.0 })
+            l0 = mix(l0, m0, back)
+            l1 = mix(l1, m1, back)
+            l2 = mix(l2, m2, back)
+            let tone = n.plate.light[i]
+            if tone > 0.0 {
+                let o = n.looks[n.plate.ink[i].to_u64()]
+                let s = std.num.min(1.0, tone * o.shine * (0.45 + 3.0 * beam))
+                let veil = std.num.clamp(o.fog * (0.25 + f), 0.0, 0.9) * (1.0 - 0.6 * std.num.min(1.0, beam))
+                l0 = mix(o.hue.r * s, m0, veil)
+                l1 = mix(o.hue.g * s, m1, veil)
+                l2 = mix(o.hue.b * s, m2, veil)
+            }
+            let t = std.num.max(l0, std.num.max(l1, l2))
+            if t < 0.026 { continue }
+            let speck = e.grain[((r * 57 + c * 13) & 4095).to_u64()]
+            let size = 1.04 * std.f32.sqrt(std.num.clamp(t * (0.88 + 0.24 * speck), 0.0, 1.0)) * PITCH
+            let side = std.num.max(1.0, std.f32.floor(size + 0.5))
+            let dim = std.num.min(1.0, size) * mix(0.3, 0.98, smooth(0.0, 0.75, t)) * smooth(0.024, 0.07, t) / t
+            let p0 = std.num.min(255.0, 9.0 + 246.0 * l0 * dim).to_u8()
+            let p1 = std.num.min(255.0, 9.0 + 246.0 * l1 * dim).to_u8()
+            let p2 = std.num.min(255.0, 9.0 + 246.0 * l2 * dim).to_u8()
+            let x0 = cell(ax - side / 2.0 + 0.5, wide)
+            let y0 = cell(ay - side / 2.0 + 0.5, high)
+            for y in y0..std.num.min(high, y0 + side.to_u64()) { for x in x0..std.num.min(wide, x0 + side.to_u64()) {
+                let at = (y * wide + x) * 4
+                pixels[at] = p0
+                pixels[at + 1] = p1
+                pixels[at + 2] = p2
+            } }
+        }
+    }
+    // Eyes shut in the light, and blink on their own.
+    for i in 0..n.eyes.len() {
+        let (ex, ey) = n.eyes[i]
+        if std.f32.hypot(ex - lamp.x, ey - lamp.y) < reach * 1.1 && lamp.strength > 0.4 { continue }
+        let phase = time * 0.07 + i.to_f32() * 0.37
+        if std.f32.abs(phase - std.f32.floor(phase) - 0.5) < 0.012 { continue }
+        for s in [-6.0f32, 4.0f32] { for y in 0..3 { for x in 0..3 {
+            let px = ex + s + x.to_f32()
+            let py = ey - 1.0 + y.to_f32()
+            if px < 0.0 || py < 0.0 || px >= w || py >= h { continue }
+            let at = (py.to_u64() * wide + px.to_u64()) * 4
+            pixels[at] = 226
+            pixels[at + 1] = 140
+            pixels[at + 2] = 60
+        } } }
+    }
+    pixels
+}
+
+priv fn hill(x: f32, h: f32, d: f32) -> f32 { h * (0.93 - 0.06 * d + 0.016 * std.f32.sin(x / h * 3.1 + d * 2.0)) }
+
+/// A stand of trees for a place with nothing to show yet, and up to `eyes`
+/// pairs of eyes in it.
+pub fn wilds(wide: u64, high: u64, eyes: u64) -> Night {
+    let p = Plate.new(wide, high)
+    let w = wide.to_f32()
+    let h = std.num.max(1.0, high.to_f32())
+    let u = std.num.min(h, w * 1.15)
+    let d = Chance.new("wilds")
+    let far = Growing {}
+    let n = std.num.max(4, (w / h * 14.0).to_u64())
+    for i in 0..n {
+        let x = (i.to_f32() + 0.15 + 0.7 * d.roll()) / n.to_f32() * w
+        let tall = u * (0.2 + 0.22 * d.roll())
+        far.pine(mut d, x, hill(x, h, 2.0) + 6.0, tall, 0.0)
+    }
+    far.draw(mut p, 1)
+    n = std.num.max(3, (w / h * 4.0).to_u64()) + 1
+    for i in 0..n {
+        let x = (i.to_f32() + 0.15 + 0.7 * d.roll()) / n.to_f32() * w
+        let s = d.roll()
+        let bare = Growing {}
+        bare.fork(mut d, x, hill(x, h, 1.0) + 6.0, -1.57 + (s - 0.5) * 0.2, u * (0.14 + 0.06 * s), u * (0.012 + 0.008 * s), 6, 200.0)
+        // One of them bleeds.
+        bare.draw(mut p, if i + 2 == n { 4 } else { 2 })
+    }
+    let spots: Vec<(f32, f32)> = []
+    n = std.num.max(5, (w / h * 8.0).to_u64())
+    for i in 0..n {
+        let x = (i.to_f32() + d.roll()) / n.to_f32() * w
+        let y = hill(x, h, 0.0) + 10.0
+        let tall = u * (0.06 + 0.08 * d.roll())
+        let brush = Growing {}
+        let broad = u * (0.07 + 0.05 * d.roll())
+        brush.bush(mut d, x, y, broad, tall, 400.0)
+        brush.draw(mut p, 3)
+        if i % 2 == 1 && spots.len() < eyes { spots.push((std.num.clamp(x, 14.0, std.num.max(14.0, w - 14.0)), std.num.min(y - tall * 0.5, h - 96.0))) }
+    }
+    for s in [0.0f32, 1.0f32] {
+        let r = std.num.min(u * 0.04, w * 0.05)
+        let inward: f32 = if s > 0.5 { -1.0 } else { 1.0 }
+        let x = s * w + inward * r * 0.5
+        // Crooked, because a straight one looks like the edge of the picture.
+        p.limb(Shape { x0: x, y0: h * 1.02, r0: r * 1.6, cx: x + inward * r * 0.4, cy: h * 0.86, x1: x - inward * r * 0.5, y1: h * 0.64, r1: r * 1.05 }, 5, .Limb, 900.0)
+        p.limb(Shape { x0: x - inward * r * 0.5, y0: h * 0.65, r0: r * 1.05, cx: x - inward * r * 1.3, cy: h * 0.4, x1: x + inward * r * 0.7, y1: -10.0, r1: r * 0.7 }, 5, .Limb, 900.0)
+        let near = Growing {}
+        for i in 0..3 {
+            let angle = if s > 0.5 { -2.7 - 0.3 * d.roll() } else { -0.4 + 0.3 * d.roll() }
+            near.fork(mut d, x, h * (0.05 + 0.15 * i.to_f32()), angle, u * 0.1, r * 0.24, 3, 900.0)
+        }
+        near.draw(mut p, 5)
+    }
+    Night {
+        plate: p,
+        moon: Moon { x: w * 0.6, y: h - u * 0.78, r: std.num.max(1.0, u * 0.23) },
+        eyes: spots,
+        looks: [Look {}, Look { shine: 0.24, fog: 0.7 }, Look { shine: 0.34, fog: 0.35 }, Look { shine: 0.2, fog: 0.2 }, Look { hue: Hue { r: 0.8, g: 0.03, b: 0.08 }, shine: 0.8, fog: 0.2 }, Look { shine: 0.1, fog: 0.1 }],
+    }
+}

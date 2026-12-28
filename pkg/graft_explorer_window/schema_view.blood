@@ -1,0 +1,356 @@
+// The pane beside the request: the builder, the docs, and requests to go back to.
+namespace graft.explorer.window
+
+fn schema(mut v: ui.View<Msg>, s: Stage, f: Frame, now: u64) {
+    v.col("schema", ui.Box { w: .Fixed(f.left), h: .Fill }) { mut v =>
+        bar(mut v, "tabs", BAR) { mut v =>
+            let spare = std.num.clamp((f.left - 236.0) / 5.0, 6.0, 20.0)
+            tab_in(mut v, s.kit, "Builder", s.desk.left is .Builder, spare, act(.Left { tab: .Builder }))
+            tab_in(mut v, s.kit, "Docs", s.desk.left is .Docs, spare, act(.Left { tab: .Docs }))
+            tab_in(mut v, s.kit, "SDL", s.desk.left is .Sdl, spare, act(.Left { tab: .Sdl }))
+            tab_in(mut v, s.kit, "Saved", s.desk.left is .Saved, spare, act(.Left { tab: .Saved }))
+            tab_in(mut v, s.kit, "History", s.desk.left is .History, spare, act(.Left { tab: .History }))
+        }
+        let room = f.body - BAR
+        match s.desk.left {
+            .Saved => { saved(mut v, s, f.left, room); return },
+            .History => { history(mut v, s, f.left, room, now); return },
+            _ => {},
+        }
+        let .Some(b) = s.desk.book else {
+            v.stack("none", ui.Box { h: .Fixed(room), style: v.style(ui.Style { clip_children: true }) }) { mut v => absent(mut v, s, f.left, room) }
+            return
+        }
+        match s.desk.left {
+            .Docs => docs(mut v, s, b, f.left, room),
+            .Sdl => code_pane(mut v, s, .Sdl, "sdl_text", .Query, f.left, room, "This schema cannot be printed"),
+            _ => builder(mut v, s, b, f.left, room),
+        }
+    }
+}
+
+// What stands in for the schema while there is none.
+fn absent(mut v: ui.View<Msg>, s: Stage, w: f32, h: f32) {
+    let room = std.num.min(520.0, w - 32.0)
+    let wild = scene_of(s.desk) is .Wild && s.desk.mode is .Forest
+    if wild { backdrop(mut v, s, w, h, 0) }
+    at(mut v, "absent", 16.0, if wild { std.num.max(16.0, h - 150.0) } else { 16.0 }) { mut v =>
+        v.col("in", ui.Box { w: .Fixed(room), gap: 8.0, pad: ui.Insets.xy(0.0, 8.0), style: v.style(ui.Style { bg: .Some(veil()) }) }) { mut v =>
+            if s.desk.link is .Refused { message } {
+                v.text_box("why", message, .Fixed(room), .Hug, v.style(ui.Style { font: font(SIZE), color: .Some(bone()), pad: ui.Insets.xy(8.0, 0.0) }))
+                v.text_box("still", "You can still write and run queries.", .Fixed(room), .Hug, v.style(ui.Style { font: font(SMALL), color: .Some(ash()), pad: ui.Insets.xy(8.0, 0.0) }))
+                word(mut v, "again", "Try again", Tone { color: rose() }, act(.Reload))
+            } else { v.row("wait", ui.Box { w: .Hug, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => say(mut v, "t", "Reading the schema", SIZE, ash()) } }
+        }
+    }
+}
+
+// ---- The builder ----
+
+fn titled(keyword: str) -> str { match keyword { "mutation" => "Mutation", "subscription" => "Subscription", _ => "Query" } }
+
+priv fn builder(mut v: ui.View<Msg>, s: Stage, b: graft.explorer.Book, w: f32, h: f32) {
+    bar(mut v, "roots", TOOLS) { mut v =>
+        for word_ in b.roots() { word(mut v, word_, titled(word_), Tone { color: ash(), on: s.desk.keyword == word_ }, act(.Root { keyword: word_.clone() })) }
+        v.space()
+        word(mut v, "fold", "Fold", quiet(), act(.Fold))
+    }
+    let all = graft.explorer.rows(b, s.desk)
+    let vines = vines_of(all)
+    let hover = s.hover.clone()
+    v.scroll("rows", ui.Box { h: .Fixed(h - TOOLS), pad: ui.Insets { left: 0.0, right: 0.0, top: 6.0, bottom: 30.0 } }) { mut v =>
+        v.col("all", ui.Box { h: .Hug }) { mut v =>
+            for i in 0..all.len() { builder_row(mut v, s, all[i], vines[i], i, w) }
+        }
+        v.on_input { move ev => match ev.kind {
+            .Move => {
+                let i = std.num.max(0.0, ev.y / ROW).to_u64()
+                let over = if i < all.len() && all[i].argument is .None { all[i].path.clone() } else { "" }
+                if over == hover { .Pass } else { .Send(.Over { path: over }) }
+            },
+            .Leave => .Send(.Over { path: "" }),
+            _ => .Pass,
+        } }
+    }
+}
+
+// The pieces of vine behind one row, by level, in the order they are drawn.
+@derive(Copy)
+priv struct Vine { priv level: u64, priv piece: u64 }
+
+// A stem hangs from each open row. It is red as far as the last part that the
+// request picks.
+priv fn vines_of(all: Vec<graft.explorer.Row>) -> Vec<Vec<Vine>> {
+    let out: Vec<Vec<Vine>> = []
+    for _ in all { out.push([]) }
+    // Whether a row, or a picked one, comes later at each level.
+    let later: Vec<bool> = []
+    let picked: Vec<bool> = []
+    let i = all.len()
+    while i > 0 {
+        i -= 1
+        let r = all[i].clone()
+        let d = r.depth
+        while later.len() <= d + 1 { later.push(false); picked.push(false) }
+        let odd = i % 2 == 1
+        let here: Vec<Vine> = []
+        if i + 1 < all.len() && all[i + 1].depth > d {
+            here.push(Vine { level: d + 1, piece: vine(.Start, picked[d + 1], odd) })
+            later[d + 1] = false
+            picked[d + 1] = false
+        }
+        if d > 0 {
+            let bend: Piece = if r.deep { .Twig } else { .Bend }
+            if !r.on { here.push(Vine { level: d, piece: vine(bend, false, odd) }) }
+            for level in 1..d + 1 {
+                if picked[level] { here.push(Vine { level, piece: vine(.Through, true, odd) }) }
+                else if later[level] { here.push(Vine { level, piece: vine(.Through, false, odd) }) }
+            }
+            if r.on { here.push(Vine { level: d, piece: vine(bend, true, odd) }) }
+        }
+        later[d] = true
+        if r.on { picked[d] = true }
+        out[i] = here
+    }
+    out
+}
+
+priv fn indent(depth: u64) -> f32 { 26.0 + depth.to_f32() * 24.0 }
+
+priv fn builder_row(mut v: ui.View<Msg>, s: Stage, r: graft.explorer.Row, vines: Vec<Vine>, i: u64, w: f32) {
+    let x = indent(r.depth)
+    let cell = cell_of(mut v, SIZE)
+    v.stack_ix(i, ui.Box { h: .Fixed(ROW), style: v.style(ui.Style { hover_bg: .Some(rgb(19, 18, 17)) }) }) { mut v =>
+        for n in 0..vines.len() {
+            let id = s.kit.vines[vines[n].piece]
+            if !id.is_none() { at(mut v, "v$n", indent(vines[n].level - 1) + 1.5, 0.0) { mut v => v.image("i", ui.Size { w: VINE_W, h: ROW }, id) } }
+        }
+        if r.argument is .Some(fill) { argument_row(mut v, r, fill, x, w) } else {
+            if r.deep {
+                at(mut v, "open", x - 17.0, 0.0) { mut v =>
+                    v.row("in", ui.Box { w: .Fixed(17.0), h: .Fixed(ROW), align: .Center, justify: .Center }) { mut v =>
+                        v.text("t", if r.open { "−" } else { "+" }, v.style(ui.Style { font: font(14.0), color: .Some(ash()), hover_color: .Some(bone()), inherit_hover: true, bg: .Some(ground()) }))
+                    }
+                    v.on_click(act(.Expand { path: r.path.clone() }))
+                }
+            }
+            v.row("line", ui.Box { h: .Fixed(ROW), align: .Center, pad: ui.Insets { left: x, right: 12.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+                v.row("pick", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 9.0 }) { mut v =>
+                    tick(mut v, "tick", r.on)
+                    clipped(mut v, "name", r.name, SIZE, if r.deprecated { bark() } else if r.on { bone() } else { rgb(207, 201, 191) }, w - x - 40.0)
+                }
+                v.on_click(act(.ToggleField { path: r.path.clone() }))
+                v.space()
+                let ty = r.ty.sdl()
+                v.row("type", ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
+                    v.text("t", shortened(if r.deprecated { "deprecated" } else { ty }, (std.num.max(0.0, w - x - 44.0 - cells(r.name) * cell) / cell).to_u64()), v.style(ui.Style { font: font(SMALL), color: .Some(if r.deprecated { amber() } else { bark() }), hover_color: .Some(bone()), inherit_hover: true }))
+                }
+                v.on_click(act(.Topic { name: r.ty.name.clone() }))
+            }
+        }
+    }
+}
+
+priv fn argument_row(mut v: ui.View<Msg>, r: graft.explorer.Row, fill: graft.explorer.Filling, x: f32, w: f32) {
+    let cell = cell_of(mut v, SIZE)
+    v.row("line", ui.Box { h: .Fixed(ROW), align: .Center, gap: 8.0, pad: ui.Insets { left: x, right: 12.0, top: 0.0, bottom: 0.0 } }) { mut v =>
+        v.row("pick", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 9.0 }) { mut v =>
+            tick(mut v, "tick", r.on)
+            say(mut v, "name", "${r.name}${if r.required { "*" } else { "" }}", SIZE, rgb(232, 180, 154))
+        }
+        v.on_click(act(.ToggleArgument { path: r.path.clone(), name: r.name.clone() }))
+        let room = w - x - 50.0 - cells(r.name) * cell
+        match fill {
+            .Variable { text, .. } => {
+                let path = r.path.clone()
+                let name = r.name.clone()
+                let style = field_style(mut v, SMALL, 23.0, text.is_empty())
+                v.field("value", r.name, text, ui.FieldSpec { h: .Fixed(23.0), style }) { move next => act(.SetValue { path: path.clone(), name: name.clone(), text: next }) }
+            },
+            .Literal { text } => clipped(mut v, "literal", text, SMALL, bone(), room),
+            .Absent => {
+                v.space()
+                clipped(mut v, "type", r.ty.sdl(), SMALL, bark(), room)
+            },
+        }
+    }
+}
+
+// ---- Requests to go back to ----
+
+priv fn blank(mut v: ui.View<Msg>, text: str, w: f32) {
+    v.col("none", ui.Box { pad: ui.Insets.all(16.0) }) { mut v => v.text_box("t", text, .Fixed(w - 32.0), .Hug, v.style(ui.Style { font: font(SIZE), color: .Some(ash()) })) }
+}
+
+priv fn flat(text: str) -> str { if text.trim().is_empty() || text.trim() == "{}" { "No variables" } else { std.text.join(text.split("\n").map({ l => l.trim().clone() }), " ") } }
+
+priv fn saved(mut v: ui.View<Msg>, s: Stage, w: f32, h: f32) {
+    bar(mut v, "save", TOOLS) { mut v => word(mut v, "now", "Save this request", quiet(), act(.Save)) }
+    if s.desk.saved.is_empty() { return blank(mut v, "Requests you save stay here, also after the window closes.", w) }
+    v.scroll("saved", ui.Box { h: .Fixed(h - TOOLS) }) { mut v =>
+        for i in 0..s.desk.saved.len() {
+            let k = s.desk.saved[i].clone()
+            v.row_ix(i, ui.Box { h: .Fixed(52.0), align: .Center, pad: ui.Insets { left: 16.0, right: 8.0, top: 0.0, bottom: 0.0 }, style: v.style(ui.Style { hover_bg: .Some(lift()) }) }) { mut v =>
+                v.col("what", ui.Box { w: .Fill, h: .Fill, justify: .Center, gap: 2.0 }) { mut v =>
+                    clipped(mut v, "title", k.title, SIZE, bone(), w - 100.0)
+                    clipped(mut v, "vars", flat(k.variables), 12.5, bark(), w - 100.0)
+                }
+                v.on_click(act(.Load { at: i }))
+                word(mut v, "drop", "Remove", Tone { color: bark() }, act(.Forget { at: i }))
+            }
+        }
+    }
+}
+
+priv fn history(mut v: ui.View<Msg>, s: Stage, w: f32, h: f32, now: u64) {
+    if s.desk.past.is_empty() { return blank(mut v, "Requests you run show up here.", w) }
+    v.scroll("past", ui.Box { h: .Fixed(h) }) { mut v =>
+        for i in 0..s.desk.past.len() {
+            let p = s.desk.past[i].clone()
+            v.row_ix(i, ui.Box { h: .Fixed(52.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { hover_bg: .Some(lift()) }) }) { mut v =>
+                if p.failed { eyes(mut v, "eyes", wide_awake(s, now)) }
+                v.col("what", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    clipped(mut v, "title", p.title, SIZE, bone(), w - (if p.failed { 145.0 } else { 120.0 }))
+                    clipped(mut v, "vars", "${p.keyword}  ${flat(p.variables)}", 12.5, bark(), w - (if p.failed { 145.0 } else { 120.0 }))
+                }
+                say(mut v, "ms", took(p.micros), 12.5, bark())
+            }
+            v.on_click(act(.Restore { at: i }))
+        }
+    }
+}
+
+fn took(micros: u64) -> str {
+    if micros < 1000 { return "0.${micros / 100}${micros / 10 % 10} ms" }
+    if micros < 100000 { return "${micros / 1000}.${micros / 100 % 10} ms" }
+    if micros < 1000000 { return "${micros / 1000} ms" }
+    "${micros / 1000000}.${micros / 100000 % 10} s"
+}
+
+// ---- Docs ----
+
+priv fn docs(mut v: ui.View<Msg>, s: Stage, b: graft.explorer.Book, w: f32, h: f32) {
+    v.col("find", ui.Box { h: .Fixed(50.0), pad: ui.Insets.xy(12.0, 10.0) }) { mut v =>
+        let style = field_style(mut v, SIZE, 30.0, s.desk.search.is_empty())
+        v.field("search", "Search types and fields", s.desk.search, ui.FieldSpec { h: .Fixed(30.0), style }) { move text => act(.Search { text }) }
+    }
+    v.scroll("page", ui.Box { h: .Fixed(h - 50.0), pad: ui.Insets { left: 16.0, right: 16.0, top: 2.0, bottom: 24.0 }, gap: 2.0 }) { mut v =>
+        if !s.desk.search.trim().is_empty() {
+            let all = graft.explorer.found(b, s.desk.search)
+            if all.is_empty() { say(mut v, "none", "Nothing has that name.", SIZE, ash()) }
+            for i in 0..std.num.min(200, all.len()) { link(mut v, "hit$i", Lead { label: all[i].clone(), topic: all[i].clone() }, w - 32.0) }
+            return
+        }
+        let topic = topic_of(s.desk, b)
+        if s.desk.topics.len() > 1 {
+            v.row("back", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, style: v.style(ui.Style { hover_bg: .Some(lift()) }) }) { mut v => say(mut v, "t", "Back to ${s.desk.topics[s.desk.topics.len() - 2]}", SIZE, ash()) }
+            v.on_click(act(.TopicBack))
+        }
+        page(mut v, s, b, topic, w - 32.0)
+    }
+}
+
+fn topic_of(d: graft.explorer.Desk, b: graft.explorer.Book) -> str {
+    if d.topics.is_empty() { b.schema.query.clone() } else { d.topics[d.topics.len() - 1].clone() }
+}
+
+// Ways that a request can go to get here, each of which one click adds.
+priv fn ways_there(mut v: ui.View<Msg>, s: Stage, b: graft.explorer.Book, w: f32) {
+    let all = s.roads
+    if all.is_empty() || (all[0].path.is_empty() && all[0].argument.is_empty()) { return }
+    title(mut v, "ways", "Ways to reach it")
+    for i in 0..all.len() {
+        v.row("w$i", ui.Box { h: .Fixed(26.0), align: .Center, gap: 10.0, style: v.style(ui.Style { hover_bg: .Some(lift()) }) }) { mut v =>
+            clipped(mut v, "t", all[i].words(b), SIZE, bone(), w - 50.0)
+            v.space()
+            say(mut v, "d", "Add", SIZE, rose())
+        }
+        v.on_click(act(.Reach { way: all[i].clone() }))
+    }
+}
+
+priv fn para(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color, w: f32) {
+    if text.is_empty() { return }
+    v.text_box(key, text, .Fixed(w), .Hug, v.style(ui.Style { font: font(SIZE), color: .Some(color), pad: ui.Insets.xy(0.0, 4.0) }))
+}
+
+priv fn title(mut v: ui.View<Msg>, key: str, text: str) {
+    v.row(key, ui.Box { h: .Fixed(34.0), align: .End, pad: ui.Insets { left: 0.0, right: 0.0, top: 0.0, bottom: 5.0 } }) { mut v => say(mut v, "t", text, SIZE, ash()) }
+}
+
+// A name that leads to its page, with its type or note beside it.
+priv struct Lead { priv label: str, priv topic: str, priv detail: str = "" }
+
+priv fn link(mut v: ui.View<Msg>, key: str, to: Lead, w: f32) {
+    let f = SIZE
+    v.row(key, ui.Box { h: .Fixed(26.0), align: .Center, gap: 10.0, style: v.style(ui.Style { hover_bg: .Some(lift()) }) }) { mut v =>
+        let used = columns(to.label, 0, to.label.len()).to_f32() * 8.2 + 18.0
+        clipped(mut v, "t", to.label, f, bone(), w)
+        v.space()
+        clipped(mut v, "d", to.detail, 12.0, bark(), std.num.max(0.0, w - used))
+    }
+    v.on_click(act(.Topic { name: to.topic.clone() }))
+}
+
+priv fn page(mut v: ui.View<Msg>, s: Stage, b: graft.explorer.Book, topic: str, w: f32) {
+    let (owner, name) = graft.explorer.parted(topic)
+    if !owner.is_empty() {
+        // A field or an input member.
+        say(mut v, "of", owner, 12.5, ash())
+        say(mut v, "title", name, 21.0, bone())
+        if b.field(owner, name) is .Some(f) {
+            para(mut v, "about", f.description ?? "", rgb(217, 211, 200), w)
+            if f.deprecated is .Some(why) { para(mut v, "old", "Deprecated: $why", amber(), w) }
+            title(mut v, "returns", "Type")
+            link(mut v, "type", Lead { label: f.ty.sdl(), topic: f.ty.name.clone(), detail: kind_word(b, f.ty.name) }, w)
+            if !f.args.is_empty() { title(mut v, "takes", "Arguments") }
+            for a in f.args { member(mut v, a, w) }
+            ways_there(mut v, s, b, w)
+            return
+        }
+        if b.input(owner) is .Some(def) { for a in def.fields { if a.name == name {
+            para(mut v, "about", a.description ?? "", rgb(217, 211, 200), w)
+            title(mut v, "returns", "Type")
+            link(mut v, "type", Lead { label: a.ty.sdl(), topic: a.ty.name.clone(), detail: kind_word(b, a.ty.name) }, w)
+        } } }
+        return
+    }
+    say(mut v, "of", kind_word(b, topic), 12.5, ash())
+    say(mut v, "title", topic, 21.0, bone())
+    para(mut v, "about", b.description(topic), rgb(217, 211, 200), w)
+    let fields = b.fields(topic)
+    if !fields.is_empty() { title(mut v, "fields", "Fields") }
+    for f in fields { link(mut v, "f${f.name}", Lead { label: "${f.name}${if f.args.is_empty() { "" } else { "(…)" }}", topic: "$topic.${f.name}", detail: if f.deprecated is .Some(_) { "deprecated ${f.ty.sdl()}" } else { f.ty.sdl() } }, w) }
+    let members = b.members(topic)
+    if !members.is_empty() { title(mut v, "members", "Possible types") }
+    for m in members { link(mut v, "m$m", Lead { label: m.clone(), topic: m.clone() }, w) }
+    if b.input(topic) is .Some(def) {
+        title(mut v, "inputs", if def.one_of { "Exactly one of" } else { "Fields" })
+        for a in def.fields { member(mut v, a, w) }
+    }
+    if b.enum_type(topic) is .Some(def) {
+        title(mut v, "values", "Values")
+        for value in def.values {
+            say(mut v, "v$value", value, 13.0, bone())
+            for n in def.notes { if n.value == value { para(mut v, "n$value", n.description ?? "", ash(), w) } }
+        }
+    }
+    ways_there(mut v, s, b, w)
+    let uses = b.uses(topic)
+    if !uses.is_empty() {
+        title(mut v, "uses", "Used by")
+        for i in 0..std.num.min(60, uses.len()) {
+            let cut = uses[i].find("(") catch { NotFound {} => uses[i].len() }
+            link(mut v, "u$i", Lead { label: uses[i].clone(), topic: uses[i][0..cut].clone() }, w)
+        }
+    }
+}
+
+priv fn member(mut v: ui.View<Msg>, a: graft.Input, w: f32) {
+    let fallback = if a.fallback is .Some(x) { " = ${graft.explorer.literal(x, a.ty)}" } else { "" }
+    link(mut v, "a${a.name}", Lead { label: a.name.clone(), topic: a.ty.name.clone(), detail: "${a.ty.sdl()}$fallback" }, w)
+    para(mut v, "d${a.name}", a.description ?? "", ash(), w)
+}
+
+fn kind_word(b: graft.explorer.Book, name: str) -> str { if b.kind(name) is .Some(k) { k.word() } else { "" } }
+

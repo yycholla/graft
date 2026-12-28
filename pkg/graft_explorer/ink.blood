@@ -1,4 +1,4 @@
-// Prints branches as a halftone. The screen and the light direction are adapted
+// Draws branches into a plate, and prints a plate as a halftone. The screen and the light direction are adapted
 // from anomalyco/blood site/Vacuum.ts and Halftone.ts, MIT.
 // Copyright (c) 2026 Anomaly. See licenses/Blood-LICENSE.
 namespace graft.explorer
@@ -13,8 +13,9 @@ priv fn bell(x: f32) -> f32 { std.f32.exp(-x * x) }
 priv fn sun(x: f32, y: f32, z: f32) -> f32 { -0.8 * x - 0.42 * y + 0.24 * z }
 
 // Square dots with area proportional to light, on a slightly rotated screen.
-priv fn halftone(x: u64, y: u64, light: f32) -> u8 {
-    if light <= 0.0 { return 9 }
+// Returns how much ink a pixel takes, from 0 to 1.
+priv fn halftone(x: u64, y: u64, light: f32) -> f32 {
+    if light <= 0.0 { return 0.0 }
     let sy = y * 11 + x * 3
     // Three less than 18 * 127 for each row, so that this never goes below zero.
     // The grain repeats after 127 columns, so it stays the same.
@@ -27,23 +28,48 @@ priv fn halftone(x: u64, y: u64, light: f32) -> u8 {
     let grain = ((col * 7919 + row * 3137 + row * col * 149) % 127).to_f32() / 400.0
     let radius = 0.74 * std.f32.sqrt(std.num.clamp(light * (0.85 + grain), 0.0, 1.3))
     let dot = std.num.clamp((radius - std.num.max(dx, dy)) * 2.0 + 0.5, 0.0, 1.0)
-    (9.0 + dot * 235.0 * std.num.min(1.0, light * 4.0)).to_u8()
+    dot * std.num.min(1.0, light * 4.0)
 }
 
 priv fn cell(n: f32, end: u64) -> u64 {
     if n <= 0.0 { 0 } else if n >= end.to_f32() { end } else { n.to_u64() }
 }
 
-// Red ink is stored as negative light.
-priv fn dab(mut depth: [f32], mut light: [f32], at: u64, z: f32, tone: f32, red: bool) {
-    if z <= depth[at] { return }
-    depth[at] = z
-    light[at] = if red { -std.num.max(0.02, tone) } else { std.num.max(0.02, tone) }
+/// Inks, for a plate that `Plate.printed` prints. A plate for `night` numbers
+/// its own.
+pub const BONE: u8 = 0
+pub const RED: u8 = 1
+pub const AMBER: u8 = 2
+pub const DIM: u8 = 3
+
+priv const HUES: [(f32, f32, f32); 4] = [(246.0, 241.0, 232.0), (245.0, 46.0, 73.0), (226.0, 140.0, 60.0), (112.0, 106.0, 98.0)]
+
+/// Light and ink for each pixel. What lies nearer covers the rest.
+@derive(Eq)
+pub struct Plate {
+    pub w: u64,
+    pub h: u64,
+    priv depth: Vec<f32>,
+    priv light: Vec<f32>,
+    priv ink: Vec<u8>,
 }
 
-priv fn ball(mut depth: [f32], mut light: [f32], w: u64, h: u64, cx: f32, cy: f32, r: f32, red: bool, cut: bool) {
-    for y in cell(cy - r, h)..cell(cy + r + 1.0, h) {
-        for x in cell(cx - r, w)..cell(cx + r + 1.0, w) {
+pub fn Plate.new(w: u64, h: u64) -> Plate {
+    Plate { w, h, depth: Vec.filled<f32>(w * h, -1.0), light: Vec.filled<f32>(w * h, 0.0), ink: Vec.filled<u8>(w * h, 0) }
+}
+
+@inline(always)
+priv fn Plate.dab(mut p: Plate, at: u64, z: f32, tone: f32, ink: u8) {
+    if z <= p.depth[at] { return }
+    p.depth[at] = z
+    p.light[at] = std.num.max(0.02, tone)
+    p.ink[at] = ink
+}
+
+/// A lit ball, or the sawn end of a limb. Things with more `lift` are nearer.
+pub fn Plate.ball(mut p: Plate, cx: f32, cy: f32, r: f32, ink: u8, cut: bool, lift: f32) {
+    for y in cell(cy - r, p.h)..cell(cy + r + 1.0, p.h) {
+        for x in cell(cx - r, p.w)..cell(cx + r + 1.0, p.w) {
             let u = (x.to_f32() - cx) / r
             let v = (y.to_f32() - cy) / r
             let d = u * u + v * v
@@ -51,15 +77,16 @@ priv fn ball(mut depth: [f32], mut light: [f32], w: u64, h: u64, cx: f32, cy: f3
             let z = std.f32.sqrt(1.0 - d)
             // A cut end shows its pale ring around a dark heart.
             let tone = if cut { if d > 0.42 { 1.1 } else { 0.02 } } else { 0.16 + 1.15 * std.num.max(0.0, sun(u, v, z) + 0.12) }
-            dab(mut depth, mut light, y * w + x, 100.0 + z, tone, red)
+            p.dab(y * p.w + x, lift + z, tone, ink)
         }
     }
 }
 
-priv fn limb(mut depth: [f32], mut light: [f32], w: u64, h: u64, b: Shape, red: bool, end: Growth) {
+/// A tapering curve of bark, with the end that `end` names.
+pub fn Plate.limb(mut p: Plate, b: Shape, ink: u8, end: Growth, lift: f32) {
     let span = std.f32.hypot(b.cx - b.x0, b.cy - b.y0) + std.f32.hypot(b.x1 - b.cx, b.y1 - b.cy)
     if span < 0.5 || b.r0 < 0.2 { return }
-    let steps = std.num.clamp((span / 5.0).to_u64(), 4, 40)
+    let steps = std.num.clamp((span / 5.0).to_u64(), 4, 60)
     let px = b.x0
     let py = b.y0
     for i in 1..=steps {
@@ -71,8 +98,8 @@ priv fn limb(mut depth: [f32], mut light: [f32], w: u64, h: u64, b: Shape, red: 
         let dy = qy - py
         let len = std.num.max(0.001, std.f32.hypot(dx, dy))
         let r = std.num.max(0.75, mix(b.r0, b.r1, t)) + 0.4
-        for y in cell(std.num.min(py, qy) - r, h)..cell(std.num.max(py, qy) + r + 1.0, h) {
-            for x in cell(std.num.min(px, qx) - r, w)..cell(std.num.max(px, qx) + r + 1.0, w) {
+        for y in cell(std.num.min(py, qy) - r, p.h)..cell(std.num.max(py, qy) + r + 1.0, p.h) {
+            for x in cell(std.num.min(px, qx) - r, p.w)..cell(std.num.max(px, qx) + r + 1.0, p.w) {
                 let ax = x.to_f32() - px
                 let ay = y.to_f32() - py
                 let k = std.num.clamp((ax * dx + ay * dy) / (len * len), 0.0, 1.0)
@@ -99,33 +126,64 @@ priv fn limb(mut depth: [f32], mut light: [f32], w: u64, h: u64, b: Shape, red: 
                     }
                 }
                 if end is .Root { tone *= 1.0 - 0.9 * smooth_unit(along / span) }
-                dab(mut depth, mut light, y * w + x, z * r + (if wrap { 40.0 } else { 0.0 }), tone, red || wrap)
+                p.dab(y * p.w + x, lift + z * r + (if wrap { 40.0 } else { 0.0 }), tone, if wrap { RED } else { ink })
             }
         }
         px = qx
         py = qy
     }
     let size = std.num.min(1.0, b.r1 + 0.1)
-    if end is .Fruit { ball(mut depth, mut light, w, h, b.x1, b.y1, 7.0 * size, red, false) }
-    if end is .Cut { ball(mut depth, mut light, w, h, b.x1, b.y1, std.num.max(6.0 * size, b.r1), red, true) }
+    if end is .Fruit { p.ball(b.x1, b.y1, 7.0 * size, ink, false, lift + 100.0) }
+    if end is .Cut { p.ball(b.x1, b.y1, std.num.max(6.0 * size, b.r1), ink, true, lift + 100.0) }
 }
 
-/// Draws branches into RGBA pixels, clear where there is no ink.
-pub fn printed(branches: Vec<Branch>, w: u64, h: u64) -> Vec<u8> {
-    let cells = w * h
+/// RGBA pixels, clear where there is no ink.
+pub fn Plate.printed(p: Plate) -> Vec<u8> {
+    let cells = p.w * p.h
     let pixels = Vec.filled<u8>(cells * 4, 0)
-    if cells == 0 { return pixels }
-    let depth = Vec.filled<f32>(cells, -1.0)
-    let light = Vec.filled<f32>(cells, 0.0)
-    for b in branches { limb(mut depth, mut light, w, h, b.shape, b.red, b.kind) }
     for i in 0..cells {
-        let tone = std.f32.abs(light[i])
-        if tone == 0.0 { continue }
-        let dot = halftone(i % w, i / w, tone)
-        pixels[i * 4] = dot
-        pixels[i * 4 + 1] = if light[i] < 0.0 { dot / 5 } else { dot }
-        pixels[i * 4 + 2] = if light[i] < 0.0 { dot / 3 } else { dot }
+        if p.light[i] == 0.0 { continue }
+        let dot = halftone(i % p.w, i / p.w, p.light[i])
+        let (r, g, b) = HUES[p.ink[i].to_u64()]
+        pixels[i * 4] = mix(9.0, r, dot).to_u8()
+        pixels[i * 4 + 1] = mix(9.0, g, dot).to_u8()
+        pixels[i * 4 + 2] = mix(9.0, b, dot).to_u8()
         pixels[i * 4 + 3] = 255
     }
     pixels
 }
+
+/// Draws branches into RGBA pixels, clear where there is no ink.
+pub fn printed(branches: Vec<Branch>, w: u64, h: u64) -> Vec<u8> {
+    let p = Plate.new(w, h)
+    for b in branches { p.limb(b.shape, if b.red { RED } else { BONE }, b.kind, 0.0) }
+    p.printed()
+}
+
+/// A branch to lie under a word that is `w` wide, with twigs hanging from it.
+/// The picture is 20 wider than the word, and `BOUGH` high.
+pub fn bough(w: f32, seed: str) -> Plate {
+    let d = Chance.new(seed)
+    let p = Plate.new((w + 20.0).to_u64(), BOUGH)
+    let start = d.roll() * 9.0
+    let x = 1.0f32
+    while x < w + 6.0 {
+        p.limb(Shape { x0: x, y0: sag(x, start), r0: 1.5 - x / w * 0.7, cx: x + 3.0, cy: sag(x + 3.0, start), x1: x + 6.0, y1: sag(x + 6.0, start), r1: 1.4 - x / w * 0.7 }, RED, .Limb, 0.0)
+        x += 6.0
+    }
+    x = 8.0 + d.roll() * 12.0
+    while x < w {
+        let l = 7.0 + d.roll() * 8.0
+        let y = sag(x, start)
+        let low = y + 4.0 + d.roll() * 6.0
+        p.limb(Shape { x0: x, y0: y, r0: 0.5, cx: x + l * 0.6, cy: y + 1.0, x1: x + l, y1: low, r1: 0.3 }, RED, .Limb, 0.0)
+        if d.roll() > 0.4 { p.limb(Shape { x0: x + l * 0.6, y0: y + 2.4, r0: 0.4, cx: x + l * 0.8, cy: y + 1.0, x1: x + l + 4.0, y1: low - 3.0 - d.roll() * 2.0, r1: 0.3 }, RED, .Limb, 0.0) }
+        x += 13.0 + d.roll() * 22.0
+    }
+    p.limb(Shape { x0: w + 4.0, y0: sag(w, start), r0: 0.7, cx: w + 9.0, cy: sag(w, start) - 1.0, x1: w + 14.0, y1: 1.0, r1: 0.4 }, RED, .Limb, 0.0)
+    p
+}
+
+pub const BOUGH: u64 = 20
+
+priv fn sag(x: f32, start: f32) -> f32 { 5.0 + 1.1 * std.f32.sin(x / 17.0 + start) + 0.6 * std.f32.sin(x / 7.0) }

@@ -1,0 +1,117 @@
+namespace graft.explorer
+
+// Every type that groves lead to, going into each one.
+priv fn reached(b: Book, list: Vec<str>, room: u64, mut out: Set<str>, deep: u64) {
+    if deep == 0 { return }
+    for s in gather(b, list, room) {
+        if !s.loose { let _ = out.insert(s.name.clone()) }
+        if s.kin.len() > 1 { assert s.kin.len() < list.len(); reached(b, s.kin, room, mut out, deep - 1) }
+    }
+}
+
+test "every type of a large schema can be reached through groves" {
+    let b = Book.new(large_schema())
+    let list = standing(b, Taken {}, false)
+    assert list.len() > 100 && !list.contains("OrderConnection") && !list.contains("OrderInput") && !list.contains("PageInfo")
+    for room in [12u64, 15, 18] {
+        let shown = gather(b, list, room)
+        assert shown.len() <= room && shown[0].name == "Query" && shown[1].name == "Mutation"
+        let total: u64 = 0
+        for s in shown { total += s.kin.len() }
+        assert total == list.len()
+        let seen: Set<str> = Set.new()
+        reached(b, list, room, mut seen, 8)
+        for n in list { assert seen.contains(n) }
+    }
+    let groves: Vec<str> = ["Order", "Nope"]
+    let inside = clearing(b, list, 18, mut groves)
+    assert groves == ["Order"] && inside.any { s => s.name == "OrderLine" }
+    assert !inside.any { s => s.name == "ProductVariant" }
+}
+
+test "a small schema stands whole, and can show only what is picked" {
+    let b = Book.new(sample_schema())
+    assert standing(b, Taken {}, false).len() == 8
+    assert standing(b, taken_by(b, "{ members { name } }"), true) == ["Query", "Member"]
+}
+
+test "signs on the map never overlap or leave it" {
+    for large in [false, true] {
+        let b = Book.new(if large { large_schema() } else { sample_schema() })
+        for size in [(980u64, 780u64), (720, 700), (520, 460), (1900, 1000)] {
+            let (w, h) = size
+            let wood = plant(b, gather(b, standing(b, Taken {}, false), room_for(w.to_f32())), w, h)
+            for i in 0..wood.spots.len() {
+                let s = wood.spots[i]
+                assert s.x >= s.cell / 2.0 - 0.5 && s.x <= w.to_f32() - s.cell / 2.0 + 0.5
+                assert s.y > 60.0 && s.y + SIGN <= h.to_f32() + 1.0
+                for j in 0..i {
+                    let o = wood.spots[j]
+                    assert std.f32.abs(s.x - o.x) >= 100.0 || std.f32.abs(s.y - o.y) >= SIGN
+                }
+            }
+        }
+    }
+}
+
+test "the map turns red where the request goes" {
+    let b = Book.new(sample_schema())
+    let wood = plant(b, gather(b, standing(b, Taken {}, false), 12), 700, 500)
+    wood.light(b, taken_by(b, "{ members { name } }"))
+    let red: Vec<str> = []
+    for i in 0..wood.spots.len() { if wood.lit(i) { red.push(wood.spots[i].stand.name.clone()) } }
+    assert red == ["Query", "Member"]
+    wood.light(b, Taken {})
+    for i in 0..wood.spots.len() { assert !wood.lit(i) }
+}
+
+test "a tree with many fields comes in parts that hold them all once" {
+    let b = Book.new(large_schema())
+    let all = twigs(b, "Order")
+    assert all.len() > 50
+    for size in [(980.0f32, 700.0f32), (560.0f32, 420.0f32)] {
+        let (w, h) = size
+        let seen: Set<str> = Set.new()
+        for part in parts(all, w, h) {
+            assert !part.branches.is_empty() || !part.roots.is_empty()
+            for t in part.branches { assert seen.insert(t.step.clone()) }
+            for t in part.roots { assert seen.insert(t.step.clone()) && !t.to.is_empty() }
+            let tree = grow(b, "Order", part.clone(), w.to_u64(), h.to_u64(), 120.0)
+            // Labels on one side of the crown never share a line.
+            for i in 0..tree.part.branches.len() { for j in 0..i {
+                let x = tree.part.branches[i]
+                let y = tree.part.branches[j]
+                assert (x.x < w / 2.0) != (y.x < w / 2.0) || std.f32.abs(x.y - y.y) >= 16.0
+            } }
+            // Neither do the signs of two roots.
+            for i in 0..tree.part.roots.len() { for j in 0..i {
+                let x = tree.part.roots[i]
+                let y = tree.part.roots[j]
+                assert std.f32.abs(x.x - y.x) >= ROOT_SIGN || std.f32.abs(x.y - y.y) >= 38.0
+            } }
+        }
+        assert seen.len() == all.len()
+    }
+    assert parts([], 900.0, 700.0).len() == 1
+}
+
+test "a paged list, a value and an input each make their own twigs" {
+    let b = Book.new(large_schema())
+    let q = twigs(b, "Query").filter { t => t.step == "orders" }
+    assert q[0].paged && q[0].to == "Order" && q[0].detail == "Order, paged" && q[0].arguments
+    assert twigs(b, "OrderStatus").map({ t => t.label.clone() }) == ["OPEN", "HELD", "DONE"]
+    let i = twigs(b, "OrderInput")
+    assert i[0].required && !i[2].required && i[2].detail == "OrderStatus"
+    assert twigs(b, "SearchHit")[0].label == "on Order"
+}
+
+test "a night prints within its plate at any size" {
+    let e = Weather.new()
+    for size in [(1u64, 1u64), (9, 40), (300, 200)] {
+        let (w, h) = size
+        let ink = e.print(wilds(w, h, 4), 3.0, Lamp { x: 20.0, y: 20.0 })
+        assert ink.len() == w * h * 4
+    }
+    let still = wilds(300, 200, 0)
+    assert e.print(still, 1.0, Lamp { x: 150.0, y: 90.0 }) == e.print(still, 1.0, Lamp { x: 150.0, y: 90.0 })
+}

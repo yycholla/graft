@@ -1,0 +1,138 @@
+// Lays a request out again without changing what it says. Comments stay.
+namespace graft.explorer
+
+@derive(Copy, Eq)
+priv enum Nest { Set, Object, List, Parens }
+
+priv struct Printer { priv out: str = "", priv nests: Vec<Nest> = [], priv depth: u64 = 0 }
+
+priv fn Printer.line(mut p: Printer) {
+    while p.out.ends_with(" ") { p.out = p.out[0..p.out.len() - 1].clone() }
+    if !p.out.is_empty() && !p.out.ends_with("\n") { p.out.push("\n") }
+}
+priv fn Printer.pad(mut p: Printer) { for _ in 0..p.depth { p.out.push("  ") } }
+priv fn Printer.fresh(p: Printer) -> bool { p.out.is_empty() || p.out.ends_with("\n") }
+priv fn Printer.space(mut p: Printer) { if !p.fresh() && !p.out.ends_with(" ") { p.out.push(" ") } }
+
+/// The text with its usual line breaks and spaces, or `.None` if a bracket has
+/// no partner.
+pub fn tidied(source: str) -> Option<str> {
+    let all = tokens(source)
+    let p = Printer {}
+    // The last token that is not a comment.
+    let last = Token { kind: .Comment, at: 0, end: 0 }
+    let before = last
+    for i in 0..all.len() {
+        let t = all[i]
+        let text = source[t.at..t.end].clone()
+        let nest: Option<Nest> = if p.nests.is_empty() { .None } else { .Some(p.nests[p.nests.len() - 1]) }
+        if t.kind is .Comment {
+            // One that follows something on its line stays there.
+            let alone = i == 0 || source[all[i - 1].end..t.at].contains("\n")
+            if alone {
+                if !p.fresh() { p.line() }
+                if p.nests.is_empty() && i > 0 && !(all[i - 1].kind is .Comment) { p.out.push("\n") }
+                p.pad()
+            } else { p.space() }
+            p.out.push(text.trim_end())
+            p.out.push("\n")
+            continue
+        }
+        let was = if before.end == 0 { "" } else { source[before.at..before.end].clone() }
+        // A comment ended the line, so whatever comes next needs its indent.
+        let broken = p.fresh() && !p.out.is_empty() && i > 0 && all[i - 1].kind is .Comment
+        if t.kind is .Mark {
+            match text {
+                "{" => {
+                    let object = !(nest is .None | .Some(.Set)) || was == "="
+                    if object { separate(mut p, was) } else if nest is .None && (before.end == 0 || was == "}") { open_line(mut p, broken) } else { p.space() }
+                    if broken { p.pad() }
+                    p.out.push("{")
+                    p.nests.push(if object { .Object } else { .Set })
+                    if !object { p.depth += 1; p.out.push("\n") }
+                },
+                "}" => {
+                    if !(nest is .Some(.Set) | .Some(.Object)) { return .None }
+                    let _ = p.nests.pop() catch { std.NotFound {} => Nest.Set }
+                    if nest is .Some(.Set) { p.depth -= 1; p.line(); p.pad(); p.out.push("}\n") } else { p.out.push("}") }
+                },
+                "(" => { p.nests.push(.Parens); p.out.push("(") },
+                ")" => {
+                    if !(nest is .Some(.Parens)) { return .None }
+                    let _ = p.nests.pop() catch { std.NotFound {} => Nest.Set }
+                    p.out.push(")")
+                },
+                "[" => { separate(mut p, was); p.nests.push(.List); p.out.push("[") },
+                "]" => {
+                    if !(nest is .Some(.List)) { return .None }
+                    let _ = p.nests.pop() catch { std.NotFound {} => Nest.Set }
+                    p.out.push("]")
+                },
+                ":" => p.out.push(": "),
+                "=" => { p.space(); p.out.push("= ") },
+                "|" | "&" => { p.space(); p.out.push(text); p.out.push(" ") },
+                _ => p.out.push(text),
+            }
+            last = before
+            before = t
+            continue
+        }
+        let starts = match nest {
+            .Some(.Set) => !(t.kind is .Directive) && was != ":" && !(before.kind is .Spread) && !(was == "on" && last.kind is .Spread),
+            _ => false,
+        }
+        if starts { if !p.fresh() { p.line() }; p.pad() }
+        else if nest is .None && t.kind is .Word && (before.end == 0 || was == "}") { open_line(mut p, broken) }
+        else if nest is .Some(.Object) | .Some(.List) | .Some(.Parens) {
+            if broken { p.pad(); p.out.push("  ") }
+            // A word before a colon begins another item, and so does each value of a list.
+            let names = t.kind is .Variable | .Word && i + 1 < all.len() && source.byte(all[i + 1].at) == ':'
+            if t.kind is .Directive { p.space() } else if nest is .Some(.List) || names { separate(mut p, was) }
+        } else if before.kind is .Spread { if text == "on" { p.space() } }
+        else if was != ":" { p.space() }
+        p.out.push(text)
+        last = before
+        before = t
+    }
+    if !p.nests.is_empty() { return .None }
+    p.line()
+    let out = p.out.clone()
+    if same_words(source, out) { .Some(out) } else { .None }
+}
+
+// A definition stands clear of the one before it.
+priv fn open_line(mut p: Printer, broken: bool) {
+    if p.out.is_empty() || broken { return }
+    p.line()
+    p.out.push("\n")
+}
+
+priv fn separate(mut p: Printer, was: str) {
+    if was.is_empty() || p.fresh() { return }
+    match was { "(" | "[" | "{" | ":" | "=" => {}, _ => p.out.push(", ") }
+}
+
+// Whether two texts have the same tokens. This guards against any slip above.
+priv fn same_words(a: str, b: str) -> bool {
+    let x = tokens(a)
+    let y = tokens(b)
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() { if a[x[i].at..x[i].end].trim_end() != b[y[i].at..y[i].end].trim_end() { return false } }
+    true
+}
+
+/// A command that sends a request from a shell. `token` says to send
+/// `$GRAFT_TOKEN`, which stays a name here.
+pub fn curl(url: str, call: Call, token: bool) -> str {
+    let body = "{\"query\":${std.json.encode(call.query)},\"variables\":${call.variables}"
+    if call.operation is .Some(name) { body.push(",\"operationName\":${std.json.encode(name)}") }
+    body.push("}")
+    let typed = call.headers.any { h => let (name, _) = h; std.text.ascii_lower_str(name) == "authorization" }
+    let out = "curl ${quoted(url)} \\\n  -H 'Content-Type: application/json'"
+    if token && !typed { out.push(" \\\n  -H \"Authorization: Bearer $$GRAFT_TOKEN\"") }
+    for (name, value) in call.headers { out.push(" \\\n  -H ${quoted("$name: $value")}") }
+    out.push(" \\\n  -d ${quoted(body)}\n")
+    out
+}
+
+priv fn quoted(text: str) -> str { "'${text.replace("'", "'\\''")}'" }

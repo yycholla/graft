@@ -8,9 +8,11 @@ pub struct Server {
     pub token: str,
 }
 
-/// Hands requests to the thread that runs `serve`, and never waits.
-pub layer Queued(url: str, calls: std.sync.Channel<graft.explorer.Call>, answers: std.sync.Channel<graft.explorer.Answer>): graft.explorer.Endpoint {
+/// Hands requests to the thread that runs `serve`, and never waits. `token` says
+/// whether that thread sends one.
+pub layer Queued(url: str, token: bool, calls: std.sync.Channel<graft.explorer.Call>, answers: std.sync.Channel<graft.explorer.Answer>): graft.explorer.Endpoint {
     fn label() -> str { url.clone() }
+    fn has_token() -> bool { token }
     fn send(call: graft.explorer.Call) -> Option<graft.explorer.Answer> {
         if calls.try_send(call.clone()) is .Ok(_) { return .None }
         .Some(graft.explorer.Answer { id: call.id, problem: "Too many requests are waiting" })

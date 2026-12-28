@@ -197,7 +197,7 @@ pub fn routes(b: Book, query: str, name: str) -> Vec<Way> {
         let (owner, to) = ends[i]
         if to == name { add_way(mut out, Way { keyword: keyword.clone(), path: p.path.clone(), used: true }) }
         if b.field(owner, p.name) is .Some(f) { for a in p.args { for def in f.args {
-            if def.name == a.name && def.ty.name == name { add_way(mut out, Way { keyword: keyword.clone(), path: p.path.clone(), argument: a.name.clone(), used: true }) }
+            if def.name == a.name && def.ty.name == name && def.ty.lists.is_empty() { add_way(mut out, Way { keyword: keyword.clone(), path: p.path.clone(), argument: a.name.clone(), used: true }) }
         } } }
     }
     if b.composite(name) { for w in b.ways(name, "", 4) { add_way(mut out, w.clone()) } }
@@ -209,7 +209,10 @@ pub fn routes(b: Book, query: str, name: str) -> Vec<Way> {
             let place = use_[0..open].clone()
             let (owner, field) = parted(place)
             let argument = use_[open + 1..use_.len() - 1].clone()
-            for w in b.ways(owner, field, 2) { add_way(mut out, Way { keyword: w.keyword.clone(), path: w.path.clone(), argument: argument.clone() }) }
+            for w in b.ways(owner, field, 2) {
+                let way = Way { keyword: w.keyword.clone(), path: w.path.clone(), argument: argument.clone() }
+                if b.argument_at(way) is .Some(_) { add_way(mut out, way) }
+            }
         }
     }
     out.truncate(std.num.min(out.len(), MAX_ROUTES))
@@ -226,10 +229,11 @@ pub fn Book.end_of(b: Book, w: Way) -> Option<str> {
     if b.argument_at(w) is .Some(a) { .Some(a.ty.name.clone()) } else { .None }
 }
 
-/// The argument that a way ends in.
+/// The argument that a way ends in. One that takes a list has no tree, because
+/// a tree holds one value and would lose the others.
 pub fn Book.argument_at(b: Book, w: Way) -> Option<graft.Input> {
     let .Some((owner, last)) = b.owner_at(w.keyword, w.path) else { return .None }
     let .Some(f) = b.field(owner, last) else { return .None }
-    for a in f.args { if a.name == w.argument { return .Some(a.clone()) } }
+    for a in f.args { if a.name == w.argument && a.ty.lists.is_empty() { return .Some(a.clone()) } }
     .None
 }

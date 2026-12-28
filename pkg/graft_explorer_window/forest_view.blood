@@ -6,6 +6,8 @@ namespace graft.explorer.window
 struct Close {
     key: str = "",
     name: str = "",
+    /// The operation that the caret is in.
+    block: Option<u64> = .None,
     /// How many things there are to pick, how many are picked, and how many fit the search.
     all: u64 = 0,
     picked: Set<str> = Set.new(),
@@ -85,6 +87,7 @@ priv fn fit_close(mut s: Stage, b: graft.explorer.Book, way: graft.explorer.Way,
     let d = s.desk.draft()
     let o = graft.explorer.outline(d.query)
     let block = d.block(o, way.keyword)
+    c.block = block
     let whole = way.path.is_empty() && block is .Some(_)
     c.picked = Set.new()
     if way.argument.is_empty() {
@@ -345,7 +348,8 @@ priv struct Yield { priv text: str, priv more: str = "", priv color: ui.Color }
 priv fn yield_of(s: Stage, t: graft.explorer.Twig, path: str, on: bool) -> Yield {
     let plain = Yield { text: t.detail.clone(), color: bark() }
     if !on || !s.desk.fresh { return plain }
-    let .Some(f) = s.desk.fruits.lookup("${s.desk.keyword}:$path") else { return plain }
+    let .Some(block) = s.close.block else { return plain }
+    let .Some(f) = s.desk.fruits.lookup("$block:$path") else { return plain }
     if f.failed > 0 { return Yield { text: f.word.clone(), color: amber() } }
     let n = f.back + f.nulls
     if !t.to.is_empty() { return Yield { text: "${f.back} back", color: bark() } }
@@ -505,7 +509,7 @@ priv fn trunk_sign(mut v: ui.View<Msg>, s: Stage, b: graft.explorer.Book, way: g
 priv fn carved(mut v: ui.View<Msg>, s: Stage, b: graft.explorer.Book, a: graft.Input, text: str, x: f32, y: f32) {
     let spot = s.close.spot.clone()
     let name = a.name.clone()
-    if b.input(a.ty.name) is .Some(_) {
+    if b.input(a.ty.name) is .Some(_) && a.ty.lists.is_empty() {
         word(mut v, "fill", "Fill it in", quiet(), stroll(.Take { way: graft.explorer.Way { keyword: s.desk.keyword.clone(), path: spot, argument: name } }))
         return
     }
@@ -516,7 +520,7 @@ priv fn carved(mut v: ui.View<Msg>, s: Stage, b: graft.explorer.Book, a: graft.I
         return
     }
     let style = field_style(mut v, SMALL, 24.0, text.is_empty())
-    v.field("value", a.ty.name, text, ui.FieldSpec { w: .Fixed(CARVED), h: .Fixed(24.0), style }) { move next => act(.SetValue { path: spot.clone(), name: name.clone(), text: next }) }
+    v.field("value", if a.ty.lists.is_empty() { a.ty.name } else { a.ty.sdl() }, text, ui.FieldSpec { w: .Fixed(CARVED), h: .Fixed(24.0), style }) { move next => act(.SetValue { path: spot.clone(), name: name.clone(), text: next }) }
 }
 
 // An open list. A click beside it shuts it.

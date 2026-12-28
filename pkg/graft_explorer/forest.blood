@@ -162,7 +162,7 @@ fn Desk.stroll(mut s: Desk, step: Stroll) {
             } else { s.note = ""; s.go(ways[0]) }
         },
         .Walk { path } => { s.mode = .Forest; s.go(Way { keyword: s.keyword.clone(), path: path.clone() }) },
-        .Take { way } => { s.mode = .Forest; s.go(way) },
+        .Take { way } => { s.mode = .Forest; if b.end_of(way) is .Some(_) { s.go(way) } },
         .Whole => { s.forest.trail = .None; s.forest.groves = []; s.forest.mine = false },
         .Mine => { s.forest.mine = !s.forest.mine; s.forest.groves = [] },
         .Grove { names } => { s.forest.trail = .None; s.forest.groves = names.clone() },

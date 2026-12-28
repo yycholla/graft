@@ -93,6 +93,7 @@ graft.explorer.after any edits a pane is as if it were made from its text
 graft.explorer.an answer gives the tree the same data as its last data member
 graft.explorer.an answer goes to the tab that asked
 graft.explorer.an answer without GraphQL in it is a failure when its status says so
+graft.explorer.an argument that takes a list has no tree, so nothing can empty the list
 graft.explorer.an enum tree picks a value for its argument, and picks it off again
 graft.explorer.an input tree fills the members of its argument
 graft.explorer.an interface lists its objects once each, in the schema's order
@@ -159,6 +160,7 @@ graft.explorer.tokens cover every byte that is not space
 graft.explorer.typing offers names, and one undo takes back the whole word
 graft.explorer.unfinished text still has an outline
 graft.explorer.ways to a type come shortest first, and a field ends them
+graft.explorer.what came back stays with the operation that ran
 graft.explorer.what is not a memory changes nothing
 graft.explorer.what stood on both sides of a cut stays apart
 graft.expose: false keeps a field and its value out

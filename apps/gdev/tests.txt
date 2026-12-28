@@ -120,6 +120,7 @@ graft.explorer.long keys do not add up in the paths of a response tree
 graft.explorer.missing and malformed variables are problems too
 graft.explorer.no key sequence leaves the caret inside a character
 graft.explorer.nothing is written into a comment
+graft.explorer.of two aliases for a field, the one that a branch edits shows its answer
 graft.explorer.offers follow the type at the caret, also in unfinished text
 graft.explorer.one tick fills in a bounded number of members
 graft.explorer.only near names are repairs

@@ -107,6 +107,18 @@ test "each picked field knows what came back for it" {
     assert !s.fresh && s.fruits.is_empty() && s.answer is .Some(_)
 }
 
+test "of two aliases for a field, the one that a branch edits shows its answer" {
+    let s = opened(sample_schema())
+    write(mut s, "{ first: members { id } second: members { id name } }")
+    answer_with(mut s, """
+{"data":{"first":[{"id":"1"}],"second":[{"id":"2","name":"Ada"},{"id":"3","name":null}]},
+"errors":[{"message":"no","path":["second",1,"id"]}]}
+""")
+    assert got(s, "members").back == 1 && got(s, "members.id") == Fruit { text: "1", back: 1 }
+    // Only the second alias asks for this one.
+    assert got(s, "members.name") == Fruit { text: "Ada", back: 1, nulls: 1 }
+}
+
 test "what came back stays with the operation that ran" {
     let s = opened(sample_schema())
     write(mut s, "query A { members { name } }\nquery B { members { name } }")

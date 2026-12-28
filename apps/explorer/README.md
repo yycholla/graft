@@ -47,7 +47,7 @@ The explorer keeps your tabs, saved requests, history and pane sizes for each ad
 
 "Copy as cURL" copies the headers that you typed. For the token it names `$GRAFT_TOKEN` instead of the value.
 
-`--forget` opens a window that neither reads nor writes these files. To forget an address for good, delete its file. If two windows are open on one address, the last one to change wins.
+`--forget` opens a window that neither reads nor writes these files. To forget an address for good, delete its file. The part of an address after `?` does not count, because it may hold a key. If two windows are open on one address, the last one to change wins.
 
 ## In your own program
 

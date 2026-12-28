@@ -74,6 +74,7 @@ graft.explorer.a recursive schema stays within the row limit
 graft.explorer.a request's types, joins and members are known, in fragments too
 graft.explorer.a response tree keeps null apart from values and counts what it hides
 graft.explorer.a saved request opens once, and saving it again updates it
+graft.explorer.a schema that is read again replaces what the forest worked out
 graft.explorer.a schema that loses the tree in front goes back to the map
 graft.explorer.a server that refuses says what to do, and an older one is asked again
 graft.explorer.a set beyond the deepest level is skipped whole
@@ -101,6 +102,7 @@ graft.explorer.any order of tokens has an outline
 graft.explorer.arguments count toward the row limit
 graft.explorer.brackets pair, close over themselves and wrap a selection
 graft.explorer.broken variables are kept and reported
+graft.explorer.each address keeps its own file, without its secrets
 graft.explorer.each operation keeps the variables that it still uses
 graft.explorer.each picked field knows what came back for it
 graft.explorer.edits leave the rest of a handwritten query alone

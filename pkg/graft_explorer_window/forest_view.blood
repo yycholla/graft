@@ -47,7 +47,7 @@ fn fit_forest(mut s: Stage, f: Frame, now: u64) {
 priv fn fit_map(mut s: Stage, b: graft.explorer.Book, f: Frame) {
     let w = std.f32.floor(f.stage)
     let h = std.f32.floor(f.body - TOOLS)
-    let shape = "$w $h ${b.names.len()} ${std.text.join(s.desk.forest.groves, "/")} ${s.desk.forest.mine} "
+    let shape = "$w $h ${s.desk.revision} ${std.text.join(s.desk.forest.groves, "/")} ${s.desk.forest.mine} "
     if s.desk.forest.mine { shape.push(s.desk.query.text.str()) }
     let grown = shape != s.wood_key || s.wood is .None
     if grown {
@@ -71,7 +71,7 @@ priv fn matches(t: graft.explorer.Twig, small: str) -> bool {
 priv fn fit_close(mut s: Stage, b: graft.explorer.Book, way: graft.explorer.Way, f: Frame) {
     let sift = s.desk.forest.sift.clone()
     let w = std.f32.floor(f.stage)
-    let key = "$w ${f.body} ${s.place} ${b.names.len()} ${sift.text}|${sift.page}|${sift.only}|${sift.show} ${s.desk.pane(.Variables).text.str()} ${s.desk.query.text.str()}"
+    let key = "$w ${f.body} ${s.place} ${s.desk.revision} ${s.desk.query.caret} ${sift.text}|${sift.page}|${sift.only}|${sift.show} ${s.desk.pane(.Variables).text.str()} ${s.desk.query.text.str()}"
     if key == s.close.key { return }
     let c = std.mem.replace(mut s.close, Close {})
     c.key = key
@@ -81,7 +81,7 @@ priv fn fit_close(mut s: Stage, b: graft.explorer.Book, way: graft.explorer.Way,
     c.held = s.desk.held()
     let all = graft.explorer.twigs(b, c.name)
     c.all = all.len()
-    // What the request picks here.
+    // What the request picks here. The caret says in which operation.
     let d = s.desk.draft()
     let o = graft.explorer.outline(d.query)
     let block = d.block(o, way.keyword)
@@ -121,7 +121,7 @@ priv fn fit_close(mut s: Stage, b: graft.explorer.Book, way: graft.explorer.Way,
     if s.desk.forest.sift.page >= pages.len() { s.desk.forest.sift.page = pages.len() - 1 }
     let page = pages[s.desk.forest.sift.page].clone()
     let foot = 32.0 + 27.0 * c.arguments.len().to_f32() + (if !way.argument.is_empty() && !c.held.on { 28.0 } else { 0.0 })
-    let grown = "${c.name} $w $h $foot ${std.text.join(page.branches.map({ t => t.step.clone() }), ",")}|${std.text.join(page.roots.map({ t => t.step.clone() }), ",")}"
+    let grown = "${s.desk.revision} ${c.name} $w $h $foot ${std.text.join(page.branches.map({ t => t.step.clone() }), ",")}|${std.text.join(page.roots.map({ t => t.step.clone() }), ",")}"
     if grown != c.grown || c.tree is .None {
         c.tree = .Some(graft.explorer.grow(b, c.name, page, w.to_u64(), h.to_u64(), foot))
         c.grown = grown
@@ -457,6 +457,7 @@ priv fn wish(mut v: ui.View<Msg>, s: Stage, b: graft.explorer.Book, t: graft.exp
 }
 
 priv const CARVED: f32 = 104.0
+priv const WRITTEN: str = "in the request"
 
 // The name of the tree at its foot, with the arguments of the field that led here.
 priv fn trunk_sign(mut v: ui.View<Msg>, s: Stage, b: graft.explorer.Book, way: graft.explorer.Way, ground_at: f32, w: f32) {
@@ -465,7 +466,7 @@ priv fn trunk_sign(mut v: ui.View<Msg>, s: Stage, b: graft.explorer.Book, way: g
     let big = cell * 18.0 / SMALL
     let paged = c.spot != way.path && way.argument.is_empty()
     let wide = cells(c.name) * big + 16.0 + (if paged { cell * 9.0 + 26.0 } else { 0.0 })
-    for a in c.arguments { wide = std.num.max(wide, (cells(a.input.name) + 1.0) * cell + 19.0 + 18.0 + (if a.fill is .Variable { .. } { CARVED } else { std.num.min(22.0, cells(a.input.ty.sdl())) * cell }) + 16.0) }
+    for a in c.arguments { wide = std.num.max(wide, (cells(a.input.name) + 1.0) * cell + 19.0 + 18.0 + (match a.fill { .Variable { .. } => CARVED, .Literal { .. } => cells(WRITTEN) * cell, .Absent => std.num.min(22.0, cells(a.input.ty.sdl())) * cell }) + 16.0) }
     let ask = "Add ${way.argument} to the request"
     if !way.argument.is_empty() && !c.held.on { wide = std.num.max(wide, cells(ask) * cell + 34.0) }
     wide = std.num.min(wide, w)
@@ -491,7 +492,7 @@ priv fn trunk_sign(mut v: ui.View<Msg>, s: Stage, b: graft.explorer.Book, way: g
                     v.space()
                     match a.fill {
                         .Absent => clipped(mut v, "ty", a.input.ty.sdl(), SMALL, bark(), 22.0 * cell),
-                        .Literal { .. } => say(mut v, "lit", "in the request", SMALL, bark()),
+                        .Literal { .. } => say(mut v, "lit", WRITTEN, SMALL, bark()),
                         .Variable { text, .. } => carved(mut v, s, b, a.input, text, left + wide - 8.0 - CARVED, ground_at + 6.0 + 28.0 + 27.0 * (i + 1).to_f32()),
                     }
                 }

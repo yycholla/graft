@@ -141,7 +141,7 @@ fn Desk.survey(mut s: Desk) {
     if !(s.mode is .Forest) { return }
     let .Some(b) = s.book else { return }
     let place = if s.forest.trail is .Some(w) { b.end_of(w) ?? "" } else { "" }
-    let key = "$place ${b.names.len()} ${s.query.text.body}"
+    let key = "$place ${s.revision} ${s.query.text.body}"
     if key == s.forest.known { return }
     s.forest.taken = taken_by(b, s.query.text.body)
     s.forest.routes = if place.is_empty() { [] } else { routes(b, s.query.text.body, place) }

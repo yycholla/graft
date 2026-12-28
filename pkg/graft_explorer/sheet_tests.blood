@@ -31,7 +31,7 @@ test "tabs keep their own request, answer and undo steps" {
     s.update(.Redo)
     s.update(.Turn { at: 0 })
     assert s.query.text.body.contains("First") && s.answer is .Some(_) && s.fresh
-    assert s.table.rows.len() == 1 && s.fruits.contains("query:members.id")
+    assert s.table.rows.len() == 1 && s.fruits.contains("0:members.id")
     s.update(.Close { at: 0 })
     assert s.titles() == ["notes"] && s.at == 0 && s.query.text.body.contains("notes")
     // The last tab stays.
@@ -88,7 +88,7 @@ test "there is an end to the tabs" {
     assert s.sheets.len() == 40 && s.note.contains("Close a tab")
 }
 
-fn got(s: Desk, path: str) -> Fruit { s.fruits.lookup("query:$path") ?? Fruit { text: "missing" } }
+fn got(s: Desk, path: str) -> Fruit { s.fruits.lookup("0:$path") ?? Fruit { text: "missing" } }
 
 test "each picked field knows what came back for it" {
     let s = opened(sample_schema())
@@ -105,6 +105,16 @@ test "each picked field knows what came back for it" {
     // Once the request changes, the values are no longer its answer.
     s.update(.Type { pane: .Query, text: " " })
     assert !s.fresh && s.fruits.is_empty() && s.answer is .Some(_)
+}
+
+test "what came back stays with the operation that ran" {
+    let s = opened(sample_schema())
+    write(mut s, "query A { members { name } }\nquery B { members { name } }")
+    let at = s.query.text.body.find("B")?
+    s.query.caret = at
+    answer_with(mut s, "{\"data\":{\"members\":[{\"name\":\"Ada\"}]}}")
+    assert s.fresh && s.fruits.len() == 2
+    assert s.fruits.contains("1:members.name") && !s.fruits.contains("0:members.name")
 }
 
 test "the command for a shell keeps the token to itself" {

@@ -114,3 +114,27 @@ test "a schema that is read again replaces what the forest worked out" {
     s.update(.Ready { answer: Answer { id: s.asking ?? 0, status: 200, body: told("a b") } })
     assert s.revision == before + 1 && s.forest.routes.len() == 2
 }
+
+test "an argument that takes a list has no tree, so nothing can empty the list" {
+    let all: Vec<graft.TypeRef> = [need("Line").list(true), need("Kind").list(true)]
+    let s = opened(graft.Schema {
+        objects: [graft.ObjectType { name: "Query", fields: [graft.Field { name: "save", ty: maybe("String"), args: [graft.Input { name: "lines", ty: all[0].clone() }, graft.Input { name: "kinds", ty: all[1].clone() }] }] }],
+        inputs: [graft.InputObject { name: "Line", fields: [graft.Input { name: "a", ty: maybe("Int") }, graft.Input { name: "b", ty: maybe("Int") }] }],
+        enums: [graft.EnumType { name: "Kind", values: ["OLD", "NEW"] }],
+    })
+    write(mut s, "query Q($$lines: [Line!]!, $$kinds: [Kind!]!) { save(lines: $$lines, kinds: $$kinds) }")
+    let text = "{\"lines\":[{\"a\":1,\"b\":2},{\"a\":3}],\"kinds\":[\"OLD\",\"NEW\"]}"
+    s.update(.Press { pane: .Variables, stroke: .All, extend: false })
+    s.update(.Pasted { pane: .Variables, text })
+    let kept = s.variables.text.body.clone()
+    for name in ["Line", "Kind"] {
+        s.update(.Forest { step: .Enter { name: name.clone() } })
+        assert trail(s) == "map" && s.note == "No request leads to $name"
+    }
+    // Not even when something asks for it by name.
+    s.update(.Forest { step: .Take { way: Way { path: "save", argument: "lines" } } })
+    s.update(.Forest { step: .Wish { name: "a", text: "9" } })
+    s.update(.Forest { step: .Take { way: Way { path: "save", argument: "kinds" } } })
+    s.update(.Forest { step: .Choose { value: "OLD" } })
+    assert trail(s) == "map" && s.variables.text.body == kept
+}

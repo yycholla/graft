@@ -165,7 +165,8 @@ priv fn gather_fruit(v: std.json.Value, keys: Vec<str>, at: u64, mut out: Fruit)
 
 priv fn cut_short(text: str) -> str { text[0..text.floor_char_boundary(std.num.min(text.len(), MAX_FRUIT))].clone() }
 
-// Every picked field of one operation with what came back for it.
+// Every picked field of one operation with what came back for it. The key has
+// the operation's place, because two of them may pick the same path.
 fn fruits_of(source: str, name: Option<str>, keyword: str, data: std.json.Value, failures: Map<str, (u64, str)>) -> Map<str, Fruit> {
     let out: Map<str, Fruit> = Map.new()
     let o = outline(source)
@@ -185,7 +186,7 @@ fn fruits_of(source: str, name: Option<str>, keyword: str, data: std.json.Value,
             let f = Fruit {}
             gather_fruit(data, way, 0, mut f)
             if failures.lookup(std.text.join(way, ".")) is .Some((n, word)) { f.failed = n; f.word = word.clone() }
-            out.insert("$keyword:${p.path}", f)
+            out.insert("$at:${p.path}", f)
         }
         ways.push(way)
     }

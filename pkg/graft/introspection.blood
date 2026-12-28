@@ -127,7 +127,72 @@ priv fn scalar_about(name: str) -> Option<str> {
     }
 }
 
-priv fn register_meta(mut r: Registry, inputs: Vec<InputObject>) {
+/// Presentation of the built-in GraphQL vocabulary when migrating an existing
+/// schema. Documentation uses coordinates like __Type.fields, __Type.fields(includeDeprecated:)
+/// and @skip(if:). An empty string removes the built-in description.
+pub struct IntrospectionStyle {
+    pub docs: Map<str, str> = Map.new(),
+    pub alphabetical: bool = false,
+    pub required_schema_description: bool = false,
+    pub nullable_deprecation_reason: bool = false,
+    pub field_order: Map<str, u64> = Map.new(),
+}
+
+priv fn style_doc(style: IntrospectionStyle, key: str, original: Option<str>) -> Option<str> {
+    let .Some(doc) = style.docs.get_view(key) else { return original.clone() }
+    if doc == "" { return .None }
+    .Some(doc.to_owned())
+}
+
+priv fn style_args(style: IntrospectionStyle, owner: str, mut args: Vec<Input>) {
+    for arg in mut args {
+        arg.description = style_doc(style, "${owner}(${arg.name}:)", arg.description)
+        if owner == "@deprecated" && arg.name == "reason" && style.nullable_deprecation_reason {
+            arg.ty.required = false
+        }
+    }
+}
+
+priv fn styled_objects(style: IntrospectionStyle, required_description: bool) -> Vec<ObjectType> {
+    let builtins = meta_objects()
+    for obj in mut builtins {
+        obj.description = style_doc(style, obj.name, obj.description)
+        for f in mut obj.fields {
+            let key = "${obj.name}.${f.name}"
+            f.description = style_doc(style, key, f.description)
+            style_args(style, key, mut f.args)
+            if key == "__Schema.description" && required_description {
+                f.ty.required = true
+            }
+        }
+        if style.field_order.len() > 0 {
+            let prefix = "${obj.name}."
+            obj.fields.sort_by({ a, b =>
+                let x = style.field_order.lookup("${prefix}${a.name}") ?? 0
+                let y = style.field_order.lookup("${prefix}${b.name}") ?? 0
+                x.cmp(y)
+            })
+        }
+    }
+    builtins
+}
+
+priv fn styled_enum(style: IntrospectionStyle, key: str) -> EnumType {
+    let def = meta_enum_type(key)
+    def.description = style_doc(style, key, def.description)
+    for note in mut def.notes {
+        note.description = style_doc(style, "${key}.${note.value}", note.description)
+    }
+    def
+}
+
+priv fn register_meta(mut r: Registry, inputs: Vec<InputObject>, style: IntrospectionStyle) {
+    for def in mut r.all_directives {
+        let key = "@${def.name}"
+        def.description = style_doc(style, key, def.description)
+        style_args(style, key, mut def.args)
+    }
+    if style.alphabetical { r.all_directives.sort_by({ a, b => a.name.cmp(b.name) }) }
     let names: Vec<str> = []
     let used: Set<str> = Set.new()
     for name in r.objects.keys_view() {
@@ -151,12 +216,17 @@ priv fn register_meta(mut r: Registry, inputs: Vec<InputObject>) {
     for name in ["String", "Boolean", "Int", "Float", "ID"] {
         if name == "String" || name == "Boolean" || used.contains(name) { names.push(name.clone()) }
     }
-    for obj in meta_objects() {
+    for name in ["String", "Boolean", "Int", "Float", "ID"] {
+        if style.docs.get_view(name) is .Some(doc) { r.scalar_docs.insert(name.clone(), doc.to_owned()) }
+    }
+    let required_description = style.required_schema_description && r.description.is_some()
+    for obj in styled_objects(style, required_description) {
         names.push(obj.name.clone())
         r.objects.insert(obj.name.clone(), obj.clone())
     }
     for key in ["__TypeKind", "__DirectiveLocation"] {
-        r.enums.insert(key.clone(), meta_enum_type(key))
+        let def = styled_enum(style, key)
+        r.enums.insert(key.clone(), def.clone())
         names.push(key.clone())
     }
     let root = r.query_root.clone()
@@ -170,6 +240,7 @@ priv fn register_meta(mut r: Registry, inputs: Vec<InputObject>) {
         }
     }
     for name in names { let _ = r.known_types.insert(name.clone()) }
+    if style.alphabetical { names.sort() }
     r.type_names = move names
     prepare_lists(mut r)
 }
@@ -361,7 +432,13 @@ priv fn meta_type(r: Registry, field: str, name: str, all: bool) -> std.json.Val
     } else if r.codecs.get_view(name) is .Some(codec) {
         if field == "description" { return meta_optional(codec.description) }
         if field == "specifiedByURL" { return meta_optional(codec.specified_by_url) }
-    } else if field == "description" { return meta_optional(scalar_about(name)) }
+    } else if field == "description" {
+        if r.scalar_docs.get_view(name) is .Some(doc) {
+            if doc == "" { return .Null }
+            return meta_string(doc.to_owned())
+        }
+        return meta_optional(scalar_about(name))
+    }
     .Null
 }
 

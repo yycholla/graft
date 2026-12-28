@@ -138,7 +138,7 @@ priv layer NoTransaction: Transaction {
 
 test "schemas that differ in anything do not share a response" {
     let variants: Vec<Schema> = [library()]
-    for i in 0..22 {
+    for i in 0..25 {
         let s = library()
         match i {
             0 => { s.description = .None },
@@ -162,6 +162,9 @@ test "schemas that differ in anything do not share a response" {
             18 => { s.directives[1].locations = ["MUTATION"] },
             19 => { s.directives[0].args[0].name = "title" },
             20 => { s.subscription = .None },
+            21 => { s.introspection.docs.insert("String", "Text") },
+            22 => { s.introspection.docs.insert("__Schema.description", "About this API") },
+            23 => { s.introspection.nullable_deprecation_reason = true },
             _ => { s.interfaces[0].description = .None },
         }
         variants.push(move s)

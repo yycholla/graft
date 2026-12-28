@@ -366,7 +366,7 @@ priv fn put_directive(mut out: std.bytes.Bytes, def: DirectiveDef) {
 
 priv fn put_schema(mut out: std.bytes.Bytes, r: Registry) {
     let Registry {
-        possible_types, unions, objects, inputs, codecs, enums, query_root, mutation_root, subscription_root, description, all_directives, limits, type_names,
+        possible_types, unions, objects, inputs, codecs, enums, query_root, mutation_root, subscription_root, description, all_directives, limits, type_names, scalar_docs,
         // `register_meta` and `register_arguments` make these from the others.
         custom: _, union_types: _, directives: _, known_types: _, current: _, defaults: _, own_arguments: _,
         // Documents that were validated before, so that this is faster.
@@ -378,10 +378,13 @@ priv fn put_schema(mut out: std.bytes.Bytes, r: Registry) {
     put_optional(mut out, mutation_root)
     put_optional(mut out, subscription_root)
     put_texts(mut out, type_names)
+    put_count(mut out, scalar_docs.len())
+    for name in scalar_docs.keys_view() {
+        put_text(mut out, name)
+        if scalar_docs.get_view(name) is .Some(doc) { put_text(mut out, doc) }
+    }
     put_count(mut out, objects.len())
     for name in objects.keys_view() {
-        // The introspection types are the same in every schema.
-        if name.starts_with("__") { continue }
         put_flag(mut out, unions.contains(name))
         if objects.get_view(name) is .Some(obj) { put_object(mut out, obj) }
     }

@@ -231,3 +231,23 @@ test "hidden entries and long input objects cost nothing at every use" {
         assert all.contains(r#"{"name":"NEW","isDeprecated":false}"#) && all.contains(r#"{"name":"OLD_1999","isDeprecated":true}"#)
     }
 }
+
+test "custom introspection preserves the default registry and only styles metadata" {
+    let s = library()
+    s.introspection.docs.insert("String", "Text")
+    s.introspection.docs.insert("@skip(if:)", "Skip when true")
+    s.introspection.docs.insert("__Schema", "")
+    s.introspection.field_order.insert("__Schema.description", 1)
+    s.introspection.required_schema_description = true
+    s.introspection.alphabetical = true
+    let r = Registry.build(move s)?
+    let query = r#"{ __type(name:"__Schema"){description fields{name type{kind}}} text:__type(name:"String"){description} __schema{directives{name args{description}}} }"#
+    provide { NoData, Unrestricted } {
+        let out = r.execute(query, "{}")?
+        assert out.contains(r#""description":null,"fields":[{"name":"types""#)
+        assert out.contains(r#""name":"description","type":{"kind":"NON_NULL"}"#)
+        assert out.contains("Skip when true")
+        assert out.contains(r#""text":{"description":"Text"}"#)
+        assert !(ask(query)?).contains("Skip when true")
+    }
+}

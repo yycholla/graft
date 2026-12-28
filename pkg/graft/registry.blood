@@ -49,6 +49,7 @@ pub struct DirectiveDef {
 
 /// Everything a schema can declare. `Registry.build` checks it.
 pub struct Schema {
+    pub introspection: IntrospectionStyle = IntrospectionStyle {},
     pub query: str = "Query",
     pub mutation: Option<str> = .None,
     pub subscription: Option<str> = .None,
@@ -126,6 +127,7 @@ pub struct Registry {
     priv directives: Vec<DirectiveDef> = [],
     priv all_directives: Vec<DirectiveDef> = [],
     priv limits: Limits = Limits {},
+    priv scalar_docs: Map<str, str> = Map.new(),
     priv type_names: Vec<str> = [],
     priv known_types: Set<str> = Set.new(),
     // Introspection lists without their deprecated entries, by the name of the
@@ -254,7 +256,7 @@ priv fn root_referenced(root: Option<str>, types: Vec<ObjectType>, unions: Vec<U
 /// Check a complete schema and index it for execution.
 pub fn Registry.build(move schema: Schema) -> Registry fails { SchemaError } {
     let Schema {
-        query: query_root, mutation: mutation_root, subscription, description, objects: concrete, interfaces, unions,
+        introspection, query: query_root, mutation: mutation_root, subscription, description, objects: concrete, interfaces, unions,
         inputs: definitions, enums: enum_types, scalars, text_scalars, directives, limits, allow_root_references,
     } = move schema
     let concrete_names: Set<str> = Set.new()
@@ -369,7 +371,7 @@ pub fn Registry.build(move schema: Schema) -> Registry fails { SchemaError } {
     r.directives = move directives
     register_abstract(mut r, types, interfaces, unions)?
     register_arguments(mut r, interfaces)
-    register_meta(mut r, definitions)
+    register_meta(mut r, definitions, introspection)
     r
 }
 

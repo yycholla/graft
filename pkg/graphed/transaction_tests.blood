@@ -87,3 +87,28 @@ test "nested payload completion reads pending SQL and can abort the operation" {
         assert sql"SELECT COUNT(*) FROM names".scalar<i64>()? == 0
     }
 }
+
+test "explicit savepoint recovery preserves surrounding writes" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE names(name TEXT UNIQUE)")?
+        provide { SqlTransaction } {
+            assert (try SqlSavepoint.checkpoint()).is_err()
+            assert graft.Transaction.start()
+            let _ = sql"INSERT INTO names VALUES ('Ada')".exec()?
+            SqlSavepoint.checkpoint()?
+            assert (try SqlSavepoint.checkpoint()).is_err()
+            let _ = sql"INSERT INTO names VALUES ('Lin')".exec()?
+            assert (try sql"INSERT INTO names VALUES ('Ada')".exec()).is_err()
+            assert (try SqlSavepoint.resolve(true)).is_err()
+            assert !graft.Transaction.finish()
+            SqlSavepoint.resolve(false)?
+            assert sql"SELECT COUNT(*) FROM names".scalar<i64>()? == 1
+            SqlSavepoint.checkpoint()?
+            let _ = sql"INSERT INTO names VALUES ('Eve')".exec()?
+            assert !graft.Transaction.finish()
+            SqlSavepoint.resolve(true)?
+            assert graft.Transaction.finish()
+        }
+        assert sql"SELECT COUNT(*) FROM names".scalar<i64>()? == 2
+    }
+}

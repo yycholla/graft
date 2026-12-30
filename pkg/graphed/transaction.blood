@@ -1,11 +1,38 @@
 namespace graphed
 
+/// One optional unit of work inside a serial mutation. Resolve it before
+/// finishing the transaction. Only a successful rollback clears SQL errors.
+pub service SqlSavepoint {
+    fn checkpoint() fails { sql.Error }
+    fn resolve(keep: bool) fails { sql.Error }
+}
+
 /// Install once per request, outside the application's SQL-backed service.
 /// The layer owns the transaction boundary. Resolvers use ordinary SQL helpers.
-pub layer SqlTransaction: graft.Transaction, sql.Db needs { sql.Db } {
+pub layer SqlTransaction: graft.Transaction, SqlSavepoint, sql.Db needs { sql.Db } {
     let handle: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     let failed: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
     let active: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+
+    let pending: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+
+    fn checkpoint() fails { sql.Error } {
+        if !active.load(.Acquire) || failed.load(.Acquire) || pending.load(.Acquire) { fail .Transaction }
+        failed.store(true, .Release)
+        sql.Db.run_savepoint(handle.load(.Relaxed), .Save, 1)?
+        pending.store(true, .Release)
+        failed.store(false, .Release)
+    }
+    fn resolve(keep: bool) fails { sql.Error } {
+        if !active.load(.Acquire) || !pending.load(.Acquire) { fail .Transaction }
+        if keep && failed.load(.Acquire) { fail .Transaction }
+        failed.store(true, .Release)
+        let id = handle.load(.Relaxed)
+        if !keep { sql.Db.run_savepoint(id, .Rollback, 1)? }
+        sql.Db.run_savepoint(id, .Release, 1)?
+        pending.store(false, .Release)
+        failed.store(false, .Release)
+    }
 
     fn start() -> bool {
         if active.load(.Acquire) || failed.load(.Acquire) { return false }
@@ -16,7 +43,7 @@ pub layer SqlTransaction: graft.Transaction, sql.Db needs { sql.Db } {
     }
     fn finish() -> bool {
         if !active.load(.Acquire) { return false }
-        if failed.load(.Acquire) { return false }
+        if failed.load(.Acquire) || pending.load(.Acquire) { return false }
         if (try sql.Db.commit(handle.load(.Relaxed))).is_err() { return false }
         active.store(false, .Release)
         true
@@ -25,6 +52,7 @@ pub layer SqlTransaction: graft.Transaction, sql.Db needs { sql.Db } {
         if !active.load(.Acquire) { return false }
         let result = try sql.Db.rollback(handle.load(.Relaxed))
         active.store(false, .Release)
+        pending.store(false, .Release)
         failed.store(result.is_err(), .Release)
         result.is_ok()
     }
